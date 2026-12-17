@@ -4,6 +4,7 @@ use crate::validation::{
     validate_whole_leverage,
 };
 use monte_core::InstrumentId;
+use monte_core::endpoint_url::{EndpointTransport, secure_or_loopback};
 use serde::Deserialize;
 use std::ops::RangeInclusive;
 
@@ -188,13 +189,13 @@ pub(crate) fn validate_bitget_venue(venue: &BitgetVenueConfig, errors: &mut Vec<
     validate_url(
         venue.rest_url.as_deref(),
         "venue.rest_url",
-        "https://",
+        EndpointTransport::Http,
         errors,
     );
     validate_url(
         venue.websocket_url.as_deref(),
         "venue.websocket_url",
-        "wss://",
+        EndpointTransport::WebSocket,
         errors,
     );
     validate_env_names(
@@ -219,29 +220,26 @@ pub(crate) fn validate_bitget_venue(venue: &BitgetVenueConfig, errors: &mut Vec<
     );
 }
 
-/// A set URL must use `scheme`; plain `http://` or `ws://` is accepted only
-/// to a loopback host (a local proxy).
-fn validate_url(url: Option<&str>, path: &str, scheme: &str, errors: &mut Vec<ValidationError>) {
+/// A set URL must use the transport's secure scheme; its plain `http://` or
+/// `ws://` is accepted only to a loopback host (a local proxy), and user info
+/// never, by the same check order entry applies when it connects.
+fn validate_url(
+    url: Option<&str>,
+    path: &str,
+    transport: EndpointTransport,
+    errors: &mut Vec<ValidationError>,
+) {
     let Some(url) = url.map(str::trim) else {
         return;
     };
-    let plain = if scheme == "https://" {
-        "http://"
-    } else {
-        "ws://"
-    };
-    let host_follows = |prefix: &str| url.strip_prefix(prefix).filter(|rest| !rest.is_empty());
-    let ok = host_follows(scheme).is_some()
-        || host_follows(plain).is_some_and(|rest| {
-            ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
-                rest.strip_prefix(host)
-                    .is_some_and(|after| after.is_empty() || after.starts_with([':', '/']))
-            })
-        });
-    if !ok {
+    if !secure_or_loopback(url, transport) {
         errors.push(ValidationError::new(
             path,
-            format!("must be a {scheme} URL ({plain} only to a loopback host)"),
+            format!(
+                "must be a {}:// URL ({}:// only to a loopback host) without user info",
+                transport.secure_scheme(),
+                transport.plain_scheme()
+            ),
         ));
     }
 }
@@ -474,6 +472,27 @@ mod tests {
             ("http://127.0.0.1.example.com", "wss://ws.bitget.com", false),
             ("https://", "wss://ws.bitget.com", false),
             ("ftp://api.bitget.com", "wss://ws.bitget.com", false),
+            // User info: the host after `@` is the one reached.
+            (
+                "http://localhost:x@example.com",
+                "wss://ws.bitget.com",
+                false,
+            ),
+            ("http://127.0.0.1@example.com", "wss://ws.bitget.com", false),
+            (
+                "https://api.bitget.com",
+                "ws://localhost:x@example.com/v3",
+                false,
+            ),
+            ("https://api.bitget.com", "ws://[::1]@example.com", false),
+            // Refused even to a loopback host or over TLS.
+            ("http://user@localhost", "wss://ws.bitget.com", false),
+            (
+                "https://user:secret@api.bitget.com",
+                "wss://ws.bitget.com",
+                false,
+            ),
+            ("https://api.bitget.com", "wss://user@ws.bitget.com", false),
         ] {
             let mut venue = bitget(VALID);
             venue.rest_url = Some(rest.to_owned());

@@ -1,5 +1,6 @@
 pub mod build_info;
 pub mod clock;
+pub mod endpoint_url;
 pub mod fees;
 pub mod strategy_subjects;
 pub mod strategy_telemetry;

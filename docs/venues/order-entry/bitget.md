@@ -141,8 +141,8 @@ Every 23 h the private WS is replaced before Bitget's 24 h limit: the new connec
 | `dead_man_switch` | No | `"required"` | `"required"` or `"off"` (startup logs a warning) |
 | `batch_cancel_per_sec` | No | `5` | `batch-cancel` frames a second at most (≥ 1); past it cancels go one by one |
 | `orders_per_second` | No | *(none)* | Frame cap over any rolling second, `2..=600`; set it to the account's real limit, never lower as a throttle |
-| `rest_url` | No | `https://api.bitget.com` | HTTPS REST host (plain HTTP only to a loopback host) |
-| `websocket_url` | No | `wss://ws.bitget.com/v3/ws/private` | WSS private websocket (plain WS only to a loopback host) |
+| `rest_url` | No | `https://api.bitget.com` | HTTPS REST host (plain HTTP only to a loopback host); never with user info (`user:pass@`) |
+| `websocket_url` | No | `wss://ws.bitget.com/v3/ws/private` | WSS private websocket (plain WS only to a loopback host); never with user info (`user:pass@`) |
 | `api_key_env` | No | `BITGET_API_KEY` | Env var override in `--secrets-env` |
 | `api_secret_env` | No | `BITGET_API_SECRET` | Env var override in `--secrets-env` |
 | `api_passphrase_env` | No | `BITGET_API_PASSPHRASE` | Env var override in `--secrets-env` |

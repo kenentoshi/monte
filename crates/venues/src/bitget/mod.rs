@@ -39,6 +39,7 @@ pub use signing::{BitgetCredentials, api_key_fingerprint};
 use crate::market_rest::{
     DistinctNames, get_json, normalize_optional_positive, parse_positive_decimal, validate_symbol,
 };
+use monte_core::endpoint_url::{EndpointTransport, secure_or_loopback};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -72,24 +73,29 @@ impl BitgetNetwork {
 
     /// Mainnet with either endpoint replaced; a REST URL must be `https://`
     /// and a websocket URL `wss://`, or `http://` and `ws://` to a loopback
-    /// host (a local proxy).
+    /// host (a local proxy), and neither may carry user info. The error does
+    /// not repeat the URL, whose user info could be a secret.
     pub fn with_overrides(rest_url: Option<&str>, ws_url: Option<&str>) -> Result<Self, String> {
         let mut network = Self::mainnet();
         if let Some(url) = rest_url {
             let url = url.trim().trim_end_matches('/');
-            if !secure_or_loopback(url, "https://", "http://") {
-                return Err(format!(
-                    "Bitget rest_url {url:?} must be an https:// URL (http:// only to a loopback host)"
-                ));
+            if !secure_or_loopback(url, EndpointTransport::Http) {
+                return Err(
+                    "Bitget rest_url must be an https:// URL (http:// only to a loopback \
+                     host) without user info"
+                        .to_owned(),
+                );
             }
             network.rest_url = url.to_owned();
         }
         if let Some(url) = ws_url {
             let url = url.trim();
-            if !secure_or_loopback(url, "wss://", "ws://") {
-                return Err(format!(
-                    "Bitget ws_url {url:?} must be a wss:// URL (ws:// only to a loopback host)"
-                ));
+            if !secure_or_loopback(url, EndpointTransport::WebSocket) {
+                return Err(
+                    "Bitget ws_url must be a wss:// URL (ws:// only to a loopback host) \
+                     without user info"
+                        .to_owned(),
+                );
             }
             network.ws_url = url.to_owned();
         }
@@ -112,19 +118,6 @@ impl BitgetNetwork {
     pub fn ws_url(&self) -> &str {
         &self.ws_url
     }
-}
-
-/// Whether `url` names a host under `secure`, or under `plain` a loopback
-/// host (`127.0.0.1`, `localhost`, or `[::1]`).
-fn secure_or_loopback(url: &str, secure: &str, plain: &str) -> bool {
-    let host_follows = |scheme: &str| url.strip_prefix(scheme).filter(|rest| !rest.is_empty());
-    host_follows(secure).is_some()
-        || host_follows(plain).is_some_and(|rest| {
-            ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
-                rest.strip_prefix(host)
-                    .is_some_and(|after| after.is_empty() || after.starts_with([':', '/']))
-            })
-        })
 }
 
 /// Bitget's account-wide dead-man switch (`countdown-cancel-all`): armed at
@@ -779,6 +772,26 @@ mod tests {
         assert!(BitgetNetwork::with_overrides(Some("http://[::1]"), None).is_ok());
         assert!(BitgetNetwork::with_overrides(Some("http://127.0.0.1.example.com"), None).is_err());
         assert!(BitgetNetwork::with_overrides(None, Some("ws://localhostx")).is_err());
+        // User info could make a URL that starts like a loopback one reach
+        // another host, so it is refused under either scheme, and the error
+        // does not repeat it.
+        for rest in [
+            "http://localhost:x@example.com",
+            "http://127.0.0.1@example.com",
+            "https://user:secret@api.bitget.com",
+        ] {
+            let error = BitgetNetwork::with_overrides(Some(rest), None).unwrap_err();
+            assert!(error.contains("without user info"), "{rest}: {error}");
+            assert!(!error.contains("example.com") && !error.contains("secret"));
+        }
+        for ws in [
+            "ws://localhost:x@example.com/v3",
+            "ws://[::1]@example.com",
+            "wss://user@ws.bitget.com/v3/ws/private",
+        ] {
+            let error = BitgetNetwork::with_overrides(None, Some(ws)).unwrap_err();
+            assert!(error.contains("without user info"), "{ws}: {error}");
+        }
         assert_eq!(
             BitgetDeadManSwitch::default(),
             BitgetDeadManSwitch::Required
