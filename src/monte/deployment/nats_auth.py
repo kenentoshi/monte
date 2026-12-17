@@ -81,6 +81,7 @@ RECORDER_NATS_VENUES: dict[str, str] = {
     "kalshi_recorder": "kalshi",
     "pyth_recorder": "pyth",
     "qfex_recorder": "qfex",
+    "ondo_recorder": "ondo",
     "slipstream_recorder": "slipstream",
     "travix_recorder": "travix",
     "univ3_recorder": "univ3",

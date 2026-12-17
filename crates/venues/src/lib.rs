@@ -25,6 +25,7 @@ pub mod lighter;
 mod live_session;
 mod market_rest;
 pub mod okx;
+pub mod ondo;
 pub mod pendle;
 pub mod polymarket;
 pub mod pyth;

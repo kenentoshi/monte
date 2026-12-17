@@ -39,6 +39,7 @@ pub struct RecordedSizeRules {
 /// - Lighter: its size decimals, and, from definition schema 2, its minimum
 ///   quantity and minimum order value;
 /// - QFEX: its `quantity_step` and `min_quantity`.
+/// - Ondo: its `base_increment` (`size_units = 1 / base_increment`).
 ///
 /// A limit a venue's older segments were recorded without is absent.
 pub fn recorded_size_rules(
@@ -113,6 +114,7 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         "BYBIT" => ("bybit/spot/events", bybit_rules),
         "COINBASE" => ("coinbase/events", coinbase_rules),
         "QFEX" => ("qfex/events", qfex_rules),
+        "ONDO" => ("ondo/events", ondo_rules),
         "TRAVIX" => ("travix/events", travix_rules),
         "EXTENDED" if monte_core::is_perp_symbol(symbol) => {
             ("extended/perp/events", extended_rules)
@@ -222,6 +224,26 @@ fn hellotrade_rules(definition: &Value) -> Result<RecordedSizeRules> {
 /// Whole steps of `quantity_step` and `min_quantity` from QFEX's `MarketDefinition`.
 fn qfex_rules(definition: &Value) -> Result<RecordedSizeRules> {
     step_and_min_rules(definition, "quantity_step", "min_quantity", "min_notional")
+}
+
+/// Whole steps of `base_increment` from Ondo's `MarketDefinition`:
+/// `size_units = 1 / base_increment`, so a step of `100` is `0.01` units.
+/// Ondo lists no minimum quantity or notional.
+fn ondo_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let size_units = decimal_field(definition, "base_increment")?
+        .map(|step| {
+            anyhow::ensure!(
+                step.is_finite() && step > 0.0,
+                "base_increment {step} is not positive"
+            );
+            Ok(units_per_step(step).unwrap_or(1.0 / step))
+        })
+        .transpose()?;
+    Ok(RecordedSizeRules {
+        size_units,
+        min_notional: None,
+        min_quantity: None,
+    })
 }
 
 /// Whole steps of `quantity_step`, `min_notional`, and `min_quantity`, all
@@ -1001,5 +1023,60 @@ mod tests {
                 min_quantity: Some(100.0),
             }
         );
+    }
+
+    /// Ondo sizes by `base_increment`, from `0.0001` to `100` on the live
+    /// `/v1/markets` (2026-12-15), and lists no minimums.
+    #[test]
+    fn ondo_rules_read_base_increment() {
+        for (step, units) in [
+            ("0.0001", 10_000.0),
+            ("0.001", 1_000.0),
+            ("0.01", 100.0),
+            ("1", 1.0),
+            ("100", 0.01),
+        ] {
+            assert_eq!(
+                ondo_rules(&json!({"base_increment": step})).unwrap(),
+                RecordedSizeRules {
+                    size_units: Some(units),
+                    min_notional: None,
+                    min_quantity: None,
+                },
+                "{step}"
+            );
+        }
+        assert!(ondo_rules(&json!({"base_increment": "0"})).is_err());
+
+        let root = scratch("ondo_size_rules");
+        write_segment(
+            &root.join("ondo/events/XAUUSDP/2026/12/15/1_2.avro"),
+            &json!({
+                "schema_version": 1,
+                "instrument": "ONDO.XAUUSDP",
+                "market": "XAU-USD.P",
+                "base": "XAU",
+                "quote": "USD",
+                "base_increment": "0.001",
+                "quote_increment": "0.01",
+                "maker_fee": "0.0002",
+                "taker_fee": "0.0005",
+            }),
+        );
+        assert_eq!(
+            recorded_size_rules(&root, "ONDO.XAUUSDP").unwrap(),
+            Some(RecordedSizeRules {
+                size_units: Some(1_000.0),
+                min_notional: None,
+                min_quantity: None,
+            })
+        );
+        assert_eq!(
+            recorded_base_asset(&root, "ONDO.XAUUSDP")
+                .unwrap()
+                .as_deref(),
+            Some("XAU")
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
