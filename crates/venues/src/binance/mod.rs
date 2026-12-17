@@ -249,7 +249,11 @@ pub fn resolve(
             crate::asset_symbol::validate(VENUE, &info.base_asset)?;
             crate::asset_symbol::validate(VENUE, &info.quote_asset)?;
             if market.category == Category::Perp {
-                if info.contract_type.as_deref() != Some("PERPETUAL") {
+                // US-equity perpetuals list as TRADIFI_PERPETUAL and settle like other perpetuals.
+                if !matches!(
+                    info.contract_type.as_deref(),
+                    Some("PERPETUAL" | "TRADIFI_PERPETUAL")
+                ) {
                     return Err(format!(
                         "Binance USD-M {} is a {:?} contract, not a perpetual",
                         market.symbol, info.contract_type
@@ -623,6 +627,30 @@ mod tests {
         quarterly.symbols[0].contract_type = Some("CURRENT_QUARTER".to_owned());
         let error = resolve(&[market(Category::Perp, "BTCUSDT")], &spot(), &quarterly).unwrap_err();
         assert!(error.contains("not a perpetual"), "{error}");
+    }
+
+    /// US-equity perpetuals (`TRADIFI_PERPETUAL`) resolve like `PERPETUAL`;
+    /// delivery contracts stay refused.
+    #[test]
+    fn a_tradifi_perpetual_resolves_and_a_delivery_contract_does_not() {
+        for (contract_type, accepted) in [
+            ("PERPETUAL", true),
+            ("TRADIFI_PERPETUAL", true),
+            ("CURRENT_QUARTER", false),
+            ("NEXT_QUARTER", false),
+        ] {
+            let mut listing = perp();
+            assert_eq!(listing.symbols[0].symbol, "BTCUSDT");
+            listing.symbols[0].contract_type = Some(contract_type.to_owned());
+            let result = resolve(&[market(Category::Perp, "BTCUSDT")], &spot(), &listing);
+            if accepted {
+                let definition = result.unwrap_or_else(|e| panic!("{contract_type}: {e}"));
+                assert_eq!(definition[0].instrument, "BINANCE.BTCUSDTP");
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.contains("not a perpetual"), "{contract_type}: {error}");
+            }
+        }
     }
 
     #[test]
