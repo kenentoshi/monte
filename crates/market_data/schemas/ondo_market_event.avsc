@@ -1,0 +1,133 @@
+{
+  "type": "record",
+  "name": "MarketEvent",
+  "namespace": "com.ondo.marketdata.v1",
+  "doc": "Ondo Perps public websocket market data event row stored in an Avro Object Container File.",
+  "fields": [
+    {
+      "name": "eventType",
+      "type": {
+        "type": "enum",
+        "name": "EventType",
+        "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade"]
+      },
+      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3. Reserved0 is invalid. A Snapshot is a whole depthBooksPerps image (the first of a run, the first of each segment, and one at least every 60 s); an L2Update is the levels a later image changed against the book recorded before it."
+    },
+    {
+      "name": "sequenceNumber",
+      "type": "long",
+      "doc": "Writer-local monotonic sequence number used to preserve websocket receive order per market."
+    },
+    {
+      "name": "sourceSequence",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Ondo's sequence of the frame's own (channel, market) stream: depthBooksPerps for Snapshot and L2Update, tradesPerps for Trade."
+    },
+    {
+      "name": "timestampNs",
+      "type": "long",
+      "doc": "Ondo server time of the book image or trade (`time`), converted from RFC 3339 to Unix epoch nanoseconds."
+    },
+    {
+      "name": "receivedTimestampNs",
+      "type": "long",
+      "doc": "Local receive time in Unix epoch nanoseconds."
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Ondo native market, for example AAPL-USD.P or XAU-USD.P."
+    },
+    {
+      "name": "payload",
+      "type": [
+        {
+          "type": "record",
+          "name": "SnapshotPayload",
+          "fields": [
+            {
+              "name": "bids",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotBidLevel",
+                  "fields": [
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "asks",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotAskLevel",
+                  "fields": [
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "L2UpdatePayload",
+          "fields": [
+            {
+              "name": "changes",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "LevelChange",
+                  "fields": [
+                    {
+                      "name": "side",
+                      "type": {
+                        "type": "enum",
+                        "name": "BookSide",
+                        "symbols": ["Reserved0", "Buy", "Sell"]
+                      }
+                    },
+                    { "name": "price", "type": "double" },
+                    {
+                      "name": "size",
+                      "type": "double",
+                      "doc": "Updated aggregate quantity at the price level. Zero removes the level."
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "TradePayload",
+          "fields": [
+            {
+              "name": "side",
+              "type": {
+                "type": "enum",
+                "name": "TradeSide",
+                "symbols": ["Reserved0", "Buy", "Sell"]
+              },
+              "doc": "Aggressor side from Ondo's `aggressor_side` (`buy` or `sell`)."
+            },
+            { "name": "price", "type": "double" },
+            { "name": "size", "type": "double" },
+            { "name": "tradeId", "type": "string" }
+          ]
+        }
+      ],
+      "doc": "Event-specific payload. The branch must agree with eventType."
+    }
+  ]
+}

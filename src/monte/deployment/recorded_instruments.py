@@ -56,6 +56,8 @@ NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
     "lighter_recorder": {"market_index": int},
     "atlas_recorder": {"market_id": int},
     "qfex_recorder": {"symbol": str},
+    # Ondo Perps native market, e.g. "XAU-USD.P".
+    "ondo_recorder": {"market": str},
     "travix_recorder": {"symbol": str},
     "databento_recorder": {"raw_symbol": str},
     "pyth_recorder": {"pyth_lazer_id": int},

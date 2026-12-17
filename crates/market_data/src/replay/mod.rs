@@ -30,6 +30,7 @@ mod level_avro_fast;
 mod lighter;
 mod okx;
 pub(crate) mod onchain;
+mod ondo;
 mod pendle_lob;
 mod polymarket;
 #[cfg(feature = "profiling")]
@@ -94,6 +95,7 @@ use lighter::LighterHistoricalSource;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use okx::OkxHistoricalSource;
+use ondo::OndoHistoricalSource;
 use pendle_lob::PendleLobHistoricalSource;
 use polymarket::PolymarketHistoricalSource;
 use pyth::PythHistoricalSource;
@@ -817,6 +819,7 @@ impl HistoricalMarketDataReader {
             "HELLOTRADE" => load!(HelloTradeHistoricalSource),
             "PENDLELOB" => load!(PendleLobHistoricalSource),
             "QFEX" => load!(QfexHistoricalSource),
+            "ONDO" => load!(OndoHistoricalSource),
             "KALSHI" => load!(KalshiHistoricalSource),
             "TRAVIX" => TravixHistoricalSource.load_packets(
                 &self.market_data_root,

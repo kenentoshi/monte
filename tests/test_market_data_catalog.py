@@ -379,6 +379,7 @@ class MarketDataCatalogTests(unittest.TestCase):
             (("extended", "perp", "events", "BTCUSDCP"), "EXTENDED.BTCUSDCP", "events"),
             (("extended", "spot", "events", "BTCUSDC"), "EXTENDED.BTCUSDC", "events"),
             (("qfex", "events", "AAPLUSDP"), "QFEX.AAPLUSDP", "events"),
+            (("ondo", "events", "XAUUSDP"), "ONDO.XAUUSDP", "events"),
             (("kalshi", "event", "events", "KXBTC-26DEC31-T100000"), "KALSHI.KXBTC-26DEC31-T100000", "events"),
             (("kalshi", "perp", "events", "BTCUSDP"), "KALSHI.PERP.BTCUSDP", "events"),
             (("db", "equsm", "events", "AAPL"), "DB.EQUSM.AAPL", "events"),

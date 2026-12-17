@@ -65,6 +65,8 @@ const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::pyth::VENUE,
     monte_venues::qfex::VENUE,
     monte_venues::travix::VENUE,
+    // Ondo Perps state sizes in the base (shares, ounces, coins).
+    monte_venues::ondo::VENUE,
 ];
 
 /// Venues where an instrument can size in contracts, and which of their
