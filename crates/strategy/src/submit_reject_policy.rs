@@ -168,7 +168,14 @@ impl SubmitRejectPolicy {
         self.side_blocked_until.values().copied().min()
     }
 
+    /// Whether `intent` may go out at `timestamp`. An IOC always may: it
+    /// rests nothing and may be what closes a position, so neither a side
+    /// block nor the same-intent cooldown holds it back. Its rejects still
+    /// count toward stopping the strategy.
     pub fn allows_intent(&mut self, intent: &OrderIntent, timestamp: Timestamp) -> bool {
+        if matches!(intent, OrderIntent::SubmitIoc { .. }) {
+            return true;
+        }
         if let OrderIntent::ModifyLimit {
             actor_id,
             instrument,
@@ -770,6 +777,36 @@ mod tests {
         }
         let action = policy.record_rejected_order(&order, &reason, 50);
         assert!(action.stop_reason.is_some());
+    }
+
+    /// A side block and the same-intent cooldown hold back limit orders,
+    /// never an IOC, even one the venue has just rejected.
+    #[test]
+    fn an_ioc_passes_a_side_block_and_its_own_cooldown() {
+        let mut policy = policy();
+        let ioc = OrderIntent::SubmitIoc {
+            actor_id: ActorId::from("Quoter:q"),
+            instrument: InstrumentId::from("KURU1.XAUT0USDC"),
+            side: Side::Buy,
+            limit_price: 100.0,
+            quantity: 1.0,
+        };
+        let mut manager = OrderManager::new("Strategy:s");
+        let rejected_ioc = {
+            let request = manager.apply_intents([ioc.clone()], 0).unwrap().remove(0);
+            manager
+                .live_order(request.internal_order_id())
+                .unwrap()
+                .clone()
+        };
+        policy.record_rejected_order(&rejected_ioc, &venue_error(), 1);
+        for timestamp in 2..4 {
+            let order = live_order(Side::Buy, 99.0 + timestamp as f64, 1.0);
+            policy.record_rejected_order(&order, &venue_error(), timestamp);
+        }
+        assert!(!policy.allows_intent(&submit(Side::Buy, 90.0, 1.0), 5));
+        assert!(!policy.allows_intent(&modify(Side::Buy, 90.0, 1.0), 5));
+        assert!(policy.allows_intent(&ioc, 5));
     }
 
     fn venue_error() -> RejectReason {

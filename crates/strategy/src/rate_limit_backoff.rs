@@ -294,8 +294,10 @@ impl RateLimitBackoff {
                 intent => intent,
             };
             match &intent {
+                // An IOC rests nothing and may be what closes a position: it
+                // goes out while the venue's submits are muted.
+                OrderIntent::SubmitIoc { .. } => result.push(intent),
                 OrderIntent::SubmitLimit { instrument, .. }
-                | OrderIntent::SubmitIoc { instrument, .. }
                 | OrderIntent::ModifyLimit { instrument, .. } => {
                     if !self.submits_muted(instrument, now) {
                         result.push(intent);

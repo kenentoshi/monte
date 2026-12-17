@@ -333,6 +333,9 @@ How the rules relate:
 - **`ReplacedOrderGone` and `OrderNotLive`** skip both cooldowns. A modify
   can receive either when its parent has already left the book or has yet
   to reach the venue. Both count toward the run of 50 expected rejects.
+- **An IOC is never held back**, by either cooldown or by a rate-limit mute: it
+  rests nothing, and it may be what closes a position. Its rejects still count
+  toward the stops.
 - **`RateLimited`** counts toward none of the rules: the strategy's
   [rate-limit backoff](../architecture/prod-strategy-architecture.md#rate-limits)
   mutes the venue's submits instead.
