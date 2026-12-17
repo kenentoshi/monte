@@ -20,6 +20,7 @@ pub mod aftermath_perps;
 pub mod atlas;
 pub mod based;
 pub mod binance;
+pub mod bitget;
 pub mod bot;
 pub mod bybit;
 pub mod candle_replay;
@@ -428,6 +429,7 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::Okx(_) => SourceExchange::Okx,
         VenueConfig::Based(_) => SourceExchange::Based,
         VenueConfig::Binance(_) => SourceExchange::Binance,
+        VenueConfig::Bitget(_) => SourceExchange::Bitget,
         VenueConfig::Bybit(_) => SourceExchange::Bybit,
         VenueConfig::Coinbase(_) => SourceExchange::Coinbase,
         VenueConfig::Qfex(_) => SourceExchange::Qfex,

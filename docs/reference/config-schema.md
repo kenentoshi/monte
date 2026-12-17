@@ -113,7 +113,7 @@ must not contain `strategy` or `strategy_path`.
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `strategy_id` | yes | Strategy identifier in `StrategyName:identifier` form. |
-| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bybit`, `Coinbase`, `Polymarket`, `Qfex`, `Kalshi`, `Travix`, `Univ3`, or `Univ4`. |
+| `venue` | one of `venue`, `venues` | Venue config, tagged by `type`: `Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`, `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`, `Coinbase`, `Polymarket`, `Qfex`, `Kalshi`, `Travix`, `Univ3`, or `Univ4`. |
 | `venues` | one of `venue`, `venues` | A list of venue configs, for a strategy trading several venues: one per instrument its actors trade. Errors name each as `venues[i]`. See [Several Venues](../operations/live-strategies.md#several-venues). |
 | `onchain_blocks` | no | Which blocks on-chain feeds follow: `finalized` (the default) or `proposed`, on the live stream's proposed channel. See [Proposed Channel](market-data-spec/onchain-engine.md#proposed-channel). |
 | `post_trade` | no | Post-trade writer settings: `async_queue_capacity`. Output paths are not config; `monte_bot` writes to `--output-dir` (see [Output Files](../operations/live-strategies.md#output-files)), and `jsonl_path`, `actions_csv_path`, and `responses_csv_path` are rejected. |
@@ -197,7 +197,7 @@ for subject-resolution rules and validation commands.
 
 Every venue type also takes `private_key_env`, the environment variable its
 signing key is read from (default `STRATEGY_PRIVATE_KEY`), except `Okx`,
-`Based`, `Binance`, `Bybit`, `Qfex`, and `Kalshi` (which defaults to `KALSHI_PRIVATE_KEY_PEM`),
+`Based`, `Binance`, `Bitget`, `Bybit`, `Qfex`, and `Kalshi` (which defaults to `KALSHI_PRIVATE_KEY_PEM`),
 which use API credentials instead of a wallet key. Venues may share a
 key only where their nonces cannot collide: at most one venue per key sends
 its own transactions (Crystal, `Kuru2` with `order_entry` `direct`),
@@ -267,6 +267,18 @@ Polymarket, QFEX, Kalshi, or Travix venue shares its key with nothing.
   `shutdown_grace_secs`, `api_key_env` (default `BINANCE_API_KEY`), and
   `api_secret_env` (default `BINANCE_API_SECRET`); see
   [Binance Live](../venues/order-entry/binance.md).
+- `Bitget`: `instrument` (`BITGET.<SYMBOL>P`; USDT-settled perpetuals only,
+  spot is refused), `symbol` (Bitget symbol such as `ETHUSDT`), `tick_size`,
+  `leverage` (required, whole number >= 1), and optionally
+  `set_leverage_at_startup` (default `false`), `dead_man_switch` (`required`,
+  the default, or `off`), `batch_cancel_per_sec` (default `5`, at least 1),
+  `orders_per_second` (`2` to `600` request frames over any rolling second;
+  unset, no local cap), `rest_url` and `websocket_url` (`https://` and
+  `wss://`, plain only to a loopback host), `api_key_env` (default
+  `BITGET_API_KEY`), `api_secret_env` (default `BITGET_API_SECRET`),
+  `api_passphrase_env` (default `BITGET_API_PASSPHRASE`), and
+  `shutdown_grace_secs`. Two Bitget venues of one strategy need their own API
+  keys and accounts; see [Bitget Order Entry](../venues/order-entry/bitget.md).
 - `Based`: `instrument`, `tick_size`, `symbol`, optional `category` (`spot`
   or `perp`, inferred from `instrument` when omitted; perpetuals are live on
   Based API), `leverage` (perp only), `target_base_quantity` (spot only), and
@@ -414,15 +426,15 @@ Top-level simulation fields:
 | `init_ns` | no | Warmup timestamp. Must be less than or equal to `start_ns`. |
 | `default_tick_size` | yes | Positive default tick size. |
 | `tick_sizes` | no | Instrument-specific tick-size overrides. |
-| `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
-| `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for Hyperliquid to the live order entry minimum (10 USDC for main-dex perps, 1 USDC for HIP-4 outcomes). |
+| `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bitget and Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
+| `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bitget and Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for Hyperliquid to the live order entry minimum (10 USDC for main-dex perps, 1 USDC for HIP-4 outcomes). |
 | `fees_bps` | no | Instrument-to-fees map, in bps of notional (`price × quantity`), e.g. `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}` (`maker` = passive resting fill, `taker` = aggressive crossing fill); a negative fee is a rebate (the venue pays you). Each simulated instrument's fees default to its venue's lowest-volume tier (`default_fee_bps` in `crates/venues/src/fees.rs`, or the selected `account_type` tier on Lighter); a side given replaces that side's default. An instrument with no default must give both. Each must be below 100 bps in magnitude, and name a simulated instrument. |
 | `gas` | no | KURU2 instrument-to-gas map, for `direct` order entry. An instrument not listed pays no gas. See [Gas](#gas). |
 | `simulator` | yes unless `simulators` is used | Single executable-instrument simulator config. |
 | `simulators` | yes unless `simulator` is used | Multiple simulator configs. Use either `simulator` or `simulators`, not both. |
 | `output` | no | Output paths for single-case specs. |
 
-A simulated instrument also takes its minimum order quantity from its recording (Kuru `min_size`, HelloTrade `min_quantity`, Lighter `min_base_amount`, Extended `min_order_size`, Kraken `min_base_amount`, OKX `min_size * contract_value`, Binance and Based `min_qty`, Bybit `min_order_qty`, Coinbase `base_min_size`, Polymarket `min_order_size`, QFEX `min_quantity`, Travix `min_quantity`), where its segments carry it.
+A simulated instrument also takes its minimum order quantity from its recording (Kuru `min_size`, HelloTrade `min_quantity`, Lighter `min_base_amount`, Extended `min_order_size`, Kraken `min_base_amount`, OKX `min_size * contract_value`, Binance and Based `min_qty`, Bitget `min_size`, Bybit `min_order_qty`, Coinbase `base_min_size`, Polymarket `min_order_size`, QFEX `min_quantity`, Travix `min_quantity`), where its segments carry it.
 
 ### Gas
 

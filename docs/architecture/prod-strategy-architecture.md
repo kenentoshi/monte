@@ -19,8 +19,8 @@
   for up to the venue's grace; orders still open stay on the book. Six cancel
   rejects stop it at once.
 - **The next run cleans up.** On every live venue (KURU2, Crystal,
-  HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bybit, and Coinbase),
-  startup cancels the orders an earlier run left resting.
+  HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bitget, Bybit, and
+  Coinbase), startup cancels the orders an earlier run left resting.
 
 How to run it: [Running Live Strategies](../operations/live-strategies.md).
 Order states and modifies: [Order Management](../concepts/order-management.md).
@@ -153,7 +153,7 @@ Book seeding for order-by-order feeds:
 | KURU2 Relay workers (`kuru2-relay-<n>`) | KURU2 through Kuru Relay, one per trading key: take the next call from a shared queue, sign it as that key's intent, submit it, hand the `BROADCAST` hash to the receipt poller, and wait for its receipt before taking another (see [Kuru Relay order entry](kuru-relay.md)). | Each order request; checks every 5 s while idle and between orders once 5 s has passed, renewing the Relay token 2 min before expiry and reopening its socket. |
 | Send workers | On-chain venues: send transactions concurrently and decode synchronous receipts. | One per transaction, alive at most 22 s (send, one resend, slack). At most 256 at once; a refusal at that ceiling is a fatal execution error. |
 | Receipt poller | Kuru and KURU2: resolve sends that returned no receipt, and every Relay broadcast. | Every 15 ms for the first 300 ms after a send is tracked, then every 50 ms while unresolved; gives up after 30 s, or for a direct send whose nonce is still unused, after up to 5.5 min. |
-| Order-entry worker (`<venue>-oe`) | Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bybit, Coinbase: run the venue's order-entry client, so the main thread only enqueues requests and drains events. Crystal signs here and polls the chain for this account's order events. Market data does not pass through it. | Each request. Crystal also polls every 250 ms, at once after a send or a read's answer, and every 25 ms while behind. Websocket and REST venues (HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bybit, Coinbase) flush queued requests over their session and maintain heartbeats/pings (see [Order Entry](../venues/order-entry/README.md#comparison)). |
+| Order-entry worker (`<venue>-oe`) | Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bitget, Bybit, Coinbase: run the venue's order-entry client, so the main thread only enqueues requests and drains events. Crystal signs here and polls the chain for this account's order events. Market data does not pass through it. | Each request. Crystal also polls every 250 ms, at once after a send or a read's answer, and every 25 ms while behind. Websocket and REST venues (HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bitget, Bybit, Coinbase) flush queued requests over their session and maintain heartbeats/pings (see [Order Entry](../venues/order-entry/README.md#comparison)). |
 | Chain reader (`<venue>-reads`) | Crystal: makes the order-entry worker's polling reads (head, block headers, logs, receipts), so a request never waits behind a poll's round trips to the node. A poll runs until its first read not yet answered, then again with each answer. | Each read a poll asks for. |
 | Gas-price worker | On-chain venues: refresh the cached gas price, unless both fees are fixed. | 1 s between fetches. |
 | Wallet balances | With a signing key: read the strategy wallet's balances for telemetry. | 30 s between reads. |
@@ -523,7 +523,7 @@ down gracefully.
   during shutdown are cancelled too. It does not read market data.
 - Grace: `5s` on Kuru and KURU2; Crystal (`30s`) and the
   off-chain/API venues — HelloTrade, Hyperliquid, Lighter, Kraken, OKX,
-  Binance, Bybit, and Coinbase (`10s` each) — take it from
+  Binance, Bitget, Bybit, and Coinbase (`10s` each) — take it from
   `shutdown_grace_secs`.
 - A failed round does not end it; the first error is reported at the end.
   It ends at once if the venue reports itself unhealthy.
@@ -532,7 +532,7 @@ down gracefully.
   panicked. Orders still open after it stay on the book.
 - A new process does not learn about orders from an earlier run. Every live
   venue (KURU2, Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX,
-  Binance, Bybit, and Coinbase) cancels them at startup
+  Binance, Bitget, Bybit, and Coinbase) cancels them at startup
   ([Orders Resting At Startup](../operations/live-strategies.md#orders-resting-at-startup)).
   Kuru never gained this, and is retired.
 

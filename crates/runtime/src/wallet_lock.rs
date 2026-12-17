@@ -304,6 +304,36 @@ pub fn claim_binance_account(category: &str, uid: u64) -> Result<(), RuntimeBuil
     })
 }
 
+/// Claim a Bitget API key (by its non-secret SHA-256 fingerprint) for this
+/// process until it exits so two live strategies cannot share one key.
+pub fn claim_bitget_api_key(api_key: &str) -> Result<(), RuntimeBuildError> {
+    let fp = monte_venues::bitget::api_key_fingerprint(api_key);
+    claim_api_key("Bitget", "bitget-key", &fp)
+}
+
+/// Claim Bitget account `uid` for this process until it exits. One account
+/// can hold many API keys, so the key's claim alone would let two strategies
+/// trade one account. A process may claim a name it already holds, so two
+/// venues of one account in one strategy are refused before either starts
+/// (`refuse_shared_signers`), not here.
+pub fn claim_bitget_account(uid: &str) -> Result<(), RuntimeBuildError> {
+    if uid.is_empty()
+        || !uid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(RuntimeBuildError::Venue(format!(
+            "wallet lock: invalid Bitget account uid {uid:?}"
+        )));
+    }
+    claim_named(&format!("bitget-uid-{uid}"), |holder| {
+        format!(
+            "Bitget account {uid} is already trading under {holder}. Each strategy needs its own \
+             account or sub-account; give this one a separate one or stop the other first."
+        )
+    })
+}
+
 /// Claim a Bybit API key for this process until it exits. Uses a SHA-256
 /// fingerprint so the raw API key is never written to the lock directory.
 pub fn claim_bybit_api_key(api_key: &str) -> Result<(), RuntimeBuildError> {
@@ -458,6 +488,19 @@ mod tests {
             assert!(error.contains("invalid lock name"), "name={bad:?}: {error}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A Bitget uid names a lock file, so only plain ids are claimed; the
+    /// refusal comes before any lock directory is touched.
+    #[test]
+    fn a_bitget_uid_must_be_a_plain_id() {
+        for bad in ["", "../uid", "uid 1", "uid/1", "uid\0"] {
+            let error = claim_bitget_account(bad).unwrap_err().to_string();
+            assert!(
+                error.contains("invalid Bitget account uid"),
+                "{bad:?}: {error}"
+            );
+        }
     }
 
     /// Two venues of one strategy signing with one key both claim it.

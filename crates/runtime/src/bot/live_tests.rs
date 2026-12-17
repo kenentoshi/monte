@@ -859,3 +859,120 @@ pub(in crate::bot) fn quoting_strategy_runtime<V: LiveVenue>(
     }
     runtime
 }
+
+/// What a Bitget perp recorder published on mainnet for ETHUSDT, as a
+/// subscriber that joined mid-stream read it: 19 envelopes, 18 with level
+/// updates (112 levels) and one with only a trade (two trades in all), then
+/// the recorder's minute book image, which repeats the last update's receive
+/// time, then three more envelopes of updates. The publisher sequence runs
+/// unbroken, as it did on the wire.
+const BITGET_MINUTE_IMAGE_RUN: &str =
+    include_str!("../../../../tests/fixtures/bitget/live_envelopes_ethusdtp_minute_image.jsonl");
+
+const BITGET_QUOTER_JSON: &str = r#"
+{
+  "strategy_id": "Strategy:test",
+  "venue": {
+    "type": "Bitget",
+    "instrument": "BITGET.ETHUSDTP",
+    "symbol": "ETHUSDT",
+    "tick_size": 0.01,
+    "leverage": 20
+  },
+  "strategy": {
+    "actors": [
+      {
+        "id": "Quoter:q",
+        "type": "Quoter",
+        "valuation": "Midpoint:fair",
+        "instrument": "BITGET.ETHUSDTP",
+        "quantity": 0.01,
+        "iterations_widen": 4,
+        "iterations_max": 8,
+        "baseline_edge_bps": 200,
+        "prop_skew_entry": 0,
+        "prop_skew_exit": 0,
+        "prop_maintain": 0.1,
+        "price_change_mode": "cancel_and_submit",
+        "post_only": true
+      }
+    ],
+    "signals": [
+      {"id": "Midpoint:fair", "type": "Midpoint", "instrument": "BITGET.ETHUSDTP"}
+    ],
+    "feeds": [{"instrument": "BITGET.ETHUSDTP"}],
+    "pnl_mark_signal": "Midpoint:fair",
+    "pnl_monitor_params": {"drawdown_reduce": 500, "drawdown_shutdown": 1000}
+  }
+}
+"#;
+
+/// The recorded envelopes, each time moved by the same amount so the last
+/// was received a millisecond ago, with whether it carries the image.
+fn bitget_minute_image_run() -> Vec<(Vec<u8>, bool)> {
+    let envelopes: Vec<serde_json::Value> = BITGET_MINUTE_IMAGE_RUN
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let last = envelopes.last().unwrap()["received_ts_ns"]
+        .as_u64()
+        .unwrap();
+    let shift = i128::from(now_timestamp_ns()) - 1_000_000 - i128::from(last);
+    envelopes
+        .into_iter()
+        .map(|mut envelope| {
+            for field in [
+                "event_ts_ns",
+                "received_ts_ns",
+                "normalized_ts_ns",
+                "published_ts_ns",
+            ] {
+                let at = envelope[field].as_u64().unwrap();
+                envelope[field] = u64::try_from(i128::from(at) + shift).unwrap().into();
+            }
+            let image = envelope["updates"][0]["type"] == "BookSnapshot";
+            (envelope.to_string().into_bytes(), image)
+        })
+        .collect()
+}
+
+/// A bot that subscribes while the Bitget recorder is already publishing
+/// gets level updates first, which never seed a Bitget feed however many
+/// arrive: it holds the strategy, as the status line's `waiting_for_feeds`
+/// shows, until the recorder's next minute book image, which seeds the feed
+/// and lets the strategy quote. On envelopes recorded from mainnet.
+#[test]
+fn a_bot_joining_a_running_bitget_recorder_seeds_on_its_minute_image() {
+    let venue = ThreadedVenue::default();
+    let mut runtime = quoting_strategy_runtime(BITGET_QUOTER_JSON, venue.clone(), &[]);
+    let instrument = InstrumentId::from("BITGET.ETHUSDTP");
+    let mut imaged = false;
+    for (payload, image) in bitget_minute_image_run() {
+        let envelope = parse_market_data_envelope(&payload)
+            .unwrap()
+            .expect("a market data envelope");
+        assert_eq!(envelope.meta.instrument, instrument);
+        runtime.on_envelope(envelope, now_timestamp_ns()).unwrap();
+        imaged |= image;
+        let engine = &runtime.runner.engine;
+        if imaged {
+            assert!(engine.feeds_valid());
+            assert!(engine.unseeded_feeds().is_empty());
+            assert_eq!(runtime.waiting_for_feeds_suffix(), "");
+        } else {
+            assert!(!engine.feeds_valid());
+            assert_eq!(engine.unseeded_feeds(), [&instrument]);
+            assert_eq!(
+                runtime.waiting_for_feeds_suffix(),
+                " waiting_for_feeds=[BITGET.ETHUSDTP]"
+            );
+            assert!(venue.state().submitted.is_empty(), "quoted on no book");
+        }
+    }
+    assert!(imaged, "the run carries the minute image");
+    assert!(runtime.feeds_valid, "the run reports the feed seeded");
+    assert!(
+        !venue.state().submitted.is_empty(),
+        "the seeded strategy quotes"
+    );
+}

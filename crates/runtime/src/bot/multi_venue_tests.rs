@@ -470,3 +470,228 @@ fn venues_sharing_a_key_are_refused_only_where_their_nonces_collide() {
         "{error}"
     );
 }
+
+/// A plain-HTTP fake of Bitget's REST API on loopback, far enough for a
+/// venue's startup to reach its first write: `account/settings` answers each
+/// API key (`ACCESS-KEY`) with its account `uid` and both contracts crossed
+/// at leverage 3, the instruments and an empty open-order list are served,
+/// and `set-leverage` is taken. Anything else 404s, and every request is
+/// recorded as `METHOD path` (without its query).
+struct FakeBitgetRest {
+    url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeBitgetRest {
+    fn start(uids: &[(&str, &str)]) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let uids: BTreeMap<String, String> = uids
+            .iter()
+            .map(|(key, uid)| ((*key).to_owned(), (*uid).to_owned()))
+            .collect();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let (mut key, mut length) = (String::new(), 0);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("ACCESS-KEY") {
+                            key = value.trim().to_owned();
+                        } else if name.eq_ignore_ascii_case("Content-Length") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut request_body = vec![0; length];
+                let _ = std::io::Read::read_exact(&mut reader, &mut request_body);
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+                let request = format!("{method} {path}");
+                let ok = |data: serde_json::Value| {
+                    let answer = serde_json::json!({"code": "00000", "msg": "success",
+                                                    "requestTime": 1797000000000u64, "data": data});
+                    (200, answer.to_string())
+                };
+                let contract = |symbol: &str| {
+                    serde_json::json!({"category": "USDT-FUTURES", "symbol": symbol,
+                                       "marginMode": "crossed", "leverage": "3"})
+                };
+                let instrument = |symbol: &str, base: &str, tick: &str, decimals: &str| {
+                    serde_json::json!({"symbol": symbol, "category": "USDT-FUTURES",
+                                       "baseCoin": base, "quoteCoin": "USDT",
+                                       "pricePrecision": decimals, "quantityPrecision": "3",
+                                       "priceMultiplier": tick, "quantityMultiplier": "0.001",
+                                       "minOrderQty": "0.001", "minOrderAmount": "5",
+                                       "type": "perpetual", "status": "online"})
+                };
+                let (status, body) = match (request.as_str(), uids.get(&key)) {
+                    ("GET /api/v3/account/settings", Some(uid)) => ok(serde_json::json!({
+                        "uid": uid, "accountMode": "unified", "holdMode": "one_way_mode",
+                        "symbolConfigList": [contract("ETHUSDT"), contract("BTCUSDT")]
+                    })),
+                    ("GET /api/v3/market/instruments", _) => ok(serde_json::json!([
+                        instrument("ETHUSDT", "ETH", "0.01", "2"),
+                        instrument("BTCUSDT", "BTC", "0.1", "1")
+                    ])),
+                    ("GET /api/v3/trade/unfilled-orders", Some(_)) => {
+                        ok(serde_json::json!({"list": [], "cursor": null}))
+                    }
+                    ("POST /api/v3/account/set-leverage", Some(_)) => {
+                        ok(serde_json::json!("success"))
+                    }
+                    _ => (
+                        404,
+                        r#"{"code":"40404","msg":"Request URL NOT FOUND"}"#.to_owned(),
+                    ),
+                };
+                seen.lock().unwrap().push(request);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { url, requests }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// Two Bitget perpetuals of one strategy, each with its own API key names,
+/// both reaching `rest_url`.
+fn two_bitget_venue_config(rest_url: &str) -> RuntimeConfig {
+    let venue = |instrument: &str, symbol: &str, tick: f64, key: &str| {
+        serde_json::json!({
+            "type": "Bitget", "instrument": instrument, "symbol": symbol,
+            "tick_size": tick, "leverage": 5, "set_leverage_at_startup": true,
+            "rest_url": rest_url,
+            "api_key_env": format!("MULTI_VENUE_BITGET_{key}_KEY"),
+            "api_secret_env": format!("MULTI_VENUE_BITGET_{key}_SECRET"),
+            "api_passphrase_env": format!("MULTI_VENUE_BITGET_{key}_PASS"),
+        })
+    };
+    let quoter = |name: &str, instrument: &str| {
+        serde_json::json!({
+            "id": format!("Quoter:{name}"), "type": "Quoter",
+            "valuation": format!("Midpoint:{name}"),
+            "instrument": instrument, "quantity": 0.01, "iterations_widen": 4,
+            "iterations_max": 6, "baseline_edge_bps": 4, "prop_skew_entry": 0.15,
+            "prop_skew_exit": 0.05, "prop_maintain": 0.4, "post_only": true,
+            "price_change_mode": "cancel_and_submit"
+        })
+    };
+    let midpoint = |name: &str, instrument: &str| {
+        serde_json::json!({"id": format!("Midpoint:{name}"), "type": "Midpoint",
+                           "instrument": instrument})
+    };
+    let (eth, btc) = ("BITGET.ETHUSDTP", "BITGET.BTCUSDTP");
+    let config = serde_json::json!({
+        "strategy_id": "Strategy:test",
+        "venues": [venue(eth, "ETHUSDT", 0.01, "A"), venue(btc, "BTCUSDT", 0.1, "B")],
+        "strategy": {
+            "actors": [quoter("eth", eth), quoter("btc", btc)],
+            "signals": [midpoint("eth", eth), midpoint("btc", btc)],
+            "feeds": [{"instrument": eth}, {"instrument": btc}],
+            "pnl_mark_signal": "Midpoint:eth",
+            "pnl_monitor_params": {"drawdown_reduce": 10, "drawdown_shutdown": 20}
+        }
+    });
+    RuntimeConfig::from_json(&config.to_string()).unwrap()
+}
+
+fn set_bitget_test_keys() {
+    // Names only these tests read; the keys differ, the secrets do not matter.
+    unsafe {
+        for key in ["A", "B"] {
+            std::env::set_var(
+                format!("MULTI_VENUE_BITGET_{key}_KEY"),
+                format!("bitget-test-key-{key}"),
+            );
+            std::env::set_var(format!("MULTI_VENUE_BITGET_{key}_SECRET"), "secret");
+            std::env::set_var(format!("MULTI_VENUE_BITGET_{key}_PASS"), "pass");
+        }
+    }
+}
+
+/// Two Bitget venues holding different API keys of one account are refused
+/// before either is built: the only requests Bitget sees are the two
+/// read-only `account/settings` reads, so no leverage is set (although both
+/// venues ask for it), no order is cancelled, and no dead-man switch is armed.
+#[test]
+fn two_bitget_venues_on_one_account_are_refused_before_either_changes_anything() {
+    set_bitget_test_keys();
+    let server = FakeBitgetRest::start(&[
+        ("bitget-test-key-A", "uid-shared"),
+        ("bitget-test-key-B", "uid-shared"),
+    ]);
+    let config = two_bitget_venue_config(&server.url);
+    let result = live_runtime(
+        &config,
+        RuntimePostTradeSink::disconnected(),
+        0,
+        &monte_signals::SignalRegistry::with_builtins(),
+        false,
+    );
+    let requests = server.requests();
+    let error = match result {
+        Ok(_) => panic!("two venues on one Bitget account started: {requests:?}"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains(
+            "2 Bitget venues trade one account (uid-shared), and each would cancel and net \
+             the other's orders; give each Bitget venue its own account or sub-account"
+        ),
+        "{error}; requests: {requests:?}"
+    );
+    assert_eq!(
+        requests,
+        [
+            "GET /api/v3/account/settings",
+            "GET /api/v3/account/settings"
+        ]
+    );
+    for write in ["set-leverage", "cancel", "countdown-cancel-all"] {
+        assert!(
+            !requests.iter().any(|request| request.contains(write)),
+            "{write}: {requests:?}"
+        );
+    }
+}
+
+/// Two Bitget venues on two accounts pass the check, having only read each
+/// key's account.
+#[test]
+fn two_bitget_venues_on_their_own_accounts_pass_the_check() {
+    set_bitget_test_keys();
+    let server = FakeBitgetRest::start(&[
+        ("bitget-test-key-A", "uid-one"),
+        ("bitget-test-key-B", "uid-two"),
+    ]);
+    refuse_shared_signers(&two_bitget_venue_config(&server.url)).unwrap();
+    assert_eq!(
+        server.requests(),
+        [
+            "GET /api/v3/account/settings",
+            "GET /api/v3/account/settings"
+        ]
+    );
+}

@@ -520,6 +520,7 @@ pub(super) fn live_runtime(
             | VenueConfig::Okx(_)
             | VenueConfig::Based(_)
             | VenueConfig::Binance(_)
+            | VenueConfig::Bitget(_)
             | VenueConfig::Bybit(_)
             | VenueConfig::Coinbase(_)
             | VenueConfig::Qfex(_)
@@ -579,6 +580,11 @@ pub(super) fn live_runtime(
 /// applies it to the keys they hold, before any venue claims a wallet or
 /// reads the chain. A KURU2 venue through Relay sends no transaction, so it
 /// may share its key with one that does.
+///
+/// Two Bitget venues may hold different keys of one account, and each would
+/// cancel the other's orders at startup and net its fills: each key's account
+/// (`uid`) is read here, without changing anything, and one account traded
+/// twice is refused before any venue is built.
 fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
     if config.venues.len() < 2 {
         return Ok(());
@@ -607,6 +613,17 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                 let key = strategy_key::from_env_named(bybit.api_key_env())
                     .map_err(|error| CliError::Live(format!("Bybit: {error}")))?;
                 format!("bybit:{}", strategy_key::api_key_fingerprint(&key))
+            }
+            VenueConfig::Bitget(bitget) => {
+                let key = strategy_key::from_env_named(bitget.api_key_env())
+                    .map_err(|error| CliError::Live(format!("Bitget: {error}")))?;
+                let uid = crate::bitget::bitget_account_uid(bitget)
+                    .map_err(|error| CliError::Live(format!("Bitget: {error}")))?;
+                by_address
+                    .entry(format!("bitget:account:{uid}"))
+                    .or_default()
+                    .push(venue);
+                format!("bitget:{}", strategy_key::api_key_fingerprint(&key))
             }
             VenueConfig::AftermathPerps(af) => {
                 let (signer, sender_alias) =
@@ -705,6 +722,13 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
     for (address, venues) in by_address {
         let uses: Vec<KeyUse> = venues.iter().map(|venue| venue.key_use()).collect();
         if !KeyUse::can_share(&uses) {
+            if let Some(uid) = address.strip_prefix("bitget:account:") {
+                return Err(CliError::Live(format!(
+                    "{} Bitget venues trade one account ({uid}), and each would cancel and net \
+                     the other's orders; give each Bitget venue its own account or sub-account",
+                    venues.len()
+                )));
+            }
             let names: Vec<_> = venues
                 .iter()
                 .map(|venue| {
@@ -714,6 +738,7 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                         VenueConfig::Based(based) => based.api_key_env(),
                         VenueConfig::Binance(binance) => binance.api_key_env(),
                         VenueConfig::Bybit(bybit) => bybit.api_key_env(),
+                        VenueConfig::Bitget(bitget) => bitget.api_key_env(),
                         VenueConfig::Coinbase(cb) => cb.api_key_name_env(),
                         VenueConfig::Extended(_) if address.starts_with("extended:stark:") => {
                             venue.private_key_env()

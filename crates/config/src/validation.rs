@@ -1201,6 +1201,7 @@ fn validate_separate_signing_keys(
         },
         errors,
     );
+    crate::venues::bitget::validate_bitget_multi_venue(venues, listed_venues, errors);
     crate::venues::qfex::validate_qfex_multi_venue(venues, listed_venues, errors);
     crate::venues::kalshi::validate_kalshi_multi_venue(venues, listed_venues, errors);
 }
@@ -1270,6 +1271,7 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
         VenueConfig::Binance(config) => {
             crate::venues::binance::validate_binance_venue(config, errors)
         }
+        VenueConfig::Bitget(config) => crate::venues::bitget::validate_bitget_venue(config, errors),
         VenueConfig::Bybit(config) => crate::venues::bybit::validate_bybit_venue(config, errors),
         VenueConfig::Qfex(config) => crate::venues::qfex::validate_qfex_venue(config, errors),
         VenueConfig::Kalshi(config) => crate::venues::kalshi::validate_kalshi_venue(config, errors),

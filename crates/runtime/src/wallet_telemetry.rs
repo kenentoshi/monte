@@ -109,6 +109,7 @@ impl WalletMonitor {
             VenueConfig::Okx(v) => v.instrument.clone(),
             VenueConfig::Based(v) => v.instrument.clone(),
             VenueConfig::Binance(v) => v.instrument.clone(),
+            VenueConfig::Bitget(v) => v.instrument.clone(),
             VenueConfig::Bybit(v) => v.instrument.clone(),
             VenueConfig::Coinbase(v) => v.instrument.clone(),
             VenueConfig::Qfex(v) => v.instrument.clone(),
@@ -377,6 +378,16 @@ pub(crate) fn balance_reader(
                 api_secret,
             }
         }
+        VenueConfig::Bitget(v) => {
+            let definition = crate::bitget::bitget_definition(v)?;
+            BalanceSource::Bitget {
+                rest_url: crate::bitget::bitget_network(v)?.rest_url().to_owned(),
+                symbol: definition.symbol,
+                base: definition.base,
+                quote: definition.quote,
+                credentials: crate::bitget::bitget_credentials(v)?,
+            }
+        }
         VenueConfig::Bybit(v) => {
             let category = crate::bybit::bybit_category(
                 v.category.ok_or("Missing Bybit category")?,
@@ -509,31 +520,40 @@ pub(crate) fn balance_reader(
             })
         }
     };
-    let rpc_url = if let BalanceSource::Clmm(clmm) = &source {
-        Some(fees::rpc_url_for_chain_from_env(clmm.chain_id()).map_err(|e| e.to_string())?)
-    } else if matches!(
-        source,
-        BalanceSource::Atlas { .. }
-            | BalanceSource::HelloTrade { .. }
-            | BalanceSource::Hyperliquid { .. }
-            | BalanceSource::Extended(_)
-            | BalanceSource::Kraken { .. }
-            | BalanceSource::Lighter { .. }
-            | BalanceSource::Okx { .. }
-            | BalanceSource::Based(_)
-            | BalanceSource::Binance { .. }
-            | BalanceSource::Bybit { .. }
-            | BalanceSource::Coinbase { .. }
-            | BalanceSource::Qfex(_)
-            | BalanceSource::Kalshi(_)
-            | BalanceSource::Travix { .. }
-            | BalanceSource::Polymarket(_)
-    ) {
-        None
-    } else {
-        Some(fees::rpc_url_from_env().map_err(|e| e.to_string())?)
-    };
+    let rpc_url = balance_rpc_url(&source)?;
     BalanceReader::new(source, address, rpc_url).map_err(|e| e.to_string())
+}
+
+/// The RPC endpoint `source` reads balances through, or `None` for a source
+/// read over the venue's own API. Every source is named, so one added later
+/// cannot fall through to requiring `RPC_URL`.
+fn balance_rpc_url(source: &BalanceSource) -> Result<Option<String>, String> {
+    match source {
+        BalanceSource::Clmm(clmm) => fees::rpc_url_for_chain_from_env(clmm.chain_id())
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        BalanceSource::AftermathPerps(_)
+        | BalanceSource::Kuru2 { .. }
+        | BalanceSource::Crystal { .. } => fees::rpc_url_from_env()
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        BalanceSource::Atlas { .. }
+        | BalanceSource::HelloTrade { .. }
+        | BalanceSource::Hyperliquid { .. }
+        | BalanceSource::Extended(_)
+        | BalanceSource::Kraken { .. }
+        | BalanceSource::Lighter { .. }
+        | BalanceSource::Okx { .. }
+        | BalanceSource::Based(_)
+        | BalanceSource::Binance { .. }
+        | BalanceSource::Bitget { .. }
+        | BalanceSource::Bybit { .. }
+        | BalanceSource::Coinbase { .. }
+        | BalanceSource::Qfex(_)
+        | BalanceSource::Kalshi(_)
+        | BalanceSource::Travix { .. }
+        | BalanceSource::Polymarket(_) => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -618,5 +638,25 @@ mod tests {
         let value = snapshot.deposit_value.unwrap();
         assert_eq!(value.currency, "USDC");
         assert_eq!(value.amount, Some(125.0));
+    }
+
+    /// A Bitget account is read over Bitget's REST API alone, so `--live`
+    /// starts without `RPC_URL` and its telemetry asks no chain for gas.
+    #[test]
+    fn a_bitget_account_is_read_without_an_rpc_endpoint() {
+        let source = BalanceSource::Bitget {
+            rest_url: "https://api.bitget.com".to_owned(),
+            symbol: "ETHUSDT".to_owned(),
+            base: "ETH".to_owned(),
+            quote: "USDT".to_owned(),
+            credentials: monte_venues::bitget::BitgetCredentials {
+                api_key: "key".to_owned(),
+                secret_key: "secret".to_owned(),
+                passphrase: "passphrase".to_owned(),
+            },
+        };
+        assert_eq!(balance_rpc_url(&source), Ok(None));
+        let reader = BalanceReader::new(source, "bitget:label".to_owned(), None).unwrap();
+        assert!(matches!(reader.native_balance(), Ok(None)));
     }
 }

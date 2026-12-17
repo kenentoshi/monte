@@ -318,6 +318,28 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: true,
             ..NO_ADAPTER
         },
+        // Established from the Bitget UTA v3 API docs (bitget.com/api-doc/uta)
+        // and mainnet checks on USDT-FUTURES with far-from-market orders:
+        // orders carry a client order ID (`clientOid`, at most 29 ASCII
+        // characters here) assigned before sending, and the private websocket
+        // `cancel-order` takes it, including before the placement is
+        // acknowledged. The adapter sends no modify: `modify-order` keeps the
+        // order's `clientOid` and its partial-fill `qty` semantics are not yet
+        // verified on mainnet (a refused `autoCancel: "no"` modify was
+        // observed to leave the order resting at its old price). Resting
+        // orders need not be post-only (`gtc`, `post_only`, `ioc`). Fills
+        // report a per-fill `feeDetail` in the settlement coin. No cancel-all:
+        // shutdown and strategy cancels go as websocket `batch-cancel` frames
+        // of up to 20 orders named by `clientOid`.
+        "BITGET" => VenueCapabilities {
+            client_order_ids: true,
+            modify: ModifySupport::Unsupported,
+            rejected_modify_keeps_parent: true,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            fills_report_fees: true,
+            cancel_all: false,
+        },
         // Established from Coinbase Advanced Trade API docs
         // (docs.cdp.coinbase.com): `POST /api/v3/brokerage/orders/batch_cancel`
         // takes exchange `order_ids`, not `client_order_id`; `orders/edit`
@@ -584,6 +606,16 @@ mod tests {
                 true,
             ),
             (
+                "BITGET",
+                true,
+                ModifySupport::Unsupported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                false,
+            ),
+            (
                 "COINBASE",
                 false,
                 ModifySupport::Unsupported,
@@ -732,6 +764,8 @@ mod tests {
         assert!(venue_capabilities("LIGHTER").cancels_before_ack());
         assert!(!venue_capabilities("KRAKEN").allows_modify(true));
         assert!(venue_capabilities("KRAKEN").cancels_before_ack());
+        assert!(!venue_capabilities("BITGET").allows_modify(true));
+        assert!(venue_capabilities("BITGET").cancels_before_ack());
         assert!(venue_capabilities("HYPERLIQUID").allows_modify(true));
         assert!(venue_capabilities("HYPERLIQUID").pipelines_modifies());
         // Pipelining needs modifies.

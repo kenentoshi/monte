@@ -17,16 +17,121 @@
 //! Both Bitget spot and USDT-settled linear perpetuals state all order book and
 //! trade quantities directly in base asset units (not contracts), so Bitget is
 //! a base-unit venue (`BASE_UNIT_VENUES`).
+//!
+//! Order entry ([`connect_bitget_live_venue`]) trades USDT-settled
+//! perpetuals of a unified trading account over the v3 private websocket.
+
+mod live;
+#[cfg(test)]
+mod order_entry_tests;
+mod orders;
+pub(crate) mod signing;
+mod units;
+
+pub(crate) use live::rest::position_sides;
+pub use live::{
+    BitgetAccountSettings, BitgetLiveConfig, BitgetStartupInfo, BitgetSymbolConfig,
+    DEFAULT_BATCH_CANCEL_PER_SEC, ORDERS_PER_SECOND, connect_bitget_live_venue,
+    fetch_bitget_account_settings, fetch_bitget_account_uid,
+};
+pub use signing::{BitgetCredentials, api_key_fingerprint};
 
 use crate::market_rest::{
     DistinctNames, get_json, normalize_optional_positive, parse_positive_decimal, validate_symbol,
 };
+use monte_core::endpoint_url::{EndpointTransport, secure_or_loopback};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The instrument ID prefix.
 pub const VENUE: &str = "BITGET";
 pub const DEFAULT_REST_URL: &str = "https://api.bitget.com";
+/// The v3 (unified trading account) private websocket.
+pub const DEFAULT_WS_PRIVATE_URL: &str = "wss://ws.bitget.com/v3/ws/private";
+
+/// Where order entry reaches Bitget: mainnet by default, or other HTTPS and
+/// WSS endpoints (such as a dedicated host) when configured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitgetNetwork {
+    rest_url: String,
+    ws_url: String,
+}
+
+impl Default for BitgetNetwork {
+    fn default() -> Self {
+        Self::mainnet()
+    }
+}
+
+impl BitgetNetwork {
+    pub fn mainnet() -> Self {
+        Self {
+            rest_url: DEFAULT_REST_URL.to_owned(),
+            ws_url: DEFAULT_WS_PRIVATE_URL.to_owned(),
+        }
+    }
+
+    /// Mainnet with either endpoint replaced; a REST URL must be `https://`
+    /// and a websocket URL `wss://`, or `http://` and `ws://` to a loopback
+    /// host (a local proxy), and neither may carry user info. The error does
+    /// not repeat the URL, whose user info could be a secret.
+    pub fn with_overrides(rest_url: Option<&str>, ws_url: Option<&str>) -> Result<Self, String> {
+        let mut network = Self::mainnet();
+        if let Some(url) = rest_url {
+            let url = url.trim().trim_end_matches('/');
+            if !secure_or_loopback(url, EndpointTransport::Http) {
+                return Err(
+                    "Bitget rest_url must be an https:// URL (http:// only to a loopback \
+                     host) without user info"
+                        .to_owned(),
+                );
+            }
+            network.rest_url = url.to_owned();
+        }
+        if let Some(url) = ws_url {
+            let url = url.trim();
+            if !secure_or_loopback(url, EndpointTransport::WebSocket) {
+                return Err(
+                    "Bitget ws_url must be a wss:// URL (ws:// only to a loopback host) \
+                     without user info"
+                        .to_owned(),
+                );
+            }
+            network.ws_url = url.to_owned();
+        }
+        Ok(network)
+    }
+
+    /// Plain-text local endpoints for a fake venue in tests.
+    #[cfg(test)]
+    pub(crate) fn local(rest_url: &str, ws_url: &str) -> Self {
+        Self {
+            rest_url: rest_url.to_owned(),
+            ws_url: ws_url.to_owned(),
+        }
+    }
+
+    pub fn rest_url(&self) -> &str {
+        &self.rest_url
+    }
+
+    pub fn ws_url(&self) -> &str {
+        &self.ws_url
+    }
+}
+
+/// Bitget's account-wide dead-man switch (`countdown-cancel-all`): armed at
+/// startup and refreshed while trading, so Bitget cancels every open order
+/// if this process stops refreshing it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BitgetDeadManSwitch {
+    /// Arm it at startup (failing startup if it cannot be armed) and refresh
+    /// it every 15 s.
+    #[default]
+    Required,
+    /// Never arm it; startup logs a warning.
+    Off,
+}
 /// Bumped when [`MarketDefinition`] changes shape.
 pub const DEFINITION_SCHEMA_VERSION: u32 = 1;
 
@@ -323,6 +428,27 @@ pub async fn fetch_definitions(
     Ok(ordered)
 }
 
+/// One market's definition, for a caller outside any async runtime (such as
+/// wallet telemetry).
+pub fn fetch_definition_blocking(
+    rest_url: &str,
+    market: MarketId,
+) -> Result<MarketDefinition, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Bitget runtime init failed: {error}"))?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| format!("Bitget HTTP client: {error}"))?;
+    let symbol = market.symbol.clone();
+    runtime
+        .block_on(fetch_definitions(&client, rest_url, &[market]))?
+        .pop()
+        .ok_or_else(|| format!("Bitget does not list {symbol}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +577,43 @@ mod tests {
         ];
         for (category, symbol, expected) in cases {
             assert_eq!(instrument_id(category, symbol).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn malformed_symbols_are_refused_without_echoing_them() {
+        let max = "A".repeat(64);
+        assert_eq!(
+            instrument_id(Category::Perp, &max).unwrap(),
+            format!("BITGET.{max}P")
+        );
+        for symbol in ["", "btcusdt", "<BTC>USDT", &"A".repeat(65)] {
+            let market = MarketId {
+                category: Category::Perp,
+                symbol: symbol.to_string(),
+            };
+            let error = resolve_category(Category::Perp, &[market], &[]).unwrap_err();
+            assert!(error.starts_with("Bitget symbol "), "{error}");
+            assert!(symbol.is_empty() || !error.contains(symbol));
+        }
+
+        let market = MarketId {
+            category: Category::Perp,
+            symbol: "BTCUSDT".to_string(),
+        };
+        for (base, quote, field) in [
+            ("<BTC>", "USDT", "Bitget base "),
+            ("BTC", "<USDT>", "Bitget quote "),
+        ] {
+            let mut listed = serde_json::from_str::<InstrumentsResponse>(PERP_FIXTURE)
+                .unwrap()
+                .data;
+            listed[0].base_coin = base.to_string();
+            listed[0].quote_coin = quote.to_string();
+            let error = resolve_category(Category::Perp, std::slice::from_ref(&market), &listed)
+                .unwrap_err();
+            assert!(error.starts_with(field), "{error}");
+            assert!(!error.contains('<'), "{error}");
         }
     }
 
@@ -619,5 +782,56 @@ mod tests {
 
         let with_unknown = json.replacen('}', r#","extra":1}"#, 1);
         assert!(serde_json::from_str::<MarketDefinition>(&with_unknown).is_err());
+    }
+
+    #[test]
+    fn network_overrides_must_be_https_and_wss() {
+        let mainnet = BitgetNetwork::default();
+        assert_eq!(mainnet.rest_url(), DEFAULT_REST_URL);
+        assert_eq!(mainnet.ws_url(), DEFAULT_WS_PRIVATE_URL);
+        let custom = BitgetNetwork::with_overrides(
+            Some("https://rest.example.com/"),
+            Some("wss://ws.example.com/v3/ws/private"),
+        )
+        .unwrap();
+        assert_eq!(custom.rest_url(), "https://rest.example.com");
+        assert_eq!(custom.ws_url(), "wss://ws.example.com/v3/ws/private");
+        assert!(BitgetNetwork::with_overrides(Some("http://rest.example.com"), None).is_err());
+        assert!(BitgetNetwork::with_overrides(None, Some("ws://ws.example.com")).is_err());
+        assert!(BitgetNetwork::with_overrides(Some("https://"), None).is_err());
+        // Plain text only to a loopback host.
+        let local = BitgetNetwork::with_overrides(
+            Some("http://127.0.0.1:8080"),
+            Some("ws://localhost:8081/v3/ws/private"),
+        )
+        .unwrap();
+        assert_eq!(local.rest_url(), "http://127.0.0.1:8080");
+        assert!(BitgetNetwork::with_overrides(Some("http://[::1]"), None).is_ok());
+        assert!(BitgetNetwork::with_overrides(Some("http://127.0.0.1.example.com"), None).is_err());
+        assert!(BitgetNetwork::with_overrides(None, Some("ws://localhostx")).is_err());
+        // User info could make a URL that starts like a loopback one reach
+        // another host, so it is refused under either scheme, and the error
+        // does not repeat it.
+        for rest in [
+            "http://localhost:x@example.com",
+            "http://127.0.0.1@example.com",
+            "https://user:secret@api.bitget.com",
+        ] {
+            let error = BitgetNetwork::with_overrides(Some(rest), None).unwrap_err();
+            assert!(error.contains("without user info"), "{rest}: {error}");
+            assert!(!error.contains("example.com") && !error.contains("secret"));
+        }
+        for ws in [
+            "ws://localhost:x@example.com/v3",
+            "ws://[::1]@example.com",
+            "wss://user@ws.bitget.com/v3/ws/private",
+        ] {
+            let error = BitgetNetwork::with_overrides(None, Some(ws)).unwrap_err();
+            assert!(error.contains("without user info"), "{ws}: {error}");
+        }
+        assert_eq!(
+            BitgetDeadManSwitch::default(),
+            BitgetDeadManSwitch::Required
+        );
     }
 }
