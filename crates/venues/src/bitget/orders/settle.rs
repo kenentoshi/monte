@@ -347,7 +347,9 @@ impl BitgetOrders {
     /// Settle one order after a reconnect, every resting order having been
     /// cancelled once. An order Bitget still lists open is cancelled again;
     /// one it has no record of is not believed for [`NOT_FOUND_GRACE_MS`]
-    /// after its placement was sent, like the watchdog's reads.
+    /// after its placement was sent, accepted or not, like the watchdog's
+    /// reads. Past that, an accepted order is fatal and one never accepted
+    /// was not sent.
     pub(crate) fn settle_in_recovery(
         &mut self,
         cloid: &str,
@@ -365,16 +367,18 @@ impl BitgetOrders {
         match info {
             RestOutcome::Failed(_) => return Ok(RecoveryStep::Retry),
             RestOutcome::NotFound => {
-                let pending = self.pending_fee_steps(cloid);
-                if order.accepted || order.filled_steps > 0 || pending > 0 {
-                    return Err(super::fatal(format!(
-                        "Bitget acknowledged order {} ({cloid}) vanished during recovery",
-                        order.internal_order_id
-                    )));
-                }
+                // Not believed yet, accepted or not: Bitget's reads can lag.
                 let sent = order.sent_at_ms.unwrap_or(0);
                 if now.mono_ms.saturating_sub(sent) < NOT_FOUND_GRACE_MS {
                     return Ok(RecoveryStep::Retry);
+                }
+                let pending = self.pending_fee_steps(cloid);
+                if order.accepted || order.filled_steps > 0 || pending > 0 {
+                    return Err(super::fatal(format!(
+                        "Bitget acknowledged order {} ({cloid}) vanished during recovery \
+                         ({NOT_FOUND_GRACE_MS} ms after it was sent)",
+                        order.internal_order_id
+                    )));
                 }
                 // It never reached the book.
                 events.push(VenueEvent::local(OrderEvent::Rejected {

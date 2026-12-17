@@ -1410,6 +1410,11 @@ struct FakeState {
     countdown_429: usize,
     /// The next `countdown-cancel-all` calls answered with an HTTP 502 page.
     countdown_502: usize,
+    /// The next `countdown-cancel-all` calls answered with a JSON error:
+    /// `(HTTP status, Bitget code)`.
+    countdown_errors: Vec<(u16, &'static str)>,
+    /// Orders whose REST `cancel-order` is never answered.
+    hang_cancel_order: Vec<String>,
     /// Rows a list page carries; the last page still names a cursor.
     page_size: usize,
     /// REST `fills` rows, listed whatever `orderId` asks for.
@@ -1454,6 +1459,8 @@ impl Default for FakeState {
             uid: "uid-test-1".to_owned(),
             countdown_429: 0,
             countdown_502: 0,
+            countdown_errors: Vec::new(),
+            hang_cancel_order: Vec::new(),
             page_size: 100,
             fills: Vec::new(),
             position: Value::Null,
@@ -1539,6 +1546,9 @@ impl FakeBitget {
                             let path = parts.next().unwrap_or("/").to_owned();
                             let body = request.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
                             let (status, reply) = fake_http(&method, &path, &body, &state);
+                            if status == HANG {
+                                std::future::pending::<()>().await;
+                            }
                             let response = format!(
                                 "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                                 reply.len()
@@ -1584,6 +1594,9 @@ impl FakeBitget {
             .collect()
     }
 }
+
+/// The status [`fake_http`] returns for a request it never answers.
+const HANG: u16 = 0;
 
 fn ok(data: Value) -> (u16, String) {
     (
@@ -1657,6 +1670,9 @@ fn fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState>>
                 s.rest_cancels.push(id.clone());
                 if single {
                     s.single_cancels.push(id.clone());
+                    if s.hang_cancel_order.contains(&id) {
+                        return (HANG, String::new());
+                    }
                     if s.refuse_cancel_order.contains(&id) {
                         return ok_err("22002", "No position to close");
                     }
@@ -1750,6 +1766,11 @@ fn fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState>>
             if s.countdown_502 > 0 {
                 s.countdown_502 -= 1;
                 return (502, "<html>502 Bad Gateway</html>".to_owned());
+            }
+            if !s.countdown_errors.is_empty() {
+                let (status, code) = s.countdown_errors.remove(0);
+                let reply = json!({"code": code, "msg": "try again", "requestTime": 1797000000000u64, "data": null});
+                return (status, reply.to_string());
             }
             ok(Value::Null)
         }
@@ -2593,6 +2614,65 @@ fn recovery_backs_off_a_rate_limited_or_failed_dead_man_switch_re_arm() {
     }
 }
 
+/// Arming the dead-man switch again after recovery also tries again on a
+/// code that leaves the outcome unknown, in a JSON body under HTTP 200 or
+/// 5xx (a timeout or an internal error on Bitget's side); a refusal, such as
+/// a missing permission, is fatal at once and never tried again.
+#[test]
+fn recovery_re_arms_the_dead_man_switch_through_an_unknown_outcome_not_a_refusal() {
+    for (status, code, recovers) in [
+        (200, "40010", true),
+        (500, "45001", true),
+        (400, "40054", false),
+    ] {
+        let server = FakeBitget::start(FakeState::default());
+        let timing = Timing {
+            dcp_refresh: Duration::from_secs(3600),
+            ..fast_timing()
+        };
+        let (mut venue, _) = spawn_live_venue_with(live_config(&server), limits(), timing).unwrap();
+        venue.submit(submit_req("r1", 1000.0, 0.02)).unwrap();
+        poll_until(&mut venue, Duration::from_secs(3), accepted("r1"));
+        server.state.lock().unwrap().countdown_errors = vec![(status, code)];
+        server.close(1);
+        let events = poll_until(&mut venue, Duration::from_secs(8), expired("r1"));
+        assert!(events.iter().any(expired("r1")), "{code}: {events:?}");
+        if recovers {
+            // Startup, the answer with the unknown outcome, and its retry.
+            assert!(
+                wait_for(Duration::from_secs(5), || armed(&server) >= 3),
+                "{code}: {:?}",
+                server.state.lock().unwrap().countdowns
+            );
+            std::thread::sleep(Duration::from_millis(200));
+            {
+                let s = server.state.lock().unwrap();
+                assert!(s.countdown_errors.is_empty(), "{code}");
+                assert!(
+                    !s.countdowns.iter().any(|c| c == "0"),
+                    "{code}: {:?}",
+                    s.countdowns
+                );
+            }
+            assert!(venue.check_health().is_ok(), "{code}");
+        } else {
+            assert!(
+                wait_for(Duration::from_secs(5), || venue.check_health().is_err()),
+                "{code}"
+            );
+            let error = venue.check_health().unwrap_err();
+            assert!(error.message().contains("dead-man switch"), "{error}");
+            // Startup and the refused call; no retry.
+            assert_eq!(
+                armed(&server),
+                2,
+                "{:?}",
+                server.state.lock().unwrap().countdowns
+            );
+        }
+    }
+}
+
 /// An order that reached the book after recovery's sweep, so the sweep
 /// missed it, is cancelled again from recovery's reads.
 #[test]
@@ -2646,6 +2726,58 @@ fn recovery_waits_out_the_grace_before_refusing_an_unanswered_placement() {
             ..
         })
     ));
+}
+
+/// An accepted order gets the same grace in recovery: Bitget's read may lag
+/// its acknowledgment, so "does not exist" within [`NOT_FOUND_GRACE_MS`] of
+/// the placement is read again, and the order settles once the read shows
+/// it. Still missing past the grace, an accepted order is fatal.
+#[test]
+fn recovery_gives_an_accepted_order_the_grace_before_calling_it_vanished() {
+    for shows_up in [true, false] {
+        let mut h = Harness::new();
+        let id = h.submit(Kind::Gtc, Side::Buy, 1000.0, 0.02);
+        let cloid = h.cloid(&id);
+        let frames = h.flush(false);
+        h.recv(ack(&frames[0], &format!("oid-{cloid}")));
+        assert!(matches!(h.events.last(), Some(OrderEvent::Accepted { .. })));
+        let events = h.orders.clear_on_disconnect(h.now());
+        h.apply(events);
+        let settle = |h: &mut Harness, info: RestOutcome<OrderRow<'static>>| {
+            let now = h.now();
+            let mut events = Vec::new();
+            let step =
+                h.orders
+                    .settle_in_recovery(&cloid, info, Some(Vec::new()), now, &mut events);
+            h.apply(events);
+            step
+        };
+        h.advance(100);
+        assert_eq!(
+            settle(&mut h, RestOutcome::NotFound).unwrap(),
+            RecoveryStep::Retry
+        );
+        h.advance(NOT_FOUND_GRACE_MS - 200);
+        assert_eq!(
+            settle(&mut h, RestOutcome::NotFound).unwrap(),
+            RecoveryStep::Retry
+        );
+        assert_eq!(h.terminal_events(&id), 0);
+        if shows_up {
+            // Recovery's sweep cancelled it, and the read now has it.
+            let row = order_row(&cloid, "cancelled", "0", 1_797_000_009_000);
+            assert_eq!(
+                settle(&mut h, RestOutcome::Found(row)).unwrap(),
+                RecoveryStep::Settled
+            );
+            assert_eq!(h.terminal_events(&id), 1);
+        } else {
+            h.advance(200);
+            let error = settle(&mut h, RestOutcome::NotFound).unwrap_err();
+            assert!(error.message().contains("vanished"), "{error}");
+            assert_eq!(h.terminal_events(&id), 0);
+        }
+    }
 }
 
 /// Two frames a second is the least cap (one would be all reserve), and
@@ -3043,6 +3175,45 @@ fn a_refused_single_cancel_does_not_skip_the_orders_after_it() {
     let s = server.state.lock().unwrap();
     assert_eq!(s.single_cancels, ["o1", "o2", "o3"]);
     assert!(s.resting.iter().all(|(_, _, oid, _)| oid == "o1"));
+}
+
+/// A single cancel left unanswered is given up at the deadline, and no order
+/// after it is tried past the deadline: every order not cancelled is
+/// reported, and the cancels end with the deadline rather than a request
+/// timeout an order.
+#[test]
+fn a_hung_single_cancel_is_cut_off_at_the_deadline() {
+    let mut state = FakeState {
+        refuse_cancel_batch: true,
+        refuse_cancel_order: vec!["o1".to_owned()],
+        hang_cancel_order: vec!["o2".to_owned()],
+        ..FakeState::default()
+    };
+    for n in 1..=4 {
+        state.resting.push((
+            "USDT-FUTURES".into(),
+            SYMBOL.into(),
+            format!("o{n}"),
+            String::new(),
+        ));
+    }
+    let server = FakeBitget::start(state);
+    let rest = rest_client(&server);
+    let orders = block_on(rest.unfilled_orders("USDT-FUTURES", Some(SYMBOL))).unwrap();
+    assert_eq!(orders.len(), 4);
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+    let error = block_on(rest.cancel_orders(SYMBOL, &orders, deadline)).unwrap_err();
+    let took = started.elapsed();
+    // Unbounded, the hung cancel alone would wait out the 15 s request timeout.
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(error.contains("4 of 4"), "{error}");
+    assert!(error.contains("unanswered at the deadline"), "{error}");
+    assert!(error.contains("not tried"), "{error}");
+    let s = server.state.lock().unwrap();
+    // o1 refused, o2 hung; o3 and o4 never tried.
+    assert_eq!(s.single_cancels, ["o1", "o2"]);
+    assert_eq!(s.resting.len(), 4);
 }
 
 /// Hot-path micro-benchmark (`cargo test --release ... -- --ignored`):

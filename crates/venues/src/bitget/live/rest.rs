@@ -22,7 +22,7 @@ use serde_json::value::RawValue;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout_at};
 
 /// Bounds each REST call.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -254,9 +254,25 @@ struct LeverageBody<'a> {
 pub(crate) enum Retry {
     /// Rate limits only.
     RateLimits,
-    /// Rate limits and transport failures: for calls that do the same
-    /// whether they ran once or twice.
+    /// Rate limits, transport failures, and answers whose code leaves the
+    /// outcome unknown (a timeout or an internal error on Bitget's side, in
+    /// a JSON body whatever the HTTP status): for calls that do the same
+    /// whether they ran once or twice. A refusal (a permission or a
+    /// parameter) is never tried again.
     Transient,
+}
+
+impl Retry {
+    fn tries_again(self, error: &RestError) -> bool {
+        match error {
+            RestError::RateLimited(_) => true,
+            RestError::Transport(_) => self == Self::Transient,
+            RestError::Refused { code, .. } => {
+                self == Self::Transient && code_kind(code) == CodeKind::Unknown
+            }
+            RestError::NotFound(_) | RestError::Invalid(_) => false,
+        }
+    }
 }
 
 /// Retry `attempt` while it fails in a way `retry` names, backing off, until
@@ -270,11 +286,7 @@ pub(crate) async fn with_backoff<T>(
     let mut delay = FIRST_BACKOFF;
     loop {
         let result = attempt().await;
-        let again = match &result {
-            Err(RestError::RateLimited(_)) => true,
-            Err(RestError::Transport(_)) => retry == Retry::Transient,
-            _ => false,
-        };
+        let again = result.as_ref().is_err_and(|error| retry.tries_again(error));
         if !again || Instant::now() + delay >= deadline {
             return result;
         }
@@ -284,6 +296,19 @@ pub(crate) async fn with_backoff<T>(
         sleep(delay).await;
         delay = (delay * 2).min(LAST_BACKOFF);
     }
+}
+
+/// `call`, given up once `deadline` passes with it still unanswered.
+async fn by_deadline<T>(
+    deadline: Instant,
+    what: &str,
+    call: impl Future<Output = Result<T, RestError>>,
+) -> Result<T, RestError> {
+    timeout_at(deadline, call).await.unwrap_or_else(|_| {
+        Err(RestError::Transport(format!(
+            "Bitget {what} unanswered at the deadline"
+        )))
+    })
 }
 
 /// The cursor of the next page, or `None` once the list is read: Bitget
@@ -630,38 +655,46 @@ impl BitgetRest {
     /// Cancel `orders` over REST: in batches, then one by one whatever a
     /// batch refused, every one of them even after a refusal. `Ok` once every
     /// order's cancel was taken or it was gone; otherwise every failure.
+    /// Nothing runs past `deadline`: a request still unanswered then is given
+    /// up, and the orders not yet tried count as failures.
     pub(crate) async fn cancel_orders(
         &self,
         symbol: &str,
         orders: &[OpenOrder],
         deadline: Instant,
     ) -> Result<(), String> {
-        let lines = with_backoff(deadline, "cancel-batch", Retry::RateLimits, async || {
+        let batch = with_backoff(deadline, "cancel-batch", Retry::RateLimits, async || {
             self.cancel_batch(symbol, orders).await
-        })
-        .await
-        .unwrap_or_else(|error| {
-            eprintln!("Bitget cancel-batch failed ({error}); cancelling one by one");
-            vec![
-                CancelLine::Refused {
-                    order_id: String::new(),
-                    client_oid: String::new(),
-                    code: String::new(),
-                    msg: String::new()
-                };
-                orders.len()
-            ]
         });
+        let lines = by_deadline(deadline, "cancel-batch", batch)
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("Bitget cancel-batch failed ({error}); cancelling one by one");
+                vec![
+                    CancelLine::Refused {
+                        order_id: String::new(),
+                        client_oid: String::new(),
+                        code: String::new(),
+                        msg: String::new()
+                    };
+                    orders.len()
+                ]
+            });
         let mut failures = Vec::new();
+        let mut untried = 0;
         for (order, line) in orders.iter().zip(lines) {
             if !matches!(line, CancelLine::Refused { .. }) {
                 continue;
             }
-            match with_backoff(deadline, "cancel-order", Retry::RateLimits, async || {
+            if Instant::now() >= deadline {
+                untried += 1;
+                failures.push(format!("{order:?} not tried: the deadline passed"));
+                continue;
+            }
+            let single = with_backoff(deadline, "cancel-order", Retry::RateLimits, async || {
                 self.cancel_order(symbol, order).await
-            })
-            .await
-            {
+            });
+            match by_deadline(deadline, "cancel-order", single).await {
                 Ok(CancelLine::Refused { code, msg, .. })
                 | Err(RestError::Refused { code, msg }) => {
                     failures.push(format!("{order:?} refused ({code}): {msg}"));
@@ -669,6 +702,9 @@ impl BitgetRest {
                 Ok(_) => {}
                 Err(error) => failures.push(format!("{order:?} failed: {error}")),
             }
+        }
+        if untried > 0 {
+            eprintln!("Bitget cancel deadline passed with {untried} orders not tried");
         }
         if failures.is_empty() {
             return Ok(());
