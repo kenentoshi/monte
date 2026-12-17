@@ -61,6 +61,7 @@ pub struct StrategyEngine {
     /// `take_order_minimum_notices`, which wants the last market data cycle's
     /// values and runs only after one (they are as old as that cycle).
     pub(crate) fair_values_scratch: BTreeMap<SignalId, SignalSnapshot>,
+    pub(crate) fast_scratch: crate::engine_fast::StrategyFastScratch,
     /// The instruments a signal reads our own resting orders on, handed to
     /// the graph before each market data packet and clock tick. Empty unless
     /// the books show our orders (`RuntimeBuildOptions::feeds_show_own_orders`).
@@ -214,6 +215,11 @@ impl StrategyEngine {
         } else {
             Vec::new()
         };
+        let fast_scratch = crate::engine_fast::StrategyFastScratch::new(
+            &market_data,
+            &strategy,
+            &pnl_mark_signals,
+        );
         Ok(Self {
             market_data,
             strategy,
@@ -231,6 +237,7 @@ impl StrategyEngine {
             rate_limit_backoff: RateLimitBackoff::default(),
             last_deadline_ns: None,
             fair_values_scratch: BTreeMap::new(),
+            fast_scratch,
             own_resting_order_instruments,
             own_resting_orders_dirty: true,
             submit_reject_policy: options.submit_reject_policy.clone().map(|config| {
@@ -791,9 +798,14 @@ impl StrategyEngine {
         &mut self,
         events: Vec<OrderEvent>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderManagerError> {
-        let fair_values = self.signal_snapshots();
-        let books = self.aggregate_books();
-        self.on_order_events_with_context(events, &fair_values, &books)
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_fair_values(|engine, fair_values| {
+            engine.with_actor_books(|engine, books| {
+                engine.on_order_events_with_context(events, fair_values, books)
+            })
+        })
     }
 
     /// Applies every event, in order, then runs the Actors once on the state
@@ -1066,12 +1078,13 @@ impl StrategyEngine {
             .submit_reject_policy
             .as_mut()
             .is_some_and(|policy| policy.release_side_blocks(timestamp));
-        self.strategy.submit_muted_venues = self.rate_limit_backoff.submit_muted_venues(timestamp);
-        self.strategy.submit_muted_sides = self
-            .submit_reject_policy
-            .as_ref()
-            .map(|policy| policy.blocked_sides(timestamp))
-            .unwrap_or_default();
+        self.fast_scratch.sync_muted_state(
+            &self.rate_limit_backoff,
+            self.submit_reject_policy.as_ref(),
+            timestamp,
+            &mut self.strategy.submit_muted_venues,
+            &mut self.strategy.submit_muted_sides,
+        );
         let mut crossed_cancels =
             self.cancel_all_on_newly_crossed_feed(timestamp, fair_values, &books)?;
         if feeds_valid {
@@ -1164,20 +1177,28 @@ impl StrategyEngine {
             record_profile_counter(&mut self.profile.collect_cycle, cycle_start);
             return Ok(cycle);
         }
-        let owned_books;
-        let books = match books {
-            CycleBooks::Shared { books, .. } => books,
+        let mut scratch_books = match books {
+            CycleBooks::Shared { .. } => None,
             CycleBooks::Deferred => {
-                owned_books = self.aggregate_books();
-                &owned_books
+                #[cfg(feature = "profiling")]
+                let start = profile_start(self.profile.enabled());
+                let mut sb = std::mem::take(&mut self.fast_scratch.actor_books_scratch);
+                self.refresh_aggregate_books(&mut sb);
+                #[cfg(feature = "profiling")]
+                record_profile_counter(&mut self.profile.aggregate_books, start);
+                Some(sb)
             }
+        };
+        let books_ref = match books {
+            CycleBooks::Shared { books, .. } => books,
+            CycleBooks::Deferred => scratch_books.as_ref().expect("scratch books populated"),
         };
         self.sync_resting_orders_if_dirty();
         #[cfg(feature = "profiling")]
         let actor_start = profile_start(self.profile.enabled());
         let order_intents = self.strategy.collect_actor_intents_from_updates_and_books(
             fair_values,
-            books,
+            books_ref,
             notifications,
             force_all,
             &first_books,
@@ -1186,13 +1207,17 @@ impl StrategyEngine {
         record_profile_counter(&mut self.profile.actor_intents, actor_start);
         #[cfg(feature = "profiling")]
         let order_manager_start = profile_start(self.profile.enabled());
-        let order_requests = match self.apply_intents_with_books(order_intents.clone(), timestamp, books) {
-            Ok(requests) => requests,
-            Err(error) => {
-                self.revert_unsent_requests(&crossed_cancels.order_requests);
-                return Err(error);
-            }
-        };
+        let order_requests =
+            match self.apply_intents_with_books(order_intents.clone(), timestamp, books_ref) {
+                Ok(requests) => requests,
+                Err(error) => {
+                    if let Some(sb) = scratch_books {
+                        self.fast_scratch.actor_books_scratch = sb;
+                    }
+                    self.revert_unsent_requests(&crossed_cancels.order_requests);
+                    return Err(error);
+                }
+            };
         #[cfg(feature = "profiling")]
         record_profile_counter(
             &mut self.profile.order_manager_apply_intents,
@@ -1201,9 +1226,12 @@ impl StrategyEngine {
         let action_records = self.action_records_for_requests_from(
             &order_requests,
             fair_values,
-            books,
+            books_ref,
             trigger_type,
         );
+        if let Some(sb) = scratch_books.take() {
+            self.fast_scratch.actor_books_scratch = sb;
+        }
         self.sync_resting_orders_if_dirty();
 
         let cycle = StrategyEngineCycle {
@@ -1478,8 +1506,13 @@ impl StrategyEngine {
         #[cfg(feature = "profiling")]
         let start = profile_start(self.profile.enabled());
         let mut fair_values = std::mem::take(&mut self.fair_values_scratch);
-        self.market_data
-            .refresh_signal_snapshots(self.fair_value_signal_ids(), &mut fair_values);
+        self.fast_scratch.ensure_initialized(
+            &self.market_data,
+            &self.strategy,
+            &self.pnl_mark_signals,
+        );
+        self.fast_scratch
+            .refresh_fair_values(&self.market_data, &mut fair_values);
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.signal_snapshots, start);
         let result = f(self, &fair_values);
@@ -1515,7 +1548,7 @@ impl StrategyEngine {
         self.strategy.actors().iter().map(|slot| &slot.instrument)
     }
 
-    fn aggregate_books(&mut self) -> BTreeMap<InstrumentId, BookEvent> {
+    pub(crate) fn aggregate_books(&mut self) -> BTreeMap<InstrumentId, BookEvent> {
         #[cfg(feature = "profiling")]
         let start = profile_start(self.profile.enabled());
         self.feed_indices.note_book_data(&self.market_data);
@@ -1525,6 +1558,36 @@ impl StrategyEngine {
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.aggregate_books, start);
         books
+    }
+
+    /// [`Self::aggregate_books`] into `books`, which keeps what it held the
+    /// last time: the same notes, the same books, the same empty ones.
+    pub(crate) fn refresh_aggregate_books(
+        &mut self,
+        books: &mut BTreeMap<InstrumentId, BookEvent>,
+    ) {
+        self.feed_indices.note_book_data(&self.market_data);
+        let (market_data, strategy) = (&self.market_data, &self.strategy);
+        self.fast_scratch
+            .ensure_initialized(market_data, strategy, &self.pnl_mark_signals);
+        self.fast_scratch.refresh_actor_books(market_data, books);
+        let empty: Vec<_> = self.empty_books(books).collect();
+        books.extend(empty);
+    }
+
+    fn with_actor_books<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self, &BTreeMap<InstrumentId, BookEvent>) -> R,
+    ) -> R {
+        #[cfg(feature = "profiling")]
+        let start = profile_start(self.profile.enabled());
+        let mut books = std::mem::take(&mut self.fast_scratch.actor_books_scratch);
+        self.refresh_aggregate_books(&mut books);
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut self.profile.aggregate_books, start);
+        let result = f(self, &books);
+        self.fast_scratch.actor_books_scratch = books;
+        result
     }
 
     /// Hands the graph this strategy's orders the venue's book shows on each

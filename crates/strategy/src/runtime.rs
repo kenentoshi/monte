@@ -526,7 +526,11 @@ impl StrategyRuntime {
         force_all: bool,
         first_books: &[InstrumentId],
     ) -> Vec<OrderIntent> {
-        let mut projected_sell_quantities = self.working_sell_quantities();
+        let mut projected_sell_quantities = if self.state.max_short_position.is_some() {
+            self.working_sell_quantities()
+        } else {
+            BTreeMap::new()
+        };
         let mut intents = Vec::new();
 
         self.collect_actor_intents_phase(
@@ -587,7 +591,11 @@ impl StrategyRuntime {
             return Vec::new();
         }
 
-        let mut projected_sell_quantities = self.working_sell_quantities();
+        let mut projected_sell_quantities = if self.state.max_short_position.is_some() {
+            self.working_sell_quantities()
+        } else {
+            BTreeMap::new()
+        };
         let mut intents = Vec::new();
 
         self.collect_actor_intents_phase(
@@ -630,7 +638,11 @@ impl StrategyRuntime {
         events: &[ActorOrderEvent],
         mode_changed: bool,
     ) -> Vec<OrderIntent> {
-        let mut projected_sell_quantities = self.working_sell_quantities();
+        let mut projected_sell_quantities = if self.state.max_short_position.is_some() {
+            self.working_sell_quantities()
+        } else {
+            BTreeMap::new()
+        };
         let mut intents = Vec::new();
         let evaluate_all = mode_changed
             || events
@@ -689,7 +701,11 @@ impl StrategyRuntime {
         snapshot_for: impl Fn(&SignalId) -> Option<SignalSnapshot>,
         actor_intents: impl FnMut(&ActorSlot, &ActorContext) -> Vec<OrderIntent>,
     ) -> Vec<OrderIntent> {
-        let mut projected_sell_quantities = self.working_sell_quantities();
+        let mut projected_sell_quantities = if self.state.max_short_position.is_some() {
+            self.working_sell_quantities()
+        } else {
+            BTreeMap::new()
+        };
         let mut intents = Vec::new();
 
         self.collect_actor_intents_phase(

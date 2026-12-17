@@ -252,6 +252,10 @@ impl RateLimitBackoff {
             .min()
     }
 
+    pub(crate) fn has_no_venues(&self) -> bool {
+        self.venues.is_empty()
+    }
+
     /// The venues whose submits are muted at `now`, for the Actors' context.
     pub fn submit_muted_venues(&self, now: Timestamp) -> BTreeSet<String> {
         self.venues

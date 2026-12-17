@@ -4722,6 +4722,7 @@ fn engine_routes_end_of_packet_actor_decisions_before_impulse_reset() {
         rate_limit_backoff: Default::default(),
         last_deadline_ns: None,
         fair_values_scratch: BTreeMap::new(),
+        fast_scratch: Default::default(),
         #[cfg(feature = "profiling")]
         profile: StrategyEngineProfile::default(),
     };

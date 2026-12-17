@@ -2,6 +2,7 @@ pub use monte_actors::{OrderSizeRules, StrategyMode};
 mod cancel_identifier;
 mod cancel_recovery;
 pub mod engine;
+mod engine_fast;
 mod feed_indices;
 mod flat;
 mod order_minimum;
