@@ -12,7 +12,7 @@ Live-only incremental level-book and trade feed for Bitget spot and USDT-settled
 | **Venue time ⇒ distinct event** | **No** — `books50` conflates 20 ms of events under one `ts` (synthetic minute images use `receivedTimestampNs`, and `eventTimestampNs` is stream-push `sts`/outer `ts`), so a trade's `ts`/`T` routinely differs from the `books50` update reflecting it. |
 | **Clock** | Replay on `receivedTimestampNs`; matching-engine `ts` in `timestampNs` and SBE microsecond stream-push `sts` (or JSON outer `ts`) in `eventTimestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
-| **Simulation & trading** | `Levels` queue model (0 book lead) · market-data-only |
+| **Simulation & trading** | `Levels` queue model (0 book lead) · [Bitget Order Entry](../order-entry/bitget.md) (USDT perpetuals) |
 | **Units** | Base units (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |

@@ -84,7 +84,7 @@ Key guarantees:
 | --- | --- | --- |
 | Shadow | `--shadow-live` | Never sent. A local client acknowledges them. |
 | Live simulation | `--live-sim` | Never sent. Executed locally against the live NATS order book by `MultiInstrumentOrderBookExchangeSimulator` with queue modeling (order-book price-time priority), latencies, and venue fees. |
-| Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain, over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bybit's, or QFEX's websocket, or over Based's, Coinbase's, Extended's, Kalshi's, Lighter's, Polymarket's, or Travix's REST API. |
+| Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain, over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bitget's, Bybit's, or QFEX's websocket, or over Based's, Coinbase's, Extended's, Kalshi's, Lighter's, Polymarket's, or Travix's REST API. |
 
 - All three live-stream modes share the runtime config, signal graph, actor
   logic, post-trade action records, and `VenueEventLoop::process_live_packet`
@@ -92,8 +92,8 @@ Key guarantees:
 - All start in `Stopped` unless `--initial-strategy-mode normal` is passed.
 - There is no per-venue flag: `--live` reads each venue's `type` from
   `runtime.json` (`Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`,
-  `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bybit`, `Coinbase`,
-  `Polymarket`, `Qfex`, or `Travix`). Retired KURU1 (`Kuru1` / `Kuru`) configs are refused.
+  `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`,
+  `Coinbase`, `Polymarket`, `Qfex`, or `Travix`). Retired KURU1 (`Kuru1` / `Kuru`) configs are refused.
 
 ## Shadow Mode
 
@@ -272,6 +272,7 @@ are uniform across venues:
 | `COINBASE_API_KEY_NAME` | Coinbase | Yes, or `api_key_name_env` | |
 | `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` | OKX | Yes, or `api_*_env` | |
 | `BINANCE_API_KEY`, `BINANCE_API_SECRET` | Binance | Yes, or `api_*_env` | |
+| `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` | Bitget | Yes, or `api_*_env` | |
 | `BASED_API_KEY`, `BASED_API_SECRET` | Based | Yes, or `api_*_env` | |
 | `BYBIT_API_KEY`, `BYBIT_API_SECRET` | Bybit | Yes, or `api_*_env` | |
 | `QFEX_API_KEY`, `QFEX_API_SECRET` | QFEX | Yes, or `api_*_env` | |
@@ -292,8 +293,8 @@ are uniform across venues:
   `COINBASE_API_KEY_NAME` and `STRATEGY_PRIVATE_KEY` (the CDP private key);
   Polymarket needs `STRATEGY_PRIVATE_KEY` (Polygon EVM key) and
   `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`;
-  OKX, Based, Binance, Bybit, QFEX, and Kalshi use their own API credential variables instead of
-  `STRATEGY_PRIVATE_KEY`.
+  OKX, Based, Binance, Bitget, Bybit, QFEX, and Kalshi use their own API credential variables
+  instead of `STRATEGY_PRIVATE_KEY`.
 - **Monad gas fees** (`gas_limit * min(max_fee, base_fee + priority_fee)`):
   - Neither gas variable set: `max_fee` follows `eth_gasPrice` (refreshed every
     second), capped at a 500 gwei default ceiling, and `priority_fee` defaults
@@ -353,7 +354,7 @@ are uniform across venues:
 A run that terminates without landing its cancels (for example, a fatal venue
 error while RPC is down) can leave orders resting on the book. Before trading on
 KURU2, Crystal, Aftermath Perps, HelloTrade, Hyperliquid, Kraken, Lighter, ATLAS, Based, Extended,
-OKX, Binance, Bybit, Coinbase, Travix, or Polymarket, startup:
+OKX, Binance, Bitget, Bybit, Coinbase, Travix, or Polymarket, startup:
 
 - cancels every order its account rests in the strategy's market (on ATLAS,
   only the orders this writer placed on its nonce channel);
@@ -412,7 +413,7 @@ flat (zero-position) baseline, and any balance above or below it is your long
 or short position:
 
 - **Perps** (Aftermath Perps, HelloTrade, Hyperliquid perps, Lighter, ATLAS, Based perps, Extended perps, OKX perps,
-  Binance perps, Bybit linear, Travix): account position in the instrument.
+  Binance perps, Bitget, Bybit linear, Travix): account position in the instrument.
 - **Spot & outcomes** (KURU2, Crystal, Kraken, Extended spot, OKX spot, Binance spot, Based spot, Bybit
   spot, Coinbase, Polymarket, Hyperliquid HIP-4 outcomes): account base balance minus `target_base_quantity` in `runtime.json`
   (the base balance held when flat):
@@ -430,7 +431,8 @@ or short position:
 The read uses the same venue queries as wallet balances (HelloTrade
 `account_summary`, Hyperliquid `clearinghouseState` / `spotClearinghouseState`, Kraken `Balance`, Lighter
 `account`, ATLAS `getBalances` and `getPositions`, Extended `balance` / `positions` / `spot/balances`, OKX `balance` /
-`positions`, Binance and Based `/api/v3/account` or `/fapi/v2/account`, Bybit
+`positions`, Binance and Based `/api/v3/account` or `/fapi/v2/account`, Bitget
+`account/assets` and `position/current-position`, Bybit
 `wallet-balance` and `position/list`, Coinbase `accounts`, Polymarket
 `/balance-allowance`, Travix
 `account/balance` and `position`, Aftermath Perps
@@ -461,7 +463,9 @@ KURU2.WETHUSDC: starting from the account's position 0.006
   authorized on one account (through Relay, trading key and funds are separate;
   see [Kuru2 Live](../venues/order-entry/kuru2.md)). Coinbase locks both the
   CDP `api_key_name` and the account's portfolio ID (`retail_portfolio_id`),
-  since multiple CDP API keys can share one Coinbase portfolio.
+  since multiple CDP API keys can share one Coinbase portfolio. OKX, Binance,
+  Bybit, and Bitget lock both the hashed API key and the account, since one
+  account can hold several API keys.
 
 ### Several Venues
 
@@ -496,6 +500,10 @@ In this example, KURU2 uses Relay so both venues can sign with
   Kraken, Lighter, ATLAS, Extended, Coinbase, Travix, and Polymarket never share keys. Validation checks `private_key_env`
   names (default `STRATEGY_PRIVATE_KEY`), and startup checks resolved keys
   before locking. Put all keys in the strategy's single `secrets.env`.
+- **One account per Bitget venue:** two Bitget venues may hold different API
+  keys of one account. Before any venue is built, startup reads each Bitget
+  key's account `uid` (read-only) and refuses two venues on one account, so
+  nothing is set, cancelled, or armed on the exchange.
 - **Sequential startup:** venues initialize in list order (checks, wallet lock,
   resting-order cancels, position read). Any failure leaves no orders resting.
 - **1-to-1 instrument mapping:** every actor's instrument maps to one venue,

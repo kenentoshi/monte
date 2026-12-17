@@ -463,6 +463,7 @@ const config = withMermaid({
               { text: "ATLAS", link: "/venues/order-entry/atlas" },
               { text: "Based (Atlas)", link: "/venues/order-entry/based" },
               { text: "Binance", link: "/venues/order-entry/binance" },
+              { text: "Bitget", link: "/venues/order-entry/bitget" },
               { text: "Bybit", link: "/venues/order-entry/bybit" },
               { text: "Coinbase", link: "/venues/order-entry/coinbase" },
               { text: "Extended", link: "/venues/order-entry/extended" },

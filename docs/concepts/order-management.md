@@ -161,12 +161,12 @@ cancels:
 - Kuru, KURU2, and Coinbase cancel by venue order ID, which only the ack
   provides. Their Actors see `can_cancel_pending_submit = false`, leave pending
   orders alone, and reconsider once the ack arrives.
-- Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, and Bybit
-  name each order by an ID assigned before sending it (the Crystal cloid, the
-  HelloTrade trader order ID, the Hyperliquid cloid, the Lighter client order
-  index, the Kraken `cl_ord_id`, the OKX `clOrdId`, the Binance
-  `newClientOrderId`, the Bybit `orderLinkId`), so they cancel by internal
-  order ID and can cancel an order before the ack. HelloTrade and Hyperliquid
+- Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bitget,
+  and Bybit name each order by an ID assigned before sending it (the Crystal
+  cloid, the HelloTrade trader order ID, the Hyperliquid cloid, the Lighter
+  client order index, the Kraken `cl_ord_id`, the OKX `clOrdId`, the Binance
+  `newClientOrderId`, the Bitget `clientOid`, the Bybit `orderLinkId`), so
+  they cancel by internal order ID and can cancel an order before the ack. HelloTrade and Hyperliquid
   hold such a cancel until the ack, so it cannot reach the exchange before the
   order.
 - The venue capability table (`monte_core::venue_capabilities`,
@@ -215,7 +215,7 @@ requote stacks another order.
 | Binance | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`); USD-M perps: `order.modify` (same order ID and cloid). On both, a post-only replacement that would cross cancels the parent and rests nothing. See [Binance Order Entry](../venues/order-entry/binance.md#orders). |
 | Hyperliquid | One `batchModify` keeps the cloid and gets a new `oid`. A post-only new order that would cross is refused after the old order is cancelled. See [Hyperliquid Live](../venues/order-entry/hyperliquid.md#orders). |
 | OKX | One in-place `batch-amend-orders` (`cxlOnFail: false`), keeping the same `ordId` and `clOrdId`. A refused amend leaves the parent resting. See [OKX Order Entry](../venues/order-entry/okx.md#orders). |
-| Kuru, HelloTrade, Lighter, Kraken, Bybit, Coinbase | No native modify: rejected by strategy validation, live and in simulation. |
+| Kuru, HelloTrade, Lighter, Kraken, Bitget, Bybit, Coinbase | No native modify: rejected by strategy validation, live and in simulation. |
 | Shadow | Local cancel and submit acknowledgements. |
 
 A venue with a native modify reports the outcome as one event per order
