@@ -208,7 +208,7 @@ before `t`, then all packets at `t`, then clock events at exactly `t`. A
 | Strategy simulation | Segments | `StrategyEngine` | Exchange simulator | Polls simulated order events, records actions and responses |
 | Shadow live | Core NATS | `StrategyEngine` | Local acknowledgements without fills | |
 | Live simulation | Core NATS | `StrategyEngine` | Exchange simulator (`--live-sim`) | Restamps traded-venue packets onto the local receive clock, isolates `strategy_id` (`_sim`), and wakes on latency expiry |
-| Live | Core NATS | `StrategyEngine` | Signed orders to each configured venue (KURU2, Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bybit, or Coinbase; Kuru is retired) | Routes order requests through each venue's live adapter |
+| Live | Core NATS | `StrategyEngine` | Signed orders to each configured venue (KURU2, Crystal, HelloTrade, Hyperliquid, Lighter, Kraken, OKX, Binance, Bitget, Bybit, or Coinbase; Kuru is retired) | Routes order requests through each venue's live adapter |
 
 - **Simulation runs many cases at once.** Batch cases share data decoding and
   signal evaluation; each owns its order state and simulated liquidity.
