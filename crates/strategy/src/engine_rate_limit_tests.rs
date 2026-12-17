@@ -396,3 +396,57 @@ fn a_refusal_mutes_only_its_venue() {
         "{requests:?}"
     );
 }
+
+/// With the venue's submits muted by a rate limit and the side blocked by
+/// rejects, an IOC on that side still goes out; a limit order does not, nor
+/// does one on the other side, which only the mute holds.
+#[test]
+fn an_ioc_goes_out_while_its_side_is_blocked_and_the_venue_is_muted() {
+    let mut engine = engine();
+    let mut config = crate::SubmitRejectPolicyConfig::minimal_live();
+    config.side_reject_threshold = 1;
+    engine.submit_reject_policy = Some(SubmitRejectPolicy::new(config, 0.5, BTreeMap::new()));
+    let requests = engine
+        .apply_order_intents(vec![submit(Side::Buy, 98.0)], T0)
+        .unwrap();
+    engine
+        .on_order_event(OrderEvent::Rejected {
+            timestamp: T0,
+            internal_order_id: requests[0].internal_order_id().clone(),
+            reason: RejectReason::VenueError("refused".to_owned()),
+            transaction_hash: None,
+        })
+        .unwrap();
+    refuse_submit(&mut engine, Side::Sell, 102.0, T0);
+    let now = T0 + MS;
+    let muted = engine.rate_limit_backoff.submit_muted_venues(now);
+    assert!(muted.contains("HELLOTRADE"), "{muted:?}");
+    let blocked = engine
+        .submit_reject_policy
+        .as_ref()
+        .unwrap()
+        .blocked_sides(now);
+    assert_eq!(blocked.len(), 1, "{blocked:?}");
+
+    for side in [Side::Buy, Side::Sell] {
+        let requests = engine
+            .apply_order_intents(vec![submit(side, 97.0)], now)
+            .unwrap();
+        assert!(requests.is_empty(), "{side:?} limit went out: {requests:?}");
+    }
+    let ioc = OrderIntent::SubmitIoc {
+        actor_id: "Quoter:q".into(),
+        instrument: INSTRUMENT.into(),
+        side: Side::Buy,
+        limit_price: 101.0,
+        quantity: 1.0,
+    };
+    let requests = engine.apply_order_intents(vec![ioc], now).unwrap();
+    assert!(
+        matches!(
+            requests.as_slice(),
+            [OrderRequest::Submit(request)] if request.order_type == monte_core::OrderType::Ioc
+        ),
+        "the IOC was held back: {requests:?}"
+    );
+}

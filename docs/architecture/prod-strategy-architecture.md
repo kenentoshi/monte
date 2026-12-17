@@ -439,6 +439,8 @@ reject/resubmit loop:
   `BatchRolledBack`) count toward the cooldowns and their own run limit, not
   the 6 in 10 s; see
   [Rejects](../concepts/order-management.md#rejects). The same cooldowns also hold back a matching modify.
+- Never held back: an IOC, by a side block, the identical-intent hold, or the
+  [rate-limit backoff](#rate-limits). It may be what closes a position.
 - Not counted: a modify of an order that had already left the book
   (`replaced order already left the book`), and a venue's rate limit
   (`rate_limited`), which the [rate-limit backoff](#rate-limits) handles.
