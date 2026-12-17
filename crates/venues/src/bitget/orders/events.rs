@@ -9,10 +9,12 @@
 //! read carries the fee.
 
 use super::replies::Loose;
-use super::{BitgetOrders, EndKind, Ending, Now, PendingFeeFill, Tif, WS_CATEGORY, fatal};
+use super::{
+    BitgetOrders, EndKind, Ending, Now, PendingFeeFill, Tif, WS_CATEGORY, account_fatal, fatal,
+};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{Side, VenueOrderId};
-use monte_execution::{ExecutionError, FillLiquidity, OrderEvent, RejectReason};
+use monte_execution::{ExecutionError, FatalKind, FillLiquidity, OrderEvent, RejectReason};
 use serde::Deserialize;
 
 /// One order's state, as the `order` topic pushes it and `order-info` and
@@ -229,12 +231,15 @@ impl BitgetOrders {
         let category = category.as_str().unwrap_or("");
         let symbol = symbol.as_str().unwrap_or("");
         if !category.eq_ignore_ascii_case(WS_CATEGORY) || symbol != self.units.symbol() {
-            return Err(fatal(format!(
-                "Bitget reported {what} on another market ({category} {symbol}); \
-                 this account trades only {} {}",
-                WS_CATEGORY,
-                self.units.symbol()
-            )));
+            return Err(account_fatal(
+                FatalKind::ForeignOrder,
+                format!(
+                    "Bitget reported {what} on another market ({category} {symbol}); \
+                     this account trades only {} {}",
+                    WS_CATEGORY,
+                    self.units.symbol()
+                ),
+            ));
         }
         Ok(())
     }
@@ -269,9 +274,10 @@ impl BitgetOrders {
         self.check_market(&row.category, &row.symbol, "an order")?;
         if let Some(kind) = row.delegate_type.as_str() {
             if !kind.eq_ignore_ascii_case("normal") {
-                return Err(fatal(format!(
-                    "Bitget reported a {kind} order on the account (liquidation or ADL)"
-                )));
+                return Err(account_fatal(
+                    FatalKind::Liquidation,
+                    format!("Bitget reported a {kind} order on the account (liquidation or ADL)"),
+                ));
             }
         }
         let cloid = row.client_oid.as_str().unwrap_or("");
@@ -279,10 +285,13 @@ impl BitgetOrders {
         let status = parse_status(status_text);
         let updated = row.updated_time.ms();
         let Some(order) = self.orders.get_mut(cloid) else {
-            return Err(fatal(format!(
-                "Bitget reported an order this strategy did not place \
-                 (clientOid {cloid:?}, status {status_text:?})"
-            )));
+            return Err(account_fatal(
+                FatalKind::ForeignOrder,
+                format!(
+                    "Bitget reported an order this strategy did not place \
+                     (clientOid {cloid:?}, status {status_text:?})"
+                ),
+            ));
         };
         if status == Status::Unknown {
             let reason = format!("Bitget order {cloid} has an unknown status {status_text:?}");
@@ -401,9 +410,12 @@ impl BitgetOrders {
                 .iter()
                 .any(|marker| lower.contains(marker))
             {
-                return Err(fatal(format!(
-                    "Bitget reported a {trade_side} fill on the account (liquidation or ADL)"
-                )));
+                return Err(account_fatal(
+                    FatalKind::Liquidation,
+                    format!(
+                        "Bitget reported a {trade_side} fill on the account (liquidation or ADL)"
+                    ),
+                ));
             }
         }
         let Some(exec_id) = row.exec_id.as_str() else {
@@ -414,10 +426,13 @@ impl BitgetOrders {
         }
         let cloid = row.client_oid.as_str().unwrap_or("");
         let Some(order) = self.orders.get(cloid) else {
-            return Err(fatal(format!(
-                "Bitget reported fill {exec_id} of an order this strategy did not place \
-                 (clientOid {cloid:?})"
-            )));
+            return Err(account_fatal(
+                FatalKind::ForeignOrder,
+                format!(
+                    "Bitget reported fill {exec_id} of an order this strategy did not place \
+                     (clientOid {cloid:?})"
+                ),
+            ));
         };
         if order.terminal {
             return Err(fatal(format!(

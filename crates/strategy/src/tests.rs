@@ -311,6 +311,7 @@ fn runtime_price_collar_blocks_out_of_band_orders_and_cancels_modifies() {
         side,
         limit_price,
         quantity: 10.0,
+        reduce_only: false,
     };
     let modify_limit = |side, price| OrderIntent::ModifyLimit {
         actor_id: ActorId::from("Quoter:q1"),
@@ -1152,6 +1153,7 @@ fn runtime_collects_reduce_only_aggressor_sell_after_drawdown() {
             side: Side::Sell,
             limit_price: 100.01,
             quantity: 500.0,
+            reduce_only: false,
         }]
     );
 }
@@ -1589,6 +1591,7 @@ fn valuation_becoming_valid_with_unchanged_value_wakes_quoter_and_aggressor() {
                 side: Side::Sell,
                 limit_price: 100.01,
                 quantity: 1000.0,
+                reduce_only: false,
             },
         ]
     );
@@ -1613,6 +1616,7 @@ fn valuation_becoming_valid_with_unchanged_value_wakes_quoter_and_aggressor() {
                 side: Side::Sell,
                 limit_price: 100.01,
                 quantity: 1000.0,
+                reduce_only: false,
             },
         ]
     );
@@ -1867,6 +1871,7 @@ fn runtime_routes_order_events_to_owner_actor() {
             side: Side::Sell,
             limit_price: 100.0,
             quantity: 1.0,
+            reduce_only: false,
         }]
     );
 
@@ -6052,6 +6057,7 @@ impl Actor for ProbeActor {
                 side: Side::Sell,
                 limit_price: 100.0,
                 quantity: 1.0,
+                reduce_only: false,
             }]
         } else {
             Vec::new()
@@ -6089,6 +6095,7 @@ impl Actor for OrderEventProbeActor {
             side: Side::Sell,
             limit_price: 100.0,
             quantity: 1.0,
+            reduce_only: false,
         }]
     }
 }
@@ -6165,6 +6172,7 @@ fn submit_ioc(side: Side) -> OrderIntent {
         side,
         limit_price: 100.0,
         quantity: 1.0,
+        reduce_only: false,
     }
 }
 

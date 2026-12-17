@@ -887,6 +887,22 @@ impl StrategyEngine {
         Ok(cycles)
     }
 
+    /// Applies `event` to the orders, the position, and the stop rules as
+    /// [`Self::on_order_events`] does, and runs no Actor: for a strategy that
+    /// has stopped, whose last events still count but must place no order.
+    pub fn absorb_order_event(
+        &mut self,
+        event: OrderEvent,
+    ) -> Result<StrategyEngineOrderEventCycle, OrderManagerError> {
+        self.with_fair_values(|engine, fair_values| {
+            engine.with_actor_books(|engine, books| {
+                engine
+                    .apply_order_event(event, fair_values, books)
+                    .map(|(cycle, _)| cycle)
+            })
+        })
+    }
+
     /// Applies `event` to the order manager, position, and stop rules, and
     /// returns its cycle, with no Actor output yet, and the event the order's
     /// Actor is to see.

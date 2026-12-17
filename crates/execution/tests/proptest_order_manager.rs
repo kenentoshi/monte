@@ -150,6 +150,7 @@ proptest! {
                         side,
                         limit_price: f64::from(price_ticks),
                         quantity: f64::from(qty_tenths) * 0.1,
+                        reduce_only: false,
                     };
                     if let Ok(reqs) = manager.apply_intents([intent], ts) {
                         for req in reqs {

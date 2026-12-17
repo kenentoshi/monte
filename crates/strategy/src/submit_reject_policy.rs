@@ -334,6 +334,7 @@ impl SubmitRejectPolicy {
                 side,
                 limit_price,
                 quantity,
+                reduce_only: _,
             } => Some(self.fingerprint(
                 actor_id,
                 instrument,
@@ -790,6 +791,7 @@ mod tests {
             side: Side::Buy,
             limit_price: 100.0,
             quantity: 1.0,
+            reduce_only: false,
         };
         let mut manager = OrderManager::new("Strategy:s");
         let rejected_ioc = {

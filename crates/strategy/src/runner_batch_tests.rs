@@ -165,6 +165,7 @@ fn partial_batch_failure_preserves_both_legs_until_timing_arrives() {
             time_in_force: TimeInForce::Gtc,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         }));
     }
     // Successful IDs are not a prefix of the input.
@@ -237,6 +238,7 @@ fn a_submit_and_its_cancel_both_wait_for_timing() {
         time_in_force: TimeInForce::Gtc,
         post_only: true,
         reference_price: None,
+        reduce_only: false,
     });
     let cancel = OrderRequest::Cancel(CancelOrderRequest {
         timestamp: 2,

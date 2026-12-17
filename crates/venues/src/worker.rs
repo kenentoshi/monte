@@ -238,6 +238,7 @@ impl Stamp {
 }
 
 /// What a worker reports back to the strategy thread.
+#[derive(Clone)]
 pub(crate) struct WorkerOutput {
     events: Sender<TimedOrderEvent>,
     timings: Sender<TimedActionLifecycle>,
@@ -421,6 +422,9 @@ impl UntimedRequests {
 /// A venue whose client runs on its own thread. See the module docs.
 pub struct WorkerVenue {
     name: &'static str,
+    /// Reports on the worker's own channels what the strategy's side answers
+    /// without it.
+    local: WorkerOutput,
     /// `None` only while dropping, so the worker sees the queue close.
     commands: Option<Box<dyn CommandQueue>>,
     events: Receiver<TimedOrderEvent>,
@@ -453,12 +457,14 @@ impl WorkerVenue {
             fatal: fatal_tx,
             stopped: false,
         };
+        let local = output.clone();
         let worker = thread::Builder::new()
             .name(thread_name.to_owned())
             .spawn(move || run(output))
             .map_err(|_| ExecutionError::new(format!("cannot start the {name} venue thread")))?;
         Ok(Self {
             name,
+            local,
             commands: Some(Box::new(commands)),
             events,
             timings,
@@ -500,15 +506,40 @@ impl WorkerVenue {
     fn error(&self, message: &str) -> ExecutionError {
         ExecutionError::new(format!("{} {message}", self.name))
     }
+
+    /// Queue `command`, which places `order`, unless the order must only
+    /// reduce the position and the venue's adapter sends no such orders: then
+    /// answer it here, before the adapter sees it. Every worker venue passes
+    /// this check, so an adapter that does not read the flag never gets one.
+    fn enqueue_order(
+        &mut self,
+        refusal: Option<RejectReason>,
+        command: WorkerCommand,
+    ) -> Result<(), ExecutionError> {
+        let Some(reason) = refusal else {
+            return self.enqueue(command);
+        };
+        self.check_health()?;
+        self.local
+            .emit_all(command.rejected(now_timestamp_ns(), reason));
+        self.local.answered_locally(&command);
+        Ok(())
+    }
 }
 
 impl ExecutionVenue for WorkerVenue {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
-        self.enqueue(WorkerCommand::Submit(request))
+        self.enqueue_order(
+            request.reduce_only_refusal(),
+            WorkerCommand::Submit(request),
+        )
     }
 
     fn replace(&mut self, request: ReplaceOrderRequest) -> Result<(), ExecutionError> {
-        self.enqueue(WorkerCommand::Replace(request))
+        self.enqueue_order(
+            request.submit.reduce_only_refusal(),
+            WorkerCommand::Replace(request),
+        )
     }
 
     fn cancel(&mut self, request: CancelOrderRequest) -> Result<(), ExecutionError> {
@@ -547,7 +578,14 @@ impl ExecutionVenue for WorkerVenue {
 
     fn check_health(&mut self) -> Result<(), ExecutionError> {
         if self.health.is_none() {
-            self.health = self.fatal.try_recv().ok();
+            // Read first: a worker reports its fatal before it finishes. One
+            // that finished without any, as by a panic, trades no more either.
+            let finished = self.worker.as_ref().is_some_and(JoinHandle::is_finished);
+            self.health = self
+                .fatal
+                .try_recv()
+                .ok()
+                .or_else(|| finished.then(|| self.error("venue thread has stopped")));
         }
         self.health.clone().map_or(Ok(()), Err)
     }
@@ -609,6 +647,7 @@ pub(crate) fn wait_for_timings(
 mod tests {
     use super::*;
     use monte_core::{ActorId, InstrumentId, OrderType, Side, TimeInForce};
+    use monte_execution::FatalKind;
 
     fn submit(internal_order_id: &str) -> SubmitOrderRequest {
         SubmitOrderRequest {
@@ -623,6 +662,7 @@ mod tests {
             quantity: 1.0,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         }
     }
 
@@ -689,5 +729,113 @@ mod tests {
         };
         let observed = events[0].timing.answer_observed_ts.expect("observed");
         assert!(observed >= before && observed <= now_timestamp_ns());
+    }
+
+    /// A worker that panicked reported nothing, yet its venue is no longer
+    /// healthy; one that reported its fatal keeps that error.
+    #[test]
+    fn a_worker_that_died_without_a_fatal_is_unhealthy() {
+        for report in [false, true] {
+            let (commands, command_rx) = mpsc::sync_channel::<WorkerCommand>(COMMAND_CAPACITY);
+            let mut venue =
+                WorkerVenue::spawn("Test", "test-venue", commands, move |mut output| {
+                    let _ = command_rx.recv();
+                    if report {
+                        output.stop(ExecutionError::fatal(FatalKind::ForeignOrder, "reported"));
+                    }
+                    std::panic::resume_unwind(Box::new("worker died"));
+                })
+                .unwrap();
+            assert!(venue.check_health().is_ok());
+            venue.submit(submit("a")).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let error = loop {
+                if let Err(error) = venue.check_health() {
+                    break error;
+                }
+                assert!(std::time::Instant::now() < deadline, "still healthy");
+                thread::sleep(std::time::Duration::from_millis(2));
+            };
+            if report {
+                assert_eq!(error.message(), "reported");
+                assert_eq!(error.fatal_kind(), FatalKind::ForeignOrder);
+            } else {
+                assert!(error.message().contains("has stopped"), "{error}");
+            }
+            assert_eq!(venue.check_health(), Err(error));
+        }
+    }
+
+    /// A reduce-only order, and a replace by one, is refused before the
+    /// worker of a venue that sends no such orders, and timed; an ordinary
+    /// order, and a reduce-only one on a venue that sends them, goes on.
+    #[test]
+    fn a_reduce_only_order_reaches_only_a_venue_that_sends_them() {
+        let (commands, command_rx) = mpsc::sync_channel::<WorkerCommand>(COMMAND_CAPACITY);
+        let (seen_tx, seen) = mpsc::channel();
+        let mut venue = WorkerVenue::spawn("Test", "test-venue", commands, move |_output| {
+            while let Ok(command) = command_rx.recv() {
+                let _ = seen_tx.send(command.internal_order_ids()[0].as_str().to_owned());
+            }
+        })
+        .unwrap();
+        let order = |id: &str, instrument: &str, reduce_only| SubmitOrderRequest {
+            instrument: InstrumentId::from(instrument),
+            reduce_only,
+            ..submit(id)
+        };
+        venue
+            .submit(order("refused", "BINANCE.BTCUSDTP", true))
+            .unwrap();
+        venue
+            .replace(ReplaceOrderRequest {
+                cancel: CancelOrderRequest {
+                    timestamp: 1,
+                    internal_order_id: InternalOrderId::from("parent"),
+                    venue_order_id: None,
+                    actor_id: ActorId::from("test"),
+                    instrument: InstrumentId::from("OKX.BTCUSDTP"),
+                    side: Side::Buy,
+                },
+                submit: order("refused-child", "OKX.BTCUSDTP", true),
+            })
+            .unwrap();
+        venue
+            .submit(order("plain", "BINANCE.BTCUSDTP", false))
+            .unwrap();
+        venue
+            .submit(order("reducing", "BITGET.BTCUSDTP", true))
+            .unwrap();
+        let refused: Vec<String> = venue
+            .poll()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrderEvent::Rejected {
+                    internal_order_id,
+                    reason: RejectReason::InvalidOrder(text),
+                    ..
+                } => {
+                    assert!(
+                        text.starts_with("reduce_only unsupported on venue"),
+                        "{text}"
+                    );
+                    Some(internal_order_id.as_str().to_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused, ["refused", "refused-child"]);
+        assert_eq!(
+            wait_for_timings(&mut venue, 2),
+            [
+                ("refused".to_owned(), false),
+                ("refused-child".to_owned(), false)
+            ]
+        );
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(seen.recv_timeout(wait).unwrap(), "plain");
+        assert_eq!(seen.recv_timeout(wait).unwrap(), "reducing");
+        drop(venue);
+        assert!(seen.recv().is_err(), "a refused order reached the worker");
     }
 }

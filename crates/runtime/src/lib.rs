@@ -81,6 +81,8 @@ pub enum RuntimeBuildError {
     UnsupportedVenue(String),
     /// A venue's startup checks or connection failed.
     Venue(String),
+    /// A hook of the application's refused to build its part.
+    Extension(String),
 }
 
 /// Maximum plausible KURU2 maker fee/rebate rate (100 bps of notional) on
@@ -347,6 +349,7 @@ impl fmt::Display for RuntimeBuildError {
             }
             Self::UnsupportedVenue(venue_type) => write!(f, "unsupported venue type {venue_type}"),
             Self::Venue(message) => write!(f, "venue setup failed: {message}"),
+            Self::Extension(message) => write!(f, "extension setup failed: {message}"),
         }
     }
 }
@@ -563,6 +566,7 @@ pub fn build_strategy_engine_starting_at(
         starting_positions,
         order_rules,
         true,
+        None,
     )
 }
 
@@ -575,6 +579,7 @@ pub(crate) fn build_live_sim_strategy_engine(
     prod_strategy_id: u64,
     starting_positions: BTreeMap<InstrumentId, f64>,
     order_rules: BTreeMap<InstrumentId, OrderSizeRules>,
+    hooks: Option<&mut dyn bot::LiveExtensionHooks>,
 ) -> Result<StrategyEngine, RuntimeBuildError> {
     build_strategy_engine_inner(
         config,
@@ -583,16 +588,20 @@ pub(crate) fn build_live_sim_strategy_engine(
         starting_positions,
         order_rules,
         false,
+        hooks,
     )
 }
 
-fn build_strategy_engine_inner(
+/// The strategy engine, its options and the engine itself built through
+/// `hooks` where given.
+pub(crate) fn build_strategy_engine_inner(
     config: &RuntimeConfig,
     signal_registry: &SignalRegistry,
     prod_strategy_id: u64,
     starting_positions: BTreeMap<InstrumentId, f64>,
     order_rules: BTreeMap<InstrumentId, OrderSizeRules>,
     feeds_show_own_orders: bool,
+    hooks: Option<&mut dyn bot::LiveExtensionHooks>,
 ) -> Result<StrategyEngine, RuntimeBuildError> {
     config.validate_with_registry(&signal_registry.validation_registry())?;
     let mut options = build_runtime_options_with_prod_strategy_id(config, prod_strategy_id)?
@@ -601,11 +610,16 @@ fn build_strategy_engine_inner(
     for (instrument, rules) in order_rules {
         options = options.with_order_rules(instrument, rules);
     }
-    let mut engine = StrategyEngine::from_config(
-        &markout_mark::with_markout_mark_signals(&config.strategy)?,
-        &options,
-        signal_registry,
-    )?;
+    let strategy = markout_mark::with_markout_mark_signals(&config.strategy)?;
+    let mut engine = match hooks {
+        None => StrategyEngine::from_config(&strategy, &options, signal_registry)?,
+        Some(hooks) => {
+            let options = hooks.configure_build_options(options);
+            hooks
+                .build_strategy_engine(&strategy, &options, signal_registry)
+                .map_err(RuntimeBuildError::Extension)?
+        }
+    };
     if !config.feed_overrides.is_empty() {
         let merged = merge_feed_policy_overrides(
             feed_policy_overrides_from_settings(&config.strategy.feed_settings),

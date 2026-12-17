@@ -16,7 +16,7 @@ use super::super::signing::{BitgetCredentials, rest_timestamp_now};
 use super::super::units::OrderUnits;
 use super::super::{Category, InstrumentInfo, InstrumentsResponse};
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders};
-use monte_execution::ExecutionError;
+use monte_execution::{ExecutionError, FatalKind};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::fmt;
@@ -943,9 +943,12 @@ impl RestingAtStartup for RestingBitgetOrders<'_> {
 }
 
 pub(crate) fn foreign_order_error(symbol: &str, order: &OpenOrder) -> ExecutionError {
-    ExecutionError::new(format!(
-        "Bitget account rests order {} ({}) on another market {} {} (configured {REST_CATEGORY} {symbol}); \
-         one account trades one strategy",
-        order.order_id, order.client_oid, order.category, order.symbol
-    ))
+    ExecutionError::fatal(
+        FatalKind::ForeignOrder,
+        format!(
+            "Bitget account rests order {} ({}) on another market {} {} (configured {REST_CATEGORY} {symbol}); \
+             one account trades one strategy",
+            order.order_id, order.client_oid, order.category, order.symbol
+        ),
+    )
 }

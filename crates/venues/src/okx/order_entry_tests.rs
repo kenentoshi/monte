@@ -7,6 +7,7 @@ use super::live::{
 use super::orders::{CancelAction, OkxOrders};
 use super::signing::OkxCredentials;
 use super::units::OrderUnits;
+use crate::worker::wait_for_timings;
 use super::{Instrument, MarketId, MarketKind, resolve};
 use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
 use monte_execution::{
@@ -105,6 +106,7 @@ fn submit_req(
         time_in_force: tif,
         post_only,
         reference_price: None,
+        reduce_only: false,
     }
 }
 
@@ -2032,3 +2034,50 @@ fn dead_man_switch_fatal_disarms_only_after_clean_sweep() {
 
 
 
+
+/// Order entry sends no reduce-only orders: one is refused here, never sent
+/// as an ordinary order.
+#[test]
+fn a_reduce_only_order_is_refused_before_it_is_sent() {
+    let server = FakeOkxServer::start(FakeOkxState::default());
+    let (mut venue, _) = spawn_live_venue_with(
+        OkxLiveConfig {
+            instrument: InstrumentId::from("OKX.BTCUSDT"),
+            inst_id: "BTC-USDT".into(),
+            tick_size: 0.1,
+            rest_url: server.rest_url,
+            websocket_url: server.ws_url,
+            credentials: test_credentials(),
+            leverage: None,
+        },
+        RecoveryLimits::default(),
+    )
+    .unwrap();
+    let order = |id, reduce_only| SubmitOrderRequest {
+        reduce_only,
+        ..submit_req("OKX.BTCUSDT", id, Side::Buy, 95_000.0, 0.001, true, TimeInForce::Gtc)
+    };
+    venue.submit(order("reduce", true)).unwrap();
+    venue.submit(order("plain", false)).unwrap();
+    let events = poll_until(
+        &mut venue,
+        Duration::from_secs(3),
+        |event| matches!(event, OrderEvent::Accepted { .. }),
+    );
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                OrderEvent::Rejected { internal_order_id: refused, reason: RejectReason::InvalidOrder(text), .. },
+                OrderEvent::Accepted { internal_order_id: accepted, .. },
+            ] if refused.as_str() == "reduce"
+                && text.starts_with("reduce_only unsupported on venue")
+                && accepted.as_str() == "plain"
+        ),
+        "{events:?}"
+    );
+    assert_eq!(
+        wait_for_timings(&mut venue, 2),
+        [("reduce".to_owned(), false), ("plain".to_owned(), true)]
+    );
+}

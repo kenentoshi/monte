@@ -14,14 +14,17 @@
 //!    Bitget still lists open (one that reached the book after the sweep),
 //!    and confirm the position matches the fills.
 //! 5. Arm the dead-man switch again, backing off its rate limit (one call a
-//!    second) and transport failures until the settle deadline.
+//!    second) and transport failures until the settle deadline. While the
+//!    engine's lease on the switch has expired it is left alone, and opening
+//!    placements wait for it.
 //!
 //! What asked for this recovery is cleared when it starts; anything the new
 //! connection reports while it runs asks for the next one.
 
 use super::rest::{CancelLine, OpenOrder, Retry, with_backoff};
-use super::{Conn, DEAD_MAN_SWITCH_SECS, Session, VENUE, open_session};
+use super::{Conn, DEAD_MAN_SWITCH_SECS, Session, VENUE, lease_term, open_session};
 use crate::bitget::BitgetDeadManSwitch;
+use crate::bitget::dcp_lease::ArmedTerm;
 use crate::bitget::orders::{RecoveryStep, RestOutcome};
 use crate::live_session::{
     SessionEnd, disconnected, drain_commands_during_recovery, fatal as session_fatal,
@@ -30,7 +33,7 @@ use crate::live_session::{
 };
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use monte_execution::ExecutionError;
+use monte_execution::{ExecutionError, FatalKind};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -38,9 +41,10 @@ use tokio::time::{Instant, sleep, timeout};
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 const REST_CATEGORY: &str = "USDT-FUTURES";
 
+/// Recovery ran out of time or tries on a connection that came back.
 fn fatal_connected(message: String) -> SessionEnd {
     SessionEnd::Fatal {
-        error: ExecutionError::new(message),
+        error: ExecutionError::fatal(FatalKind::Transport, message),
         connected: true,
     }
 }
@@ -80,9 +84,10 @@ impl Session {
         .await
         .ok_or(SessionEnd::Shutdown)?
         .map_err(|error| {
-            session_fatal(ExecutionError::new(format!(
-                "{VENUE} reconnect failed: {error}"
-            )))
+            session_fatal(ExecutionError::fatal(
+                FatalKind::Transport,
+                format!("{VENUE} reconnect failed: {error}"),
+            ))
         })?;
         self.live = Conn::new(socket, Instant::now());
         self.take_backlog(backlog)?;
@@ -94,11 +99,19 @@ impl Session {
         self.confirm_position(settle_deadline).await?;
         if self.dcp == BitgetDeadManSwitch::Required {
             let rest = self.rest.clone();
-            with_backoff(
+            let lease = self.lease.clone();
+            let term = with_backoff(
                 settle_deadline,
                 "countdown-cancel-all",
                 Retry::Transient,
-                async || rest.countdown_cancel_all(DEAD_MAN_SWITCH_SECS).await,
+                async || {
+                    // Before every attempt: the engine can stall during one.
+                    let Some(term) = lease_term(lease.as_deref()) else {
+                        return Ok(None);
+                    };
+                    rest.countdown_cancel_all(DEAD_MAN_SWITCH_SECS).await?;
+                    Ok(Some(term))
+                },
             )
             .await
             .map_err(|error| {
@@ -106,6 +119,7 @@ impl Session {
                     "{VENUE} could not arm the dead-man switch again after recovery: {error}"
                 ))
             })?;
+            self.armed = ArmedTerm::confirmed_in(term);
         }
         self.reject_ready_commands()?;
         eprintln!("{VENUE} recovered");
@@ -206,6 +220,28 @@ impl Session {
                 Err(error) => eprintln!("{VENUE} open orders read failed: {error}"),
             }
             sleep(self.limits.poll).await;
+        }
+    }
+
+    /// Cancel our own orders, by ID, and nothing else on the contract.
+    pub(super) async fn cancel_own_orders(&mut self, deadline: Instant) {
+        let symbol = self.orders.units().symbol().to_owned();
+        let own: Vec<OpenOrder> = self
+            .orders
+            .open_orders()
+            .filter(|order| order.sent_at_ms.is_some())
+            .map(|order| OpenOrder {
+                category: REST_CATEGORY.to_owned(),
+                symbol: symbol.clone(),
+                order_id: order.order_id.clone().unwrap_or_default(),
+                client_oid: order.client_oid.clone(),
+            })
+            .collect();
+        if own.is_empty() {
+            return;
+        }
+        if let Err(error) = self.rest.cancel_orders(&symbol, &own, deadline).await {
+            eprintln!("{VENUE}: WARNING: could not cancel our own orders: {error}");
         }
     }
 

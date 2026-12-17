@@ -41,20 +41,63 @@ impl fmt::Display for OrderManagerError {
 
 impl std::error::Error for OrderManagerError {}
 
+/// What kind of fatal error stopped a venue, for a caller that must decide
+/// what is still safe to do with the position. Set where the error is raised;
+/// nothing reads it out of the message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FatalKind {
+    /// The venue could not be reached, or did not answer in time: what it
+    /// holds is unknown, but nothing says it differs from our state.
+    Transport,
+    /// The account holds an order or a fill this strategy did not place:
+    /// someone else trades it.
+    ForeignOrder,
+    /// The venue reported a position other than the one our fills add up
+    /// to. A position that could not be read is [`Self::Transport`].
+    PositionMismatch,
+    /// The venue liquidated or deleveraged the account.
+    Liquidation,
+    #[default]
+    Other,
+}
+
+impl FatalKind {
+    /// Whether our own view of the position can no longer be acted on: an
+    /// order sized from it could open or flip a position.
+    pub fn position_untrusted(self) -> bool {
+        match self {
+            Self::ForeignOrder | Self::PositionMismatch | Self::Liquidation => true,
+            Self::Transport | Self::Other => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionError {
     message: String,
     /// What a venue that refuses a request with this error reports it as,
     /// where the error says.
     reject: Option<RejectReason>,
+    fatal_kind: FatalKind,
 }
 
 impl ExecutionError {
     pub fn new(message: impl Into<String>) -> Self {
+        Self::fatal(FatalKind::Other, message)
+    }
+
+    /// An error that stops the venue for a reason of `kind`.
+    pub fn fatal(kind: FatalKind, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             reject: None,
+            fatal_kind: kind,
         }
+    }
+
+    /// What kind of error this is, if it stopped the venue.
+    pub fn fatal_kind(&self) -> FatalKind {
+        self.fatal_kind
     }
 
     /// An error that refuses a request for `reason`.
@@ -62,12 +105,16 @@ impl ExecutionError {
         Self {
             message: reason.to_string(),
             reject: Some(reason),
+            fatal_kind: FatalKind::Other,
         }
     }
 
     /// This error, refusing its request as `reason` makes of its message.
     pub fn rejecting_as(self, reason: impl FnOnce(String) -> RejectReason) -> Self {
-        Self::rejecting(reason(self.message))
+        Self {
+            fatal_kind: self.fatal_kind,
+            ..Self::rejecting(reason(self.message))
+        }
     }
 
     /// This error refusing its request as `reason` makes of its message,

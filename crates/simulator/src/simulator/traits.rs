@@ -6,7 +6,7 @@ use crate::{
 use monte_core::{OrderId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
     CancelOrderRequest, ExecutionError, ExecutionVenue, Gateway, GenericCancel, GenericOrder,
-    GenericReplace, OrderEvent, ReplaceOrderRequest, SubmitOrderRequest,
+    GenericReplace, OrderEvent, RejectReason, ReplaceOrderRequest, SubmitOrderRequest,
 };
 use monte_feed::{CrossingEvidence, OrderKeyedBook};
 
@@ -80,8 +80,21 @@ impl Gateway for OrderBookExchangeSimulator {
 }
 
 impl ExecutionVenue for OrderBookExchangeSimulator {
+    /// A reduce-only order is refused, whatever the venue: the simulator
+    /// keeps no position to hold it to.
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
         ensure_instrument(&self.instrument, &request.instrument)?;
+        if request.reduce_only {
+            self.events.push_back(OrderEvent::Rejected {
+                timestamp: request.timestamp,
+                internal_order_id: request.internal_order_id,
+                reason: RejectReason::InvalidOrder(
+                    "the simulator keeps no position to hold a reduce_only order to".to_owned(),
+                ),
+                transaction_hash: None,
+            });
+            return Ok(());
+        }
         match (request.order_type, request.time_in_force) {
             (OrderType::Limit, TimeInForce::Gtc) => {
                 self.submit_with_mode(

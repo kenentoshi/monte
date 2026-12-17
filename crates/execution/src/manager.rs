@@ -60,6 +60,7 @@ struct OrderDraft {
     price: f64,
     quantity: f64,
     post_only: bool,
+    reduce_only: bool,
 }
 
 impl OrderManager {
@@ -237,6 +238,7 @@ impl OrderManager {
                                 price,
                                 quantity,
                                 post_only,
+                                reduce_only: false,
                             },
                             timestamp,
                             &mut undo_log,
@@ -248,6 +250,7 @@ impl OrderManager {
                         side,
                         limit_price,
                         quantity,
+                        reduce_only,
                     } => {
                         requests.push(self.submit_order(
                             OrderDraft {
@@ -259,6 +262,7 @@ impl OrderManager {
                                 price: limit_price,
                                 quantity,
                                 post_only: false,
+                                reduce_only,
                             },
                             timestamp,
                             &mut undo_log,
@@ -680,6 +684,7 @@ impl OrderManager {
             quantity: draft.quantity,
             post_only: draft.post_only,
             reference_price: None,
+            reduce_only: draft.reduce_only,
         }
     }
 
@@ -863,6 +868,8 @@ impl OrderManager {
             price,
             quantity,
             post_only: parent.post_only,
+            // Only an IOC is ever reduce-only, and an IOC is never modified.
+            reduce_only: false,
         };
         self.remove_cancelable_order_id(&parent_key, internal_order_id);
         let submit = self.insert_pending_submit(

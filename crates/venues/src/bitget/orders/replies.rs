@@ -154,6 +154,11 @@ pub(crate) enum CodeKind {
     Refused,
 }
 
+/// Whether `code` is one Bitget answers for an order it has no record of.
+pub fn is_order_not_found_code(code: &str) -> bool {
+    code_kind(code) == CodeKind::NotFound
+}
+
 pub(crate) fn code_kind(code: &str) -> CodeKind {
     match code {
         "25204" | "22001" | "43001" | "24056" => CodeKind::NotFound,

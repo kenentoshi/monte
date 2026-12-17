@@ -291,6 +291,8 @@ pub enum KuruRequestError {
         order_type: OrderType,
         time_in_force: TimeInForce,
     },
+    /// The order must only reduce the position; Kuru has no such order.
+    ReduceOnly(RejectReason),
     MissingVenueOrderId {
         internal_order_id: InternalOrderId,
     },
@@ -318,6 +320,7 @@ impl fmt::Display for KuruRequestError {
                     "unsupported Kuru submit shape: order_type={order_type:?}, time_in_force={time_in_force:?}"
                 )
             }
+            Self::ReduceOnly(reason) => reason.fmt(f),
             Self::MissingVenueOrderId { internal_order_id } => {
                 write!(
                     f,
@@ -2067,6 +2070,12 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruExecutionVenue<C> {
     }
 }
 
+fn ensure_not_reduce_only(request: &SubmitOrderRequest) -> Result<(), KuruRequestError> {
+    request
+        .reduce_only_refusal()
+        .map_or(Ok(()), |reason| Err(KuruRequestError::ReduceOnly(reason)))
+}
+
 pub fn to_kuru_limit_order(
     request: &SubmitOrderRequest,
     market: &KuruMarket,
@@ -2074,6 +2083,7 @@ pub fn to_kuru_limit_order(
     ensure_market_instrument(&request.instrument, market)?;
     ensure_positive("price", request.price)?;
     ensure_positive("size", request.quantity)?;
+    ensure_not_reduce_only(request)?;
 
     if request.order_type != OrderType::Limit || request.time_in_force != TimeInForce::Gtc {
         return Err(KuruRequestError::UnsupportedSubmitShape {
@@ -2103,6 +2113,7 @@ pub fn to_kuru_ioc_order(
     ensure_market_instrument(&request.instrument, market)?;
     ensure_positive("limit_price", request.price)?;
     ensure_positive("base_quantity", request.quantity)?;
+    ensure_not_reduce_only(request)?;
 
     if request.order_type != OrderType::Ioc || request.time_in_force != TimeInForce::Ioc {
         return Err(KuruRequestError::UnsupportedSubmitShape {
@@ -2179,7 +2190,10 @@ fn ensure_positive(field: &'static str, value: f64) -> Result<(), KuruRequestErr
 }
 
 fn request_error(error: KuruRequestError) -> ExecutionError {
-    ExecutionError::new(error.to_string())
+    match error {
+        KuruRequestError::ReduceOnly(reason) => ExecutionError::rejecting(reason),
+        error => ExecutionError::new(error.to_string()),
+    }
 }
 
 fn client_error(error: KuruClientError) -> ExecutionError {
@@ -2508,6 +2522,7 @@ mod tests {
                 quantity: 2.5,
                 post_only: false,
                 reference_price: None,
+                reduce_only: false,
             };
 
             let kuru = to_kuru_ioc_order(&request, &market).unwrap();
@@ -2845,6 +2860,7 @@ mod tests {
             quantity: 3.0,
             post_only: false,
             reference_price: None,
+            reduce_only: false,
         };
         let request = to_kuru_ioc_order(&request, &market).unwrap();
         let mut client = GuardedKuruExecutionClient::new(
@@ -2876,6 +2892,7 @@ mod tests {
             quantity: 20.0,
             post_only: false,
             reference_price: Some(100.0),
+            reduce_only: false,
         };
         let ioc_request = to_kuru_ioc_order(&ioc_request, &market).unwrap();
         let limit_request = SubmitOrderRequest {
@@ -2890,6 +2907,7 @@ mod tests {
             quantity: 20.0,
             post_only: false,
             reference_price: Some(100.0),
+            reduce_only: false,
         };
         let limit_request = to_kuru_limit_order(&limit_request, &market).unwrap();
         let mut client = GuardedKuruExecutionClient::new(
@@ -2964,6 +2982,38 @@ mod tests {
             quantity: 10.0,
             post_only: false,
             reference_price: None,
+            reduce_only: false,
+        }
+    }
+
+    /// Kuru has no reduce-only order: one is refused alone and in a batch,
+    /// before its client sends anything.
+    #[test]
+    fn a_reduce_only_order_is_refused_before_the_client() {
+        for order_type in [OrderType::Limit, OrderType::Ioc] {
+            let mut request = limit_submit(Side::Sell);
+            request.reduce_only = true;
+            request.order_type = order_type;
+            if order_type == OrderType::Ioc {
+                request.time_in_force = TimeInForce::Ioc;
+            }
+            let mut venue = KuruExecutionVenue::new(FakeKuruClient::default(), market());
+            let single = venue.submit(request.clone()).unwrap_err();
+            let batched = venue
+                .send_batch(&[OrderRequest::Submit(request)])
+                .unwrap_err()
+                .error;
+            for error in [single, batched] {
+                assert!(
+                    matches!(
+                        error.reject_reason(),
+                        RejectReason::InvalidOrder(text)
+                            if text.starts_with("reduce_only unsupported on venue")
+                    ),
+                    "{error:?}"
+                );
+            }
+            assert!(venue.client().calls.is_empty(), "{:?}", venue.client().calls);
         }
     }
 

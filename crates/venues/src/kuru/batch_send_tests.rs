@@ -47,6 +47,7 @@ fn cycle(post_only: bool) -> Vec<OrderRequest> {
             time_in_force: TimeInForce::Gtc,
             post_only,
             reference_price: None,
+            reduce_only: false,
         }));
     }
     requests.swap(1, 2);

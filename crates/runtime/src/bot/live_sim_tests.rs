@@ -87,6 +87,7 @@ fn build_sim_runtime(
         sink,
         sim_path.as_deref(),
         &SignalRegistry::with_builtins(),
+        None,
     )
     .unwrap();
     if let Some(path) = sim_path
@@ -628,6 +629,7 @@ fn sim_config_validation_and_cli_parsing() {
             sink,
             Some(&path),
             &SignalRegistry::with_builtins(),
+            None,
         )
         .err()
         .unwrap_or_else(|| panic!("{label} should have failed"));

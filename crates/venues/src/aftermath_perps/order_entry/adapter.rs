@@ -934,6 +934,7 @@ mod tests {
             quantity,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         }
     }
 

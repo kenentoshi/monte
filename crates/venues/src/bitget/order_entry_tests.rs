@@ -12,15 +12,15 @@ use super::orders::{
 use super::units::OrderUnits;
 use super::{
     BitgetCredentials, BitgetDeadManSwitch, BitgetNetwork, Category, DEFINITION_SCHEMA_VERSION,
-    MarketDefinition,
+    DcpLease, MarketDefinition, OrderSnapshot, OrderSnapshotHandle,
 };
 use crate::worker::VenueEvent;
 use futures_util::{SinkExt, StreamExt};
 use monte_actors::OrderIntent;
 use monte_core::{ActorId, InstrumentId, InternalOrderId, Side};
 use monte_execution::{
-    ExecutionError, ExecutionVenue, FillLiquidity, OrderEvent, OrderManager, OrderRequest,
-    OrderStatus, RejectReason,
+    ExecutionError, ExecutionVenue, FatalKind, FillLiquidity, OrderEvent, OrderManager,
+    OrderRequest, OrderStatus, RejectReason,
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -126,6 +126,7 @@ impl Harness {
                 side,
                 limit_price: price,
                 quantity,
+                reduce_only: false,
             },
             Kind::Gtc | Kind::PostOnly => OrderIntent::SubmitLimit {
                 actor_id,
@@ -1382,21 +1383,32 @@ fn liquidation_foreign_markets_and_unknown_orders_are_fatal_and_unknown_status_r
     let cloid = h.cloid(&id);
     let mut push = order_push(&cloid, "filled", "0.02", 1, "");
     push["data"][0]["delegateType"] = json!("liquidation");
-    assert!(h.recv_fatal(push).message().contains("liquidation"));
+    let error = h.recv_fatal(push);
+    assert!(error.message().contains("liquidation"));
+    assert_eq!(error.fatal_kind(), FatalKind::Liquidation);
     let mut other = order_push(&cloid, "live", "0", 1, "");
     other["data"][0]["symbol"] = json!("BTCUSDT");
-    assert!(h.recv_fatal(other).message().contains("another market"));
+    let error = h.recv_fatal(other);
+    assert!(error.message().contains("another market"));
+    assert_eq!(error.fatal_kind(), FatalKind::ForeignOrder);
     let mut spot = fill_push(&cloid, "s1", "0.01", fee("0.01"));
     spot["data"][0]["category"] = json!("spot");
-    assert!(h.recv_fatal(spot).message().contains("another market"));
-    assert!(
-        h.recv_fatal(order_push("someone-else", "live", "0", 1, ""))
-            .message()
-            .contains("did not place")
-    );
+    let error = h.recv_fatal(spot);
+    assert!(error.message().contains("another market"));
+    assert_eq!(error.fatal_kind(), FatalKind::ForeignOrder);
+    for push in [
+        order_push("someone-else", "live", "0", 1, ""),
+        fill_push("someone-else", "s2", "0.01", fee("0.01")),
+    ] {
+        let error = h.recv_fatal(push);
+        assert!(error.message().contains("did not place"));
+        assert_eq!(error.fatal_kind(), FatalKind::ForeignOrder);
+    }
     let mut adl = fill_push(&cloid, "a1", "0.01", fee("0.01"));
     adl["data"][0]["tradeSide"] = json!("adl_close");
-    assert!(h.recv_fatal(adl).message().contains("ADL"));
+    let error = h.recv_fatal(adl);
+    assert!(error.message().contains("ADL"));
+    assert_eq!(error.fatal_kind(), FatalKind::Liquidation);
     // Upper-case category (as REST writes it) is the same market.
     let mut upper = order_push(&cloid, "live", "0", 1, "");
     upper["data"][0]["category"] = json!("USDT-FUTURES");
@@ -1614,6 +1626,11 @@ struct FakeState {
     /// `cancel-symbol-order` and `unfilled-orders` miss the websocket's
     /// orders (they reached the book after the sweep).
     hide_book: bool,
+    /// `current-position` reads are answered with an error.
+    position_unreadable: bool,
+    /// How many times the dead-man switch had been armed or disarmed as each
+    /// placement arrived.
+    countdowns_at_place: Vec<usize>,
 }
 
 impl Default for FakeState {
@@ -1653,6 +1670,8 @@ impl Default for FakeState {
             single_cancels: Vec::new(),
             error_after_subscribe: Vec::new(),
             hide_book: false,
+            position_unreadable: false,
+            countdowns_at_place: Vec::new(),
         }
     }
 }
@@ -1930,6 +1949,9 @@ fn fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState>>
         }
         ("GET", "/api/v3/trade/fills") => ok(page_of(&s.fills, path, s.page_size)),
         ("GET", "/api/v3/position/current-position") => {
+            if s.position_unreadable {
+                return ok_err("40010", "Request timed out");
+            }
             if s.position_off > 0 {
                 s.position_off -= 1;
                 let off = json!({"symbol": SYMBOL, "posSide": "long", "total": "0.01"});
@@ -2022,6 +2044,8 @@ fn fake_ws_text(conn: usize, text: &str, state: &Arc<Mutex<FakeState>>) -> Vec<S
             let topic = v["topic"].as_str().unwrap_or("").to_owned();
             match topic.as_str() {
                 "place-order" => {
+                    let countdowns = s.countdowns.len();
+                    s.countdowns_at_place.push(countdowns);
                     if s.silent_place {
                         return Vec::new();
                     }
@@ -2122,6 +2146,8 @@ fn live_config(server: &FakeBitget) -> BitgetLiveConfig {
         dead_man_switch: BitgetDeadManSwitch::Required,
         batch_cancel_per_sec: 5,
         orders_per_second: None,
+        dcp_lease: None,
+        order_snapshot: None,
     }
 }
 
@@ -2162,6 +2188,7 @@ fn submit_req(id: &str, price: f64, quantity: f64) -> monte_execution::SubmitOrd
         time_in_force: monte_core::TimeInForce::Gtc,
         post_only: true,
         reference_price: None,
+        reduce_only: false,
     }
 }
 
@@ -3442,6 +3469,547 @@ fn a_hung_single_cancel_is_cut_off_at_the_deadline() {
     // o1 refused, o2 hung; o3 and o4 never tried.
     assert_eq!(s.single_cancels, ["o1", "o2"]);
     assert_eq!(s.resting.len(), 4);
+}
+
+/// A reduce-only order is sent as one, an ordinary order says it is not, and
+/// a reduce-only order leaves with those that reduce the position, whatever
+/// position is known.
+#[test]
+fn a_reduce_only_order_is_sent_as_one_and_ahead_of_openings() {
+    let mut h = Harness::new();
+    let now = h.now();
+    h.orders
+        .prepare_submit(submit_req("open", 1000.0, 0.01))
+        .unwrap();
+    h.orders
+        .prepare_submit(monte_execution::SubmitOrderRequest {
+            reduce_only: true,
+            post_only: false,
+            order_type: monte_core::OrderType::Ioc,
+            time_in_force: monte_core::TimeInForce::Ioc,
+            ..submit_req("reduce", 1000.0, 0.01)
+        })
+        .unwrap();
+    assert_eq!(h.orders.next_placement_reduces(), Some(true));
+    let mut frame = |opening| {
+        let frame = h.orders.build_submit(opening, now).unwrap();
+        (
+            frame.requests[0].as_str().to_owned(),
+            serde_json::from_str::<Value>(&frame.text).unwrap()["args"][0]["reduceOnly"].clone(),
+        )
+    };
+    assert_eq!(frame(false), ("reduce".to_owned(), json!("yes")));
+    assert_eq!(frame(true), ("open".to_owned(), json!("no")));
+}
+
+/// A request stored before the field existed reads as an ordinary order.
+#[test]
+fn a_stored_request_without_reduce_only_is_an_ordinary_order() {
+    let mut request = submit_req("o", 1000.0, 0.01);
+    request.reduce_only = true;
+    let mut stored = serde_json::to_value(&request).unwrap();
+    assert_eq!(stored["reduce_only"], json!(true));
+    stored.as_object_mut().unwrap().remove("reduce_only");
+    let read: monte_execution::SubmitOrderRequest = serde_json::from_value(stored).unwrap();
+    assert!(!read.reduce_only);
+}
+
+#[test]
+fn the_codes_for_an_unknown_order_are_these_four() {
+    for code in ["25204", "22001", "43001", "24056"] {
+        assert!(super::is_order_not_found_code(code), "{code}");
+    }
+    for code in ["0", "00000", "40010", "429", "22002", "25207", ""] {
+        assert!(!super::is_order_not_found_code(code), "{code}");
+    }
+}
+
+/// The worker counts milliseconds from its own start, the takeover from some
+/// other moment, here 60 s apart either way. An unanswered order written 1 s
+/// ago must read as 1 s old to both: 60 s more would pass for long enough to
+/// believe Bitget that the order does not exist.
+#[test]
+fn a_snapshot_dates_an_unanswered_order_on_no_clock_of_its_own() {
+    let now = Instant::now() + Duration::from_secs(3_600);
+    let sent = now - Duration::from_secs(1);
+    let grace = Duration::from_millis(super::orders::NOT_FOUND_GRACE_MS);
+    for running in [Duration::from_millis(200), Duration::from_secs(60)] {
+        let epoch = sent - running;
+        let mut h = Harness::new();
+        h.orders
+            .prepare_submit(submit_req("o", 1000.0, 0.01))
+            .unwrap();
+        h.orders
+            .prepare_submit(submit_req("queued", 1000.0, 0.01))
+            .unwrap();
+        let at = Now {
+            wall: 1,
+            mono_ms: running.as_millis() as u64,
+        };
+        h.orders.build_submit(true, at).unwrap();
+        let snapshot = h.orders.snapshot(epoch);
+        let [order, queued] = snapshot.orders.as_slice() else {
+            panic!("{snapshot:?}");
+        };
+        assert!(!order.accepted);
+        assert_eq!(order.sent_ago(now), Some(Duration::from_secs(1)));
+        assert!(order.sent_ago(now).unwrap() < grace);
+        // The worker's own count, read on a clock started 60 s before its
+        // own, is past the grace.
+        let takeover_ms = (running + Duration::from_secs(1 + 60)).as_millis() as u64;
+        assert!(takeover_ms - at.mono_ms > super::orders::NOT_FOUND_GRACE_MS);
+        // One never written has no send time at all.
+        assert_eq!(queued.sent_at, None);
+        assert!(queued.client_oid.is_some());
+    }
+}
+
+/// `connect` with a takeover's lease and snapshot attached.
+fn takeover_config(server: &FakeBitget, lease: &Arc<DcpLease>) -> BitgetLiveConfig {
+    BitgetLiveConfig {
+        dcp_lease: Some(Arc::clone(lease)),
+        order_snapshot: Some(Arc::new(OrderSnapshotHandle::default())),
+        ..live_config(server)
+    }
+}
+
+/// No refresh comes due during a test, so any arming after the first is the
+/// lease's doing.
+fn no_refresh_timing() -> Timing {
+    Timing {
+        dcp_refresh: Duration::from_secs(60),
+        ..fast_timing()
+    }
+}
+
+fn placements(server: &FakeBitget) -> usize {
+    server.state.lock().unwrap().countdowns_at_place.len()
+}
+
+fn wait_unhealthy(venue: &mut impl ExecutionVenue) -> ExecutionError {
+    let mut error = None;
+    wait_for(Duration::from_secs(10), || {
+        error = venue.check_health().err();
+        error.is_some()
+    });
+    error.expect("the venue stays healthy")
+}
+
+/// The first of the three places the switch is armed: startup. A lease that
+/// ran out before it is not armed, opening orders wait, and the renewal arms
+/// the switch before any of them goes.
+#[test]
+fn a_lease_expired_at_startup_is_not_armed_and_openings_wait_for_its_renewal() {
+    let server = FakeBitget::start(FakeState::default());
+    let lease = Arc::new(DcpLease::new(Duration::from_millis(400)));
+    std::thread::sleep(Duration::from_millis(450));
+    let config = takeover_config(&server, &lease);
+    let (mut venue, _) = spawn_live_venue_with(config, limits(), no_refresh_timing()).unwrap();
+    venue.submit(submit_req("a", 1000.0, 0.01)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(armed(&server), 0, "armed under an expired lease");
+    assert_eq!(placements(&server), 0, "an opening went out unguarded");
+
+    lease.touch(Instant::now());
+    let events = poll_until(&mut venue, Duration::from_secs(3), accepted("a"));
+    assert!(
+        events.iter().any(|event| accepted("a")(event)),
+        "{events:?}"
+    );
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.countdowns, ["30"]);
+    assert_eq!(
+        state.countdowns_at_place,
+        [1],
+        "the opening went before the switch"
+    );
+}
+
+/// The second: the periodic refresh. It stops with the lease, and the
+/// renewal arms the switch at once, long before the next refresh, with
+/// openings held until Bitget has confirmed it.
+#[test]
+fn refreshes_stop_with_the_lease_and_its_renewal_arms_before_openings() {
+    let server = FakeBitget::start(FakeState::default());
+    let lease = Arc::new(DcpLease::new(Duration::from_millis(400)));
+    let config = takeover_config(&server, &lease);
+    let timing = Timing {
+        dcp_refresh: Duration::from_millis(100),
+        ..fast_timing()
+    };
+    let (mut venue, _) = spawn_live_venue_with(config, limits(), timing).unwrap();
+    assert!(wait_for(Duration::from_secs(3), || {
+        lease.touch(Instant::now());
+        armed(&server) >= 4
+    }));
+    // The engine hangs.
+    std::thread::sleep(Duration::from_millis(500));
+    let stopped_at = armed(&server);
+    venue.submit(submit_req("a", 1000.0, 0.01)).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(armed(&server), stopped_at, "refreshed for a hung engine");
+    assert_eq!(placements(&server), 0);
+    // It resumes, and the first arming is refused: still nothing goes.
+    server.state.lock().unwrap().countdown_429 = 1;
+    let resumed = Instant::now();
+    let mut seen = Vec::new();
+    while placements(&server) == 0 && resumed.elapsed() < Duration::from_secs(8) {
+        lease.touch(Instant::now());
+        seen.extend(venue.poll());
+        // Recovery refused what was queued; the strategy quotes again.
+        if seen
+            .iter()
+            .any(|event| matches!(event, OrderEvent::Rejected { .. }))
+        {
+            let _ = venue.submit(submit_req(&format!("b{}", seen.len()), 1000.0, 0.01));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let state = server.state.lock().unwrap();
+    assert!(
+        state.countdowns_at_place[0] >= stopped_at + 2,
+        "placed after {} armings, {stopped_at} of them before the lease lapsed and one refused",
+        state.countdowns_at_place[0]
+    );
+}
+
+/// The renewal itself arms the switch, not the next refresh.
+#[test]
+fn a_renewed_lease_arms_the_switch_at_once() {
+    let server = FakeBitget::start(FakeState::default());
+    let lease = Arc::new(DcpLease::new(Duration::from_millis(200)));
+    let config = takeover_config(&server, &lease);
+    let (_venue, _) = spawn_live_venue_with(config, limits(), no_refresh_timing()).unwrap();
+    assert_eq!(armed(&server), 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(armed(&server), 1);
+    lease.touch(Instant::now());
+    assert!(
+        wait_for(Duration::from_secs(1), || armed(&server) == 2),
+        "the switch was not armed again"
+    );
+}
+
+/// The third: recovery. A reconnect while the engine hangs leaves the switch
+/// to run out.
+#[test]
+fn recovery_under_an_expired_lease_does_not_arm_the_switch() {
+    let server = FakeBitget::start(FakeState::default());
+    let lease = Arc::new(DcpLease::new(Duration::from_millis(200)));
+    let config = takeover_config(&server, &lease);
+    let (_venue, _) = spawn_live_venue_with(config, limits(), no_refresh_timing()).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    server.close(1);
+    assert!(wait_for(Duration::from_secs(3), || {
+        let state = server.state.lock().unwrap();
+        state.connections == 2 && state.cancel_symbol_calls == 1
+    }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        armed(&server),
+        1,
+        "recovery armed the switch for a hung engine"
+    );
+    lease.touch(Instant::now());
+    assert!(wait_for(Duration::from_secs(1), || armed(&server) == 2));
+}
+
+/// A foreign order, a liquidation, or a position that is not what our fills
+/// add up to: nothing on the contract is swept, the switch is not disarmed
+/// even with a permit, and the order of ours still resting is left, by its
+/// `clientOid`, to the takeover.
+#[test]
+fn an_untrusted_account_is_neither_swept_nor_disarmed() {
+    for kind in [
+        FatalKind::ForeignOrder,
+        FatalKind::Liquidation,
+        FatalKind::PositionMismatch,
+    ] {
+        let server = FakeBitget::start(FakeState::default());
+        let lease = Arc::new(DcpLease::default());
+        lease.permit_disarm();
+        let config = takeover_config(&server, &lease);
+        let handle = config.order_snapshot.clone().unwrap();
+        let limits = RecoveryLimits {
+            settle: Duration::from_millis(400),
+            ..limits()
+        };
+        let (mut venue, _) = spawn_live_venue_with(config, limits, no_refresh_timing()).unwrap();
+        venue.submit(submit_req("ours", 1000.0, 0.01)).unwrap();
+        poll_until(&mut venue, Duration::from_secs(3), accepted("ours"));
+        assert_eq!(handle.read(), None, "a snapshot while trading");
+        let (cloid, oid) = {
+            let mut state = server.state.lock().unwrap();
+            // Someone else's order on the same contract.
+            state.resting.push((
+                "USDT-FUTURES".into(),
+                SYMBOL.into(),
+                "theirs".into(),
+                "t1".into(),
+            ));
+            let (cloid, oid) = state.book.iter().next().unwrap();
+            (cloid.clone(), oid.clone())
+        };
+        let sweeps = match kind {
+            FatalKind::ForeignOrder => {
+                server.push(
+                    1,
+                    serde_json::from_str(&ws_order_push("t1", "theirs", "live")).unwrap(),
+                );
+                0
+            }
+            FatalKind::Liquidation => {
+                let mut push: Value =
+                    serde_json::from_str(&ws_order_push(&cloid, &oid, "live")).unwrap();
+                push["data"][0]["delegateType"] = json!("liquidation");
+                server.push(1, push);
+                0
+            }
+            _ => {
+                // Recovery sweeps before it reads the position: that one
+                // call is its own.
+                server.state.lock().unwrap().position_off = usize::MAX;
+                server.close(1);
+                1
+            }
+        };
+        let error = wait_unhealthy(&mut venue);
+        assert_eq!(error.fatal_kind(), kind, "{error}");
+        let snapshot = handle.read().expect("a fatal venue has its snapshot");
+        std::thread::sleep(Duration::from_millis(400));
+        {
+            let state = server.state.lock().unwrap();
+            assert_eq!(
+                state.cancel_symbol_calls, sweeps,
+                "{kind:?}: swept the contract"
+            );
+            assert!(
+                state.rest_cancels.is_empty(),
+                "{kind:?}: {:?}",
+                state.rest_cancels
+            );
+            assert!(
+                !state.countdowns.contains(&"0".to_owned()),
+                "{kind:?}: disarmed"
+            );
+            if sweeps == 0 {
+                assert_eq!(state.resting.len(), 1, "{kind:?}: their order is gone");
+                let [order] = snapshot.orders.as_slice() else {
+                    panic!("{snapshot:?}");
+                };
+                assert_eq!(order.internal_order_id.as_str(), "ours");
+                assert_eq!(order.client_oid.as_deref(), Some(cloid.as_str()));
+                assert_eq!(order.venue_order_id.as_ref().unwrap().as_str(), oid);
+                assert!(order.accepted);
+            }
+        }
+        drop(venue);
+        assert!(
+            !server
+                .state
+                .lock()
+                .unwrap()
+                .countdowns
+                .contains(&"0".to_owned()),
+            "{kind:?}: disarmed while closing"
+        );
+    }
+}
+
+/// With no takeover to come, the worker cancels its own orders itself, by
+/// ID, and still nothing else.
+#[test]
+fn without_a_takeover_an_untrusted_account_has_only_our_orders_cancelled() {
+    let server = FakeBitget::start(FakeState::default());
+    let (mut venue, _) =
+        spawn_live_venue_with(live_config(&server), limits(), no_refresh_timing()).unwrap();
+    venue.submit(submit_req("ours", 1000.0, 0.01)).unwrap();
+    poll_until(&mut venue, Duration::from_secs(3), accepted("ours"));
+    server.state.lock().unwrap().resting.push((
+        "USDT-FUTURES".into(),
+        SYMBOL.into(),
+        "theirs".into(),
+        "t1".into(),
+    ));
+    server.push(
+        1,
+        serde_json::from_str(&ws_order_push("t1", "theirs", "live")).unwrap(),
+    );
+    assert_eq!(
+        wait_unhealthy(&mut venue).fatal_kind(),
+        FatalKind::ForeignOrder
+    );
+    assert!(wait_for(Duration::from_secs(3), || {
+        server.state.lock().unwrap().book.is_empty()
+    }));
+    drop(venue);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.cancel_symbol_calls, 0);
+    assert_eq!(state.resting.len(), 1, "their order is gone");
+    assert_eq!(state.countdowns, ["30"]);
+}
+
+/// A venue lost to its connection sweeps the contract as before. With a
+/// lease it disarms the switch only once permitted.
+#[test]
+fn a_lost_venue_sweeps_and_disarms_only_as_its_lease_permits() {
+    for (leased, permitted, disarms) in [
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let server = FakeBitget::start(FakeState::default());
+        let lease = Arc::new(DcpLease::default());
+        if permitted {
+            lease.permit_disarm();
+        }
+        let mut config = takeover_config(&server, &lease);
+        if !leased {
+            config.dcp_lease = None;
+        }
+        let limits = RecoveryLimits {
+            reconnect: Duration::from_millis(100),
+            ..limits()
+        };
+        let (mut venue, _) = spawn_live_venue_with(config, limits, no_refresh_timing()).unwrap();
+        server.state.lock().unwrap().position_unreadable = true;
+        server.state.lock().unwrap().stall_login = (2..50).collect();
+        server.close(1);
+        // The login stalls until its own limit, so cut it off.
+        wait_for(Duration::from_secs(3), || {
+            server.state.lock().unwrap().connections >= 2
+        });
+        server.close(2);
+        let error = wait_unhealthy(&mut venue);
+        assert_eq!(error.fatal_kind(), FatalKind::Transport, "{error}");
+        assert!(wait_for(Duration::from_secs(3), || {
+            server.state.lock().unwrap().cancel_symbol_calls >= 1
+        }));
+        let disarmed = || {
+            server
+                .state
+                .lock()
+                .unwrap()
+                .countdowns
+                .contains(&"0".to_owned())
+        };
+        wait_for(
+            Duration::from_millis(if disarms { 3_000 } else { 400 }),
+            disarmed,
+        );
+        assert_eq!(
+            disarmed(),
+            disarms,
+            "leased {leased}, permitted {permitted}"
+        );
+    }
+}
+
+/// A position recovery cannot read is a transport failure, not a mismatch.
+#[test]
+fn a_position_recovery_cannot_read_is_a_transport_failure() {
+    let server = FakeBitget::start(FakeState::default());
+    let limits = RecoveryLimits {
+        settle: Duration::from_millis(400),
+        ..limits()
+    };
+    let (mut venue, _) =
+        spawn_live_venue_with(live_config(&server), limits, no_refresh_timing()).unwrap();
+    server.state.lock().unwrap().position_unreadable = true;
+    server.close(1);
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.message().contains("cannot confirm"), "{error}");
+    assert_eq!(error.fatal_kind(), FatalKind::Transport);
+}
+
+/// A clean close leaves a snapshot too, and disarms the switch only with a
+/// permit.
+#[test]
+fn a_clean_close_disarms_only_with_a_permit() {
+    for permitted in [false, true] {
+        let server = FakeBitget::start(FakeState::default());
+        let lease = Arc::new(DcpLease::default());
+        let config = takeover_config(&server, &lease);
+        let handle = config.order_snapshot.clone().unwrap();
+        let (venue, _) = spawn_live_venue_with(config, limits(), no_refresh_timing()).unwrap();
+        if permitted {
+            lease.permit_disarm();
+        }
+        drop(venue);
+        let expected: &[&str] = if permitted { &["30", "0"] } else { &["30"] };
+        assert_eq!(server.state.lock().unwrap().countdowns, expected);
+        assert_eq!(handle.read(), Some(OrderSnapshot::default()));
+    }
+}
+
+/// The snapshot of a venue that died with an order unanswered and another
+/// not yet written tells them apart, dates the first, and names every fill
+/// already counted.
+#[test]
+fn a_fatal_snapshot_tells_unanswered_orders_from_unsent_ones() {
+    let server = FakeBitget::start(FakeState::default());
+    let lease = Arc::new(DcpLease::new(Duration::from_millis(600)));
+    let config = takeover_config(&server, &lease);
+    let handle = config.order_snapshot.clone().unwrap();
+    let (mut venue, _) = spawn_live_venue_with(config, limits(), no_refresh_timing()).unwrap();
+    venue.submit(submit_req("filled", 1000.0, 0.02)).unwrap();
+    poll_until(&mut venue, Duration::from_secs(3), accepted("filled"));
+    let cloid = server
+        .state
+        .lock()
+        .unwrap()
+        .book
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    server.push(1, fill_push(&cloid, "exec-1", "0.01", fee("0.01")));
+    poll_until(&mut venue, Duration::from_secs(3), |event| {
+        matches!(event, OrderEvent::Filled { .. })
+    });
+    server.state.lock().unwrap().silent_place = true;
+    lease.touch(Instant::now());
+    let before = Instant::now();
+    venue
+        .submit(submit_req("unanswered", 1000.0, 0.01))
+        .unwrap();
+    assert!(wait_for(Duration::from_secs(3), || placements(&server) == 2));
+    let after = Instant::now();
+    // The lease lapses, which holds the next opening back unsent.
+    std::thread::sleep(Duration::from_millis(700));
+    venue.submit(submit_req("unsent", 1000.0, 0.01)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    server.push(
+        1,
+        serde_json::from_str(&ws_order_push("t1", "theirs", "live")).unwrap(),
+    );
+    wait_unhealthy(&mut venue);
+    let snapshot = handle.read().unwrap();
+    assert_eq!(
+        snapshot.seen_exec_ids.iter().collect::<Vec<_>>(),
+        ["exec-1"]
+    );
+    let order = |id: &str| {
+        snapshot
+            .orders
+            .iter()
+            .find(|order| order.internal_order_id.as_str() == id)
+            .unwrap_or_else(|| panic!("no {id} in {snapshot:?}"))
+    };
+    assert_eq!(snapshot.orders.len(), 3);
+    assert!((order("filled").filled_qty - 0.01).abs() < 1e-12);
+    let unanswered = order("unanswered");
+    assert!(!unanswered.accepted && unanswered.venue_order_id.is_none());
+    let sent_at = unanswered.sent_at.unwrap();
+    assert!(
+        sent_at + Duration::from_millis(1) >= before && sent_at <= after,
+        "dated {:?} from when it was sent",
+        sent_at.saturating_duration_since(after)
+    );
+    assert_eq!(order("unsent").sent_at, None);
+    handle.add_never_sent([InternalOrderId::from("late")]);
+    let late = handle.read().unwrap().orders.pop().unwrap();
+    assert_eq!((late.client_oid, late.sent_at), (None, None));
 }
 
 /// Hot-path micro-benchmark (`cargo test --release ... -- --ignored`):

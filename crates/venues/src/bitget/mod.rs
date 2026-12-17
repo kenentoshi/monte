@@ -21,19 +21,25 @@
 //! Order entry ([`connect_bitget_live_venue`]) trades USDT-settled
 //! perpetuals of a unified trading account over the v3 private websocket.
 
+mod dcp_lease;
 mod live;
 #[cfg(test)]
 mod order_entry_tests;
+mod order_snapshot;
 mod orders;
-pub(crate) mod signing;
+pub mod signing;
 mod units;
 
+pub use dcp_lease::{DEFAULT_DCP_LEASE_STALE_MS, DcpLease};
+pub use live::pacer::{BitgetPacer, PacerConfig, PacerDecision};
 pub(crate) use live::rest::position_sides;
 pub use live::{
     BitgetAccountSettings, BitgetLiveConfig, BitgetStartupInfo, BitgetSymbolConfig,
     DEFAULT_BATCH_CANCEL_PER_SEC, ORDERS_PER_SECOND, connect_bitget_live_venue,
     fetch_bitget_account_settings, fetch_bitget_account_uid,
 };
+pub use order_snapshot::{OrderSnapshot, OrderSnapshotHandle, TrackedOrder};
+pub use orders::is_order_not_found_code;
 pub use signing::{BitgetCredentials, api_key_fingerprint};
 
 use crate::market_rest::{

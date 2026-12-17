@@ -31,18 +31,23 @@ mod replies;
 mod settle;
 
 pub(crate) use events::FillRow;
+pub use replies::is_order_not_found_code;
 pub(crate) use replies::{CodeKind, Loose, code_kind};
 pub(crate) use settle::{OrderRow, QueryKind, QueryRequest, RecoveryStep, RestOutcome};
 
+use super::order_snapshot::{OrderSnapshot, TrackedOrder};
 use super::units::OrderUnits;
 use crate::worker::{Stamp, VenueEvent};
-use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
+use monte_core::{
+    InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp, VenueOrderId,
+};
 use monte_execution::{
-    CancelOrderRequest, ExecutionError, OrderEvent, PRUNED_ORDER_RETENTION_NS, RejectReason,
-    ReplaceOrderRequest, SubmitOrderRequest,
+    CancelOrderRequest, ExecutionError, FatalKind, OrderEvent, PRUNED_ORDER_RETENTION_NS,
+    RejectReason, ReplaceOrderRequest, SubmitOrderRequest,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 /// Orders a websocket `batch-cancel` frame names at most.
 pub(crate) const MAX_BATCH_CANCEL: usize = 20;
@@ -149,6 +154,8 @@ pub(crate) struct Order {
     pub(crate) order_id: Option<String>,
     pub(crate) side: Side,
     pub(crate) tif: Tif,
+    /// Sent as `reduceOnly`: Bitget lets it only reduce the position.
+    pub(crate) reduce_only: bool,
     pub(crate) price_text: String,
     pub(crate) quantity_steps: u64,
     pub(crate) qty_text: String,
@@ -212,8 +219,6 @@ pub(crate) enum Unanswered {
 pub(crate) struct Frame {
     pub(crate) text: String,
     pub(crate) requests: Vec<InternalOrderId>,
-    /// Orders it cancels (0 for a placement).
-    pub(crate) cancels: usize,
 }
 
 /// What became of a strategy cancel.
@@ -334,6 +339,26 @@ impl BitgetOrders {
             .filter(|order| !order.terminal)
     }
 
+    /// What is known of every order not ended, and every fill counted, for
+    /// whoever takes the position over. `epoch` is the moment [`Now::mono_ms`]
+    /// counts from; the snapshot carries real times, never those counts.
+    pub(crate) fn snapshot(&self, epoch: Instant) -> OrderSnapshot {
+        OrderSnapshot {
+            orders: self
+                .open_orders()
+                .map(|order| TrackedOrder {
+                    internal_order_id: order.internal_order_id.clone(),
+                    client_oid: Some(order.client_oid.clone()),
+                    venue_order_id: order.order_id.as_deref().map(VenueOrderId::from),
+                    accepted: order.accepted,
+                    sent_at: order.sent_at_ms.map(|ms| epoch + Duration::from_millis(ms)),
+                    filled_qty: self.units.steps_to_base(order.filled_steps),
+                })
+                .collect(),
+            seen_exec_ids: self.seen_exec_ids.clone(),
+        }
+    }
+
     pub(crate) fn has_open_orders(&self) -> bool {
         self.open_orders().next().is_some()
     }
@@ -436,6 +461,7 @@ impl BitgetOrders {
                 order_id: None,
                 side: request.side,
                 tif,
+                reduce_only: request.reduce_only,
                 price_text,
                 quantity_steps,
                 qty_text,
@@ -553,12 +579,20 @@ impl BitgetOrders {
     /// Whether the next request to write is one a frame cap keeps its
     /// reserve for: a cancel, or a placement that reduces the position.
     pub(crate) fn next_is_urgent(&self) -> bool {
-        self.ready_cancels() > 0
-            || self.queued_submits.iter().any(|cloid| {
-                self.orders
-                    .get(cloid)
-                    .is_some_and(|order| self.reduces_position(order.side))
-            })
+        self.ready_cancels() > 0 || self.next_placement_reduces() == Some(true)
+    }
+
+    /// Whether the next placement to write reduces the position, if any is
+    /// queued: those that do go first.
+    pub(crate) fn next_placement_reduces(&self) -> Option<bool> {
+        if self.queued_submits.is_empty() {
+            return None;
+        }
+        Some(self.queued_submits.iter().any(|cloid| {
+            self.orders
+                .get(cloid)
+                .is_some_and(|order| self.reduces_position(order))
+        }))
     }
 
     fn take_ready_cancels(&mut self, max: usize, now: Now) -> (Vec<String>, Vec<InternalOrderId>) {
@@ -601,11 +635,7 @@ impl BitgetOrders {
             }],
         });
         self.in_flight.insert(id, InFlight::Cancel(cloid));
-        Some(Frame {
-            text,
-            requests,
-            cancels: 1,
-        })
+        Some(Frame { text, requests })
     }
 
     /// Up to `max` ready cancels as one `batch-cancel` frame.
@@ -629,20 +659,16 @@ impl BitgetOrders {
             category: WS_CATEGORY,
             args,
         });
-        let cancels = cloids.len();
         self.in_flight.insert(id, InFlight::BatchCancel(cloids));
-        Some(Frame {
-            text,
-            requests,
-            cancels,
-        })
+        Some(Frame { text, requests })
     }
 
-    fn reduces_position(&self, side: Side) -> bool {
-        match side {
-            Side::Buy => self.position_steps < 0,
-            Side::Sell => self.position_steps > 0,
-        }
+    fn reduces_position(&self, order: &Order) -> bool {
+        order.reduce_only
+            || match order.side {
+                Side::Buy => self.position_steps < 0,
+                Side::Sell => self.position_steps > 0,
+            }
     }
 
     /// The next queued placement as a `place-order` frame: one that reduces
@@ -651,7 +677,7 @@ impl BitgetOrders {
         let position = self.queued_submits.iter().position(|cloid| {
             self.orders
                 .get(cloid)
-                .is_some_and(|order| self.reduces_position(order.side))
+                .is_some_and(|order| self.reduces_position(order))
         });
         let at = match position {
             Some(at) => at,
@@ -676,17 +702,13 @@ impl BitgetOrders {
                 qty: &order.qty_text,
                 price: &order.price_text,
                 time_in_force: order.tif.wire(),
-                reduce_only: "no",
+                reduce_only: if order.reduce_only { "yes" } else { "no" },
                 client_oid: &cloid,
             }],
         });
         let requests = vec![order.internal_order_id.clone()];
         self.in_flight.insert(id, InFlight::Place(cloid));
-        Some(Frame {
-            text,
-            requests,
-            cancels: 0,
-        })
+        Some(Frame { text, requests })
     }
 
     /// `batch-cancel` frames naming every open order, for a shutdown.
@@ -906,4 +928,9 @@ fn encode<T: Serialize>(frame: &T) -> String {
 
 pub(crate) fn fatal(message: String) -> ExecutionError {
     ExecutionError::new(message)
+}
+
+/// A fatal error that says what is wrong with the account itself.
+pub(crate) fn account_fatal(kind: FatalKind, message: String) -> ExecutionError {
+    ExecutionError::fatal(kind, message)
 }

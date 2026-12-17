@@ -22,16 +22,28 @@
 //! 23 hours a second one is opened and subscribed while the first keeps
 //! trading; both are read until the session is quiet, then orders move to the
 //! new one and the old one is closed and drained.
+//!
+//! With a [`DcpLease`], the dead-man switch is armed and refreshed only while
+//! the engine keeps the lease valid, and once a lapsed lease is renewed,
+//! opening placements wait until the switch is armed again.
+//!
+//! A fatal error leaves an [`OrderSnapshot`](super::OrderSnapshot) for whoever
+//! takes the position over, then cancels what rests on the contract, unless
+//! the account turned out not to be ours alone or not to hold what we count
+//! ([`FatalKind::position_untrusted`]): then only our own orders may be
+//! cancelled, by their IDs, and the switch stays armed.
 
-mod pacer;
+pub(super) mod pacer;
 mod recovery;
 pub(crate) mod rest;
 
-use self::pacer::Pacer;
+use self::pacer::{BitgetPacer, PacerConfig, PacerDecision};
 
 pub use self::rest::{BitgetAccountSettings, BitgetSymbolConfig};
 use self::rest::{BitgetRest, QueryDone, RestingBitgetOrders, foreign_order_error};
-use super::orders::{BitgetOrders, CancelOutcome, Frame, MAX_BATCH_CANCEL, MAX_IN_FLIGHT, Now};
+use super::dcp_lease::{ArmedTerm, DcpLease};
+use super::order_snapshot::OrderSnapshotHandle;
+use super::orders::{BitgetOrders, CancelOutcome, Frame, MAX_IN_FLIGHT, Now};
 use super::signing::{BitgetCredentials, ws_timestamp_now};
 use super::units::OrderUnits;
 use super::{
@@ -47,11 +59,12 @@ use crate::worker::{
 };
 use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
-use monte_core::InstrumentId;
+use monte_core::{InstrumentId, InternalOrderId};
 use monte_execution::{ExecutionError, OrderEvent};
 use std::future::Future;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until};
@@ -130,6 +143,13 @@ pub struct BitgetLiveConfig {
     /// An optional cap on request frames in any one second (`2..=600`; 30%
     /// of it is kept for cancels and position-reducing placements).
     pub orders_per_second: Option<u32>,
+    /// The engine's lease on the dead-man switch. Without one the switch is
+    /// refreshed as long as the worker runs, and disarmed once its closing
+    /// sweep leaves nothing resting.
+    pub dcp_lease: Option<Arc<DcpLease>>,
+    /// Where to leave what is known of the orders when the worker stops, for
+    /// a takeover that then cancels them itself.
+    pub order_snapshot: Option<Arc<OrderSnapshotHandle>>,
 }
 
 /// What the runtime learns at startup.
@@ -352,17 +372,20 @@ fn start(
     .map_err(|error| error.message().to_owned())?;
 
     let mut orders = BitgetOrders::new(config.instrument.clone(), units, now_timestamp_ns());
-    let (socket, backlog, opened) = runtime.block_on(async {
+    let (socket, backlog, opened, armed_term) = runtime.block_on(async {
         let position = rest.position_steps(orders.units()).await?;
         orders.set_position_steps(position);
         let (socket, backlog) = open_session(config.network.ws_url(), &config.credentials).await?;
         let opened = Instant::now();
-        if config.dead_man_switch == BitgetDeadManSwitch::Required {
+        // Startup can outlast the lease: the switch is then armed, and
+        // openings let go, once the engine's loop runs and renews it.
+        let term = lease_term(config.dcp_lease.as_deref());
+        if config.dead_man_switch == BitgetDeadManSwitch::Required && term.is_some() {
             rest.countdown_cancel_all(DEAD_MAN_SWITCH_SECS)
                 .await
                 .map_err(|error| format!("cannot arm the Bitget dead-man switch: {error}"))?;
         }
-        Ok::<_, String>((socket, backlog, opened))
+        Ok::<_, String>((socket, backlog, opened, term))
     })?;
     let info = BitgetStartupInfo {
         definition,
@@ -377,6 +400,9 @@ fn start(
         ws_url: config.network.ws_url().to_owned(),
         credentials: config.credentials,
         dcp: config.dead_man_switch,
+        lease: config.dcp_lease,
+        armed: ArmedTerm::confirmed_in(armed_term),
+        order_snapshot: config.order_snapshot,
         rest,
         limits,
         timing,
@@ -388,7 +414,10 @@ fn start(
         rotation_retry_at: None,
         queries: FuturesUnordered::new(),
         dcp_refresh: None,
-        pacer: Pacer::new(config.batch_cancel_per_sec, config.orders_per_second),
+        pacer: BitgetPacer::new(PacerConfig {
+            batch_cancel_per_sec: config.batch_cancel_per_sec,
+            orders_per_second: config.orders_per_second,
+        }),
         commands,
         output,
         untimed: UntimedRequests::default(),
@@ -511,6 +540,9 @@ pub(super) struct Session {
     ws_url: String,
     credentials: BitgetCredentials,
     dcp: BitgetDeadManSwitch,
+    lease: Option<Arc<DcpLease>>,
+    armed: ArmedTerm,
+    order_snapshot: Option<Arc<OrderSnapshotHandle>>,
     rest: BitgetRest,
     limits: RecoveryLimits,
     timing: Timing,
@@ -522,11 +554,20 @@ pub(super) struct Session {
     rotation_retry_at: Option<Instant>,
     queries: FuturesUnordered<BoxFuture<QueryDone>>,
     dcp_refresh: Option<BoxFuture<Result<(), String>>>,
-    pacer: Pacer,
+    pacer: BitgetPacer,
     commands: mpsc::Receiver<WorkerCommand>,
     output: WorkerOutput,
     untimed: UntimedRequests,
     epoch: Instant,
+}
+
+/// The orders `command` would have placed.
+fn new_order_ids(command: &WorkerCommand) -> Option<InternalOrderId> {
+    match command {
+        WorkerCommand::Submit(request) => Some(request.internal_order_id.clone()),
+        WorkerCommand::Replace(request) => Some(request.submit.internal_order_id.clone()),
+        WorkerCommand::Cancel(_) | WorkerCommand::CancelAll(_) => None,
+    }
 }
 
 async fn next_message(
@@ -534,6 +575,22 @@ async fn next_message(
 ) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
     match conn {
         Some(conn) => conn.socket.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The term the lease on the dead-man switch is in: the switch may be armed
+/// only while there is one. Without a lease there always is.
+fn lease_term(lease: Option<&DcpLease>) -> Option<u64> {
+    match lease {
+        Some(lease) => lease.term(std::time::Instant::now()),
+        None => Some(0),
+    }
+}
+
+async fn lease_renewed(lease: Option<&DcpLease>) {
+    match lease {
+        Some(lease) => lease.renewed().await,
         None => std::future::pending().await,
     }
 }
@@ -564,6 +621,7 @@ impl Session {
         match end {
             SessionEnd::Disconnected(_) | SessionEnd::Shutdown => {
                 let clean = self.shutdown_cancels().await;
+                self.leave_order_snapshot();
                 if clean {
                     self.disarm_dead_man_switch().await;
                 }
@@ -571,20 +629,93 @@ impl Session {
             }
             SessionEnd::Fatal { error, .. } => {
                 eprintln!("{VENUE} venue stopping: {error}");
+                let untrusted = error.fatal_kind().position_untrusted();
+                // Before the error is reported: whoever sees the venue
+                // unhealthy finds the snapshot.
+                let untaken = self.refuse_untaken_commands();
+                self.leave_order_snapshot();
+                self.note_never_sent(untaken);
                 self.output.stop(error);
+                // Those the strategy queued just before it could see the error.
+                let late = self.refuse_untaken_commands();
+                self.note_never_sent(late);
                 self.untimed.drain(&self.output);
                 let deadline = Instant::now() + self.limits.settle;
-                match self.sweep(deadline).await {
-                    Ok(()) => self.disarm_dead_man_switch().await,
-                    Err(error) => eprintln!(
-                        "{VENUE}: WARNING: fatal sweep could not confirm no orders rest ({error}); \
-                         the dead-man switch stays armed"
-                    ),
+                if untrusted {
+                    // A sweep of the contract would cancel orders that are
+                    // not ours, and the switch is all that guards them and
+                    // what the account now holds.
+                    if self.order_snapshot.is_none() {
+                        self.cancel_own_orders(deadline).await;
+                    }
+                    eprintln!("{VENUE}: the dead-man switch stays armed");
+                } else {
+                    match self.sweep(deadline).await {
+                        Ok(()) => self.disarm_dead_man_switch().await,
+                        Err(error) => eprintln!(
+                            "{VENUE}: WARNING: fatal sweep could not confirm no orders rest \
+                             ({error}); the dead-man switch stays armed"
+                        ),
+                    }
                 }
-                crate::live_session::drain_commands_after_fatal(&mut self.commands, &self.output)
-                    .await;
+                while let Some(command) = self.commands.recv().await {
+                    self.output.answered_locally(&command);
+                    self.note_never_sent(new_order_ids(&command));
+                }
             }
         }
+    }
+
+    /// Take the requests still queued, none of which will be sent, and return
+    /// the orders they would have placed.
+    fn refuse_untaken_commands(&mut self) -> Vec<InternalOrderId> {
+        let mut orders = Vec::new();
+        while let Ok(command) = self.commands.try_recv() {
+            self.output.answered_locally(&command);
+            orders.extend(new_order_ids(&command));
+        }
+        orders
+    }
+
+    /// Leave what is known of the orders for a takeover, if one is to come.
+    fn leave_order_snapshot(&self) {
+        if let Some(handle) = &self.order_snapshot {
+            handle.write(self.orders.snapshot(self.epoch.into_std()));
+        }
+    }
+
+    /// Add `orders`, which no placement was written for, to that snapshot.
+    fn note_never_sent(&self, orders: impl IntoIterator<Item = InternalOrderId>) {
+        if let Some(handle) = &self.order_snapshot {
+            handle.add_never_sent(orders);
+        }
+    }
+
+    /// Whether opening placements must wait: the engine's lease has lapsed,
+    /// or lapsed and was renewed, and the dead-man switch, which may have
+    /// fired or run out since, has not been armed again.
+    fn openings_locked(&self) -> bool {
+        self.dcp == BitgetDeadManSwitch::Required
+            && !self.armed.guards(lease_term(self.lease.as_deref()))
+    }
+
+    /// Start arming the dead-man switch; `false` if the lease forbids it.
+    fn start_dcp_refresh(&mut self) -> bool {
+        let Some(term) = lease_term(self.lease.as_deref()) else {
+            return false;
+        };
+        self.armed.sent_in(term);
+        let rest = self.rest.clone();
+        let limit = self.timing.dcp_refresh_timeout;
+        self.dcp_refresh = Some(Box::pin(async move {
+            within(limit, "Bitget dead-man switch refresh", async move {
+                rest.countdown_cancel_all(DEAD_MAN_SWITCH_SECS)
+                    .await
+                    .map_err(String::from)
+            })
+            .await
+        }));
+        true
     }
 
     async fn trade(&mut self) -> SessionEnd {
@@ -596,6 +727,11 @@ impl Session {
             timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         }
         loop {
+            // At once, not at the next refresh: until then nothing guards the
+            // orders, and openings wait.
+            if self.dcp_refresh.is_none() && self.openings_locked() && self.start_dcp_refresh() {
+                dcp.reset();
+            }
             if let Err(end) = self.flush().await {
                 return end;
             }
@@ -608,7 +744,13 @@ impl Session {
             let deadline = self.live.deadline(&self.timing);
             let pace = if self.orders.has_queued_work() {
                 let urgent = self.orders.next_is_urgent();
-                self.pacer.wait(urgent, Instant::now())
+                let now = self.epoch.elapsed();
+                // A locked opening waits for the switch, not for a frame.
+                if urgent || !self.openings_locked() {
+                    self.pacer.next_at(urgent, now).map(|at| at - now)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -676,7 +818,9 @@ impl Session {
                     if let Err(error) = result {
                         return disconnected(format!("{VENUE} dead-man switch refresh failed: {error}"));
                     }
+                    self.armed.confirmed();
                 }
+                () = lease_renewed(self.lease.as_deref()), if self.lease.is_some() => {}
                 _ = ping.tick() => {
                     if let Err(error) = self.live.ping().await {
                         return disconnected(format!("{VENUE} ping failed: {error}"));
@@ -693,14 +837,7 @@ impl Session {
                             "{VENUE} dead-man switch refresh did not finish before the next"
                         ));
                     }
-                    let rest = self.rest.clone();
-                    let limit = self.timing.dcp_refresh_timeout;
-                    self.dcp_refresh = Some(Box::pin(async move {
-                        within(limit, "Bitget dead-man switch refresh", async move {
-                            rest.countdown_cancel_all(DEAD_MAN_SWITCH_SECS).await.map_err(String::from)
-                        })
-                        .await
-                    }));
+                    self.start_dcp_refresh();
                 }
                 _ = watchdog.tick() => {
                     let now = self.now();
@@ -878,32 +1015,35 @@ impl Session {
     /// Write every queued request the pacing allows, in priority order.
     async fn flush(&mut self) -> Result<(), SessionEnd> {
         while self.orders.in_flight_len() < MAX_IN_FLIGHT {
-            let clock = Instant::now();
+            let clock = self.epoch.elapsed();
             let now = self.now();
-            let budget = self.pacer.available(clock);
-            if budget == 0 {
-                return Ok(());
-            }
             let ready = self.orders.ready_cancels();
             let frame = if ready > 0 {
-                let batch = ready >= 2
-                    && budget >= 2
-                    && !self.orders.next_cancel_is_single()
-                    && self.pacer.take_batch(clock);
-                if batch {
-                    self.orders
-                        .build_batch_cancel(ready.min(MAX_BATCH_CANCEL).min(budget), now)
+                let ready = if self.orders.next_cancel_is_single() {
+                    1
                 } else {
-                    self.orders.build_single_cancel(now)
+                    ready
+                };
+                match self.pacer.cancel(ready, clock) {
+                    PacerDecision::Defer { .. } => return Ok(()),
+                    PacerDecision::Allow { orders: 1 } => self.orders.build_single_cancel(now),
+                    PacerDecision::Allow { orders } => self.orders.build_batch_cancel(orders, now),
                 }
             } else {
-                let opening = self.pacer.opening_allowed(clock);
-                self.orders.build_submit(opening, now)
+                let Some(reduces) = self.orders.next_placement_reduces() else {
+                    return Ok(());
+                };
+                if !reduces && self.openings_locked() {
+                    return Ok(());
+                }
+                match self.pacer.place(reduces, clock) {
+                    PacerDecision::Defer { .. } => return Ok(()),
+                    PacerDecision::Allow { .. } => self.orders.build_submit(!reduces, now),
+                }
             };
             let Some(frame) = frame else {
                 return Ok(());
             };
-            self.pacer.spend(frame.cancels.max(1), clock);
             self.send(frame).await?;
         }
         Ok(())
@@ -957,12 +1097,17 @@ impl Session {
         })
     }
 
-    /// Disarm the dead-man switch after a clean sweep.
+    /// Disarm the dead-man switch after a clean sweep, unless the lease holds
+    /// it armed: the sweep says nothing of the position.
     async fn disarm_dead_man_switch(&mut self) {
         if let Some(refresh) = self.dcp_refresh.take() {
             let _ = refresh.await;
         }
         if self.dcp != BitgetDeadManSwitch::Required {
+            return;
+        }
+        if self.lease.as_ref().is_some_and(|lease| !lease.can_disarm()) {
+            eprintln!("{VENUE}: the dead-man switch stays armed; its lease permits no disarm");
             return;
         }
         if let Err(error) = self.rest.countdown_cancel_all(0).await {

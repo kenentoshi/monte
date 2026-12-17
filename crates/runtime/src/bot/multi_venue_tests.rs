@@ -28,9 +28,10 @@ impl FakeVenue {
     }
 
     fn slot(&self, label: &'static str) -> LiveVenueSlot {
-        LiveVenueSlot::Test {
-            label,
+        LiveVenueSlot::Wrapped {
             venue: Box::new(self.clone()),
+            label: label.to_owned(),
+            gas_spent_mon: None,
         }
     }
 
@@ -112,6 +113,7 @@ fn submit(instrument: &str, id: &str) -> OrderRequest {
         time_in_force: monte_core::TimeInForce::Gtc,
         post_only: true,
         reference_price: None,
+        reduce_only: false,
     })
 }
 
@@ -649,6 +651,7 @@ fn two_bitget_venues_on_one_account_are_refused_before_either_changes_anything()
         0,
         &monte_signals::SignalRegistry::with_builtins(),
         false,
+        None,
     );
     let requests = server.requests();
     let error = match result {
@@ -694,4 +697,219 @@ fn two_bitget_venues_on_their_own_accounts_pass_the_check() {
             "GET /api/v3/account/settings"
         ]
     );
+}
+
+/// Records each method called on it, all 14 of [`ExecutionVenue`], and
+/// answers each in a way only it would.
+#[derive(Clone, Default)]
+struct EveryMethod(Arc<Mutex<Vec<&'static str>>>);
+
+impl EveryMethod {
+    fn saw(&self, method: &'static str) {
+        self.0.lock().unwrap().push(method);
+    }
+}
+
+impl ExecutionVenue for EveryMethod {
+    fn submit(&mut self, _: SubmitOrderRequest) -> Result<(), ExecutionError> {
+        self.saw("submit");
+        Err(ExecutionError::new("submit"))
+    }
+    fn cancel(&mut self, _: CancelOrderRequest) -> Result<(), ExecutionError> {
+        self.saw("cancel");
+        Err(ExecutionError::new("cancel"))
+    }
+    fn replace(&mut self, _: ReplaceOrderRequest) -> Result<(), ExecutionError> {
+        self.saw("replace");
+        Err(ExecutionError::new("replace"))
+    }
+    fn poll(&mut self) -> Vec<OrderEvent> {
+        self.saw("poll");
+        Vec::new()
+    }
+    fn poll_with_timing(&mut self) -> Vec<TimedOrderEvent> {
+        self.saw("poll_with_timing");
+        Vec::new()
+    }
+    fn defers_action_records_until_timing(&self) -> bool {
+        self.saw("defers_action_records_until_timing");
+        true
+    }
+    fn events_seen_at_their_timestamp(&self) -> bool {
+        self.saw("events_seen_at_their_timestamp");
+        true
+    }
+    fn poll_action_lifecycle_timestamps(&mut self) -> Vec<TimedActionLifecycle> {
+        self.saw("poll_action_lifecycle_timestamps");
+        Vec::new()
+    }
+    fn poll_venue_times(&mut self) -> Vec<monte_execution::VenueTime> {
+        self.saw("poll_venue_times");
+        Vec::new()
+    }
+    fn check_health(&mut self) -> Result<(), ExecutionError> {
+        self.saw("check_health");
+        Err(ExecutionError::fatal(
+            monte_execution::FatalKind::Liquidation,
+            "check_health",
+        ))
+    }
+    fn send(&mut self, _: OrderRequest) -> Result<(), ExecutionError> {
+        self.saw("send");
+        Err(ExecutionError::new("send"))
+    }
+    fn cancel_all(&mut self, _: Vec<CancelOrderRequest>) -> Result<(), BatchSendError> {
+        self.saw("cancel_all");
+        Err(ExecutionError::new("cancel_all").into())
+    }
+    fn send_shutdown_cancels(&mut self, _: &[OrderRequest]) -> Result<(), BatchSendError> {
+        self.saw("send_shutdown_cancels");
+        Err(ExecutionError::new("send_shutdown_cancels").into())
+    }
+    fn send_batch(&mut self, _: &[OrderRequest]) -> Result<(), BatchSendError> {
+        self.saw("send_batch");
+        Err(ExecutionError::new("send_batch").into())
+    }
+}
+
+/// A wrapped venue gets every call as it was made, none turned into others
+/// by a default, and its answer comes back.
+#[test]
+fn a_wrapped_venue_is_passed_all_fourteen_methods() {
+    let inner = EveryMethod::default();
+    let slot = LiveVenueSlot::Wrapped {
+        venue: Box::new(inner.clone()),
+        label: "wrapped".to_owned(),
+        gas_spent_mon: Some(Arc::new(|| 1.5)),
+    };
+    let mut venue = MultiLiveVenue::new(vec![(InstrumentId::from(CRYSTAL), slot)]).unwrap();
+    assert_eq!(venue.venue_label(), "wrapped");
+    assert_eq!(venue.gas_spent_mon(), 1.5);
+    let OrderRequest::Submit(order) = submit(CRYSTAL, "o") else {
+        unreachable!()
+    };
+    let cancel = CancelOrderRequest {
+        timestamp: 1,
+        internal_order_id: InternalOrderId::from("o"),
+        venue_order_id: None,
+        actor_id: order.actor_id.clone(),
+        instrument: order.instrument.clone(),
+        side: order.side,
+    };
+    let replace = ReplaceOrderRequest {
+        cancel: cancel.clone(),
+        submit: order.clone(),
+    };
+    let batch = [OrderRequest::Cancel(cancel.clone())];
+    inner.0.lock().unwrap().clear();
+
+    let mut expected = Vec::new();
+    let mut check = |method: &'static str, answered: bool| {
+        assert!(answered, "{method}: not the venue's own answer");
+        expected.push(method);
+        assert_eq!(*inner.0.lock().unwrap(), expected);
+    };
+    let said = |result: Result<(), ExecutionError>, text: &str| {
+        result.is_err_and(|error| error.message() == text)
+    };
+    let batch_said = |result: Result<(), BatchSendError>, text: &str| {
+        result.is_err_and(|error| error.error.message() == text)
+    };
+    check("submit", said(venue.submit(order.clone()), "submit"));
+    check("cancel", said(venue.cancel(cancel.clone()), "cancel"));
+    check("replace", said(venue.replace(replace), "replace"));
+    check("poll", venue.poll().is_empty());
+    check("poll_with_timing", venue.poll_with_timing().is_empty());
+    check(
+        "defers_action_records_until_timing",
+        venue.defers_action_records_until_timing(),
+    );
+    check(
+        "events_seen_at_their_timestamp",
+        venue.events_seen_at_their_timestamp(),
+    );
+    check(
+        "poll_action_lifecycle_timestamps",
+        venue.poll_action_lifecycle_timestamps().is_empty(),
+    );
+    check("poll_venue_times", venue.poll_venue_times().is_empty());
+    let health = venue.check_health().unwrap_err();
+    check(
+        "check_health",
+        health.fatal_kind() == monte_execution::FatalKind::Liquidation,
+    );
+    check("send", said(venue.send(batch[0].clone()), "send"));
+    check(
+        "cancel_all",
+        batch_said(venue.cancel_all(vec![cancel]), "cancel_all"),
+    );
+    check(
+        "send_shutdown_cancels",
+        batch_said(venue.send_shutdown_cancels(&batch), "send_shutdown_cancels"),
+    );
+    check("send_batch", batch_said(venue.send_batch(&batch), "send_batch"));
+
+    // A method added to the trait must be passed on here and by every
+    // wrapper, so adding one fails until this test knows it.
+    let source = include_str!("../../../execution/src/venue.rs");
+    let body = source.split_once("pub trait ExecutionVenue {").unwrap().1;
+    let body = body.split_once("\n}\n").unwrap().0;
+    let mut declared: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("    fn ")?.split_once('(').map(|(name, _)| name))
+        .collect();
+    assert_eq!(declared.len(), 14, "{declared:?}");
+    declared.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(declared, expected);
+}
+
+/// With several venues a failure keeps its kind, not only its text.
+#[test]
+fn a_named_venue_failure_keeps_its_kind() {
+    let (kuru2, crystal) = (FakeVenue::default(), FakeVenue::default());
+    crystal.state().failure = Some(ExecutionError::fatal(
+        monte_execution::FatalKind::ForeignOrder,
+        "not ours",
+    ));
+    let error = two_venues(&kuru2, &crystal).check_health().unwrap_err();
+    assert_eq!(error.message(), "crystal: not ours");
+    assert_eq!(error.fatal_kind(), monte_execution::FatalKind::ForeignOrder);
+}
+
+/// Hooks run one venue, and not KURU2: either is refused before any venue is
+/// built, so neither key is read.
+#[test]
+fn hooks_refuse_kuru2_and_several_venues_before_building_any() {
+    struct NoHooks;
+    impl LiveExtensionHooks for NoHooks {
+        fn on_takeover_flatten(
+            &mut self,
+            _: &mut dyn ExecutionVenue,
+            _: &TakeoverContext,
+        ) -> TakeoverOutcome {
+            unreachable!("nothing runs")
+        }
+    }
+    let host = HookHost::new(Box::new(NoHooks));
+    for (json, why) in [
+        (two_venue_config_json(), "runs one venue, not 2"),
+        (
+            crate::bot::tests::runtime_config_json(),
+            "cannot stand in front of KURU2",
+        ),
+    ] {
+        let error = live_runtime(
+            &RuntimeConfig::from_json(json).unwrap(),
+            RuntimePostTradeSink::disconnected(),
+            0,
+            &monte_signals::SignalRegistry::with_builtins(),
+            false,
+            Some(&host),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains(why), "{error}");
+    }
 }

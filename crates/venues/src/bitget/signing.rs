@@ -37,13 +37,13 @@ impl std::fmt::Debug for BitgetCredentials {
 }
 
 /// Base64 HMAC-SHA256 of `prehash` under `secret_key`.
-pub(crate) fn sign_prehash(secret_key: &str, prehash: &str) -> String {
+pub fn sign_prehash(secret_key: &str, prehash: &str) -> String {
     let mac = crate::signing::hmac::<sha2::Sha256>(secret_key.as_bytes(), prehash.as_bytes());
     BASE64.encode(mac)
 }
 
 /// Unix epoch milliseconds, as REST's `ACCESS-TIMESTAMP` expects.
-pub(crate) fn rest_timestamp_now() -> String {
+pub fn rest_timestamp_now() -> String {
     epoch().as_millis().to_string()
 }
 
@@ -76,7 +76,7 @@ struct LoginArgs<'a> {
 impl BitgetCredentials {
     /// The `(name, value)` headers that sign a REST request; `request_path`
     /// includes its query string.
-    pub(crate) fn rest_headers(
+    pub fn rest_headers(
         &self,
         timestamp_ms: &str,
         method: &str,

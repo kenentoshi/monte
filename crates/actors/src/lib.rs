@@ -210,6 +210,9 @@ pub enum OrderIntent {
         side: Side,
         limit_price: f64,
         quantity: f64,
+        /// Only ever reduce the position: the venue enforces it, and one
+        /// whose order entry cannot refuses the order.
+        reduce_only: bool,
     },
     CancelAllForActor {
         actor_id: ActorId,
@@ -2267,6 +2270,7 @@ mod tests {
                     side: Side::Buy,
                     limit_price: 99.99,
                     quantity: 1000.0,
+                    reduce_only: false,
                 },
                 OrderIntent::SubmitIoc {
                     actor_id: ActorId::from("Aggressor:a1"),
@@ -2274,6 +2278,7 @@ mod tests {
                     side: Side::Sell,
                     limit_price: 100.01,
                     quantity: 1000.0,
+                    reduce_only: false,
                 },
             ]
         );
@@ -2376,6 +2381,7 @@ mod tests {
                 side: Side::Sell,
                 limit_price: 1680.9179,
                 quantity: 1000.0,
+                reduce_only: false,
             }]
         );
     }
@@ -2404,6 +2410,7 @@ mod tests {
                 side: Side::Sell,
                 limit_price: 1680.9178,
                 quantity: 1000.0,
+                reduce_only: false,
             }]
         );
     }
@@ -2439,6 +2446,7 @@ mod tests {
                 side: Side::Sell,
                 limit_price: 100.01,
                 quantity: 1000.0,
+                reduce_only: false,
             }]
         );
 
@@ -2451,6 +2459,7 @@ mod tests {
                 side: Side::Buy,
                 limit_price: 99.99,
                 quantity: 1000.0,
+                reduce_only: false,
             }]
         );
     }
@@ -2481,6 +2490,7 @@ mod tests {
                 side: Side::Sell,
                 limit_price: 100.01,
                 quantity: 1000.0,
+                reduce_only: false,
             }]
         );
 
@@ -2493,6 +2503,7 @@ mod tests {
                 side: Side::Buy,
                 limit_price: 99.99,
                 quantity: 1000.0,
+                reduce_only: false,
             }]
         );
     }
@@ -2644,6 +2655,7 @@ mod tests {
                 side: Side::Sell,
                 limit_price: 100.01,
                 quantity: 500.0,
+                reduce_only: false,
             }]
         );
 

@@ -8,7 +8,7 @@
 //! requests, settles orders, and cancels on a fatal all differ.
 
 use crate::worker::{CommandQueue, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns};
-use monte_execution::{ExecutionError, RejectReason};
+use monte_execution::{ExecutionError, FatalKind, RejectReason};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::future::Future;
@@ -223,8 +223,9 @@ pub(crate) async fn wait_poll_commands(
 
 /// One read of the account's position while recovery confirms it: `true`
 /// once it is the `expected` position the fills add up to, `false` to read
-/// again, and an error once `past_deadline` without a match. `text` writes a
-/// position.
+/// again, and an error once `past_deadline` without a match:
+/// [`FatalKind::PositionMismatch`] if the venue answered another position,
+/// [`FatalKind::Transport`] if it could not be read. `text` writes a position.
 pub(crate) fn position_confirmed(
     venue: &str,
     read: Result<i128, String>,
@@ -234,14 +235,18 @@ pub(crate) fn position_confirmed(
 ) -> Result<bool, ExecutionError> {
     match read {
         Ok(position) if position == expected => Ok(true),
-        Ok(position) if past_deadline => Err(ExecutionError::new(format!(
-            "{venue} position is {}, but the fills add up to {}",
-            text(position),
-            text(expected)
-        ))),
-        Err(error) if past_deadline => Err(ExecutionError::new(format!(
-            "cannot confirm the {venue} position: {error}"
-        ))),
+        Ok(position) if past_deadline => Err(ExecutionError::fatal(
+            FatalKind::PositionMismatch,
+            format!(
+                "{venue} position is {}, but the fills add up to {}",
+                text(position),
+                text(expected)
+            ),
+        )),
+        Err(error) if past_deadline => Err(ExecutionError::fatal(
+            FatalKind::Transport,
+            format!("cannot confirm the {venue} position: {error}"),
+        )),
         Ok(_) => Ok(false),
         Err(error) => {
             eprintln!("{venue} account read failed: {error}");
@@ -270,12 +275,14 @@ pub(crate) fn balance_confirmed(
         {
             Ok(true)
         }
-        Ok(actual) if past_deadline => Err(ExecutionError::new(format!(
-            "{venue} {asset} balance is {actual}, but fills add up to {expected}"
-        ))),
-        Err(error) if past_deadline => Err(ExecutionError::new(format!(
-            "cannot confirm {venue} {asset} balance: {error}"
-        ))),
+        Ok(actual) if past_deadline => Err(ExecutionError::fatal(
+            FatalKind::PositionMismatch,
+            format!("{venue} {asset} balance is {actual}, but fills add up to {expected}"),
+        )),
+        Err(error) if past_deadline => Err(ExecutionError::fatal(
+            FatalKind::Transport,
+            format!("cannot confirm {venue} {asset} balance: {error}"),
+        )),
         Ok(_) => Ok(false),
         Err(error) => {
             eprintln!("{venue} balance read failed: {error}");
@@ -496,6 +503,26 @@ mod tests {
             !balance_confirmed("V", "BTC", Ok(1.0), f64::INFINITY, f64::INFINITY, false).unwrap()
         );
         assert!(balance_confirmed("V", "BTC", Ok(f64::NAN), 1.0, 0.001, true).is_err());
+    }
+
+    /// Only a position the venue answered is a mismatch; one that could not
+    /// be read is a transport failure, for perps and spot balances alike.
+    #[test]
+    fn an_unread_position_is_a_transport_failure_not_a_mismatch() {
+        let position = |read: Result<i128, String>| {
+            position_confirmed("V", read, 3, true, |steps| steps.to_string())
+                .unwrap_err()
+                .fatal_kind()
+        };
+        assert_eq!(position(Ok(4)), FatalKind::PositionMismatch);
+        assert_eq!(position(Err("timed out".into())), FatalKind::Transport);
+        let balance = |read: Result<f64, String>| {
+            balance_confirmed("V", "BTC", read, 1.0, 0.001, true)
+                .unwrap_err()
+                .fatal_kind()
+        };
+        assert_eq!(balance(Ok(1.5)), FatalKind::PositionMismatch);
+        assert_eq!(balance(Err("timed out".into())), FatalKind::Transport);
     }
 
     #[test]

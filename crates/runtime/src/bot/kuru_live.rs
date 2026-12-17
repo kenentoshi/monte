@@ -821,6 +821,7 @@ mod tests {
                 price: 100.0,
                 quantity: 1.0,
                 reference_price: None,
+                reduce_only: false,
             })
             .unwrap();
 

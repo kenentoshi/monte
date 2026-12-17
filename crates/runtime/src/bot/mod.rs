@@ -26,8 +26,8 @@ use monte_post_trade::{ActionRecord, ActionTriggerType};
 use monte_post_trade::ActionType;
 use crate::{
     DEFAULT_OUTPUT_ROOT, RunOutput, RuntimeBuildError, RuntimePostTradeSink,
-    build_kuru_execution_limits, build_kuru_market, build_strategy_engine_starting_at,
-    build_strategy_engine_with_prod_strategy_id, kuru2_account_id, open_post_trade_sink,
+    build_kuru_execution_limits, build_kuru_market, build_strategy_engine_inner, kuru2_account_id,
+    open_post_trade_sink,
     process_kuru_market_data_order_fills,
 };
 use monte_config::ValidationRegistry;
@@ -62,6 +62,7 @@ use std::time::{Duration, Instant};
 mod envelope_timing;
 mod feed_overrides;
 mod feed_silence;
+mod hooks;
 mod kuru_live;
 mod live;
 mod live_sim;
@@ -77,6 +78,13 @@ use feed_silence::{
     FeedSequences, FeedSilence, STALE_FEED_AGE_NS, feed_age_change_to_hold, is_unexpected_snapshot,
     out_of_order_drop_message, unexpected_snapshot_message,
 };
+#[cfg(test)]
+use crate::build_strategy_engine_with_prod_strategy_id;
+pub use hooks::{
+    HOOK_TICK_INTERVAL, HookAction, HookTickContext, LiveExtensionHooks, LiveStatusSnapshot,
+    OpenOrderRef, ShutdownOutcome, TakeoverContext, TakeoverOutcome, TakeoverTrigger,
+};
+use hooks::{HookHost, SharedHooks, with_hooks};
 #[cfg(test)]
 use kuru_live::KuruLiveSafetyVenue;
 use live::run_live;
@@ -110,7 +118,8 @@ fn install_shutdown_signal_handlers() {
     }
 }
 
-fn shutdown_requested() -> bool {
+/// Whether the process has been asked to stop, by SIGTERM or SIGINT.
+pub fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
 }
 
@@ -120,7 +129,7 @@ fn shutdown_requested() -> bool {
 /// `registry.validation_registry()`, so any custom signal types registered on
 /// `registry` are accepted alongside the built-in signals.
 pub fn run_cli(args: impl IntoIterator<Item = String>, registry: &SignalRegistry) -> ExitCode {
-    print_cli_result(run_with_registry(args, registry, None))
+    print_cli_result(run_with_registry(args, registry, None, None))
 }
 
 /// Run the `monte_bot` CLI with downstream extension build metadata, included
@@ -130,7 +139,24 @@ pub fn run_cli_with_extension(
     registry: &SignalRegistry,
     extension: ExtensionBuildInfo<'_>,
 ) -> ExitCode {
-    print_cli_result(run_with_registry(args, registry, Some(extension)))
+    print_cli_result(run_with_registry(args, registry, Some(extension), None))
+}
+
+/// Run the `monte_bot` CLI with an application's [`LiveExtensionHooks`]. They
+/// build the strategy engine in every mode that has one; only a `--live` run
+/// calls the others. See [`hooks`](self::LiveExtensionHooks) for how such a
+/// run ends.
+pub fn run_cli_with_hooks(
+    args: impl IntoIterator<Item = String>,
+    registry: &SignalRegistry,
+    extension: Option<ExtensionBuildInfo<'_>>,
+    hooks: Box<dyn LiveExtensionHooks>,
+) -> ExitCode {
+    let host = HookHost::new(hooks);
+    let result = run_with_registry(args, registry, extension, Some(&host));
+    let ended = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+    let printed = print_cli_result(result);
+    host.exit_code(&ended).unwrap_or(printed)
 }
 
 fn print_cli_result(result: Result<String, CliError>) -> ExitCode {
@@ -148,13 +174,14 @@ fn print_cli_result(result: Result<String, CliError>) -> ExitCode {
 
 #[cfg(test)]
 fn run(args: impl IntoIterator<Item = String>) -> Result<String, CliError> {
-    run_with_registry(args, &SignalRegistry::with_builtins(), None)
+    run_with_registry(args, &SignalRegistry::with_builtins(), None, None)
 }
 
 fn run_with_registry(
     args: impl IntoIterator<Item = String>,
     registry: &SignalRegistry,
     extension: Option<ExtensionBuildInfo<'_>>,
+    hooks: Option<&SharedHooks>,
 ) -> Result<String, CliError> {
     let args = CliArgs::parse(args)?;
     if let Some(path) = &args.secrets_env_path {
@@ -180,11 +207,7 @@ fn run_with_registry(
             // Assembling a venue means startup checks against it, which a dry
             // run must not need: build the strategy engine, and check what
             // each KURU2 venue's market and limits say without reading chain.
-            let _engine = build_strategy_engine_with_prod_strategy_id(
-                &config,
-                registry,
-                args.prod_strategy_id,
-            )?;
+            let _engine = build_engine(&config, registry, args.prod_strategy_id, hooks)?;
             for venue in &config.venues {
                 if matches!(venue, VenueConfig::Kuru2(_)) {
                     build_kuru_market(venue)?;
@@ -204,6 +227,7 @@ fn run_with_registry(
             run_output(&config, args.output_dir.as_deref())?,
             registry,
             extension,
+            hooks,
         ),
         CliMode::LiveSim {
             settings,
@@ -223,6 +247,7 @@ fn run_with_registry(
                         sink,
                         sim_config.as_deref(),
                         registry,
+                        hooks,
                     )
                 },
             )
@@ -231,6 +256,9 @@ fn run_with_registry(
         // handling; the command line only says "trade".
         CliMode::Live(settings) => {
             let disable_kuru2_reconcile = settings.disable_kuru2_reconcile;
+            if let Some(host) = hooks {
+                host.start_live();
+            }
             run_live(
                 &config,
                 &args.config_path,
@@ -245,11 +273,32 @@ fn run_with_registry(
                         args.prod_strategy_id,
                         registry,
                         disable_kuru2_reconcile,
+                        hooks,
                     )
                 },
             )
         }
     }
+}
+
+/// The strategy engine, starting flat and with no venue's order rules.
+fn build_engine(
+    config: &RuntimeConfig,
+    registry: &SignalRegistry,
+    prod_strategy_id: u64,
+    hooks: Option<&SharedHooks>,
+) -> Result<StrategyEngine, RuntimeBuildError> {
+    with_hooks(hooks, |hooks| {
+        build_strategy_engine_inner(
+            config,
+            registry,
+            prod_strategy_id,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            true,
+            hooks,
+        )
+    })
 }
 
 fn load_secrets_env(path: &Path) -> Result<(), CliError> {
@@ -353,11 +402,12 @@ fn run_shadow_live(
     output: RunOutput,
     registry: &SignalRegistry,
     extension: Option<ExtensionBuildInfo<'_>>,
+    hooks: Option<&SharedHooks>,
 ) -> Result<String, CliError> {
     let sink = open_post_trade_sink(config, &output)?;
     let subjects = shadow_subjects(config, &settings.subjects)?;
     let mut runtime =
-        ShadowRuntime::from_config_with_registry(config, sink, prod_strategy_id, registry)?;
+        ShadowRuntime::from_config_with_registry(config, sink, prod_strategy_id, registry, hooks)?;
     runtime.apply_initial_mode(settings.initial_strategy_mode);
 
     if settings.max_messages == Some(0) {
@@ -909,6 +959,7 @@ impl ShadowRuntime {
             sink,
             prod_strategy_id,
             &SignalRegistry::with_builtins(),
+            None,
         )
     }
 
@@ -917,12 +968,9 @@ impl ShadowRuntime {
         sink: RuntimePostTradeSink,
         prod_strategy_id: u64,
         signal_registry: &SignalRegistry,
+        hooks: Option<&SharedHooks>,
     ) -> Result<Self, RuntimeBuildError> {
-        let engine = build_strategy_engine_with_prod_strategy_id(
-            config,
-            signal_registry,
-            prod_strategy_id,
-        )?;
+        let engine = build_engine(config, signal_registry, prod_strategy_id, hooks)?;
         let event_loop = VenueEventLoop::live(
             EventLoopClockConfig::from_signal_configs(&config.strategy.signals)?.with_timer_clock(
                 strategy_control::MARKOUT_TIMER_TOKEN,
@@ -1750,6 +1798,15 @@ impl ShadowExecutionVenue {
 
 impl ExecutionVenue for ShadowExecutionVenue {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
+        if let Some(reason) = request.reduce_only_refusal() {
+            self.events.push_back(OrderEvent::Rejected {
+                timestamp: request.timestamp,
+                internal_order_id: request.internal_order_id,
+                reason,
+                transaction_hash: None,
+            });
+            return Ok(());
+        }
         let venue_order_id = self.next_venue_order_id();
         let timestamp = request.timestamp;
         let internal_order_id = request.internal_order_id;
@@ -3363,6 +3420,7 @@ mod tests {
                 quantity: 2.0,
                 post_only: false,
                 reference_price: None,
+                reduce_only: false,
             })
             .unwrap();
 

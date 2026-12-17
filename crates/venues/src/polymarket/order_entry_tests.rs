@@ -468,6 +468,7 @@ fn submit_req(
         post_only,
         reference_price: None,
         timestamp: 1_000,
+        reduce_only: false,
     }
 }
 
