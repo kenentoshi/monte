@@ -72,7 +72,7 @@ Startup, before any order:
 3. Resolves the contract from `GET /api/v3/market/instruments`, checking the `instrument` mapping and `tick_size` as a whole multiple of the contract's tick.
 4. Lists every open order, page by page (`GET /api/v3/trade/unfilled-orders` for `USDT-FUTURES` and `SPOT`); any order on another market stops startup, before any leverage change or cancel.
 5. With `set_leverage_at_startup`, sets the contract's leverage if it differs and reads it back.
-6. Cancels the contract's own resting orders over REST (`cancel-batch` in chunks of 20, `cancel-order` for any a batch refused; `resting_at_startup`) and lists them again until none remain.
+6. Cancels the contract's own resting orders over REST (`cancel-batch` in chunks of 20, `cancel-order` for any a batch refused; `resting_at_startup`) and lists them again until none remain. Each cancel round has 30 s: a `cancel-batch` that hangs for its whole 15 s request timeout still leaves time for the cancels one by one, and an order still not cancelled when the 30 s run out fails startup.
 7. Reads the starting position.
 8. Opens the private WS, logs in, and subscribes to the `order` and `fill` topics (`instType: "UTA"`).
 9. Arms the dead-man switch (`POST /api/v3/trade/countdown-cancel-all`, `{"countdown": "30"}`) unless it is `off`; failure aborts startup.

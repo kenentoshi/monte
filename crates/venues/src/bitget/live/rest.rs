@@ -26,6 +26,11 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 /// Bounds each REST call.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounds startup's cancel of the contract's resting orders: a `cancel-batch`
+/// may hang for its whole [`REQUEST_TIMEOUT`], and the cancels one by one
+/// that follow it still need time of their own.
+const STARTUP_CANCEL_DEADLINE: Duration = Duration::from_secs(30);
+const _: () = assert!(STARTUP_CANCEL_DEADLINE.as_secs() >= 2 * REQUEST_TIMEOUT.as_secs());
 /// Bitget lists at most 100 rows a page.
 const PAGE_LIMIT: usize = 100;
 const MAX_PAGES: usize = 50;
@@ -922,7 +927,7 @@ impl RestingAtStartup for RestingBitgetOrders<'_> {
     }
 
     fn cancel(&mut self, orders: &[OpenOrder]) -> Result<(), ExecutionError> {
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let deadline = Instant::now() + STARTUP_CANCEL_DEADLINE;
         self.runtime
             .block_on(self.rest.cancel_orders(self.symbol, orders, deadline))
             .map_err(ExecutionError::new)
