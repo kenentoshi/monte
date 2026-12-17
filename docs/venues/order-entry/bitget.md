@@ -35,7 +35,8 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | --- | --- |
 | **Client order IDs** | `clientOid` = `bg_` + 16 hex of the run + `_` + sequence (at most 29 ASCII characters), set before the order is sent; cancels name it |
 | **Pre-ack cancels** | A cancel before the placement is written removes it locally with nothing on the wire. A cancel sent before the placement's answer names the `clientOid`; a `25204` ("Order does not exist") answer to it is tried again once, after the placement's answer if it has not come yet |
-| **Batching** | Placements one per frame; cancels in `batch-cancel` frames of up to **20** while the `batch_cancel_per_sec` cap allows (default `5` frames a second), otherwise one `cancel-order` frame each. Cancels go first, then position-reducing placements, then openings |
+| **Batching** | Placements one per frame; cancels in `batch-cancel` frames of up to **20** while the `batch_cancel_per_sec` cap allows (default `5` frames a second, below the `rateLimit.limit` of `30` mainnet reported on its `batch-cancel` answers; raise it toward the account's limit as needed), otherwise one `cancel-order` frame each. Cancels go first, then position-reducing placements, then openings |
+| **`batch-cancel` answers** | A `trade` answer carries a line an order: `0`, or a code such as `25204` (no `orderId`) for one already gone, settled like a single cancel's. An `error` frame naming the request carries no lines; each of its orders is cancelled again on its own. Mainnet answered a resting order and a gone one with the first, and orders all gone with the second (`25204`) |
 | **In-flight limit** | Up to **64** requests await answers at once |
 | **Frame cap** | Optional `orders_per_second` (`2..=600` frames over any rolling second); 30% of it is kept for cancels and position-reducing placements. Unset, nothing is capped locally |
 | **GTC** | `Gtc` + `post_only: false` → `gtc` (market orders refused locally) |
@@ -50,7 +51,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 - **Two channels:** an order's state comes on the `order` channel and its fills on the `fill` channel, in either order. An order ends once Bitget reports it `filled` or `cancelled` **and** the fills counted add up to its `cumExecQty` exactly; more fills than that are fatal.
 - **Deduplication:** each fill is counted once by `execId`, whichever connection or REST read brought it. Ended orders are kept long enough to recognise late or duplicate pushes.
 - **Liquidity:** `tradeScope` `"maker"` → `Passive`, `"taker"` → `Aggressive`.
-- **Fees:** `feeDetail[].fee` in the quote coin, positive when paid and negative for a maker rebate (not negated). A fee in another coin is fatal. A fill whose `feeDetail` is missing or empty is never booked at zero: its order stays open while REST `fills` is read again (with backoff, up to 15 s), and a fill REST also returns without its fee is fatal. `maker_fee_bps` and `taker_fee_bps` are refused.
+- **Fees:** `feeDetail[].fee` in the quote coin, positive when paid and negative for a maker rebate (not negated), the sign of Monte's `fee_quote`. On mainnet a taker fill's `fee` is positive, while `current-position`'s `openFeeTotal` reports the same fee negative and is not read. A fee in another coin is fatal. A fill whose `feeDetail` is missing or empty is never booked at zero: its order stays open while REST `fills` is read again (with backoff, up to 15 s), and a fill REST also returns without its fee is fatal. `maker_fee_bps` and `taker_fee_bps` are refused.
 
 ## Position and Margin
 
@@ -77,6 +78,8 @@ Startup, before any order:
 8. Opens the private WS, logs in, and subscribes to the `order` and `fill` topics (`instType: "UTA"`).
 9. Arms the dead-man switch (`POST /api/v3/trade/countdown-cancel-all`, `{"countdown": "30"}`) unless it is `off`; failure aborts startup.
 
+The strategy quotes once its feed is seeded by a whole book. Started while the Bitget recorder is already running, the bot gets level updates first, which never seed a Bitget feed, and seeds on the recorder's next minute book image, up to 60 s later: until then its status line ends `waiting_for_feeds=[BITGET.ETHUSDTP]`, then it logs `live feeds seeded`. Started before the recorder, it seeds on the venue snapshot the recorder publishes when it subscribes.
+
 Shutdown:
 
 | Event | Behavior |
@@ -84,7 +87,7 @@ Shutdown:
 | **Graceful shutdown** | WS `batch-cancel` by `clientOid` (chunks of 20), up to 2 s for their answers, then a REST sweep |
 | **Shutdown grace** | `shutdown_grace_secs` (default `10` s) |
 | **Dead-man switch** | Refreshed every 15 s (5 s timeout); disarmed (`{"countdown": "0"}`) only after a clean shutdown or a fatal sweep that confirmed no orders rest |
-| **Fatal sweep** | REST `cancel-symbol-order` (each order's own code checked), then `unfilled-orders` listed again and any order left cancelled over `cancel-batch` / `cancel-order`; the switch stays armed if orders may remain |
+| **Fatal sweep** | REST `cancel-symbol-order` (its lines name each order's `orderId` and `clientOid` with no code of their own; `25204` when nothing rests, which is no order to cancel), then `unfilled-orders` listed again and any order left cancelled over `cancel-batch` / `cancel-order`; the switch stays armed if orders may remain |
 
 ## Failures and Recovery
 
@@ -139,7 +142,7 @@ Every 23 h the private WS is replaced before Bitget's 24 h limit: the new connec
 | `leverage` | Yes | — | Whole number ≥ 1; the contract's cross-margin leverage |
 | `set_leverage_at_startup` | No | `false` | Set `leverage` at startup when the account has another |
 | `dead_man_switch` | No | `"required"` | `"required"` or `"off"` (startup logs a warning) |
-| `batch_cancel_per_sec` | No | `5` | `batch-cancel` frames a second at most (≥ 1); past it cancels go one by one |
+| `batch_cancel_per_sec` | No | `5` | `batch-cancel` frames a second at most (≥ 1); past it cancels go one by one. Mainnet reported a `rateLimit.limit` of `30` on these answers |
 | `orders_per_second` | No | *(none)* | Frame cap over any rolling second, `2..=600`; set it to the account's real limit, never lower as a throttle |
 | `rest_url` | No | `https://api.bitget.com` | HTTPS REST host (plain HTTP only to a loopback host); never with user info (`user:pass@`) |
 | `websocket_url` | No | `wss://ws.bitget.com/v3/ws/private` | WSS private websocket (plain WS only to a loopback host); never with user info (`user:pass@`) |
@@ -169,7 +172,8 @@ Every 23 h the private WS is replaced before Bitget's 24 h limit: the new connec
 
 ::: details How each value was established
 - **Protocol:** Bitget's UTA v3 API documentation, and mainnet probes of a test sub-account with far-from-market `post_only` orders (no fills): the login and `trade` answer shapes, `25204` for an order that does not exist, a cancel naming only the `clientOid` sent right after the placement, empty `unfilled-orders` and `current-position` answers, and the account settings fields.
-- **From documentation only, not yet checked live:** the dead-man switch's expiry across symbols, `cancel-symbol-order`'s per-order answers, `batch-cancel`'s per-order answers and its rate limit, the `fill` push's order against the `order` push, maker rebate and taker fee signs, a non-flat `current-position`, and liquidation markers.
+- **Checked live on a test sub-account** (far-from-market orders and one 0.01 ETHUSDT taker round trip): the dead-man switch cancelling orders on two contracts and `{"countdown": "0"}` disarming it; `cancel-symbol-order` lines without a code of their own, and `25204` with nothing resting; a mixed `batch-cancel` answered line by line and an all-gone one as an `error` frame, with `rateLimit.limit` `30`; the `order` push (`filled`) before the `fill` push at the same `ts`; a positive taker `fee` (and `openFeeTotal` negative); a non-flat `current-position` row; a crossing `post_only` order `cancelled` with `post_only_fill_cancel` and an empty `feeDetail`. The answers' shapes are kept in `order_entry_tests.rs`.
+- **From documentation only, not yet checked live:** the maker rebate's sign, and liquidation markers.
 - **Tests:** a fake Bitget websocket and REST venue in `order_entry_tests.rs` drives every event into a real `OrderManager` (no invalid transition), covering replies, rejects, fills, reconnect recovery, rotation, the watchdog, and the startup and shutdown cancels; signing is checked against reference vectors.
 :::
 

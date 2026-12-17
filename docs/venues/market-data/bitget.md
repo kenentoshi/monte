@@ -59,7 +59,7 @@ Live-only incremental level-book and trade feed for Bitget spot and USDT-settled
 ## Gaps and Validity
 
 - **`seq`/`pseq` sequence gaps:** on `books50` (or `books`) updates where `pseq != last_seq`, the recorder invalidates that incremental depth in the `MergedBook` (keeping any synced `books1` BBO live, or emitting an empty `Snapshot` unseed marker if no depth remains synced) and sends `unsubscribe` + `subscribe` on the gapped channel to trigger a fresh snapshot. Three consecutive gaps on one market/channel exit the recorder with an error.
-- **Seeding:** `SourceExchange::feed_waits_for_a_snapshot` is `true` because Bitget writes a full venue snapshot on subscribe and a minute book image from its first recording.
+- **Seeding:** `SourceExchange::feed_waits_for_a_snapshot` is `true` because Bitget writes a full venue snapshot on subscribe and a minute book image from its first recording. Both go out on the live stream, so a consumer that subscribes while the recorder runs seeds on the next minute image, up to 60 s later.
 - **Connection loss, silence, & heartbeats:** heartbeats send plain-text `"ping"` every 20 s and accept `"pong"`. Any WebSocket error, EOF, `Close` frame, or 60 s of silence exits the recorder with an error so systemd restarts it and any recording gap shows in the segment filenames.
 - **Disconnects & backfill:** Bitget is live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
