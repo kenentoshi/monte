@@ -13,7 +13,9 @@ mod book_orders;
 mod curve;
 mod decimal_string;
 mod hex_bytes;
+#[allow(dead_code)]
 mod level_batch;
+mod level_batch_fast;
 pub mod market_data;
 mod scalars;
 mod side_levels;
@@ -850,40 +852,7 @@ impl Feed {
     /// which ends where the last change was found; any other side is applied
     /// change by change in the order listed. See `level_batch`.
     fn apply_level_batch(&mut self, update: &MultiLevelBookUpdate) -> [ListedOrder; 2] {
-        let listed = level_batch::listed_orders(&update.updates);
-        for level_update in &update.updates {
-            match listed[level_batch::side_index(level_update.side)] {
-                ListedOrder::Unordered => self.apply_book_update_untrimmed_no_seed(level_update),
-                _ => self.record_level_update(level_update),
-            }
-        }
-        for side in [Side::Buy, Side::Sell] {
-            let changes = update.updates.iter().filter(|change| change.side == side);
-            let (levels, curves) = match side {
-                Side::Buy => (&mut self.buy_book.levels, &mut self.buy_book.curves),
-                Side::Sell => (&mut self.sell_book.levels, &mut self.sell_book.curves),
-            };
-            // Ranges ride beside the levels. An unordered side already set
-            // each change's range as it applied it; setting it again changes
-            // nothing.
-            for change in changes.clone() {
-                curves.set(change.price, change.qty_after, change.curve);
-            }
-            match listed[level_batch::side_index(side)] {
-                // Reaching for the levels drops the side's aggregate, so a
-                // side the batch leaves alone is not reached for.
-                _ if changes.clone().next().is_none() => {}
-                ListedOrder::BookOrder => {
-                    level_batch::set_in_book_order(levels.levels_mut(), side, changes);
-                }
-                ListedOrder::ReverseBookOrder => {
-                    level_batch::set_in_book_order(levels.levels_mut(), side, changes.rev());
-                }
-                ListedOrder::Unordered => {}
-            }
-        }
-        self.maybe_seed_after_level_updates();
-        listed
+        level_batch_fast::apply_level_batch_fast(self, update)
     }
 
     /// Drop the levels this feed holds further than `max_book_depth_bps` from
@@ -1624,12 +1593,7 @@ impl<'a> FeedTradeUpdate<'a> {
 /// A side runs from the touch outwards, so distance from the midpoint only
 /// grows along it and the levels to drop are its tail.
 fn retained_level_count(levels: &VecDeque<FeedBookLevel>, midpoint: f64, max_bps: f64) -> usize {
-    if levels.len() <= MIN_RETAINED_LEVELS {
-        return levels.len();
-    }
-    levels
-        .partition_point(|level| ((level.price - midpoint).abs() / midpoint) * 10_000.0 <= max_bps)
-        .max(MIN_RETAINED_LEVELS)
+    level_batch_fast::retained_level_count_fast(levels, midpoint, max_bps)
 }
 
 /// Book order for one side: bids from the highest price down, asks from the
