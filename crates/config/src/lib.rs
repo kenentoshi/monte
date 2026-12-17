@@ -245,6 +245,7 @@ pub enum VenueConfig {
     Coinbase(CoinbaseVenueConfig),
     Based(BasedVenueConfig),
     Binance(BinanceVenueConfig),
+    Bitget(BitgetVenueConfig),
     Bybit(BybitVenueConfig),
     Qfex(QfexVenueConfig),
     Kalshi(KalshiVenueConfig),
@@ -286,6 +287,7 @@ impl<'de> Deserialize<'de> for VenueConfig {
             "Okx" => serde_json::from_value(body).map(Self::Okx),
             "Coinbase" => serde_json::from_value(body).map(Self::Coinbase),
             "Binance" => serde_json::from_value(body).map(Self::Binance),
+            "Bitget" => serde_json::from_value(body).map(Self::Bitget),
             "Bybit" => serde_json::from_value(body).map(Self::Bybit),
             "Qfex" => serde_json::from_value(body).map(Self::Qfex),
             "Travix" => serde_json::from_value(body).map(Self::Travix),
@@ -351,6 +353,7 @@ impl VenueConfig {
             Self::Coinbase(_) => "Coinbase",
             Self::Based(_) => "Based",
             Self::Binance(_) => "Binance",
+            Self::Bitget(_) => "Bitget",
             Self::Bybit(_) => "Bybit",
             Self::Qfex(_) => "Qfex",
             Self::Kalshi(_) => "Kalshi",
@@ -376,6 +379,7 @@ impl VenueConfig {
             Self::Coinbase(config) => config.instrument.as_ref(),
             Self::Based(config) => config.instrument.as_ref(),
             Self::Binance(config) => config.instrument.as_ref(),
+            Self::Bitget(config) => config.instrument.as_ref(),
             Self::Bybit(config) => config.instrument.as_ref(),
             Self::Qfex(config) => config.instrument.as_ref(),
             Self::Kalshi(config) => config.instrument.as_ref(),
@@ -411,6 +415,7 @@ impl VenueConfig {
             Self::Univ4(venue) => venue.target_base_quantity,
             Self::AftermathPerps(_)
             | Self::Atlas(_)
+            | Self::Bitget(_)
             | Self::Bybit(_)
             | Self::HelloTrade(_)
             | Self::Hyperliquid(_)
@@ -430,12 +435,12 @@ impl VenueConfig {
     }
 
     /// Whether the venue signs with `private_key_env` (`STRATEGY_PRIVATE_KEY`):
-    /// an OKX, Based, Binance, Bybit, Kalshi, or QFEX venue (which sign with API keys
+    /// an OKX, Based, Binance, Bitget, Bybit, Kalshi, or QFEX venue (which sign with API keys
     /// and secrets) holds none.
     pub fn signs_with_key(&self) -> bool {
         !matches!(
             self,
-            Self::Okx(_) | Self::Based(_) | Self::Binance(_) | Self::Bybit(_) | Self::Kalshi(_) | Self::Qfex(_)
+            Self::Okx(_) | Self::Based(_) | Self::Binance(_) | Self::Bitget(_) | Self::Bybit(_) | Self::Kalshi(_) | Self::Qfex(_)
         )
     }
 
@@ -458,6 +463,7 @@ impl VenueConfig {
             | Self::Okx(_)
             | Self::Based(_)
             | Self::Binance(_)
+            | Self::Bitget(_)
             | Self::Bybit(_)
             | Self::Coinbase(_)
             | Self::Polymarket(_)
@@ -481,6 +487,7 @@ impl VenueConfig {
             Self::Okx(_)
             | Self::Based(_)
             | Self::Binance(_)
+            | Self::Bitget(_)
             | Self::Bybit(_)
             | Self::Qfex(_)
             | Self::Kalshi(_) => None,
@@ -507,6 +514,7 @@ impl VenueConfig {
             Self::Coinbase(config) => config.tick_size,
             Self::Based(config) => config.tick_size,
             Self::Binance(config) => config.tick_size,
+            Self::Bitget(config) => config.tick_size,
             Self::Bybit(config) => config.tick_size,
             Self::Qfex(config) => config.tick_size,
             Self::Kalshi(config) => config.tick_size,

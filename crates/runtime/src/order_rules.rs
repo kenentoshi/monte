@@ -128,6 +128,19 @@ pub fn binance_order_rules(
     )
 }
 
+/// Bitget: whole steps of `qty_step`, at least `min_size`, and worth at least
+/// `min_notional`, matching what `recorded_size_rules` gives simulation.
+pub fn bitget_order_rules(
+    definition: &monte_venues::bitget::MarketDefinition,
+) -> Result<OrderSizeRules, String> {
+    step_order_rules(
+        "qty_step",
+        &definition.qty_step,
+        &definition.min_size,
+        &definition.min_notional,
+    )
+}
+
 /// Bybit: whole steps of `qty_step`, at least `min_order_qty`, and worth at
 /// least `min_notional`, matching what `recorded_size_rules` gives simulation.
 pub fn bybit_order_rules(
@@ -290,6 +303,37 @@ pub fn extended_order_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live Bitget sizing agrees with what simulation reads from the
+    /// recording: the definition order entry resolves at startup is the one
+    /// the recorder writes into each segment, so both give one size grid and
+    /// the same minimum quantity and value.
+    #[test]
+    fn bitget_rules_match_the_recorded_size_rules() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/market_data");
+        let recorded = monte_market_data::replay::recorded_size_rules(&root, "BITGET.BTCUSDTP")
+            .unwrap()
+            .expect("the BITGET.BTCUSDTP fixture is recorded");
+        // The definition in that recording's segment header.
+        let definition: monte_venues::bitget::MarketDefinition = serde_json::from_str(
+            r#"{"schema_version":1,"instrument":"BITGET.BTCUSDTP","category":"perp",
+                "symbol":"BTCUSDT","base":"BTC","quote":"USDT","tick_size":"0.1",
+                "qty_step":"0.0001","min_size":"0.0001","min_notional":"5"}"#,
+        )
+        .unwrap();
+        let live = bitget_order_rules(&definition).unwrap();
+        assert_eq!(live.size_units, recorded.size_units);
+        assert_eq!(Some(live.min_quantity), recorded.min_quantity);
+        assert_eq!(Some(live.min_notional), recorded.min_notional);
+        assert_eq!(live.size_units, Some(10_000.0));
+        assert!(!live.meets_minimum(0.0001, 40_000.0));
+        assert!(live.meets_minimum(0.0002, 40_000.0));
+        // A step that is not one over a whole number has no size grid.
+        let mut odd = definition;
+        odd.qty_step = "0.3".to_owned();
+        assert!(bitget_order_rules(&odd).is_err());
+    }
 
     /// The KURU2 cbBTC market: 1e8 size units and a minimum of 10,000,000
     /// quote atoms at six decimals, so 10 USDC.

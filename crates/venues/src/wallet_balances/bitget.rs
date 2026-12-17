@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::time::Duration;
 
 const ASSETS_PATH: &str = "/api/v3/account/assets";
+const POSITION_PATH: &str = "/api/v3/position/current-position";
 
 /// A decimal Bitget writes as a string (or, defensively, a number).
 #[derive(Deserialize)]
@@ -30,6 +31,14 @@ struct AssetsResponse {
     data: Option<AssetsData>,
 }
 
+/// Just the code of an answer.
+#[derive(Deserialize)]
+struct Answer {
+    code: String,
+    #[serde(default)]
+    msg: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AssetsData {
@@ -51,9 +60,11 @@ struct AssetRow {
 /// Read a Bitget unified trading account's balances from
 /// `GET /api/v3/account/assets`: the quote coin's equity (the perpetual's
 /// collateral), the base coin's when the account holds any, and the account's
-/// total equity in USD.
+/// total equity in USD; then the USDT-FUTURES `symbol`'s signed position from
+/// `GET /api/v3/position/current-position`, in base units.
 pub(super) fn read_bitget_balances(
     rest_url: &str,
+    symbol: &str,
     base: &str,
     quote: &str,
     credentials: &crate::bitget::BitgetCredentials,
@@ -62,18 +73,59 @@ pub(super) fn read_bitget_balances(
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|error| EvmError::new(format!("Bitget HTTP client: {error}")))?;
-    let timestamp = crate::bitget::signing::rest_timestamp_now();
-    let mut request = client.get(format!("{}{ASSETS_PATH}", rest_url.trim_end_matches('/')));
-    for (name, value) in credentials.rest_headers(&timestamp, "GET", ASSETS_PATH, "") {
-        request = request.header(name, value);
+    let rest_url = rest_url.trim_end_matches('/');
+    let get = |path: &str, what: &str| {
+        let timestamp = crate::bitget::signing::rest_timestamp_now();
+        let mut request = client.get(format!("{rest_url}{path}"));
+        for (name, value) in credentials.rest_headers(&timestamp, "GET", path, "") {
+            request = request.header(name, value);
+        }
+        request
+            .send()
+            .and_then(reqwest::blocking::Response::text)
+            .map_err(|error| EvmError::new(format!("Bitget {what}: {}", error.without_url())))
+    };
+    let mut balances = parse_bitget_assets(&get(ASSETS_PATH, "account assets")?, base, quote)?;
+    let position_path = format!("{POSITION_PATH}?category=USDT-FUTURES&symbol={symbol}");
+    let position = get(&position_path, "current position")?;
+    balances.push(parse_bitget_position(&position, symbol, base)?);
+    Ok(balances)
+}
+
+/// `symbol`'s signed position in base units, as a `"position"` row of
+/// `base`, read as order entry reads it: flat when Bitget lists none, an error
+/// on a row it cannot read.
+pub(super) fn parse_bitget_position(body: &str, symbol: &str, base: &str) -> Result<WalletBalance> {
+    let answer: Answer = serde_json::from_str(body)
+        .map_err(|error| EvmError::new(format!("Bitget current position unreadable: {error}")))?;
+    if answer.code != "00000" {
+        return Err(EvmError::new(format!(
+            "Bitget current position refused ({}): {}",
+            answer.code, answer.msg
+        )));
     }
-    let body = request
-        .send()
-        .and_then(reqwest::blocking::Response::text)
-        .map_err(|error| {
-            EvmError::new(format!("Bitget account assets: {}", error.without_url()))
-        })?;
-    parse_bitget_assets(&body, base, quote)
+    let sides = crate::bitget::position_sides(body, symbol)
+        .map_err(|error| EvmError::new(error.to_string()))?;
+    let mut position = 0.0;
+    for side in &sides {
+        let size = side
+            .size
+            .parse::<f64>()
+            .ok()
+            .filter(|size| size.is_finite())
+            .ok_or_else(|| {
+                EvmError::new(format!(
+                    "Bitget current position of {symbol} has size {:?}",
+                    side.size
+                ))
+            })?;
+        position += if side.long { size } else { -size };
+    }
+    Ok(WalletBalance {
+        asset: base.to_owned(),
+        amount: position.to_string(),
+        kind: "position".into(),
+    })
 }
 
 pub(super) fn parse_bitget_assets(
@@ -160,6 +212,38 @@ mod tests {
                 ("USD", "1234.5", "account equity"),
             ]
         );
+    }
+
+    /// Long and short rows sign the position; Bitget lists none when flat;
+    /// a row missing its side or size, or a refusal, is an error, never flat.
+    #[test]
+    fn reads_the_contracts_signed_position() {
+        let answer =
+            |list: &str| format!(r#"{{"code":"00000","msg":"success","data":{{"list":{list}}}}}"#);
+        let amount = |list: &str| {
+            parse_bitget_position(&answer(list), "ETHUSDT", "ETH")
+                .map(|row| (row.asset, row.amount, row.kind))
+        };
+        let long = r#"[{"symbol":"ETHUSDT","posSide":"long","total":"0.05"}]"#;
+        let short = r#"[{"symbol":"ETHUSDT","posSide":"short","total":"0.03"},
+                        {"symbol":"BTCUSDT","posSide":"long","total":"1"}]"#;
+        assert_eq!(
+            amount(long).unwrap(),
+            ("ETH".to_owned(), "0.05".to_owned(), "position".to_owned())
+        );
+        assert_eq!(amount(short).unwrap().1, "-0.03");
+        assert_eq!(amount("null").unwrap().1, "0");
+        assert_eq!(amount("[]").unwrap().1, "0");
+        for bad in [
+            r#"[{"symbol":"ETHUSDT","total":"0.05"}]"#,
+            r#"[{"symbol":"ETHUSDT","posSide":"long"}]"#,
+            r#"[{"posSide":"long","total":"0.05"}]"#,
+            r#"[{"symbol":"ETHUSDT","posSide":"long","total":"lots"}]"#,
+        ] {
+            assert!(amount(bad).is_err(), "{bad}");
+        }
+        let refused = r#"{"code":"40009","msg":"sign signature error","data":null}"#;
+        assert!(parse_bitget_position(refused, "ETHUSDT", "ETH").is_err());
     }
 
     #[test]

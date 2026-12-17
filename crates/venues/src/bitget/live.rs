@@ -50,6 +50,7 @@ use futures_util::{SinkExt, StreamExt};
 use monte_core::InstrumentId;
 use monte_execution::{ExecutionError, OrderEvent};
 use std::future::Future;
+use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -63,6 +64,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// [`Timing::dcp_refresh`].
 pub(super) const DEAD_MAN_SWITCH_SECS: u64 = 30;
 pub const DEFAULT_BATCH_CANCEL_PER_SEC: u32 = 5;
+/// The `orders_per_second` caps accepted: one frame a second would be all
+/// reserve, so openings could never go.
+pub const ORDERS_PER_SECOND: RangeInclusive<u32> = 2..=600;
 /// REST reads the watchdog runs at once.
 const MAX_CONCURRENT_QUERIES: usize = 4;
 
@@ -207,13 +211,12 @@ fn check_config(config: &BitgetLiveConfig) -> Result<(), String> {
     if config.batch_cancel_per_sec == 0 {
         return Err("Bitget batch_cancel_per_sec must be at least 1".to_owned());
     }
-    if let Some(rate) = config.orders_per_second {
-        // One frame a second would be all reserve: openings could never go.
-        if !(2..=600).contains(&rate) {
-            return Err(format!(
-                "Bitget orders_per_second {rate} must be within 2..=600"
-            ));
-        }
+    if let Some(rate) = config.orders_per_second
+        && !ORDERS_PER_SECOND.contains(&rate)
+    {
+        return Err(format!(
+            "Bitget orders_per_second {rate} must be within {ORDERS_PER_SECOND:?}"
+        ));
     }
     Ok(())
 }

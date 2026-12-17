@@ -298,6 +298,60 @@ pub(crate) async fn with_backoff<T>(
     }
 }
 
+/// One side of a contract's position, as Bitget lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PositionSide {
+    pub(crate) long: bool,
+    /// The unsigned size in base units, as Bitget wrote it.
+    pub(crate) size: String,
+}
+
+/// The sides of `symbol`'s position in a `current-position` answer: none
+/// when flat (`list: null` or `[]`); rows of other contracts are skipped. A
+/// row without its `symbol`, `total`, or a `posSide` of `long`/`short` is an
+/// error, never a flat position, and so is a position in hedge mode.
+pub(crate) fn position_sides(body: &str, symbol: &str) -> Result<Vec<PositionSide>, RestError> {
+    let what = "current position";
+    let invalid = |problem: String| RestError::Invalid(format!("Bitget {what} {problem}"));
+    let page: Option<PositionPage<'_>> = BitgetRest::data(body, what)?;
+    let mut sizes = Vec::new();
+    for row in page.and_then(|page| page.list).unwrap_or_default() {
+        match row.symbol.as_str() {
+            Some(listed) if listed == symbol => {}
+            Some(_) => continue,
+            None => return Err(invalid("row has no symbol".to_owned())),
+        }
+        if row
+            .hold_mode
+            .as_str()
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("hedge_mode"))
+        {
+            return Err(RestError::Refused {
+                code: String::new(),
+                msg: "the position is in hedge mode; one-way mode is required".to_owned(),
+            });
+        }
+        let Some(total) = row.total.as_str() else {
+            return Err(invalid(format!("row of {symbol} has no total")));
+        };
+        let side = row.pos_side.as_str().map(str::to_ascii_lowercase);
+        let long = match side.as_deref() {
+            Some("long") => true,
+            Some("short") => false,
+            other => {
+                return Err(invalid(format!(
+                    "row of {symbol} has posSide {other:?}, not long or short"
+                )));
+            }
+        };
+        sizes.push(PositionSide {
+            long,
+            size: total.trim().trim_start_matches('-').to_owned(),
+        });
+    }
+    Ok(sizes)
+}
+
 /// `call`, given up once `deadline` passes with it still unanswered.
 async fn by_deadline<T>(
     deadline: Instant,
@@ -783,42 +837,12 @@ impl BitgetRest {
             units.symbol()
         );
         let body = self.get(&path, what).await?;
-        let page: Option<PositionPage<'_>> = Self::data(&body, what)?;
         let mut steps: i128 = 0;
-        for row in page.and_then(|page| page.list).unwrap_or_default() {
-            let invalid = |problem: String| RestError::Invalid(format!("Bitget {what} {problem}"));
-            match row.symbol.as_str() {
-                Some(symbol) if symbol == units.symbol() => {}
-                Some(_) => continue,
-                None => return Err(invalid("row has no symbol".to_owned())),
-            }
-            if row
-                .hold_mode
-                .as_str()
-                .is_some_and(|mode| mode.eq_ignore_ascii_case("hedge_mode"))
-            {
-                return Err(RestError::Refused {
-                    code: String::new(),
-                    msg: "the position is in hedge mode; one-way mode is required".to_owned(),
-                });
-            }
-            let Some(total) = row.total.as_str() else {
-                return Err(invalid(format!("row of {} has no total", units.symbol())));
-            };
-            let size = units
-                .parse_signed_steps(total.trim().trim_start_matches('-'))
-                .map_err(|error| invalid(format!("size {total:?}: {error}")))?;
-            let side = row.pos_side.as_str().map(str::to_ascii_lowercase);
-            steps += match side.as_deref() {
-                Some("long") => size,
-                Some("short") => -size,
-                other => {
-                    return Err(invalid(format!(
-                        "row of {} has posSide {other:?}, not long or short",
-                        units.symbol()
-                    )));
-                }
-            };
+        for side in position_sides(&body, units.symbol())? {
+            let size = units.parse_signed_steps(&side.size).map_err(|error| {
+                RestError::Invalid(format!("Bitget {what} size {:?}: {error}", side.size))
+            })?;
+            steps += if side.long { size } else { -size };
         }
         Ok(steps)
     }

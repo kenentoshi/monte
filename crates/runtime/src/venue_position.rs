@@ -7,8 +7,8 @@
 //! startup cancels have left nothing resting, so no fill can move it before
 //! the first quote, and the strategy starts from it:
 //!
-//! - a perpetual (HelloTrade, Hyperliquid, Lighter, ATLAS) from the account's
-//!   position;
+//! - a perpetual (HelloTrade, Hyperliquid, Lighter, ATLAS, Bitget) from the
+//!   account's position;
 //! - a spot venue (KURU2, Crystal) from its base balance minus the venue's
 //!   `target_base_quantity`, the balance it holds when flat. A fill moves the
 //!   base balance by exactly its size, so a restart resumes the last run's
@@ -30,6 +30,7 @@ pub fn venue_starting_positions(
     let read = match config {
         VenueConfig::AftermathPerps(_)
         | VenueConfig::Atlas(_)
+        | VenueConfig::Bitget(_)
         | VenueConfig::HelloTrade(_)
         | VenueConfig::Lighter(_)
         | VenueConfig::Qfex(_)
@@ -89,8 +90,8 @@ pub fn venue_starting_positions(
 /// The account whose balances and position the strategy reads: the signing
 /// key's own, on Hyperliquid the account an API wallet signs for, on Lighter
 /// the configured account index, on Kraken the API key's fingerprint, on OKX,
-/// Binance, and Bybit a non-secret label once the API key and secret are in
-/// the environment, and on Coinbase the CDP API key name.
+/// Binance, Bitget, and Bybit a non-secret label once the API key and secret
+/// are in the environment, and on Coinbase the CDP API key name.
 pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     if let VenueConfig::AftermathPerps(venue) = config {
         return crate::aftermath_perps::aftermath_perps_account(venue);
@@ -114,6 +115,9 @@ pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     }
     if let VenueConfig::Okx(venue) = config {
         return crate::okx::okx_account(venue);
+    }
+    if let VenueConfig::Bitget(venue) = config {
+        return crate::bitget::bitget_account(venue);
     }
     if let VenueConfig::Based(venue) = config {
         return crate::based::based_account_label(venue);

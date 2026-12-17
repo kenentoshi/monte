@@ -28,10 +28,11 @@ mod orders;
 pub(crate) mod signing;
 mod units;
 
+pub(crate) use live::rest::position_sides;
 pub use live::{
     BitgetAccountSettings, BitgetLiveConfig, BitgetStartupInfo, BitgetSymbolConfig,
-    DEFAULT_BATCH_CANCEL_PER_SEC, connect_bitget_live_venue, fetch_bitget_account_settings,
-    fetch_bitget_account_uid,
+    DEFAULT_BATCH_CANCEL_PER_SEC, ORDERS_PER_SECOND, connect_bitget_live_venue,
+    fetch_bitget_account_settings, fetch_bitget_account_uid,
 };
 pub use signing::{BitgetCredentials, api_key_fingerprint};
 
@@ -70,20 +71,25 @@ impl BitgetNetwork {
     }
 
     /// Mainnet with either endpoint replaced; a REST URL must be `https://`
-    /// and a websocket URL `wss://`.
+    /// and a websocket URL `wss://`, or `http://` and `ws://` to a loopback
+    /// host (a local proxy).
     pub fn with_overrides(rest_url: Option<&str>, ws_url: Option<&str>) -> Result<Self, String> {
         let mut network = Self::mainnet();
         if let Some(url) = rest_url {
             let url = url.trim().trim_end_matches('/');
-            if !url.starts_with("https://") || url.len() <= "https://".len() {
-                return Err(format!("Bitget rest_url {url:?} must be an https:// URL"));
+            if !secure_or_loopback(url, "https://", "http://") {
+                return Err(format!(
+                    "Bitget rest_url {url:?} must be an https:// URL (http:// only to a loopback host)"
+                ));
             }
             network.rest_url = url.to_owned();
         }
         if let Some(url) = ws_url {
             let url = url.trim();
-            if !url.starts_with("wss://") || url.len() <= "wss://".len() {
-                return Err(format!("Bitget ws_url {url:?} must be a wss:// URL"));
+            if !secure_or_loopback(url, "wss://", "ws://") {
+                return Err(format!(
+                    "Bitget ws_url {url:?} must be a wss:// URL (ws:// only to a loopback host)"
+                ));
             }
             network.ws_url = url.to_owned();
         }
@@ -106,6 +112,19 @@ impl BitgetNetwork {
     pub fn ws_url(&self) -> &str {
         &self.ws_url
     }
+}
+
+/// Whether `url` names a host under `secure`, or under `plain` a loopback
+/// host (`127.0.0.1`, `localhost`, or `[::1]`).
+fn secure_or_loopback(url: &str, secure: &str, plain: &str) -> bool {
+    let host_follows = |scheme: &str| url.strip_prefix(scheme).filter(|rest| !rest.is_empty());
+    host_follows(secure).is_some()
+        || host_follows(plain).is_some_and(|rest| {
+            ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+                rest.strip_prefix(host)
+                    .is_some_and(|after| after.is_empty() || after.starts_with([':', '/']))
+            })
+        })
 }
 
 /// Bitget's account-wide dead-man switch (`countdown-cancel-all`): armed at
@@ -414,6 +433,27 @@ pub async fn fetch_definitions(
         ordered.push(def);
     }
     Ok(ordered)
+}
+
+/// One market's definition, for a caller outside any async runtime (such as
+/// wallet telemetry).
+pub fn fetch_definition_blocking(
+    rest_url: &str,
+    market: MarketId,
+) -> Result<MarketDefinition, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Bitget runtime init failed: {error}"))?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| format!("Bitget HTTP client: {error}"))?;
+    let symbol = market.symbol.clone();
+    runtime
+        .block_on(fetch_definitions(&client, rest_url, &[market]))?
+        .pop()
+        .ok_or_else(|| format!("Bitget does not list {symbol}"))
 }
 
 #[cfg(test)]
@@ -729,6 +769,16 @@ mod tests {
         assert!(BitgetNetwork::with_overrides(Some("http://rest.example.com"), None).is_err());
         assert!(BitgetNetwork::with_overrides(None, Some("ws://ws.example.com")).is_err());
         assert!(BitgetNetwork::with_overrides(Some("https://"), None).is_err());
+        // Plain text only to a loopback host.
+        let local = BitgetNetwork::with_overrides(
+            Some("http://127.0.0.1:8080"),
+            Some("ws://localhost:8081/v3/ws/private"),
+        )
+        .unwrap();
+        assert_eq!(local.rest_url(), "http://127.0.0.1:8080");
+        assert!(BitgetNetwork::with_overrides(Some("http://[::1]"), None).is_ok());
+        assert!(BitgetNetwork::with_overrides(Some("http://127.0.0.1.example.com"), None).is_err());
+        assert!(BitgetNetwork::with_overrides(None, Some("ws://localhostx")).is_err());
         assert_eq!(
             BitgetDeadManSwitch::default(),
             BitgetDeadManSwitch::Required

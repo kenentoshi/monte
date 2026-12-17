@@ -109,6 +109,7 @@ impl WalletMonitor {
             VenueConfig::Okx(v) => v.instrument.clone(),
             VenueConfig::Based(v) => v.instrument.clone(),
             VenueConfig::Binance(v) => v.instrument.clone(),
+            VenueConfig::Bitget(v) => v.instrument.clone(),
             VenueConfig::Bybit(v) => v.instrument.clone(),
             VenueConfig::Coinbase(v) => v.instrument.clone(),
             VenueConfig::Qfex(v) => v.instrument.clone(),
@@ -375,6 +376,16 @@ pub(crate) fn balance_reader(
                 quote: def.quote,
                 api_key,
                 api_secret,
+            }
+        }
+        VenueConfig::Bitget(v) => {
+            let definition = crate::bitget::bitget_definition(v)?;
+            BalanceSource::Bitget {
+                rest_url: crate::bitget::bitget_network(v)?.rest_url().to_owned(),
+                symbol: definition.symbol,
+                base: definition.base,
+                quote: definition.quote,
+                credentials: crate::bitget::bitget_credentials(v)?,
             }
         }
         VenueConfig::Bybit(v) => {

@@ -1,4 +1,5 @@
 pub(crate) mod binance;
+pub(crate) mod bitget;
 pub(crate) mod bybit;
 pub(crate) mod clmm;
 pub(crate) mod coinbase;
@@ -30,6 +31,10 @@ pub enum NetworkConfig {
 pub use binance::{
     BinanceCategoryConfig, BinanceNetworkConfig, BinanceVenueConfig, DEFAULT_BINANCE_API_KEY_ENV,
     DEFAULT_BINANCE_API_SECRET_ENV,
+};
+pub use bitget::{
+    BITGET_ORDERS_PER_SECOND, BitgetDeadManSwitchConfig, BitgetVenueConfig,
+    DEFAULT_BITGET_API_KEY_ENV, DEFAULT_BITGET_API_PASSPHRASE_ENV, DEFAULT_BITGET_API_SECRET_ENV,
 };
 pub use bybit::{
     BybitCategoryConfig, BybitNetworkConfig, BybitVenueConfig, DEFAULT_BYBIT_API_KEY_ENV,

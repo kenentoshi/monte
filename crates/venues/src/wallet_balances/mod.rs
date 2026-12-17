@@ -86,10 +86,13 @@ pub enum BalanceSource {
         api_key: String,
         api_secret: String,
     },
-    /// Bitget unified trading account (`/api/v3/account/assets`), signed
-    /// with the strategy's API key.
+    /// Bitget unified trading account (`/api/v3/account/assets`) and the
+    /// USDT-FUTURES contract's position (`/api/v3/position/current-position`),
+    /// signed with the strategy's API key.
     Bitget {
         rest_url: String,
+        /// The perpetual's Bitget symbol, e.g. `ETHUSDT`.
+        symbol: String,
         base: String,
         quote: String,
         credentials: crate::bitget::BitgetCredentials,
@@ -272,10 +275,11 @@ impl BalanceReader {
             ),
             BalanceSource::Bitget {
                 rest_url,
+                symbol,
                 base,
                 quote,
                 credentials,
-            } => bitget::read_bitget_balances(rest_url, base, quote, credentials),
+            } => bitget::read_bitget_balances(rest_url, symbol, base, quote, credentials),
             BalanceSource::Bybit {
                 rest_url,
                 category,
