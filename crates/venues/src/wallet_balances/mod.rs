@@ -1,6 +1,7 @@
 //! Read-only funding information for strategy telemetry. No signing or sends.
 //! Contract layouts follow the venue SDKs; amounts stay decimal strings.
 mod binance;
+mod bitget;
 mod evm;
 mod hellotrade;
 mod hyperliquid;
@@ -85,6 +86,14 @@ pub enum BalanceSource {
         api_key: String,
         api_secret: String,
     },
+    /// Bitget unified trading account (`/api/v3/account/assets`), signed
+    /// with the strategy's API key.
+    Bitget {
+        rest_url: String,
+        base: String,
+        quote: String,
+        credentials: crate::bitget::BitgetCredentials,
+    },
     Bybit {
         rest_url: String,
         category: crate::bybit::Category,
@@ -149,6 +158,7 @@ impl BalanceReader {
             | BalanceSource::Binance { .. }
             | BalanceSource::Bybit { .. } => {}
             BalanceSource::Extended(_)
+            | BalanceSource::Bitget { .. }
             | BalanceSource::Coinbase { .. }
             | BalanceSource::Polymarket(_)
             | BalanceSource::Qfex(_)
@@ -260,6 +270,12 @@ impl BalanceReader {
             } => binance::read_binance_balances(
                 rest_url, *category, symbol, base, quote, api_key, api_secret,
             ),
+            BalanceSource::Bitget {
+                rest_url,
+                base,
+                quote,
+                credentials,
+            } => bitget::read_bitget_balances(rest_url, base, quote, credentials),
             BalanceSource::Bybit {
                 rest_url,
                 category,

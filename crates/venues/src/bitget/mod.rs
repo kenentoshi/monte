@@ -17,6 +17,23 @@
 //! Both Bitget spot and USDT-settled linear perpetuals state all order book and
 //! trade quantities directly in base asset units (not contracts), so Bitget is
 //! a base-unit venue (`BASE_UNIT_VENUES`).
+//!
+//! Order entry ([`connect_bitget_live_venue`]) trades USDT-settled
+//! perpetuals of a unified trading account over the v3 private websocket.
+
+mod live;
+#[cfg(test)]
+mod order_entry_tests;
+mod orders;
+pub(crate) mod signing;
+mod units;
+
+pub use live::{
+    BitgetAccountSettings, BitgetLiveConfig, BitgetStartupInfo, BitgetSymbolConfig,
+    DEFAULT_BATCH_CANCEL_PER_SEC, connect_bitget_live_venue, fetch_bitget_account_settings,
+    fetch_bitget_account_uid,
+};
+pub use signing::{BitgetCredentials, api_key_fingerprint};
 
 use crate::market_rest::{
     DistinctNames, get_json, normalize_optional_positive, parse_positive_decimal, validate_symbol,
@@ -27,6 +44,82 @@ use std::collections::BTreeMap;
 /// The instrument ID prefix.
 pub const VENUE: &str = "BITGET";
 pub const DEFAULT_REST_URL: &str = "https://api.bitget.com";
+/// The v3 (unified trading account) private websocket.
+pub const DEFAULT_WS_PRIVATE_URL: &str = "wss://ws.bitget.com/v3/ws/private";
+
+/// Where order entry reaches Bitget: mainnet by default, or other HTTPS and
+/// WSS endpoints (such as a dedicated host) when configured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitgetNetwork {
+    rest_url: String,
+    ws_url: String,
+}
+
+impl Default for BitgetNetwork {
+    fn default() -> Self {
+        Self::mainnet()
+    }
+}
+
+impl BitgetNetwork {
+    pub fn mainnet() -> Self {
+        Self {
+            rest_url: DEFAULT_REST_URL.to_owned(),
+            ws_url: DEFAULT_WS_PRIVATE_URL.to_owned(),
+        }
+    }
+
+    /// Mainnet with either endpoint replaced; a REST URL must be `https://`
+    /// and a websocket URL `wss://`.
+    pub fn with_overrides(rest_url: Option<&str>, ws_url: Option<&str>) -> Result<Self, String> {
+        let mut network = Self::mainnet();
+        if let Some(url) = rest_url {
+            let url = url.trim().trim_end_matches('/');
+            if !url.starts_with("https://") || url.len() <= "https://".len() {
+                return Err(format!("Bitget rest_url {url:?} must be an https:// URL"));
+            }
+            network.rest_url = url.to_owned();
+        }
+        if let Some(url) = ws_url {
+            let url = url.trim();
+            if !url.starts_with("wss://") || url.len() <= "wss://".len() {
+                return Err(format!("Bitget ws_url {url:?} must be a wss:// URL"));
+            }
+            network.ws_url = url.to_owned();
+        }
+        Ok(network)
+    }
+
+    /// Plain-text local endpoints for a fake venue in tests.
+    #[cfg(test)]
+    pub(crate) fn local(rest_url: &str, ws_url: &str) -> Self {
+        Self {
+            rest_url: rest_url.to_owned(),
+            ws_url: ws_url.to_owned(),
+        }
+    }
+
+    pub fn rest_url(&self) -> &str {
+        &self.rest_url
+    }
+
+    pub fn ws_url(&self) -> &str {
+        &self.ws_url
+    }
+}
+
+/// Bitget's account-wide dead-man switch (`countdown-cancel-all`): armed at
+/// startup and refreshed while trading, so Bitget cancels every open order
+/// if this process stops refreshing it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BitgetDeadManSwitch {
+    /// Arm it at startup (failing startup if it cannot be armed) and refresh
+    /// it every 15 s.
+    #[default]
+    Required,
+    /// Never arm it; startup logs a warning.
+    Off,
+}
 /// Bumped when [`MarketDefinition`] changes shape.
 pub const DEFINITION_SCHEMA_VERSION: u32 = 1;
 
@@ -619,5 +712,26 @@ mod tests {
 
         let with_unknown = json.replacen('}', r#","extra":1}"#, 1);
         assert!(serde_json::from_str::<MarketDefinition>(&with_unknown).is_err());
+    }
+
+    #[test]
+    fn network_overrides_must_be_https_and_wss() {
+        let mainnet = BitgetNetwork::default();
+        assert_eq!(mainnet.rest_url(), DEFAULT_REST_URL);
+        assert_eq!(mainnet.ws_url(), DEFAULT_WS_PRIVATE_URL);
+        let custom = BitgetNetwork::with_overrides(
+            Some("https://rest.example.com/"),
+            Some("wss://ws.example.com/v3/ws/private"),
+        )
+        .unwrap();
+        assert_eq!(custom.rest_url(), "https://rest.example.com");
+        assert_eq!(custom.ws_url(), "wss://ws.example.com/v3/ws/private");
+        assert!(BitgetNetwork::with_overrides(Some("http://rest.example.com"), None).is_err());
+        assert!(BitgetNetwork::with_overrides(None, Some("ws://ws.example.com")).is_err());
+        assert!(BitgetNetwork::with_overrides(Some("https://"), None).is_err());
+        assert_eq!(
+            BitgetDeadManSwitch::default(),
+            BitgetDeadManSwitch::Required
+        );
     }
 }
