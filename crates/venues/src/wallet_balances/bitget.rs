@@ -231,6 +231,13 @@ mod tests {
             amount(long).unwrap(),
             ("ETH".to_owned(), "0.05".to_owned(), "position".to_owned())
         );
+        // The row mainnet returned for 0.01 held long; its negative
+        // `openFeeTotal` is the opening fee and is not read.
+        let mainnet = r#"[{"category":"USDT-FUTURES","symbol":"ETHUSDT","marginCoin":"USDT",
+                          "holdMode":"one_way_mode","posSide":"long","marginMode":"crossed",
+                          "leverage":"20","total":"0.01","available":"0.01","frozen":"0",
+                          "avgPrice":"1475.09","openFeeTotal":"-0.0033927"}]"#;
+        assert_eq!(amount(mainnet).unwrap().1, "0.01");
         assert_eq!(amount(short).unwrap().1, "-0.03");
         assert_eq!(amount("null").unwrap().1, "0");
         assert_eq!(amount("[]").unwrap().1, "0");

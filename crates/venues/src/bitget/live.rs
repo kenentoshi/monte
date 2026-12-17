@@ -63,6 +63,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The account-wide dead-man switch's countdown, refreshed every
 /// [`Timing::dcp_refresh`].
 pub(super) const DEAD_MAN_SWITCH_SECS: u64 = 30;
+/// `batch-cancel` frames a second unless configured: below the
+/// `rateLimit.limit` of 30 that mainnet reports on its `batch-cancel`
+/// answers, and raised toward it with `batch_cancel_per_sec`.
 pub const DEFAULT_BATCH_CANCEL_PER_SEC: u32 = 5;
 /// The `orders_per_second` caps accepted: one frame a second would be all
 /// reserve, so openings could never go.

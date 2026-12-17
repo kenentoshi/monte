@@ -51,7 +51,8 @@ pub struct BitgetVenueConfig {
     #[serde(default)]
     pub dead_man_switch: BitgetDeadManSwitchConfig,
     /// `batch-cancel` frames a second at most (at least 1); past it, cancels
-    /// go one by one. Unset, the venue's default (5) applies.
+    /// go one by one. Unset, the venue's default (5) applies; mainnet reports
+    /// a `rateLimit.limit` of 30 on `batch-cancel` answers.
     #[serde(default)]
     pub batch_cancel_per_sec: Option<u32>,
     /// An optional cap on request frames over any rolling second, within

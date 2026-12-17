@@ -695,7 +695,10 @@ impl BitgetRest {
         }
     }
 
-    /// `POST /api/v3/trade/cancel-symbol-order`: one line an order.
+    /// `POST /api/v3/trade/cancel-symbol-order`: one line an order, each
+    /// naming only its `orderId` and `clientOid`. With no order resting on
+    /// `symbol`, Bitget answers `25204` rather than an empty list: none to
+    /// cancel, as a single cancel's `NotFound` is an order already gone.
     pub(crate) async fn cancel_symbol_order(
         &self,
         symbol: &str,
@@ -705,9 +708,14 @@ impl BitgetRest {
             category: REST_CATEGORY,
             symbol,
         };
-        let text = self
+        let text = match self
             .post("/api/v3/trade/cancel-symbol-order", &body, what)
-            .await?;
+            .await
+        {
+            Ok(text) => text,
+            Err(RestError::NotFound(_)) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
         Ok(Self::lines(&text, what)?.iter().map(line_of).collect())
     }
 

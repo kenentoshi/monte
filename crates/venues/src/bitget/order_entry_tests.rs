@@ -3,7 +3,7 @@
 //! transition), and the live session against a fake Bitget websocket and
 //! REST venue.
 
-use super::live::rest::{BitgetRest, RestError};
+use super::live::rest::{BitgetRest, CancelLine, RestError};
 use super::live::{BitgetLiveConfig, RecoveryLimits, Timing, spawn_live_venue_with};
 use super::orders::{
     BitgetOrders, CancelOutcome, CancelState, FillRow, MAX_BATCH_CANCEL, MAX_IN_FLIGHT,
@@ -952,6 +952,189 @@ fn batch_cancel_answers_each_order_and_leaves_the_unanswered_to_the_watchdog() {
     assert!(singles.iter().all(|frame| frame["topic"] == "cancel-order"));
 }
 
+/// Two resting orders, acknowledged, with a cancel of each sent as one
+/// `batch-cancel` frame.
+fn batch_cancel_of_two(h: &mut Harness) -> (InternalOrderId, InternalOrderId, Value) {
+    let a = h.submit(Kind::Gtc, Side::Buy, 1000.0, 0.02);
+    let b = h.submit(Kind::Gtc, Side::Buy, 1000.0, 0.02);
+    for frame in h.flush(true) {
+        let order_id = format!("oid-{}", frame["args"][0]["clientOid"].as_str().unwrap());
+        h.recv(ack(&frame, &order_id));
+    }
+    h.cancel(&a);
+    h.cancel(&b);
+    let batch = h.flush(true).remove(0);
+    assert_eq!(batch["topic"], "batch-cancel");
+    (a, b, batch)
+}
+
+/// `batch-cancel` as mainnet answers it. A batch of one resting order and
+/// one gone succeeds as a frame with a line an order, the gone one `25204`
+/// without an `orderId`; it ends like a single cancel's `25204`. A batch of
+/// orders all gone is an `error` frame naming the request, with no lines: a
+/// refusal of the request, not of the connection, so each order is
+/// cancelled again on its own, which ends the same way.
+#[test]
+fn batch_cancel_reads_mainnet_mixed_and_all_gone_answers() {
+    let mut h = Harness::new();
+    let (live, gone, batch) = batch_cancel_of_two(&mut h);
+    let gone_cloid = h.cloid(&gone);
+    h.recv(json!({
+        "event": "trade", "id": batch["id"], "topic": "batch-cancel",
+        "code": "0", "msg": "Success",
+        "args": [
+            {"code": "0", "msg": "Success", "orderId": format!("oid-{}", h.cloid(&live)),
+             "clientOid": h.cloid(&live)},
+            {"code": "25204", "msg": "Order does not exist", "clientOid": gone_cloid}
+        ]
+    }));
+    assert_eq!(h.status(&live), OrderStatus::PendingCancel);
+    // Gone before the cancel reached it: its own state says filled or not.
+    assert_eq!(h.status(&gone), OrderStatus::PendingFill);
+    assert!(h.due().contains(&(gone_cloid, QueryKind::Info)));
+    assert!(h.orders.take_needs_recovery().is_none());
+
+    let mut h = Harness::new();
+    let (a, b, batch) = batch_cancel_of_two(&mut h);
+    h.recv(json!({
+        "event": "error", "id": batch["id"], "code": "25204", "msg": "Order does not exist"
+    }));
+    assert!(h.orders.take_needs_recovery().is_none());
+    assert_eq!(h.status(&a), OrderStatus::PendingCancel);
+    assert_eq!(h.status(&b), OrderStatus::PendingCancel);
+    let singles = h.flush(true);
+    assert_eq!(singles.len(), 2);
+    assert!(singles.iter().all(|frame| frame["topic"] == "cancel-order"));
+    for single in &singles {
+        h.recv(error_reply(single, "25204", "Order does not exist"));
+    }
+    assert_eq!(h.status(&a), OrderStatus::PendingFill);
+    assert_eq!(h.status(&b), OrderStatus::PendingFill);
+    let due = h.due();
+    for id in [&a, &b] {
+        assert!(due.contains(&(h.cloid(id), QueryKind::Info)), "{due:?}");
+    }
+}
+
+/// A mainnet `fill` row of 0.01 ETHUSDT taken at `price`, its taker fee
+/// `fee` in USDT as `feeDetail` writes it.
+fn mainnet_taker_fill(cloid: &str, exec_id: &str, side: &str, price: &str, fee: &str) -> Value {
+    json!({
+        "category": "usdt-futures", "symbol": SYMBOL, "orderId": format!("oid-{cloid}"),
+        "clientOid": cloid, "execId": exec_id, "side": side, "orderType": "limit",
+        "execPrice": price, "execQty": "0.01", "tradeScope": "taker",
+        "feeDetail": [{"feeCoin": "USDT", "fee": fee}],
+        "execTime": "1797520514462", "createdTime": "1797520514462",
+        "updatedTime": "1797520514462"
+    })
+}
+
+/// A taker order as mainnet reported it: its `order` snapshot, `filled`,
+/// arrives before its `fill`, both stamped `1797520514462`, and the fill's
+/// `feeDetail.fee` is positive for the fee paid (the position's
+/// `openFeeTotal` shows the same fee negative, and is not read). Monte's
+/// `fee_quote` is positive for a fee paid and negative for a rebate, so the
+/// sign is kept, whether the fill comes pushed or read over REST.
+#[test]
+fn a_mainnet_taker_fill_after_its_filled_snapshot_books_its_fee_as_paid() {
+    let mut h = Harness::new();
+    let buy = h.submit(Kind::Ioc, Side::Buy, 1476.0, 0.01);
+    let place = h.flush(true).remove(0);
+    let cloid = h.cloid(&buy);
+    h.recv(ack(&place, &format!("oid-{cloid}")));
+    h.recv(order_push(&cloid, "filled", "0.01", 1797520514462, ""));
+    assert_eq!(h.terminal_events(&buy), 0, "the fill is still to come");
+    h.recv(json!({
+        "action": "snapshot", "arg": {"instType": "UTA", "topic": "fill"},
+        "ts": 1797520514462u64,
+        "data": [mainnet_taker_fill(&cloid, "x1", "buy", "1475.09", "0.003392707")]
+    }));
+    match h
+        .events
+        .iter()
+        .find(|e| matches!(e, OrderEvent::Filled { .. }))
+    {
+        Some(OrderEvent::Filled {
+            fee_quote,
+            liquidity,
+            side,
+            price,
+            quantity,
+            left_book,
+            ..
+        }) => {
+            assert!((fee_quote - 0.003392707).abs() < 1e-12, "{fee_quote}");
+            assert_eq!(*liquidity, FillLiquidity::Aggressive);
+            assert_eq!(*side, Side::Buy);
+            assert!((price - 1475.09).abs() < 1e-9);
+            assert!((quantity - 0.01).abs() < 1e-12);
+            assert!(*left_book);
+        }
+        other => panic!("expected a fill, got {other:?}"),
+    }
+    assert_eq!(h.status(&buy), OrderStatus::Filled);
+    assert_eq!(h.terminal_events(&buy), 1);
+    assert_eq!(h.orders.position_steps(), 1);
+
+    // The closing sell, its fill read over REST.
+    let sell = h.submit(Kind::Ioc, Side::Sell, 1474.0, 0.01);
+    let place = h.flush(true).remove(0);
+    let cloid = h.cloid(&sell);
+    h.recv(ack(&place, &format!("oid-{cloid}")));
+    h.recv(order_push(&cloid, "filled", "0.01", 1797520514900, ""));
+    let mut row = mainnet_taker_fill(&cloid, "x2", "sell", "1475.52", "0.00339369");
+    row["category"] = json!("USDT-FUTURES");
+    let text = row.to_string();
+    let row = serde_json::from_str::<FillRow<'_>>(&text)
+        .unwrap()
+        .into_owned();
+    h.fills(&cloid, RestOutcome::Found(vec![row])).unwrap();
+    let fee_quote = h
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            OrderEvent::Filled { fee_quote, .. } => Some(*fee_quote),
+            _ => None,
+        })
+        .unwrap();
+    assert!((fee_quote - 0.00339369).abs() < 1e-12, "{fee_quote}");
+    assert_eq!(h.status(&sell), OrderStatus::Filled);
+    assert_eq!(h.orders.position_steps(), 0);
+}
+
+/// A `post_only` order that would cross, as mainnet reports it after
+/// acknowledging it: `cancelled` with `post_only_fill_cancel`, nothing
+/// filled, and an empty `feeDetail`.
+#[test]
+fn a_mainnet_post_only_cross_after_its_ack_is_rejected_once() {
+    let mut h = Harness::new();
+    let id = h.submit(Kind::PostOnly, Side::Buy, 1480.0, 0.01);
+    let place = h.flush(true).remove(0);
+    let cloid = h.cloid(&id);
+    h.recv(ack(&place, &format!("oid-{cloid}")));
+    assert_eq!(h.status(&id), OrderStatus::PendingSubmit);
+    let push = order_push(
+        &cloid,
+        "cancelled",
+        "0",
+        1797520515000,
+        "post_only_fill_cancel",
+    );
+    assert_eq!(push["data"][0]["feeDetail"], json!([]));
+    h.recv(push);
+    assert!(matches!(
+        h.events.last(),
+        Some(OrderEvent::Rejected {
+            reason: RejectReason::PostOnlyWouldCross(_),
+            ..
+        })
+    ));
+    assert_eq!(h.status(&id), OrderStatus::Rejected);
+    assert_eq!(h.terminal_events(&id), 1);
+    assert_eq!(h.orders.position_steps(), 0);
+}
+
 /// Fills beyond what Bitget reports, and fills of an ended order, are
 /// fatal; duplicates are not.
 #[test]
@@ -1715,6 +1898,11 @@ fn fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState>>
             } else {
                 std::mem::take(&mut s.book)
             };
+            if book.is_empty() && !s.resting.iter().any(|(_, sym, _, _)| sym == SYMBOL) {
+                // Mainnet answers a contract with nothing resting this way,
+                // not with an empty list.
+                return ok_err("25204", "Order does not exist");
+            }
             let lines: Vec<Value> = book
                 .iter()
                 .map(|(cloid, oid)| json!({"orderId": oid, "clientOid": cloid}))
@@ -3075,6 +3263,46 @@ fn a_position_row_without_its_size_or_side_is_an_error_never_flat() {
             ),
         }
     }
+}
+
+/// The row mainnet's `current-position` returned while 0.01 ETHUSDT was
+/// held long, every field it carried that is not an account's (its
+/// `openFeeTotal` is the opening fee, negative): one step long.
+#[test]
+fn a_mainnet_long_position_row_reads_its_size() {
+    let server = FakeBitget::start(FakeState {
+        position: json!([{
+            "category": "USDT-FUTURES", "symbol": SYMBOL, "marginCoin": "USDT",
+            "holdMode": "one_way_mode", "posSide": "long", "marginMode": "crossed",
+            "leverage": "20", "total": "0.01", "available": "0.01", "frozen": "0",
+            "avgPrice": "1475.09", "openFeeTotal": "-0.0033927",
+            "createdTime": "1797520514462", "updatedTime": "1797520514462"
+        }]),
+        ..FakeState::default()
+    });
+    let rest = rest_client(&server);
+    assert_eq!(block_on(rest.position_steps(&units())), Ok(1));
+}
+
+/// `cancel-symbol-order` as mainnet answers it: a line an order naming only
+/// its `orderId` and `clientOid`, with no code of its own, each a cancel
+/// taken; and, with nothing resting on the contract, `25204`, which is no
+/// order to cancel rather than a failure.
+#[test]
+fn cancel_symbol_order_reads_mainnet_lines_and_an_empty_contract() {
+    let server = FakeBitget::start(FakeState::default());
+    {
+        let mut s = server.state.lock().unwrap();
+        s.book.insert("bg_a".to_owned(), "oid-a".to_owned());
+        s.book.insert("bg_b".to_owned(), "oid-b".to_owned());
+    }
+    let rest = rest_client(&server);
+    assert_eq!(
+        block_on(rest.cancel_symbol_order(SYMBOL)),
+        Ok(vec![CancelLine::Taken, CancelLine::Taken])
+    );
+    assert_eq!(block_on(rest.cancel_symbol_order(SYMBOL)), Ok(Vec::new()));
+    assert_eq!(server.state.lock().unwrap().cancel_symbol_calls, 2);
 }
 
 /// Lists are read by their cursor to the end, short pages included, and a
