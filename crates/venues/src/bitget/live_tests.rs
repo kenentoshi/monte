@@ -7,13 +7,16 @@ use super::live::{
 use super::order_tests::{INSTRUMENT, SYMBOL, T, answer, brief, definition, fill, order, push};
 use super::orders::CodeKind;
 use super::units::OrderUnits;
-use super::{BitgetCredentials, BitgetNetwork, block_on};
+use super::{
+    BitgetCredentials, BitgetNetwork, DcpLease, OrderSnapshot, OrderSnapshotHandle, block_on,
+};
 use crate::live_session::RecoveryLimits;
 use crate::worker::WorkerVenue;
 use futures_util::{SinkExt, StreamExt};
 use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
 use monte_execution::{
-    CancelOrderRequest, ExecutionVenue, OrderEvent, ReplaceOrderRequest, SubmitOrderRequest,
+    CancelOrderRequest, ExecutionError, ExecutionVenue, FatalKind, OrderEvent, ReplaceOrderRequest,
+    SubmitOrderRequest,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -47,6 +50,10 @@ pub(crate) struct State {
     /// Websocket requests by connection, named by their topic or op.
     frames: Vec<(usize, String, Value)>,
     conns: Vec<UnboundedSender<Message>>,
+    /// When each `countdown-cancel-all` came.
+    countdowns_at: Vec<Instant>,
+    /// How many `countdown-cancel-all` calls had come as each placement did.
+    countdowns_at_place: Vec<usize>,
 }
 
 impl State {
@@ -83,6 +90,9 @@ impl State {
         let (route, query) = path.split_once('?').unwrap_or((path, ""));
         let route = route.trim_start_matches("/api/v3/");
         self.calls.push((route.to_owned(), body.clone()));
+        if route == COUNTDOWN {
+            self.countdowns_at.push(Instant::now());
+        }
         if let Some(at) = self.scripted.iter().position(|answer| answer.0 == route) {
             let (_, status, code, data) = self.scripted.remove(at);
             return (status, code, data);
@@ -148,6 +158,10 @@ impl State {
         let frame: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({"op": text}));
         let name = frame["topic"].as_str().or(frame["op"].as_str()).unwrap();
         self.frames.push((conn, name.to_owned(), frame.clone()));
+        if name == "place-order" {
+            let armed = self.called(COUNTDOWN);
+            self.countdowns_at_place.push(armed);
+        }
         if self.mute.contains(&(conn, name)) || self.mute.contains(&(0, name)) {
             return Vec::new();
         }
@@ -333,8 +347,19 @@ struct Live {
     seen: Vec<String>,
 }
 
+/// The handles a takeover shares with the worker, put on `config`.
+fn take_over(config: &mut Config, lease: &Arc<DcpLease>) -> Arc<OrderSnapshotHandle> {
+    let handle = Arc::new(OrderSnapshotHandle::default());
+    config.dcp_lease = Some(Arc::clone(lease));
+    config.order_snapshot = Some(Arc::clone(&handle));
+    handle
+}
+
 impl Live {
-    fn start(fake: &Fake, change: impl FnOnce(&mut Config, &mut Timing)) -> Result<Self, String> {
+    fn with(
+        fake: &Fake,
+        change: impl FnOnce(&mut Config, &mut Timing, &mut RecoveryLimits),
+    ) -> Result<Self, String> {
         let mut config = Config {
             instrument: InstrumentId::from(INSTRUMENT),
             symbol: SYMBOL.to_owned(),
@@ -346,21 +371,44 @@ impl Live {
             dead_man_switch: true,
             batch_cancel_per_sec: 5,
             orders_per_second: None,
+            dcp_lease: None,
+            order_snapshot: None,
         };
         let mut timing = TIMING;
         (timing.ping, timing.pong_timeout) = (ms(150), ms(400));
         (timing.handshake, timing.rotation_retry) = (ms(600), ms(300));
         (timing.dcp_refresh, timing.watchdog) = (ms(300), ms(50));
-        change(&mut config, &mut timing);
         let mut lim = RecoveryLimits::default();
         (lim.reconnect, lim.settle, lim.poll) = (ms(5_000), ms(5_000), ms(50));
+        change(&mut config, &mut timing, &mut lim);
         let (venue, _) = spawn_live_venue_with(config, lim, timing).map_err(|e| e.to_string())?;
         let seen = Vec::new();
         Ok(Self { venue, seen })
     }
 
+    fn start(fake: &Fake, change: impl FnOnce(&mut Config, &mut Timing)) -> Result<Self, String> {
+        Self::with(fake, |config, timing, _| change(config, timing))
+    }
+
     fn on(fake: &Fake) -> Self {
         Self::start(fake, |_, _| {}).unwrap()
+    }
+
+    /// With a takeover's lease and snapshot; no refresh falls due, so any
+    /// arming after the first is the lease's doing.
+    fn leased(fake: &Fake, lease: &Arc<DcpLease>) -> (Self, Arc<OrderSnapshotHandle>) {
+        let mut handle = None;
+        let live = Self::start(fake, |config, timing| {
+            handle = Some(take_over(config, lease));
+            timing.dcp_refresh = ms(3_600_000);
+        });
+        (live.unwrap(), handle.unwrap())
+    }
+
+    /// The error the venue stopped on, once it has.
+    fn fatal(&mut self) -> ExecutionError {
+        until("a fatal error", || self.venue.check_health().is_err());
+        self.venue.check_health().unwrap_err()
     }
 
     fn rotating(fake: &Fake, after: Duration) -> Self {
@@ -421,6 +469,7 @@ fn submit_request(id: &str, price: f64) -> SubmitOrderRequest {
         time_in_force: TimeInForce::Gtc,
         post_only: true,
         reference_price: None,
+        reduce_only: false,
     }
 }
 
@@ -523,14 +572,16 @@ fn malformed_rest_pages_cannot_confirm_an_empty_account() {
     assert!(error.contains("repeated a page cursor"), "{error}");
 }
 
+/// A fatal error that leaves the account ours sweeps it, as below.
 #[test]
 fn empty_sweep_does_not_disarm_while_a_placement_can_still_land() {
     let fake = Fake::start(|state| state.mute.push((1, "place-order")));
     let mut live = Live::on(&fake);
     live.submit("a", 1000.0);
     fake.wait("placement", |state| state.sent(1, "place-order") > 0);
-    fake.push(1, "order", order("someone-else", "live", "0", 0));
-    live.fails("did not place");
+    fake.push(1, "fill", fill("a", "", "0.01", "0.001"));
+    live.fails("no execId");
+    assert_eq!(live.fatal().fatal_kind(), FatalKind::Other);
     drop(live);
     assert!(!fake.calls(CANCEL_ALL).is_empty());
     assert!(
@@ -638,6 +689,7 @@ fn recovery_deadline_bounds_a_hung_order_read() {
     fake.answer("trade/order-info", 0, "", Value::Null);
     fake.close(1);
     live.fails("recovery deadline exceeded");
+    assert_eq!(live.fatal().fatal_kind(), FatalKind::Transport);
 }
 
 /// Arming the switch again, safe to run twice, is also retried when an answer is
@@ -672,9 +724,10 @@ fn recovery_retries_what_may_pass_and_not_a_refusal() {
     }
 }
 
-/// The switch stays armed while REST cancels are refused and the order rests.
+/// A fatal error that leaves the account ours sweeps it and disarms the switch,
+/// which stays armed while REST cancels are refused and the order rests.
 #[test]
-fn a_foreign_order_stops_the_venue_and_sweeps_its_orders() {
+fn a_fatal_error_sweeps_the_contract_and_disarms_once_it_is_clear() {
     for stuck in [false, true] {
         let fake = Fake::start(|_| {});
         let mut live = Live::on(&fake);
@@ -682,12 +735,400 @@ fn a_foreign_order_stops_the_venue_and_sweeps_its_orders() {
         for route in [CANCEL_ALL, "trade/cancel-batch", "trade/cancel-order"] {
             (0..300 * usize::from(stuck)).for_each(|_| fake.answer(route, 400, "40054", json!(0)));
         }
-        fake.push(1, "order", order("someone-else", "live", "0", 0));
-        live.fails("did not place");
+        let cloid = fake.state().orders[0]["clientOid"].clone();
+        let fee_in_another_coin = json!({"feeDetail": [{"feeCoin": "BGB", "fee": "1"}]});
+        let mut row = fill(cloid.as_str().unwrap(), "e1", "0.01", "0.001");
+        row["feeDetail"] = fee_in_another_coin["feeDetail"].clone();
+        fake.push(1, "fill", row);
+        live.fails("BGB");
         drop(live);
         let disarmed = fake.calls(COUNTDOWN).pop().unwrap()["countdown"] == "0";
         assert_eq!((disarmed, fake.is_clear()), (!stuck, !stuck));
     }
+}
+
+/// Someone else's order on the account: a sweep of the contract would cancel
+/// theirs too, so with no takeover to come the worker cancels its own by ID,
+/// and the switch stays armed.
+#[test]
+fn a_foreign_order_stops_the_venue_and_cancels_only_its_own_orders() {
+    let fake = Fake::start(|_| {});
+    let mut live = Live::on(&fake);
+    live.place("a");
+    fake.state().rest_elsewhere(FUTURES, SYMBOL, 1);
+    fake.push(1, "order", order("someone-else", "live", "0", 0));
+    assert_eq!(live.fatal().fatal_kind(), FatalKind::ForeignOrder);
+    live.fails("did not place");
+    drop(live);
+    let state = fake.state();
+    let live_orders = state
+        .orders
+        .iter()
+        .filter(|row| row["orderStatus"] == "live");
+    let left: Vec<_> = live_orders.map(|row| row["orderId"].clone()).collect();
+    assert_eq!(left, [json!("o0")], "ours cancelled, theirs left");
+    assert_eq!(state.called(CANCEL_ALL), 0, "swept the contract");
+    assert!(state.calls.iter().all(|(_, body)| body["countdown"] != "0"));
+}
+
+/// A foreign order, a liquidation, or a position that is not what our fills
+/// add up to: nothing on the contract is swept, the switch is not disarmed
+/// even with a permit, and the order of ours still resting is left, by its
+/// `clientOid`, to the takeover.
+#[test]
+fn an_untrusted_account_is_neither_swept_nor_disarmed() {
+    for kind in [
+        FatalKind::ForeignOrder,
+        FatalKind::Liquidation,
+        FatalKind::PositionMismatch,
+    ] {
+        let fake = Fake::start(|_| {});
+        let lease = Arc::new(DcpLease::default());
+        lease.permit_disarm();
+        let mut handle = None;
+        let mut live = Live::with(&fake, |config, timing, limits| {
+            handle = Some(take_over(config, &lease));
+            timing.dcp_refresh = ms(3_600_000);
+            limits.settle = ms(600);
+        })
+        .unwrap();
+        let handle = handle.unwrap();
+        live.place("ours");
+        assert_eq!(handle.read(), None, "a snapshot while trading");
+        let ours = fake.state().orders[0].clone();
+        fake.state().rest_elsewhere(FUTURES, SYMBOL, 1);
+        // Recovery sweeps before it reads the position: that one is its own.
+        let sweeps = match kind {
+            FatalKind::ForeignOrder => {
+                fake.push(1, "order", order("someone-else", "live", "0", 0));
+                0
+            }
+            FatalKind::Liquidation => {
+                let mut row = order(ours["clientOid"].as_str().unwrap(), "live", "0", 0);
+                row["delegateType"] = json!("liquidation");
+                fake.push(1, "order", row);
+                0
+            }
+            _ => {
+                let off = json!([{"symbol": SYMBOL, "posSide": "long", "total": "0.01"}]);
+                fake.state().position = off;
+                fake.close(1);
+                1
+            }
+        };
+        let error = live.fatal();
+        assert_eq!(error.fatal_kind(), kind, "{error}");
+        let snapshot = handle.read().expect("a fatal venue has its snapshot");
+        std::thread::sleep(ms(400));
+        {
+            let state = fake.state();
+            assert_eq!(
+                state.called(CANCEL_ALL),
+                sweeps,
+                "{kind:?}: swept the contract"
+            );
+            let cancels = ["trade/cancel-batch", "trade/cancel-order"].map(|to| state.called(to));
+            assert_eq!(cancels, [0, 0], "{kind:?}");
+            if sweeps == 0 {
+                let live = state
+                    .orders
+                    .iter()
+                    .filter(|row| row["orderStatus"] == "live");
+                assert_eq!(live.count(), 2, "{kind:?}: an order is gone");
+                let [order] = snapshot.orders.as_slice() else {
+                    panic!("{snapshot:?}");
+                };
+                assert_eq!(order.internal_order_id.as_str(), "ours");
+                assert_eq!(order.client_oid.as_deref(), ours["clientOid"].as_str());
+                let venue_order_id = order.venue_order_id.as_ref().unwrap();
+                assert_eq!(venue_order_id.as_str(), ours["orderId"].as_str().unwrap());
+                assert!(order.accepted);
+            }
+        }
+        drop(live);
+        let disarmed = fake
+            .calls(COUNTDOWN)
+            .iter()
+            .any(|body| body["countdown"] == "0");
+        assert!(!disarmed, "{kind:?}: disarmed");
+    }
+}
+
+/// A venue lost to its connection sweeps the contract. With a lease it
+/// disarms the switch only once permitted. A position recovery could not read
+/// is a transport failure, not a mismatch.
+#[test]
+fn a_lost_venue_sweeps_and_disarms_only_as_its_lease_permits() {
+    for (leased, permitted, disarms) in [
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let fake = Fake::start(|_| {});
+        let lease = Arc::new(DcpLease::default());
+        if permitted {
+            lease.permit_disarm();
+        }
+        let mut live = Live::with(&fake, |config, timing, limits| {
+            if leased {
+                take_over(config, &lease);
+            }
+            timing.dcp_refresh = ms(3_600_000);
+            limits.settle = ms(600);
+        })
+        .unwrap();
+        let route = "position/current-position";
+        (0..100).for_each(|_| fake.answer(route, 400, "40010", Value::Null));
+        fake.close(1);
+        assert_eq!(live.fatal().fatal_kind(), FatalKind::Transport);
+        drop(live);
+        let state = fake.state();
+        assert!(
+            state.called(CANCEL_ALL) >= 2,
+            "recovery's sweep and the fatal one"
+        );
+        let disarmed = state.calls.iter().any(|(_, body)| body["countdown"] == "0");
+        assert_eq!(disarmed, disarms, "leased {leased}, permitted {permitted}");
+    }
+}
+
+/// A clean close leaves a snapshot too, and disarms the switch only with a
+/// permit.
+#[test]
+fn a_clean_close_disarms_only_with_a_permit() {
+    for permitted in [false, true] {
+        let fake = Fake::start(|_| {});
+        let lease = Arc::new(DcpLease::default());
+        let (live, handle) = Live::leased(&fake, &lease);
+        if permitted {
+            lease.permit_disarm();
+        }
+        drop(live);
+        let countdowns = fake.calls(COUNTDOWN);
+        let want: &[&str] = if permitted { &["30", "0"] } else { &["30"] };
+        let want: Vec<_> = want.iter().map(|secs| json!({"countdown": secs})).collect();
+        assert_eq!(countdowns, want);
+        assert_eq!(handle.read(), Some(OrderSnapshot::default()));
+    }
+}
+
+/// Startup, the first place the switch is armed: a lease that ran out before
+/// it is not armed, opening orders wait, and the renewal arms the switch
+/// before any of them goes.
+#[test]
+fn a_lease_expired_at_startup_is_not_armed_and_openings_wait_for_its_renewal() {
+    let fake = Fake::start(|_| {});
+    let lease = Arc::new(DcpLease::new(ms(400)));
+    std::thread::sleep(ms(450));
+    let (mut live, _) = Live::leased(&fake, &lease);
+    live.submit("a", 1000.0);
+    std::thread::sleep(ms(200));
+    assert_eq!(
+        fake.state().called(COUNTDOWN),
+        0,
+        "armed under an expired lease"
+    );
+    assert_eq!(
+        fake.state().sent(1, "place-order"),
+        0,
+        "an unguarded opening"
+    );
+    lease.touch(Instant::now());
+    live.wait("a accepted");
+    assert_eq!(fake.state().countdowns_at_place, [1]);
+}
+
+/// The periodic refresh, the second: it stops with the lease, and the renewal
+/// arms the switch long before the next refresh, openings held until Bitget
+/// has confirmed it.
+#[test]
+fn refreshes_stop_with_the_lease_and_its_renewal_arms_before_openings() {
+    let fake = Fake::start(|_| {});
+    let lease = Arc::new(DcpLease::new(ms(400)));
+    let mut live = Live::start(&fake, |config, timing| {
+        take_over(config, &lease);
+        timing.dcp_refresh = ms(100);
+    })
+    .unwrap();
+    until("refreshes", || {
+        lease.touch(Instant::now());
+        fake.state().called(COUNTDOWN) >= 4
+    });
+    // The engine hangs.
+    std::thread::sleep(ms(500));
+    let stopped_at = fake.state().called(COUNTDOWN);
+    live.submit("a", 1000.0);
+    std::thread::sleep(ms(400));
+    assert_eq!(
+        fake.state().called(COUNTDOWN),
+        stopped_at,
+        "refreshed for a hung engine"
+    );
+    assert_eq!(fake.state().sent(1, "place-order"), 0);
+    // It resumes, and the first arming is refused: still nothing goes.
+    fake.answer(COUNTDOWN, 429, "429", Value::Null);
+    let mut resubmitted = 0;
+    until("a placement", || {
+        lease.touch(Instant::now());
+        let refused = live
+            .venue
+            .poll()
+            .iter()
+            .any(|event| matches!(event, OrderEvent::Rejected { .. }));
+        if refused {
+            // Recovery refused what was queued; the strategy quotes again.
+            resubmitted += 1;
+            live.submit(&format!("b{resubmitted}"), 1000.0);
+        }
+        !fake.state().countdowns_at_place.is_empty()
+    });
+    let armed = fake.state().countdowns_at_place[0];
+    assert!(
+        armed >= stopped_at + 2,
+        "placed after {armed} armings, {stopped_at} before the lapse"
+    );
+}
+
+/// The renewal itself arms the switch, not the next refresh.
+#[test]
+fn a_renewed_lease_arms_the_switch_at_once() {
+    let fake = Fake::start(|_| {});
+    let lease = Arc::new(DcpLease::new(ms(200)));
+    let (_live, _) = Live::leased(&fake, &lease);
+    assert_eq!(fake.state().called(COUNTDOWN), 1);
+    std::thread::sleep(ms(1_100));
+    assert_eq!(fake.state().called(COUNTDOWN), 1);
+    lease.touch(Instant::now());
+    let renewed = Instant::now();
+    fake.wait("the switch armed again", |state| {
+        state.called(COUNTDOWN) == 2
+    });
+    assert!(renewed.elapsed() < ms(500), "{:?}", renewed.elapsed());
+}
+
+/// A lease renewed just after the switch was armed arms it again, but not
+/// within the second Bitget's rate limit allows one call in; openings wait for
+/// it all the same.
+#[test]
+fn a_renewal_right_after_an_arming_waits_out_the_rate_limit() {
+    let fake = Fake::start(|_| {});
+    let lease = Arc::new(DcpLease::new(ms(200)));
+    let (mut live, _) = Live::leased(&fake, &lease);
+    std::thread::sleep(ms(250));
+    live.submit("a", 1000.0);
+    // The engine resumes, and touches its lease on every pass from now on.
+    until("a placement", || {
+        lease.touch(Instant::now());
+        !fake.state().countdowns_at_place.is_empty()
+    });
+    let state = fake.state();
+    let [first, second] = state.countdowns_at.as_slice() else {
+        panic!("{:?}", state.countdowns_at);
+    };
+    assert!(
+        *second >= *first + ms(1_000),
+        "{:?} apart",
+        *second - *first
+    );
+    assert_eq!(state.countdowns_at_place, [2]);
+}
+
+/// Recovery, the third: a reconnect while the engine hangs leaves the switch
+/// to run out.
+#[test]
+fn recovery_under_an_expired_lease_does_not_arm_the_switch() {
+    let fake = Fake::start(|_| {});
+    let lease = Arc::new(DcpLease::new(ms(200)));
+    let (_live, _) = Live::leased(&fake, &lease);
+    std::thread::sleep(ms(250));
+    fake.close(1);
+    fake.wait("recovery", |state| {
+        state.conns.len() == 2 && state.called(CANCEL_ALL) == 1
+    });
+    std::thread::sleep(ms(300));
+    assert_eq!(fake.state().called(COUNTDOWN), 1, "armed for a hung engine");
+    until("the switch armed again", || {
+        lease.touch(Instant::now());
+        fake.state().called(COUNTDOWN) == 2
+    });
+}
+
+/// The snapshot of a venue that died with an order unanswered and another not
+/// yet written tells them apart, dates the first, and names every fill
+/// already counted.
+#[test]
+fn a_fatal_snapshot_tells_unanswered_orders_from_unsent_ones() {
+    let fake = Fake::start(|_| {});
+    let lease = Arc::new(DcpLease::new(ms(600)));
+    let (mut live, handle) = Live::leased(&fake, &lease);
+    lease.touch(Instant::now());
+    live.place("filled");
+    let cloid = fake.state().orders[0]["clientOid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fake.push(1, "fill", fill(&cloid, "exec-1", "0.01", "0.001"));
+    live.wait("filled Buy 0.01 at 1000 fee 0.001 Passive part");
+    fake.state().mute.push((0, "place-order"));
+    lease.touch(Instant::now());
+    let before = Instant::now();
+    live.submit("unanswered", 1000.0);
+    fake.wait("the placement", |state| state.sent(1, "place-order") == 2);
+    let after = Instant::now();
+    // The lease lapses, which holds the next opening back unsent.
+    std::thread::sleep(ms(700));
+    live.submit("unsent", 1000.0);
+    std::thread::sleep(ms(50));
+    fake.push(1, "order", order("someone-else", "live", "0", 0));
+    live.fatal();
+    let snapshot = handle.read().unwrap();
+    let seen: Vec<_> = snapshot.seen_exec_ids.iter().collect();
+    assert_eq!(seen, ["exec-1"]);
+    let order = |id: &str| {
+        let found = snapshot
+            .orders
+            .iter()
+            .find(|order| order.internal_order_id.as_str() == id);
+        found.unwrap_or_else(|| panic!("no {id} in {snapshot:?}"))
+    };
+    assert_eq!(snapshot.orders.len(), 3);
+    assert!((order("filled").filled_qty - 0.01).abs() < 1e-12);
+    let unanswered = order("unanswered");
+    assert!(!unanswered.accepted && unanswered.venue_order_id.is_none());
+    let sent_at = unanswered.sent_at.unwrap();
+    assert!(
+        sent_at + ms(1) >= before && sent_at <= after,
+        "sent {sent_at:?}"
+    );
+    assert_eq!(order("unsent").sent_at, None);
+    handle.add_never_sent([InternalOrderId::from("late")]);
+    let late = handle.read().unwrap().orders.pop().unwrap();
+    assert_eq!((late.client_oid, late.sent_at), (None, None));
+}
+
+/// One push whose first row is a fill of ours and whose second is fatal: the
+/// fill reaches the strategy before the error does, and the snapshot counts
+/// it as sent.
+#[test]
+fn a_fill_before_a_fatal_row_of_one_push_reaches_the_strategy() {
+    let fake = Fake::start(|_| {});
+    let (mut live, handle) = Live::leased(&fake, &Arc::new(DcpLease::default()));
+    live.place("a");
+    let cloid = fake.state().orders[0]["clientOid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rows = [
+        fill(&cloid, "e1", "0.01", "0.001"),
+        fill("theirs", "e2", "0.01", "0.001"),
+    ];
+    let mut frame = push("fill", rows[0].clone());
+    frame["data"] = json!(rows);
+    fake.send(1, &frame);
+    assert_eq!(live.fatal().fatal_kind(), FatalKind::ForeignOrder);
+    live.wait("a Buy 0.01 at 1000 fee 0.001 Passive part");
+    let snapshot = handle.read().unwrap();
+    assert!(snapshot.seen_exec_ids.contains("e1"), "{snapshot:?}");
 }
 
 /// A connection error the new connection reports while recovery runs (its first

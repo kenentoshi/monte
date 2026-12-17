@@ -92,6 +92,40 @@ repo's commit (`<binary> git_commit=<monte> ext=<crate>@<ext> exe=<path>`):
 - `src/bin/monte_bot.rs`: calls
   `monte_runtime::bot::run_cli_with_extension(env::args().skip(1), &my_signals::signal_registry(), my_signals::EXTENSION_BUILD_INFO)`
 
+### Live hooks
+
+`monte_runtime::bot::run_cli_with_hooks` runs the same bot with your
+`LiveExtensionHooks`. Only `on_takeover_flatten` has no default:
+
+| Hook | When | For |
+| --- | --- | --- |
+| `configure_build_options`, `build_strategy_engine` | The strategy engine is built, in every mode, `--dry-run` included | Actors the config does not name |
+| `wrap_live_venue` | A `--live` venue has connected | A risk check in front of it. Pass on every `ExecutionVenue` method, and never hold back a cancel or a reduce-only order |
+| `on_hook_tick` | Every 250 ms, whether or not data arrives | Watching the run; it can end it with `HookAction::TakeoverFlatten` |
+| `on_takeover_flatten` | Once, as the run ends | Cancelling what is open and closing the position |
+| `on_shutdown_heartbeat` | Before the takeover, then every 250 ms while the venue closes | Telling a supervisor the process is alive |
+| `on_live_exit` | Last | The exit code |
+
+A live run with hooks always ends in `on_takeover_flatten`, also when it looks
+flat, since a resting order may fill until it is cancelled: after a signal, the
+message limit, a lost NATS connection, a venue that stopped, refused cancels, a
+panic, or your own tick. The strategy has stopped by then, and the bot neither
+cancels nor sends anything more itself. `TakeoverContext` carries the trigger,
+the position with every fill the venue had reported, the open orders, and
+whether the venue still takes requests. While its connection is being
+recovered, a venue counts as alive and refuses each request as `NotSent`.
+
+- `TakeoverTrigger::PositionUntrusted` means the count may be wrong: someone
+  else trades the account, the venue liquidated it or reports another position,
+  or the run panicked. Do not size an order from it.
+- A venue that fails during the takeover leaves its order snapshot only then:
+  read `TakeoverContext::order_snapshot` again.
+- A takeover that panics, or returns `is_flat: false`, leaves the venue's
+  dead-man switch armed.
+
+Hooks run one venue, and not KURU2. `--max-messages 0`, which only checks that
+everything assembles, ends without a takeover.
+
 For [candle replay](candle-replay.md), an optional `src/bin/candle_replay.rs`
 calls `monte_runtime::candle_replay::run_cli(env::args_os().skip(1), &my_signals::signal_registry())`.
 Only Signals that can run on completed candles are available.

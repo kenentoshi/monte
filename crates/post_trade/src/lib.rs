@@ -607,6 +607,7 @@ mod tests {
             quantity: 1000.0,
             post_only: false,
             reference_price: None,
+            reduce_only: false,
         });
         let context = context();
 
@@ -706,6 +707,7 @@ mod tests {
                 quantity: 500.0,
                 post_only: true,
                 reference_price: None,
+                reduce_only: false,
             },
         });
 

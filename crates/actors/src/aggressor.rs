@@ -73,6 +73,7 @@ impl Actor for Aggressor {
                     price,
                     &ctx.order_rules,
                 ),
+                reduce_only: false,
             });
         }
 
@@ -107,6 +108,7 @@ impl Actor for Aggressor {
                     price,
                     &ctx.order_rules,
                 ),
+                reduce_only: false,
             });
         }
         intents

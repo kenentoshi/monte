@@ -151,6 +151,11 @@ pub(crate) enum CodeKind {
     Refused,
 }
 
+/// Whether `code` is one Bitget answers for an order it has no record of.
+pub fn is_order_not_found_code(code: &str) -> bool {
+    code_kind(code) == CodeKind::NotFound
+}
+
 pub(crate) fn code_kind(code: &str) -> CodeKind {
     match code {
         "25204" | "22001" | "43001" | "24056" => CodeKind::NotFound,
@@ -388,7 +393,11 @@ impl BitgetOrders {
     fn check_market(&self, category: &Text<'_>, symbol: &Text<'_>) -> Checked {
         let (category, symbol, own) = (category.text(), symbol.text(), &self.units.symbol);
         if !category.eq_ignore_ascii_case(WS_CATEGORY) || symbol != own {
-            bail!("Bitget reported an order or fill on another market, {category} {symbol}");
+            let market = format!("{category} {symbol}");
+            bail_account!(
+                ForeignOrder,
+                "Bitget reported an order or fill on another market, {market}"
+            );
         }
         Ok(())
     }
@@ -399,10 +408,16 @@ impl BitgetOrders {
         let (cloid, text) = (row.client_oid.text(), row.order_status.text());
         let kind = row.delegate_type.text();
         if !kind.is_empty() && !kind.eq_ignore_ascii_case("normal") {
-            bail!("Bitget reported a {kind} order on the account (liquidation or ADL)");
+            bail_account!(
+                Liquidation,
+                "Bitget reported a {kind} order on the account (liquidation or ADL)"
+            );
         }
         let Some(order) = self.orders.get_mut(cloid) else {
-            bail!("Bitget reported a {text:?} order this strategy did not place: {cloid:?}");
+            bail_account!(
+                ForeignOrder,
+                "Bitget reported a {text:?} order this strategy did not place: {cloid:?}"
+            );
         };
         let active = matches!(text, "new" | "live" | "partially_filled");
         if !active && !matches!(text, "filled" | "cancelled" | "canceled") {
@@ -473,7 +488,10 @@ impl BitgetOrders {
         let trade_side = row.trade_side.text().to_ascii_lowercase();
         let forced = ["liquid", "burst", "adl", "delivery", "force"];
         if forced.iter().any(|marker| trade_side.contains(marker)) {
-            bail!("Bitget reported a {trade_side} fill on the account (liquidation or ADL)");
+            bail_account!(
+                Liquidation,
+                "Bitget reported a {trade_side} fill on the account (liquidation or ADL)"
+            );
         }
         if exec_id.is_empty() {
             bail!("Bitget reported a fill of {cloid:?} with no execId");
@@ -482,7 +500,10 @@ impl BitgetOrders {
             return Ok(());
         }
         let Some(order) = self.orders.get_mut(cloid) else {
-            bail!("Bitget fill {exec_id} is of an order this strategy did not place: {cloid:?}");
+            bail_account!(
+                ForeignOrder,
+                "Bitget fill {exec_id} is of an order this strategy did not place: {cloid:?}"
+            );
         };
         let id = order.internal_order_id.clone();
         if order.terminal {

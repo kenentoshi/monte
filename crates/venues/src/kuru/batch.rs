@@ -111,6 +111,7 @@ mod tests {
                 quantity: 200.0,
                 post_only,
                 reference_price: None,
+                reduce_only: false,
             })
         };
         let cancel = OrderRequest::Cancel(CancelOrderRequest {
@@ -148,6 +149,7 @@ mod tests {
             quantity: 200.0,
             post_only,
             reference_price: None,
+            reduce_only: false,
         }
     }
 

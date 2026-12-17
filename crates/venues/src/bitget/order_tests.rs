@@ -2,13 +2,16 @@
 //! `monte_execution::OrderManager`: every event must be a valid transition.
 
 use super::MarketDefinition;
-use super::orders::{BitgetOrders, MAX_IN_FLIGHT, Now, OrderRead};
+use super::orders::{BitgetOrders, MAX_IN_FLIGHT, NOT_FOUND_GRACE_MS, Now, OrderRead};
 use super::units::OrderUnits;
 use monte_actors::OrderIntent;
-use monte_core::{ActorId, InstrumentId, InternalOrderId, Side};
-use monte_execution::{OrderEvent, OrderManager, OrderRequest, RejectReason};
+use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
+use monte_execution::{
+    FatalKind, OrderEvent, OrderManager, OrderRequest, RejectReason, SubmitOrderRequest,
+};
 use proptest::prelude::*;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 pub(super) const INSTRUMENT: &str = "BITGET.ETHUSDTP";
 pub(super) const SYMBOL: &str = "ETHUSDT";
@@ -174,6 +177,7 @@ impl Harness {
                 side,
                 limit_price: 1000.0,
                 quantity,
+                reduce_only: false,
             },
             _ => OrderIntent::SubmitLimit {
                 actor_id,
@@ -614,6 +618,177 @@ fn lost_answers_and_ended_orders_leave_nothing_behind() {
     h.tick(2_000);
     assert_eq!(h.orders.orders.len(), MAX_IN_FLIGHT - 1);
     assert!(h.orders.seen_exec_ids.is_empty());
+}
+
+/// The fatal errors that say the account is not ours alone, or was liquidated,
+/// carry their kind; the rest do not.
+#[test]
+fn account_fatals_carry_their_kind() {
+    let mut h = Harness::new();
+    h.run("gtc; ack = accepted; fill e1 0.01 0.01 = *");
+    let own = h.cloid.clone();
+    for (topic, row, changes, kind) in [
+        (
+            "order",
+            order("another", "live", "0.01", 1),
+            json!({}),
+            FatalKind::ForeignOrder,
+        ),
+        (
+            "fill",
+            fill("another", "e2", "0.01", "0.01"),
+            json!({}),
+            FatalKind::ForeignOrder,
+        ),
+        (
+            "order",
+            order(&own, "live", "0.01", 1),
+            json!({"symbol": "BTCUSDT"}),
+            FatalKind::ForeignOrder,
+        ),
+        (
+            "fill",
+            fill(&own, "e2", "0.01", "0.01"),
+            json!({"category": "spot"}),
+            FatalKind::ForeignOrder,
+        ),
+        (
+            "order",
+            order(&own, "filled", "0.02", 1),
+            json!({"delegateType": "liquidation"}),
+            FatalKind::Liquidation,
+        ),
+        (
+            "fill",
+            fill(&own, "e2", "0.01", "0.01"),
+            json!({"tradeSide": "adl_close"}),
+            FatalKind::Liquidation,
+        ),
+        (
+            "fill",
+            fill(&own, "e2", "0.01", "0.01"),
+            json!({"execId": null}),
+            FatalKind::Other,
+        ),
+        // Last: it counts the fill before it finds the overfill.
+        (
+            "fill",
+            fill(&own, "e2", "0.03", "0.01"),
+            json!({}),
+            FatalKind::Other,
+        ),
+    ] {
+        let (text, now) = (push(topic, merge(row, &changes)).to_string(), h.now());
+        let error = h.orders.on_text(&text, now).unwrap_err();
+        assert_eq!(error.fatal_kind(), kind, "{error}");
+    }
+}
+
+fn request(id: &str) -> SubmitOrderRequest {
+    SubmitOrderRequest {
+        timestamp: 1_000,
+        internal_order_id: InternalOrderId::from(id),
+        actor_id: ActorId::from("Quoter:q"),
+        instrument: InstrumentId::from(INSTRUMENT),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        price: 1000.0,
+        quantity: 0.02,
+        time_in_force: TimeInForce::Gtc,
+        post_only: true,
+        reference_price: None,
+        reduce_only: false,
+    }
+}
+
+/// A reduce-only order is sent as one, an ordinary order says it is not, and a
+/// reduce-only order leaves with those that reduce the position, whatever
+/// position is known.
+#[test]
+fn a_reduce_only_order_is_sent_as_one_and_ahead_of_openings() {
+    let mut h = Harness::new();
+    let now = h.now();
+    h.orders.submit(request("open"), now);
+    let reduce = SubmitOrderRequest {
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        post_only: false,
+        reduce_only: true,
+        ..request("reduce")
+    };
+    h.orders.submit(reduce, now);
+    assert!(h.orders.take_events().is_empty(), "refused");
+    let mut sent = Vec::new();
+    while let Some(reduces) = h.orders.next_placement_reduces() {
+        let frame = h.orders.build_submit(!reduces, now).unwrap();
+        let text: Value = serde_json::from_str(&frame.text).unwrap();
+        let args = &text["args"][0];
+        sent.push((
+            reduces,
+            frame.ids[0].as_str().to_owned(),
+            args["reduceOnly"].clone(),
+        ));
+    }
+    let want = [(true, "reduce", "yes"), (false, "open", "no")];
+    assert_eq!(
+        sent,
+        want.map(|(r, id, wire)| (r, id.to_owned(), json!(wire)))
+    );
+}
+
+/// A request stored before the field existed reads as an ordinary order.
+#[test]
+fn a_stored_request_without_reduce_only_is_an_ordinary_order() {
+    let reducing = SubmitOrderRequest {
+        reduce_only: true,
+        ..request("o")
+    };
+    let mut stored = serde_json::to_value(&reducing).unwrap();
+    assert_eq!(stored["reduce_only"], json!(true));
+    stored.as_object_mut().unwrap().remove("reduce_only");
+    let read: SubmitOrderRequest = serde_json::from_value(stored).unwrap();
+    assert!(!read.reduce_only);
+}
+
+#[test]
+fn the_codes_for_an_unknown_order_are_these_four() {
+    for code in ["25204", "22001", "43001", "24056"] {
+        assert!(super::is_order_not_found_code(code), "{code}");
+    }
+    for code in ["0", "00000", "40010", "429", "22002", "25207", ""] {
+        assert!(!super::is_order_not_found_code(code), "{code}");
+    }
+}
+
+/// The worker counts milliseconds from its own start, a takeover from some
+/// other moment, here 60 s apart either way. An unanswered order written 1 s
+/// ago must read as 1 s old to both: 60 s more would pass for long enough to
+/// believe Bitget that the order does not exist.
+#[test]
+fn a_snapshot_dates_an_unanswered_order_on_no_clock_of_its_own() {
+    let now = Instant::now() + Duration::from_secs(3_600);
+    let sent = now - Duration::from_secs(1);
+    let grace = Duration::from_millis(NOT_FOUND_GRACE_MS);
+    for running in [Duration::from_millis(200), Duration::from_secs(60)] {
+        let mut h = Harness::new();
+        h.mono_ms = running.as_millis() as u64;
+        h.run("gtc; send");
+        h.submit("gtc", Side::Buy);
+        let snapshot = h.orders.snapshot(sent - running);
+        let [order, queued] = snapshot.orders.as_slice() else {
+            panic!("{snapshot:?}");
+        };
+        assert!(!order.accepted && order.venue_order_id.is_none());
+        assert_eq!(order.sent_ago(now), Some(Duration::from_secs(1)));
+        assert!(order.sent_ago(now).unwrap() < grace);
+        // The worker's own count, read on a clock started 60 s before its
+        // own, is past the grace.
+        let takeover_ms = (running + Duration::from_secs(1 + 60)).as_millis() as u64;
+        assert!(takeover_ms - h.mono_ms > NOT_FOUND_GRACE_MS);
+        // One never written has no send time at all.
+        assert_eq!(queued.sent_at, None);
+        assert!(queued.client_oid.is_some());
+    }
 }
 
 proptest! {

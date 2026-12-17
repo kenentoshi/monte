@@ -3,6 +3,7 @@
 //! publishing, the cancel-reject policy, and graceful shutdown work the same way
 //! whatever the venue. A venue plugs in through [`LiveVenue`].
 
+use super::hooks::LiveExtension;
 use super::*;
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
@@ -67,6 +68,10 @@ pub(super) trait LiveVenue: ExecutionVenue + Sized {
         true
     }
 
+    /// Close the venue and wait until its own closing sweep is done. Nothing
+    /// is sent or polled afterwards.
+    fn close(&mut self) {}
+
     /// Called as graceful shutdown starts, before its cancels.
     fn begin_shutdown(&mut self) {}
     /// Added to the shutdown line when shutdown left something undone, such
@@ -96,6 +101,8 @@ pub(super) fn run_live<V: LiveVenue>(
     let mut runtime = build(sink)?;
     runtime.apply_initial_mode(settings.initial_strategy_mode);
 
+    // Only a check that everything assembles: nothing was traded, so there is
+    // nothing to take over, and a position from an earlier run is left alone.
     if settings.max_messages == Some(0) {
         return Ok(format!(
             "live runtime assembled: {} venue={} subjects={}",
@@ -118,7 +125,11 @@ pub(super) fn run_live<V: LiveVenue>(
         subjects.join(",")
     );
     let mut client = NatsClient::connect(&settings.nats_addr, "monte-live-bot", &subjects)
-        .map_err(|error| CliError::Live(format!("{error:#}")))?;
+        .map_err(|error| {
+            let error = CliError::Live(format!("{error:#}"));
+            let trigger = TakeoverTrigger::FeedOrNatsFatal;
+            stop_before_loop(&mut runtime, "nats_error", trigger, error)
+        })?;
     // Venue threads wake the loop when they queue an ack, fill, or failure, so
     // it need not wait for the next market data message to take it.
     if let Err(error) = live_wake::install() {
@@ -133,7 +144,10 @@ pub(super) fn run_live<V: LiveVenue>(
         &settings,
         &output,
         runtime.runner.venue.starts_wallet_monitors(),
-    )?;
+    )
+    .map_err(|error| {
+        stop_before_loop(&mut runtime, "startup_error", TakeoverTrigger::IoFaultRetreat, error)
+    })?;
     drive_live(&mut runtime, &mut client, &comms, &settings, &startup_line)
 }
 
@@ -166,7 +180,9 @@ pub(super) fn drive_live<V: LiveVenue>(
         .strategy_log
         .info(now_timestamp_ns(), format!("started {startup_line}"));
     runtime.publish_status_force(comms, now_timestamp_ns());
-    pin_loop_thread(settings.pin_cpu)?;
+    pin_loop_thread(settings.pin_cpu).map_err(|error| {
+        stop_before_loop(runtime, "startup_error", TakeoverTrigger::IoFaultRetreat, error)
+    })?;
 
     shut_down_on_panic(runtime, &mut stats, |runtime, stats| {
         live_loop(runtime, &mut *feed, comms, stats, settings)
@@ -191,7 +207,9 @@ fn shut_down_on_panic<V: LiveVenue>(
                 panic::resume_unwind(payload);
             }
             let error = CliError::Live(format!("panic: {}", panic_message(payload.as_ref())));
-            Err(stop_after_error(runtime, stats, "panic", error))
+            // The update it cut short may have been of the position.
+            let trigger = TakeoverTrigger::PositionUntrusted;
+            Err(stop_after_error(runtime, stats, "panic", trigger, error))
         },
     )
 }
@@ -218,7 +236,10 @@ fn live_loop<V: LiveVenue>(
     let mut consecutive_bad_envelopes: u64 = 0;
     loop {
         if shutdown_requested() {
-            return graceful_shutdown(runtime, stats, "signal");
+            return shut_down(runtime, stats, "signal", TakeoverTrigger::SettleStop);
+        }
+        if let Some((trigger, reason)) = runtime.run_hooks(stats.messages) {
+            return shut_down(runtime, stats, &reason, trigger);
         }
         if let Some(summary) = between_messages(runtime, comms, stats)? {
             return Ok(summary);
@@ -244,7 +265,7 @@ fn live_loop<V: LiveVenue>(
             let cycles = match runtime.on_timed_event_with_silence_check(now, !preempted) {
                 Ok(cycles) => cycles,
                 Err(error) => {
-                    return Err(stop_after_error(runtime, stats, "time_clock_error", error));
+                    return Err(stop_after_fault(runtime, stats, "time_clock_error", error));
                 }
             };
             stats.busy.ran_clock_event();
@@ -254,7 +275,7 @@ fn live_loop<V: LiveVenue>(
             continue;
         }
 
-        let timeout = live_poll_timeout(runtime.next_wakeup_ns(), now);
+        let timeout = runtime.before_hook_tick(live_poll_timeout(runtime.next_wakeup_ns(), now));
         stats.busy.finish(&mut stats.busy_timings);
         let message = match feed.next_message(timeout, settings.busy_poll) {
             Ok(LiveRead::Message(message)) => message,
@@ -275,7 +296,7 @@ fn live_loop<V: LiveVenue>(
                 continue;
             }
             Err(_) if shutdown_requested() => {
-                return graceful_shutdown(runtime, stats, "signal");
+                return shut_down(runtime, stats, "signal", TakeoverTrigger::SettleStop);
             }
             Err(error) => return Err(stop_after_feed_error(runtime, stats, error)),
         };
@@ -294,7 +315,7 @@ fn live_loop<V: LiveVenue>(
                 let recovery = match runtime.backlog_delivery_gate(&envelope, packet_receive_ts) {
                     Ok(recovery) => recovery,
                     Err(error) => {
-                        return Err(stop_after_error(
+                        return Err(stop_after_fault(
                             runtime,
                             stats,
                             "backlog_recovery_error",
@@ -323,7 +344,7 @@ fn live_loop<V: LiveVenue>(
                     let cycles = match runtime.on_envelope(envelope, packet_receive_ts) {
                         Ok(cycles) => cycles,
                         Err(error) => {
-                            return Err(stop_after_error(runtime, stats, "market_data_error", error));
+                            return Err(stop_after_fault(runtime, stats, "market_data_error", error));
                         }
                     };
                     if let Some(summary) = after_strategy_cycles(runtime, comms, stats, &cycles)? {
@@ -380,11 +401,11 @@ fn live_loop<V: LiveVenue>(
             .is_some_and(|max_messages| stats.messages >= max_messages)
         {
             runtime.publish_status_force(comms, now_timestamp_ns());
-            return graceful_shutdown(runtime, stats, "max_messages");
+            return shut_down(runtime, stats, "max_messages", TakeoverTrigger::SettleStop);
         }
 
         if shutdown_requested() {
-            return graceful_shutdown(runtime, stats, "signal");
+            return shut_down(runtime, stats, "signal", TakeoverTrigger::SettleStop);
         }
     }
 }
@@ -404,7 +425,7 @@ fn after_strategy_cycles<V: LiveVenue>(
         stats.record_order_event_cycles(&packet_order_events);
     }
     if let Err(error) = drain_venue(runtime, stats) {
-        return Err(stop_after_error(runtime, stats, "venue_error", error));
+        return Err(stop_after_fault(runtime, stats, "venue_error", error));
     }
     if let Some(summary) = maybe_handle_cancel_reject_policy(runtime, stats)? {
         return Ok(Some(summary));
@@ -425,12 +446,12 @@ pub(super) fn between_messages<V: LiveVenue>(
     stats: &mut ShadowLiveStats,
 ) -> Result<Option<String>, CliError> {
     if let Err(error) = drain_controls(runtime, comms, stats) {
-        return Err(stop_after_error(runtime, stats, "control_error", error));
+        return Err(stop_after_fault(runtime, stats, "control_error", error));
     }
     match drain_venue(runtime, stats) {
         Ok(true) => runtime.publish_status_if_due(comms, now_timestamp_ns()),
         Ok(false) => {}
-        Err(error) => return Err(stop_after_error(runtime, stats, "venue_error", error)),
+        Err(error) => return Err(stop_after_fault(runtime, stats, "venue_error", error)),
     }
     if let Some(summary) = maybe_handle_cancel_reject_policy(runtime, stats)? {
         return Ok(Some(summary));
@@ -452,21 +473,49 @@ fn stop_after_feed_error<V: LiveVenue>(
     error: anyhow::Error,
 ) -> CliError {
     let error = CliError::Live(format!("{error:#}"));
-    stop_after_error(runtime, stats, "nats_error", error)
+    let trigger = TakeoverTrigger::FeedOrNatsFatal;
+    stop_after_error(runtime, stats, "nats_error", trigger, error)
+}
+
+/// The run itself failed, in the strategy's state, its records, or the venue.
+/// Which of them decides nothing here: a takeover asks the venue.
+fn stop_after_fault<V: LiveVenue>(
+    runtime: &mut LiveRuntime<V>,
+    stats: &mut ShadowLiveStats,
+    reason: &str,
+    error: CliError,
+) -> CliError {
+    stop_after_error(runtime, stats, reason, TakeoverTrigger::IoFaultRetreat, error)
 }
 
 fn stop_after_error<V: LiveVenue>(
     runtime: &mut LiveRuntime<V>,
     stats: &mut ShadowLiveStats,
     reason: &str,
+    trigger: TakeoverTrigger,
     error: CliError,
 ) -> CliError {
     eprintln!("live fatal error ({reason}): {error}; attempting graceful shutdown");
     runtime
         .strategy_log
         .error(now_timestamp_ns(), format!("fatal {reason}: {error}"));
-    let shutdown_result = graceful_shutdown(runtime, stats, reason);
+    let shutdown_result = shut_down(runtime, stats, reason, trigger);
     live_error_after_shutdown_result(error, shutdown_result)
+}
+
+/// A failure once the venue can trade but before the loop runs. A plain run
+/// has placed nothing yet and just ends; one with hooks may hold a position
+/// from the last run, and ends as every other.
+fn stop_before_loop<V: LiveVenue>(
+    runtime: &mut LiveRuntime<V>,
+    reason: &str,
+    trigger: TakeoverTrigger,
+    error: CliError,
+) -> CliError {
+    if runtime.extension.is_none() {
+        return error;
+    }
+    stop_after_error(runtime, &mut ShadowLiveStats::default(), reason, trigger, error)
 }
 
 pub(super) fn live_error_after_shutdown_result(
@@ -484,8 +533,134 @@ pub(super) fn live_error_after_shutdown_result(
     }
 }
 
-/// Every live exit runs through here, so this is the one place that has to get
-/// the shutdown's own log entries out before the process goes away.
+/// Every live exit runs through here: with hooks to their takeover, whatever
+/// the run holds, and otherwise to the graceful shutdown.
+fn shut_down<V: LiveVenue>(
+    runtime: &mut LiveRuntime<V>,
+    stats: &mut ShadowLiveStats,
+    reason: &str,
+    trigger: TakeoverTrigger,
+) -> Result<String, CliError> {
+    if runtime.extension.is_some() {
+        exit_with_takeover(runtime, stats, reason, trigger)
+    } else {
+        graceful_shutdown(runtime, stats, reason)
+    }
+}
+
+/// The one way a run with hooks ends. The strategy does nothing from here on:
+/// what the venue still had to report is counted, the hooks get the venue and
+/// the position, and the venue is closed. A run that looks flat goes the same
+/// way, since one of its resting orders may fill until each has ended.
+fn exit_with_takeover<V: LiveVenue>(
+    runtime: &mut LiveRuntime<V>,
+    stats: &mut ShadowLiveStats,
+    reason: &str,
+    trigger: TakeoverTrigger,
+) -> Result<String, CliError> {
+    let host = runtime
+        .extension
+        .as_mut()
+        .and_then(LiveExtension::begin_takeover);
+    let Some(host) = host else {
+        // A panic after the takeover began leads here again.
+        return Err(CliError::Live(format!(
+            "{reason} once the takeover had begun; nothing more is sent"
+        )));
+    };
+    eprintln!("live takeover requested ({reason}, {trigger:?})");
+    let alive = panic::catch_unwind(AssertUnwindSafe(|| {
+        host.hooks().on_shutdown_heartbeat(reason);
+    }));
+    if alive.is_err() {
+        eprintln!("live takeover: the shutdown heartbeat panicked");
+    }
+    let absorbed =
+        panic::catch_unwind(AssertUnwindSafe(|| runtime.absorb_venue_events(stats)));
+    let (health, trigger) = match absorbed {
+        Ok(health) => (health, trigger),
+        Err(payload) => {
+            eprintln!(
+                "live takeover: taking the venue's last events panicked: {}",
+                panic_message(payload.as_ref())
+            );
+            let health = runtime.runner.venue.check_health();
+            (health, TakeoverTrigger::PositionUntrusted)
+        }
+    };
+    let ctx = runtime.takeover_context(reason, trigger, &health);
+    let takeover = panic::catch_unwind(AssertUnwindSafe(|| {
+        host.hooks()
+            .on_takeover_flatten(&mut runtime.runner.venue, &ctx)
+    }))
+    .unwrap_or_else(|payload| {
+        eprintln!(
+            "live takeover panicked: {}; the position counts as not flat",
+            panic_message(payload.as_ref())
+        );
+        TakeoverOutcome {
+            is_flat: false,
+            exit_code: ExitCode::FAILURE,
+            keep_dcp_armed: true,
+        }
+    });
+    if (takeover.keep_dcp_armed || !takeover.is_flat)
+        && let Some(lease) = &ctx.dcp_lease
+    {
+        lease.revoke();
+    }
+    host.set_outcome(ShutdownOutcome {
+        trigger: ctx.trigger,
+        reason: reason.to_owned(),
+        takeover,
+    });
+    let summary = format!(
+        "live takeover reason={reason} trigger={:?} flat={} {}",
+        ctx.trigger,
+        takeover.is_flat,
+        stats.status_line(runtime.post_trade_metrics())
+    );
+    if takeover.is_flat {
+        runtime.strategy_log.info(now_timestamp_ns(), summary.clone());
+    } else {
+        runtime.strategy_log.error(now_timestamp_ns(), summary.clone());
+    }
+    runtime.log_mode_changes(now_timestamp_ns());
+    runtime.strategy_log.flush();
+    close_with_heartbeats(&mut runtime.runner.venue, &host, reason);
+    if takeover.is_flat {
+        Ok(summary)
+    } else {
+        Err(CliError::Live(summary))
+    }
+}
+
+/// Close the venue, which can take as long as its closing sweep, while a
+/// second thread tells the hooks the process is alive.
+fn close_with_heartbeats<V: LiveVenue>(venue: &mut V, host: &SharedHooks, reason: &str) {
+    let mut hooks = host.hooks();
+    let hooks: &mut dyn LiveExtensionHooks = &mut **hooks;
+    let (closed, wait_closed) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let heartbeats = scope.spawn(move || {
+            loop {
+                hooks.on_shutdown_heartbeat(reason);
+                let closed = wait_closed.recv_timeout(HOOK_TICK_INTERVAL);
+                if closed != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
+            }
+        });
+        venue.close();
+        drop(closed);
+        if heartbeats.join().is_err() {
+            eprintln!("live takeover: the shutdown heartbeat panicked");
+        }
+    });
+}
+
+/// How a run without hooks ends. It is the one place that has to get the
+/// shutdown's own log entries out before the process goes away.
 fn graceful_shutdown<V: LiveVenue>(
     runtime: &mut LiveRuntime<V>,
     stats: &mut ShadowLiveStats,
@@ -628,6 +803,10 @@ fn maybe_handle_cancel_reject_policy<V: LiveVenue>(
         runtime
             .strategy_log
             .error(now_timestamp_ns(), format!("stopping: {reason}"));
+        if runtime.extension.is_some() {
+            let trigger = TakeoverTrigger::CancelRejectPolicyStop;
+            return exit_with_takeover(runtime, stats, &reason, trigger).map(Some);
+        }
         let sweep = runtime.runner.venue.sweep_after_shutdown();
         if let Err(error) = &sweep {
             runtime
@@ -642,7 +821,8 @@ fn maybe_handle_cancel_reject_policy<V: LiveVenue>(
         runtime
             .strategy_log
             .error(now_timestamp_ns(), format!("graceful shutdown: {reason}"));
-        return graceful_shutdown(runtime, stats, &reason).map(Some);
+        let trigger = TakeoverTrigger::CancelRejectPolicyStop;
+        return shut_down(runtime, stats, &reason, trigger).map(Some);
     }
     Ok(None)
 }
@@ -726,6 +906,8 @@ pub(super) struct LiveRuntime<V: LiveVenue> {
     feed_silence: FeedSilence,
     packet_order_event_cycles: Vec<StrategyEngineOrderEventCycle>,
     pub(super) backlog_recovery: BacklogRecovery,
+    /// An application's hooks, which then also decide how the run ends.
+    pub(super) extension: Option<LiveExtension>,
 }
 
 impl<V: LiveVenue> LiveRuntime<V> {
@@ -766,7 +948,181 @@ impl<V: LiveVenue> LiveRuntime<V> {
             feed_silence: FeedSilence::from_config(config),
             packet_order_event_cycles: Vec::new(),
             backlog_recovery: BacklogRecovery::default(),
+            extension: None,
         })
+    }
+
+    /// One pass of the loop for the hooks: the venue's lease is touched every
+    /// time, and their tick runs when due, whatever else the loop has to do.
+    /// Returns why the run should end, if they say so.
+    fn run_hooks(&mut self, messages: u64) -> Option<(TakeoverTrigger, String)> {
+        let now = instant_now();
+        if !self.extension.as_mut()?.pass(now) {
+            return None;
+        }
+        let snapshot = self.hook_snapshot(messages)?;
+        let extension = self.extension.as_mut()?;
+        extension.saw_mark(snapshot.mark_price, now);
+        let ctx = HookTickContext {
+            now,
+            snapshot,
+            dcp_lease: extension.handles.dcp_lease.clone(),
+            order_snapshot: extension.handles.order_snapshot.clone(),
+        };
+        let action = extension.host.hooks().on_hook_tick(&ctx);
+        match action {
+            HookAction::Continue => None,
+            HookAction::TakeoverFlatten { trigger, reason } => Some((trigger, reason)),
+        }
+    }
+
+    /// `timeout`, cut short so the loop is back for the next hook tick.
+    fn before_hook_tick(&self, timeout: Duration) -> Duration {
+        match &self.extension {
+            Some(extension) => timeout
+                .min(extension.until_tick(instant_now()))
+                .max(MIN_LIVE_NATS_POLL_TIMEOUT),
+            None => timeout,
+        }
+    }
+
+    fn hook_snapshot(&self, messages: u64) -> Option<LiveStatusSnapshot> {
+        let instrument = &self.extension.as_ref()?.instrument;
+        let engine = &self.runner.engine;
+        Some(LiveStatusSnapshot {
+            timestamp_ns: now_timestamp_ns(),
+            instrument: instrument.clone(),
+            mode: engine.strategy.state.mode,
+            position: engine.strategy.position_for_instrument(instrument),
+            open_orders: self.open_order_count(),
+            mark_price: self.mark_price(instrument),
+            feeds_valid: engine.feeds_valid(),
+            metrics: self.last_metrics,
+            messages,
+        })
+    }
+
+    fn mark_price(&self, instrument: &InstrumentId) -> Option<f64> {
+        self.runner
+            .engine
+            .pnl_mark_values()?
+            .get(instrument)
+            .copied()
+    }
+
+    /// Count everything the venue has reported, and return its health. A
+    /// worker that has failed reported its last fills before it left its
+    /// snapshot, whose fill IDs include theirs: taken after the snapshot, or
+    /// not at all, they would be fills that nobody counts. So the events are
+    /// taken again if the venue fails while they are.
+    fn absorb_venue_events(&mut self, stats: &mut ShadowLiveStats) -> Result<(), ExecutionError> {
+        loop {
+            let before = self.runner.venue.check_health();
+            let (cycles, error) = self.runner.absorb_venue_events();
+            stats.record_order_event_cycles(&cycles);
+            self.record_order_event_cycles(&cycles);
+            if let Some(error) = error {
+                let message = format!("taking the venue's last events: {error:?}");
+                eprintln!("live takeover: {message}");
+                self.strategy_log.error(now_timestamp_ns(), message);
+            }
+            let after = self.runner.venue.check_health();
+            if before.is_err() || after.is_ok() {
+                return after;
+            }
+        }
+    }
+
+    /// What the takeover is given. `health` is the venue's, read once its
+    /// events were taken: a venue that stopped has the last word on `trigger`.
+    fn takeover_context(
+        &mut self,
+        reason: &str,
+        trigger: TakeoverTrigger,
+        health: &Result<(), ExecutionError>,
+    ) -> TakeoverContext {
+        let now = instant_now();
+        let extension = self.extension.as_ref().expect("a takeover has hooks");
+        let instrument = extension.instrument.clone();
+        let mark = self.mark_price(&instrument);
+        let extension = self.extension.as_mut().expect("a takeover has hooks");
+        extension.saw_mark(mark, now);
+        let trigger = match health {
+            Err(error) if trigger != TakeoverTrigger::PositionUntrusted => {
+                TakeoverTrigger::for_venue_fatal(error.fatal_kind())
+            }
+            _ => trigger,
+        };
+        let order_snapshot = extension.handles.order_snapshot.clone();
+        let left = order_snapshot
+            .as_ref()
+            .filter(|_| health.is_err())
+            .and_then(|handle| handle.read());
+        let limits = extension.limits;
+        let last_mark = extension.last_mark();
+        let dcp_lease = extension.handles.dcp_lease.clone();
+        let engine = &self.runner.engine;
+        let orders = engine.order_manager.orders();
+        let mut seen_exec_ids: std::collections::HashSet<String> = orders
+            .values()
+            .filter(|order| order.instrument == instrument)
+            .flat_map(|order| order.fill_ids().map(str::to_owned))
+            .collect();
+        let mut open_orders = Vec::new();
+        for order in orders.values() {
+            if order.instrument != instrument || !order.is_open() {
+                continue;
+            }
+            let tracked = left.as_ref().and_then(|left| {
+                left.orders
+                    .iter()
+                    .find(|tracked| tracked.internal_order_id == order.internal_order_id)
+            });
+            if tracked.is_some_and(|tracked| tracked.sent_at.is_none() && !tracked.accepted) {
+                continue;
+            }
+            let venue_order_id = order
+                .venue_order_id
+                .clone()
+                .or_else(|| tracked.and_then(|tracked| tracked.venue_order_id.clone()));
+            let accepted =
+                order.venue_order_id.is_some() || tracked.is_some_and(|tracked| tracked.accepted);
+            open_orders.push(OpenOrderRef {
+                internal_order_id: order.internal_order_id.clone(),
+                venue_order_id,
+                client_oid: tracked.and_then(|tracked| tracked.client_oid.clone()),
+                accepted,
+                sent_at: tracked.and_then(|tracked| tracked.sent_at),
+                instrument: instrument.clone(),
+                side: order.side,
+                filled_qty: order.filled_quantity,
+                remaining_qty: order.remaining_quantity,
+                outcome_unknown: !accepted,
+            });
+        }
+        if let Some(left) = left {
+            seen_exec_ids.extend(left.seen_exec_ids);
+        }
+        TakeoverContext {
+            trigger,
+            reason: reason.to_owned(),
+            is_signal_stop: shutdown_requested(),
+            engine_position: engine.strategy.position_for_instrument(&instrument),
+            instrument,
+            open_orders,
+            seen_exec_ids,
+            order_snapshot,
+            qty_step: limits.qty_step,
+            min_notional: limits.min_notional,
+            max_order_quantity: limits.max_order_quantity,
+            max_order_notional: limits.max_order_notional,
+            tick_size: limits.tick_size,
+            last_mark_price: last_mark.map(|(price, _)| price),
+            last_mark_at: last_mark.map(|(_, at)| at),
+            feeds_valid: engine.feeds_valid(),
+            venue_alive: health.is_ok(),
+            dcp_lease,
+        }
     }
 
     /// Report when the strategy first meets its feed requirements.
@@ -1337,6 +1693,10 @@ pub(super) mod tests;
 #[cfg(test)]
 #[path = "feed_silence_tests.rs"]
 mod feed_silence_tests;
+
+#[cfg(test)]
+#[path = "hooks_tests.rs"]
+mod hooks_tests;
 
 #[cfg(test)]
 #[path = "simulation_test/mod.rs"]

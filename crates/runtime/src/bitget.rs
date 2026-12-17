@@ -2,7 +2,7 @@
 //! trading account) from runtime config and the environment.
 
 use crate::RuntimeBuildError;
-use crate::worker_venue::{WorkerLiveExecutionVenue, guard};
+use crate::worker_venue::{LiveVenueHandles, WorkerLiveExecutionVenue, guard};
 use monte_config::{BitgetDeadManSwitchConfig, BitgetVenueConfig};
 use monte_strategy::OrderSizeRules;
 use monte_venues::bitget::{
@@ -60,6 +60,8 @@ pub fn bitget_live_config(
         dead_man_switch: venue.dead_man_switch == BitgetDeadManSwitchConfig::Required,
         batch_cancel_per_sec: batch_cancels.unwrap_or(DEFAULT_BATCH_CANCEL_PER_SEC),
         orders_per_second: venue.orders_per_second,
+        dcp_lease: None,
+        order_snapshot: None,
     })
 }
 
@@ -68,7 +70,18 @@ pub fn bitget_live_config(
 pub fn build_bitget_live_venue(
     venue: &BitgetVenueConfig,
 ) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
-    let config = bitget_live_config(venue)?;
+    build_bitget_live_venue_with(venue, &LiveVenueHandles::default())
+}
+
+/// [`build_bitget_live_venue`], with the lease its dead-man switch is kept
+/// under and the place it leaves its order snapshot.
+pub fn build_bitget_live_venue_with(
+    venue: &BitgetVenueConfig,
+    handles: &LiveVenueHandles,
+) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
+    let mut config = bitget_live_config(venue)?;
+    config.dcp_lease.clone_from(&handles.dcp_lease);
+    config.order_snapshot.clone_from(&handles.order_snapshot);
     crate::wallet_lock::claim_bitget_api_key(&config.credentials.api_key)?;
     let uid = fetch_bitget_account_uid(&config.network, &config.credentials);
     crate::wallet_lock::claim_bitget_account(&uid.map_err(venue_error)?)?;

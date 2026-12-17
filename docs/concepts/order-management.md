@@ -48,6 +48,12 @@ Strategy sends, in live trading, shadow trading, and simulation alike:
   rejected, fill, expiry), applied to the order manager's book of orders. Live
   venues and the simulator answer in the same shape.
 
+An IOC intent may be `reduce_only`: the venue then lets it only reduce the
+position, never open or flip one. A venue whose order entry sends such orders
+(`reduce_only` in `VenueCapabilities`, only Bitget so far) sends it as one.
+Every other venue, and the simulator, which keeps no position, refuses it as
+`InvalidOrder` before anything is sent. No builtin Actor sends one.
+
 ```text
 Actor --OrderIntent--> risk gates --> OrderManager --OrderRequest--> ExecutionVenue
 Actor <--ActorOrderEvent-- OrderManager <--OrderEvent-- ExecutionVenue

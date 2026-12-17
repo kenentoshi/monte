@@ -16,6 +16,7 @@ Bitget USDT-settled linear perpetuals traded from a unified trading account (UTA
 | **Position & margin** | Unified account, `one_way_mode`, `crossed` margin, `leverage` required |
 | **Startup** | Cancels own contract over REST; an order resting on any other market stops startup before anything changes |
 | **Shutdown** | WS `batch-cancel` by `clientOid` in chunks of 20, then a REST sweep (`shutdown_grace_secs`: `10` s) |
+| **Reduce-only** | Yes (`reduceOnly: "yes"` for a `reduce_only` order, `"no"` otherwise) |
 | **Dead-man switch** | Account-wide `countdown-cancel-all` (30 s, refreshed every 15 s); `required` by default |
 | **Reconnect & recovery** | Reconnects, REST `cancel-symbol-order` + `unfilled-orders` sweep, settles via `order-info` + `fills`, verifies position, re-arms dead-man switch |
 | **Market data** | [Bitget Market Data](../market-data/bitget.md) |
@@ -35,6 +36,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Pre-ack cancels** | A cancel before the placement is written removes it locally. One that overtakes the placement is refused `25204` ("Order does not exist") and sent again once, after the placement's answer |
 | **Batching** | Placements one per frame; cancels in `batch-cancel` frames of up to **20** while the `batch_cancel_per_sec` cap allows, otherwise one `cancel-order` frame each |
 | **`batch-cancel` answers** | A line an order: `0`, or a code such as `25204` for one already gone. An `error` frame naming the request (as mainnet answers orders all gone) has each of its orders cancelled again on its own |
+| **Reduce-only** | A `reduce_only` order goes as `reduceOnly: "yes"`, and leaves the queue with the position-reducing placements |
 | **Rate cap** | Optional `orders_per_second` over any rolling second; 30% of it is kept for cancels and position-reducing placements |
 | **Acceptance** | A `gtc` order is accepted on its `trade` answer; `post_only` and `ioc` orders wait for their `order` push, so a crossing `post_only` order is rejected (`PostOnlyWouldCross`) without a spurious `Accepted` |
 | **Grids** | Prices are multiples of the contract's tick; sizes multiples of `qty_step`, at least `min_size`, and worth at least `min_notional`. Anything else is refused, never rounded |
@@ -63,7 +65,7 @@ Startup, before any order:
 
 Started while the Bitget recorder is already running, the strategy gets level updates first, which never seed a Bitget feed, and quotes from the recorder's next minute book image, up to 60 s later: until then its status line ends `waiting_for_feeds=[BITGET.ETHUSDTP]`.
 
-A graceful shutdown cancels over the WS, waits up to 2 s for the answers, and sweeps over REST; a fatal error sweeps at once. A sweep runs `cancel-symbol-order`, then lists `unfilled-orders` and cancels what is left until none remain. The worker disarms the dead-man switch only after an empty sweep and with no unconfirmed placements.
+A graceful shutdown cancels over the WS, waits up to 2 s for the answers, and sweeps over REST; a fatal error sweeps at once, unless it says the account is not ours alone (below). A sweep runs `cancel-symbol-order`, then lists `unfilled-orders` and cancels what is left until none remain. The worker disarms the dead-man switch only after an empty sweep and with no unconfirmed placements, and under a [lease](#takeover-by-an-extension) only if it permits that.
 
 ## Failures and Recovery
 
@@ -75,8 +77,25 @@ A graceful shutdown cancels over the WS, waits up to 2 s for the answers, and sw
 | **Unanswered request or missing push** (5 s for an answer, 2 s for a push) | Recoverable | The watchdog reads the order, backing off 250 ms to 2 s; still unresolved after 15 s, recovery |
 | **`25204` for an order just sent** | Recoverable | Not believed for 5 s after the placement was sent; then recovery, which calls an order never accepted not sent and an accepted one fatal |
 | **Failed dead-man switch refresh** | Recoverable | Triggers recovery; fatal if the switch cannot be armed again |
-| **Liquidation or ADL, a foreign market, or an unknown `clientOid`** | Fatal | Sweep and stop |
-| **Overfill, position mismatch, or recovery timeout** | Fatal | Sweep and stop |
+| **Liquidation or ADL** (a non-`normal` `delegateType`, or a liquidation `tradeSide`) | Fatal (`Liquidation`) | Cancel our own orders only and stop |
+| **Foreign market or unknown `clientOid`** | Fatal (`ForeignOrder`) | Cancel our own orders only and stop |
+| **Position mismatch** (Bitget answers another position than the fills add up to) | Fatal (`PositionMismatch`) | Cancel our own orders only and stop |
+| **Recovery timeout**, a position that cannot be read included | Fatal (`Transport`) | Sweep and stop |
+| **Overfill, a fee in another coin, or a fill without its fee on REST** | Fatal (`Other`) | Sweep and stop |
+
+A fatal error carries its kind (`ExecutionError::fatal_kind`). After the first three the account may not be ours alone, or may not hold what the fills add up to. A sweep of the contract would cancel orders that are not ours, so none is sent: our own orders are cancelled by ID, and the dead-man switch stays armed, so Bitget cancels whatever still rests within 30 s. (A lost connection is recovered with a sweep before the position is compared, so that sweep has already run when a mismatch is found.)
+
+### Takeover by an extension
+
+A bot with [live hooks](../../core-workflow/extension-repo.md#live-hooks) takes its position over as the run ends. Its Bitget worker then differs in three ways:
+
+| | Behavior |
+| --- | --- |
+| **Dead-man switch lease** (`DcpLease`) | The switch is armed and refreshed (at startup, every 15 s, and after recovery) only while the bot's loop has touched the lease within 10 s. A loop that hangs has its orders cancelled by Bitget within 40 s, though the worker still runs. Once the loop resumes, the switch is armed again at once (no sooner than a second after the last `countdown-cancel-all`, which Bitget takes one of a second), and opening orders wait until Bitget has confirmed it. The worker disarms it as it closes only if the takeover permitted that; a revoked lease is never renewed |
+| **Order snapshot** (`OrderSnapshotHandle`) | Before it reports a fatal error, and as it closes, the worker leaves each order that had not ended (`clientOid`, `orderId`, whether it was accepted, when it was sent, what it filled) and the `execId` of every fill counted. Fills of a push are reported to the strategy before an error in the same push is |
+| **Our own orders** after one of the three kinds above | Left to the takeover, which has their `clientOid`s |
+
+The private REST signer (`bitget::signing`), the frame pacer (`BitgetPacer`, no I/O and no clock of its own, the one the live session paces by), and the codes Bitget answers for an unknown order (`is_order_not_found_code`) are public for it.
 
 Every 23 h the private WS is replaced before Bitget's 24 h limit: the new connection logs in and subscribes while the old one keeps trading, both are read, and orders move once nothing is outstanding (at the latest after 23 h 30 min, through recovery).
 

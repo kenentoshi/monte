@@ -675,6 +675,7 @@ fn submit_req(
         quantity: qty,
         post_only,
         reference_price: None,
+        reduce_only: false,
     }
 }
 

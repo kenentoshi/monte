@@ -804,6 +804,7 @@ fn post_only_submit_rejects_instead_of_crossing_resting_liquidity() {
             quantity: 2.0,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         })
         .unwrap();
     simulator.advance_to(1);
@@ -1036,6 +1037,7 @@ fn post_only_submit_reports_crossing_simulated_only_liquidity() {
             quantity: 1.0,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         })
         .unwrap();
     simulator.advance_to(4);
@@ -1078,6 +1080,7 @@ fn ioc_submit_crosses_real_liquidity_and_expires_unfilled_remainder() {
             quantity: 5.0,
             post_only: false,
             reference_price: None,
+            reduce_only: false,
         })
         .unwrap();
     simulator.advance_to(1);
@@ -1473,6 +1476,7 @@ fn submit_request(
         quantity: 1.0,
         post_only: false,
         reference_price: None,
+        reduce_only: false,
     }
 }
 
@@ -2245,6 +2249,7 @@ fn cross_while_canceling(instrument: &str) -> Vec<(String, f64)> {
             quantity: 2.0,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         })
         .unwrap();
     simulator.advance_to(2 * MS);
@@ -2808,6 +2813,7 @@ fn clmm_ioc_degrosses_fee_and_resting_limit_fills_without_queue_ahead() {
             quantity: 10.0,
             post_only: false,
             reference_price: None,
+            reduce_only: false,
         })
         .unwrap();
     simulator.advance_to(2);
@@ -2842,6 +2848,7 @@ fn clmm_ioc_degrosses_fee_and_resting_limit_fills_without_queue_ahead() {
             quantity: 5.0,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         })
         .unwrap();
     simulator.advance_to(3);
@@ -2875,6 +2882,7 @@ fn clmm_ioc_degrosses_fee_and_resting_limit_fills_without_queue_ahead() {
             quantity: 5.0,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         })
         .unwrap();
     simulator.advance_to(4);
@@ -2934,6 +2942,7 @@ fn lighter_premium_defaults_apply_140ms_taker_speed_bump_and_fifo_blocking() {
             quantity: 1.0,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         })
         .unwrap();
     simulator.advance_to(49 * MS);
@@ -2960,6 +2969,7 @@ fn lighter_premium_defaults_apply_140ms_taker_speed_bump_and_fifo_blocking() {
             quantity: 1.0,
             post_only: false,
             reference_price: None,
+            reduce_only: false,
         })
         .unwrap();
 
@@ -3030,6 +3040,7 @@ fn lighter_standard_and_plus_add_300ms_cancel_and_fifo_delay_subsequent_post_onl
                 quantity: 1.0,
                 post_only: true,
                 reference_price: None,
+                reduce_only: false,
             })
             .unwrap();
         simulator.advance_to(50 * MS);
@@ -3065,6 +3076,7 @@ fn lighter_standard_and_plus_add_300ms_cancel_and_fifo_delay_subsequent_post_onl
                 quantity: 1.0,
                 post_only: true,
                 reference_price: None,
+                reduce_only: false,
             })
             .unwrap();
 
@@ -3152,6 +3164,7 @@ fn lighter_non_post_only_gtc_pays_taker_speed_bump_and_gone_cancel_does_not_bloc
                 quantity: 1.0,
                 post_only: true,
                 reference_price: None,
+                reduce_only: false,
             })
             .unwrap();
         simulator.advance_to(50 * MS);
@@ -3176,6 +3189,7 @@ fn lighter_non_post_only_gtc_pays_taker_speed_bump_and_gone_cancel_does_not_bloc
                 quantity: 1.0,
                 post_only: false,
                 reference_price: None,
+                reduce_only: false,
             })
             .unwrap();
         let expected_ts = (150 + expected_bump_ms) * MS;
@@ -3220,6 +3234,7 @@ fn non_lighter_venue_does_not_fifo_clamp_faster_cancel_behind_slower_submit() {
             quantity: 1.0,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         })
         .unwrap();
     simulator

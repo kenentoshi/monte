@@ -1,7 +1,9 @@
-use crate::Replacement;
+use crate::{RejectReason, Replacement};
+use monte_core::venue_capabilities::venue_capabilities_for_instrument;
 use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp, VenueOrderId,
 };
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OrderRequest {
@@ -54,7 +56,7 @@ pub fn split_replaces(requests: &[OrderRequest]) -> Vec<OrderRequest> {
     split
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubmitOrderRequest {
     pub timestamp: Timestamp,
     pub internal_order_id: InternalOrderId,
@@ -71,6 +73,27 @@ pub struct SubmitOrderRequest {
     /// [`crate::ExecutionLimits`] to compute notional at `max(price, reference)`
     /// so low-priced sells cannot bypass `max_quote_notional`.
     pub reference_price: Option<f64>,
+    /// The order may only reduce the position, as the venue enforces it.
+    /// Every venue either sends it as such or refuses the order
+    /// ([`Self::reduce_only_refusal`]); none may drop it.
+    #[serde(default)]
+    pub reduce_only: bool,
+}
+
+impl SubmitOrderRequest {
+    /// Why this order may not go to its venue: it must only reduce the
+    /// position, and the venue's order entry sends no such orders
+    /// (`VenueCapabilities::reduce_only`). Sent as an ordinary order it could
+    /// open or flip a position.
+    pub fn reduce_only_refusal(&self) -> Option<RejectReason> {
+        if !self.reduce_only || venue_capabilities_for_instrument(&self.instrument).reduce_only {
+            return None;
+        }
+        Some(RejectReason::InvalidOrder(format!(
+            "reduce_only unsupported on venue of {}",
+            self.instrument
+        )))
+    }
 }
 
 /// A modify: cancel the parent order and submit a new one in its place. A

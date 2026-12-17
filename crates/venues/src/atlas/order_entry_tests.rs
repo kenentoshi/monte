@@ -55,6 +55,7 @@ fn ioc(id: &str, side: Side, price: f64, quantity: f64) -> SubmitOrderRequest {
         quantity,
         post_only: false,
         reference_price: None,
+        reduce_only: false,
     }
 }
 

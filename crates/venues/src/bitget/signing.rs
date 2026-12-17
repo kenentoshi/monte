@@ -12,6 +12,11 @@ use serde_json::json;
 
 pub use crate::strategy_key::api_key_fingerprint;
 
+/// Unix epoch milliseconds, as a REST request's `ACCESS-TIMESTAMP`.
+pub fn rest_timestamp_now() -> String {
+    (crate::worker::now_timestamp_ns() / 1_000_000).to_string()
+}
+
 /// Credentials for a Bitget API key.
 #[derive(Clone, Default)]
 pub struct BitgetCredentials {
@@ -38,7 +43,7 @@ impl BitgetCredentials {
 
     /// The `(name, value)` headers that sign a REST request; `request_path`
     /// includes its query string.
-    pub(crate) fn rest_headers(
+    pub fn rest_headers(
         &self,
         timestamp_ms: &str,
         method: &str,

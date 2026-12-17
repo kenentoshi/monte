@@ -78,6 +78,7 @@ fn submit_limit_creates_pending_order_and_venue_request() {
             quantity: 10.0,
             post_only: true,
             reference_price: None,
+            reduce_only: false,
         })]
     );
 
@@ -187,6 +188,7 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
                 quantity: 6.0,
                 post_only: false,
                 reference_price: None,
+                reduce_only: false,
             },
         })]
     );
@@ -1864,6 +1866,7 @@ fn ioc_submit_can_fill_partially_and_expire_remaining_quantity() {
                 side: Side::Sell,
                 limit_price: 100.5,
                 quantity: 12.0,
+                reduce_only: false,
             }],
             100,
         )
@@ -1929,6 +1932,7 @@ fn in_flight_ioc_counts_unanswered_ioc_quantity_per_side() {
         side,
         limit_price: 100.5,
         quantity,
+        reduce_only: false,
     };
     let sell = manager.apply_intents([ioc(Side::Sell, 12.0)], 100).unwrap()[0]
         .internal_order_id()
@@ -2016,6 +2020,7 @@ fn resting_orders_exclude_iocs_and_completed_orders() {
                 side: Side::Sell,
                 limit_price: 101.0,
                 quantity: 2.0,
+                reduce_only: false,
             }],
             150,
         )
@@ -2470,6 +2475,7 @@ fn apply_intents_rolls_back_earlier_mutations_when_later_intent_fails() {
                     side: Side::Buy,
                     limit_price: 101.5,
                     quantity: 2.0,
+                    reduce_only: false,
                 },
                 OrderIntent::SubmitLimit {
                     actor_id: actor.clone(),
@@ -2630,6 +2636,7 @@ fn revert_unsent_requests_unwinds_submit_cancel_and_replace() {
                     side: Side::Buy,
                     limit_price: 101.0,
                     quantity: 2.0,
+                    reduce_only: false,
                 },
             ],
             200,
@@ -3039,6 +3046,7 @@ fn aggressive_fill_allows_price_improvement_and_fee_inclusive_ioc_but_rejects_wo
                 side: Side::Buy,
                 limit_price: 100.0,
                 quantity: 5.0,
+                reduce_only: false,
             }],
             100,
         )
@@ -3053,6 +3061,7 @@ fn aggressive_fill_allows_price_improvement_and_fee_inclusive_ioc_but_rejects_wo
                 side: Side::Sell,
                 limit_price: 100.0,
                 quantity: 5.0,
+                reduce_only: false,
             }],
             101,
         )

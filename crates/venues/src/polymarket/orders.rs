@@ -1000,6 +1000,7 @@ mod tests {
             post_only: false,
             timestamp: 1_000,
             reference_price: None,
+            reduce_only: false,
         }
     }
 

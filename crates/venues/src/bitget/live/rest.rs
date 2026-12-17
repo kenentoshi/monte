@@ -7,10 +7,9 @@
 //! missing a field it needs, is an error, never an empty or partial answer.
 
 use super::super::orders::{CodeKind, OrderRead, code_kind, scalar};
-use super::super::signing::BitgetCredentials;
+use super::super::signing::{BitgetCredentials, rest_timestamp_now};
 use super::super::units::OrderUnits;
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders};
-use crate::worker::now_timestamp_ns;
 use monte_core::endpoint_url::{EndpointTransport, check_endpoint_url};
 use monte_execution::ExecutionError;
 use reqwest::{Method, StatusCode};
@@ -135,7 +134,7 @@ impl BitgetRest {
     /// Send a signed request; its answer's `data`.
     async fn call(&self, method: Method, path: &str, body: String) -> Result<Value, RestError> {
         let what = path.split('?').next().unwrap_or(path);
-        let now = (now_timestamp_ns() / 1_000_000).to_string();
+        let now = rest_timestamp_now();
         let signer = &self.credentials;
         let headers = signer.rest_headers(&now, method.as_str(), path, &body);
         let url = format!("{}{path}", self.base_url);

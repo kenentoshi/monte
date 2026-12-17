@@ -468,6 +468,54 @@ where
         Ok(cycles)
     }
 
+    /// Take everything the venue still has to report, even one that has
+    /// failed, and apply it without running any Actor: for a strategy that has
+    /// stopped. [`Self::poll_venue`] reads a failed venue no more, and what its
+    /// worker reported before it died would be lost with it.
+    ///
+    /// An event that cannot be applied or recorded does not keep the later
+    /// ones from being applied; the first such error is returned beside the
+    /// cycles.
+    #[allow(clippy::type_complexity)]
+    pub fn absorb_venue_events(
+        &mut self,
+    ) -> (
+        Vec<StrategyEngineOrderEventCycle>,
+        Option<StrategyRunnerError<S::Error>>,
+    ) {
+        let mut cycles = Vec::new();
+        let mut first_error = None;
+        loop {
+            let timed_events = self.venue.poll_with_timing();
+            if timed_events.is_empty() {
+                break;
+            }
+            // Each event's action record goes before its response.
+            if let Err(error) = self.write_ready_deferred_action_records() {
+                first_error.get_or_insert(error);
+            }
+            for timed_event in timed_events {
+                let cycle = match self.engine.absorb_order_event(timed_event.event) {
+                    Ok(cycle) => cycle,
+                    Err(error) => {
+                        first_error.get_or_insert(error.into());
+                        continue;
+                    }
+                };
+                let timing = self.complete_response_timing(timed_event.timing);
+                if let Err(error) = self.write_order_event_cycle_post_trade_records(
+                    &cycle,
+                    timing,
+                    timed_event.venue_ts_follows,
+                ) {
+                    first_error.get_or_insert(error);
+                }
+                cycles.push(cycle);
+            }
+        }
+        (cycles, first_error)
+    }
+
     fn handle_market_data_cycle_outputs(
         &mut self,
         cycle: &StrategyEngineCycle,

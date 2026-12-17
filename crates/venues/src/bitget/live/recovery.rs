@@ -5,24 +5,33 @@
 //! tracked order from `order-info` and its `fills`, cancelling again one that
 //! reached the book after the sweep. It then confirms that the position matches
 //! the fills and arms the dead-man switch again. What cannot be cleared or
-//! settled in time is fatal, the switch staying armed.
+//! settled in time is fatal, the switch staying armed. While the engine's lease
+//! on the switch has expired it is not armed, and opening placements wait for
+//! it.
 
 use super::rest::{CATEGORY, name, with_backoff};
-use super::{DEAD_MAN_SWITCH_SECS, Rotation, Session, VENUE, open_session};
+use super::{DEAD_MAN_SWITCH_SECS, Rotation, Session, VENUE, lease_term, open_session};
+use crate::bitget::dcp_lease::ArmedTerm;
 use crate::live_session::{
     SessionEnd, drain_commands_during_recovery, fatal, position_confirmed,
     reject_command_during_recovery, retry_until_or_shutdown,
 };
 use futures_util::stream::FuturesUnordered;
-use monte_execution::ExecutionError;
+use monte_execution::{ExecutionError, FatalKind};
+use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 /// How long a shutdown gives its websocket cancels before sweeping.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
+/// Recovery could not reach Bitget, or not in time: what the account holds is
+/// unknown, but nothing says it differs from what the fills add up to.
 fn give_up(message: String) -> SessionEnd {
-    fatal(ExecutionError::new(format!("{VENUE} {message}")))
+    fatal(ExecutionError::fatal(
+        FatalKind::Transport,
+        format!("{VENUE} {message}"),
+    ))
 }
 
 impl Session {
@@ -67,12 +76,40 @@ impl Session {
         self.settle_tracked(deadline).await?;
         self.confirm_position(deadline).await?;
         if self.config.dead_man_switch {
-            let rest = self.rest.clone();
-            let arm = async || rest.countdown_cancel_all(DEAD_MAN_SWITCH_SECS).await;
-            let armed = with_backoff(deadline, true, arm).await;
-            armed.map_err(|error| give_up(format!("dead-man switch: {}", error.text)))?;
+            let (rest, lease) = (self.rest.clone(), self.config.dcp_lease.clone());
+            // Asked before every attempt: the engine can stall during one.
+            let arm = async || {
+                let Some(term) = lease_term(lease.as_deref()) else {
+                    return Ok(None);
+                };
+                rest.countdown_cancel_all(DEAD_MAN_SWITCH_SECS).await?;
+                Ok(Some(term))
+            };
+            let term = with_backoff(deadline, true, arm).await;
+            let term = term.map_err(|error| give_up(format!("dead-man switch: {}", error.text)))?;
+            self.armed = ArmedTerm::confirmed_in(term);
+            if term.is_some() {
+                self.armed_at = Some(Instant::now());
+            }
         }
         Ok(())
+    }
+
+    /// Cancel our own orders, by ID, and nothing else on the contract.
+    pub(super) async fn cancel_own_orders(&self, deadline: Instant) {
+        let symbol = &self.orders.units.symbol;
+        let row = |(cloid, order_id): (&str, Option<&str>)| match order_id {
+            Some(order_id) => json!({"symbol": symbol, "orderId": order_id}),
+            None => json!({"symbol": symbol, "clientOid": cloid}),
+        };
+        let rows = self.orders.written_orders().map(row);
+        let own: Vec<Value> = rows.map(|row| name(CATEGORY, &row)).collect();
+        if own.is_empty() {
+            return;
+        }
+        if let Err(error) = self.rest.cancel_orders(&own, deadline).await {
+            eprintln!("{VENUE}: WARNING: could not cancel our own orders: {error}");
+        }
     }
 
     fn reject_ready_commands(&mut self) -> Result<(), SessionEnd> {

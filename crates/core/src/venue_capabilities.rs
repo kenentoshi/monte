@@ -91,6 +91,11 @@ pub struct VenueCapabilities {
     /// - Scope it to the instrument. A venue whose only cancel-all spans the
     ///   account would also take the account's orders on other instruments.
     pub cancel_all: bool,
+    /// Whether the adapter sends a `reduce_only` order as one the venue lets
+    /// only reduce the position. An order that asks for it on any other venue
+    /// is refused before it is sent, never sent as an ordinary order; see
+    /// `SubmitOrderRequest::reduce_only_refusal`.
+    pub reduce_only: bool,
 }
 
 impl VenueCapabilities {
@@ -128,6 +133,7 @@ const NO_ADAPTER: VenueCapabilities = VenueCapabilities {
     requires_post_only: false,
     fills_report_fees: true,
     cancel_all: false,
+    reduce_only: false,
 };
 
 /// The rules of `venue`, a venue ID as instrument IDs spell it (`KURU2`,
@@ -205,6 +211,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: false,
             fills_report_fees: true,
             cancel_all: true,
+            reduce_only: false,
         },
         // Orders are named by client order ID (`clientOrderId`, 16 bytes),
         // assigned before sending; `cancelOrder` takes it as its target, so an
@@ -268,6 +275,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: false,
             fills_report_fees: true,
             cancel_all: false,
+            reduce_only: false,
         },
         // Established from Based API documentation (docs.based.trade/differences)
         // and the Based API server implementation (apps/api, rust/crates/based-api):
@@ -323,6 +331,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // unverified); no cancel-all (`batch-cancel` frames of up to 20 instead).
         "BITGET" => VenueCapabilities {
             modify: ModifySupport::Unsupported,
+            reduce_only: true,
             ..NO_ADAPTER
         },
         // Established from Coinbase Advanced Trade API docs
@@ -373,6 +382,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: false,
             fills_report_fees: true,
             cancel_all: false,
+            reduce_only: false,
         },
         // Established from Travix frontend API client and in-app API docs
         // (`beta.perp.travix.finance/api-management/api-list`, 2026-12):
@@ -429,6 +439,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: false,
             fills_report_fees: true,
             cancel_all: false,
+            reduce_only: false,
         },
         // Established from Kalshi Trade API V2 and Perps/Margin API docs
         // (`docs.kalshi.com`, 2026-12):
@@ -458,6 +469,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             requires_post_only: false,
             fills_report_fees: true,
             cancel_all: false,
+            reduce_only: false,
         },
         _ => NO_ADAPTER,
     }
@@ -722,6 +734,9 @@ mod tests {
                     requires_post_only: post_only,
                     fills_report_fees: reports_fees,
                     cancel_all,
+                    // The adapters that send reduce-only orders. Any other
+                    // would send one as an ordinary order.
+                    reduce_only: venue == "BITGET",
                 },
                 "{venue}"
             );

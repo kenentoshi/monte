@@ -8,25 +8,30 @@
 //! strategy, which then shuts down both; see [`MultiLiveVenue::begin_shutdown`]
 //! for how a venue that has failed is kept from blocking the other's cancels.
 
+use super::hooks::{LiveExtension, TakeoverLimits};
 use super::kuru_live::{KuruLiveVenue, kuru2_live_venue};
 use super::live::{LiveRunner, LiveRuntime, LiveVenue};
 use super::*;
 use monte_config::KeyUse;
 use monte_execution::LiveOrder;
 use crate::venue_position::venue_starting_positions;
-use crate::worker_venue::{WorkerLiveExecutionVenue, build_worker_live_venue};
+use crate::worker_venue::{
+    LiveVenueHandles, WorkerLiveExecutionVenue, build_worker_live_venue_with,
+};
 use crate::{has_kuru2_fill_of, kuru2_unmatched_own_fills};
 use monte_venues::strategy_key;
+use std::sync::Arc;
 
 /// One venue of a live run, as built at startup.
 pub(super) enum LiveVenueSlot {
     Kuru2(Box<KuruLiveVenue>),
     Worker(Box<WorkerLiveExecutionVenue>),
-    /// A fake venue, named for the test's assertions.
-    #[cfg(test)]
-    Test {
-        label: &'static str,
+    /// A venue an application's hooks stand in front of: what is left of it
+    /// is what every venue does, its name, and the gas it has spent.
+    Wrapped {
         venue: Box<dyn ExecutionVenue>,
+        label: String,
+        gas_spent_mon: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
     },
 }
 
@@ -35,8 +40,7 @@ impl LiveVenueSlot {
         match self {
             Self::Kuru2(_) => "kuru".to_owned(),
             Self::Worker(venue) => venue.inner().name().to_ascii_lowercase(),
-            #[cfg(test)]
-            Self::Test { label, .. } => (*label).to_owned(),
+            Self::Wrapped { label, .. } => label.clone(),
         }
     }
 
@@ -44,8 +48,7 @@ impl LiveVenueSlot {
         match self {
             Self::Kuru2(venue) => venue.inner.client().inner().gas_spent().mon(),
             Self::Worker(venue) => venue.inner().gas_spent().mon(),
-            #[cfg(test)]
-            Self::Test { .. } => 0.0,
+            Self::Wrapped { gas_spent_mon, .. } => gas_spent_mon.as_ref().map_or(0.0, |mon| mon()),
         }
     }
 
@@ -53,18 +56,20 @@ impl LiveVenueSlot {
         match self {
             Self::Kuru2(venue) => venue.as_mut(),
             Self::Worker(venue) => venue.as_mut(),
-            #[cfg(test)]
-            Self::Test { venue, .. } => venue.as_mut(),
+            Self::Wrapped { venue, .. } => venue.as_mut(),
+        }
+    }
+
+    fn venue_ref(&self) -> &dyn ExecutionVenue {
+        match self {
+            Self::Kuru2(venue) => venue.as_ref(),
+            Self::Worker(venue) => venue.as_ref(),
+            Self::Wrapped { venue, .. } => venue.as_ref(),
         }
     }
 
     fn defers_action_records_until_timing(&self) -> bool {
-        match self {
-            Self::Kuru2(venue) => venue.defers_action_records_until_timing(),
-            Self::Worker(venue) => venue.defers_action_records_until_timing(),
-            #[cfg(test)]
-            Self::Test { venue, .. } => venue.defers_action_records_until_timing(),
-        }
+        self.venue_ref().defers_action_records_until_timing()
     }
 
     /// Through Relay, sweep the KURU2 account's slots (see
@@ -224,7 +229,33 @@ impl ExecutionVenue for MultiLiveVenue {
             .replace(request)
     }
 
+    fn send(&mut self, request: OrderRequest) -> Result<(), ExecutionError> {
+        self.route(request.instrument())?.slot.venue().send(request)
+    }
+
+    /// The venue's own cancel-all, where it has one.
+    fn cancel_all(&mut self, cancels: Vec<CancelOrderRequest>) -> Result<(), BatchSendError> {
+        let Some(instrument) = cancels.first().map(|cancel| cancel.instrument.clone()) else {
+            return Ok(());
+        };
+        let shutting_down = self.shutting_down;
+        let venue = self.route(&instrument)?;
+        if venue.failed.is_some() {
+            return Ok(());
+        }
+        match venue.slot.venue().cancel_all(cancels) {
+            Err(error) if shutting_down => {
+                Self::set_aside(venue, &error.error);
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     fn poll(&mut self) -> Vec<OrderEvent> {
+        if let [venue] = self.venues.as_mut_slice() {
+            return venue.slot.venue().poll();
+        }
         self.poll_with_timing()
             .into_iter()
             .map(|timed_event| timed_event.event)
@@ -248,6 +279,12 @@ impl ExecutionVenue for MultiLiveVenue {
         self.venues
             .first()
             .is_some_and(|venue| venue.slot.defers_action_records_until_timing())
+    }
+
+    fn events_seen_at_their_timestamp(&self) -> bool {
+        self.venues
+            .iter()
+            .any(|venue| venue.slot.venue_ref().events_seen_at_their_timestamp())
     }
 
     fn poll_action_lifecycle_timestamps(&mut self) -> Vec<TimedActionLifecycle> {
@@ -280,7 +317,10 @@ impl ExecutionVenue for MultiLiveVenue {
                     continue;
                 }
                 return Err(if named {
-                    ExecutionError::new(format!("{}: {error}", venue.slot.label()))
+                    ExecutionError::fatal(
+                        error.fatal_kind(),
+                        format!("{}: {error}", venue.slot.label()),
+                    )
                 } else {
                     error
                 });
@@ -289,16 +329,32 @@ impl ExecutionVenue for MultiLiveVenue {
         Ok(())
     }
 
+    fn send_batch(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
+        self.send_routed(requests, |venue, batch| venue.send_batch(batch))
+    }
+
+    /// Each venue's own way of sending a shutdown's cancels, so one with a
+    /// cancel-all uses it.
+    fn send_shutdown_cancels(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
+        self.send_routed(requests, |venue, batch| venue.send_shutdown_cancels(batch))
+    }
+}
+
+impl MultiLiveVenue {
     /// Each venue gets its own requests as one batch, in the order the
     /// strategy made them, so KURU2 still packs its cycle into one
     /// transaction. Every venue is sent its batch even when another's fails;
     /// the error is the first failure, and names every request that did go
     /// out, across venues.
-    fn send_batch(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
+    fn send_routed(
+        &mut self,
+        requests: &[OrderRequest],
+        send: impl Fn(&mut dyn ExecutionVenue, &[OrderRequest]) -> Result<(), BatchSendError>,
+    ) -> Result<(), BatchSendError> {
         if let [venue] = self.venues.as_mut_slice()
             && venue.failed.is_none()
         {
-            return venue.slot.venue().send_batch(requests);
+            return send(venue.slot.venue(), requests);
         }
         let refused = |error| BatchSendError {
             error,
@@ -323,7 +379,7 @@ impl ExecutionVenue for MultiLiveVenue {
                 // Its orders stay resting; the shutdown summary counts them.
                 return Ok(());
             }
-            return match venue.slot.venue().send_batch(requests) {
+            return match send(venue.slot.venue(), requests) {
                 Err(error) if shutting_down => {
                     Self::set_aside(venue, &error.error);
                     Ok(())
@@ -344,7 +400,7 @@ impl ExecutionVenue for MultiLiveVenue {
             if batch.is_empty() || venue.failed.is_some() {
                 continue;
             }
-            match venue.slot.venue().send_batch(batch) {
+            match send(venue.slot.venue(), batch) {
                 Ok(()) => succeeded.push(index),
                 Err(error) => {
                     sent_by_failed.extend(error.sent_internal_order_ids);
@@ -459,6 +515,10 @@ impl LiveVenue for MultiLiveVenue {
         (!failed.is_empty()).then(|| format!("failed_venues=[{}]", failed.join(",")))
     }
 
+    fn close(&mut self) {
+        self.venues.clear();
+    }
+
     /// Every venue's sweep, even after one fails.
     fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
         let mut swept = Vec::new();
@@ -488,8 +548,13 @@ pub(super) fn live_runtime(
     prod_strategy_id: u64,
     signal_registry: &SignalRegistry,
     disable_kuru2_reconcile: bool,
+    hooks: Option<&SharedHooks>,
 ) -> Result<LiveRuntime<MultiLiveVenue>, CliError> {
+    if hooks.is_some() {
+        check_hooked_venues(config)?;
+    }
     refuse_shared_signers(config)?;
+    let mut hooked = None;
     let mut venues = Vec::new();
     let mut starting_positions = BTreeMap::new();
     let mut order_rules = BTreeMap::new();
@@ -529,8 +594,37 @@ pub(super) fn live_runtime(
             | VenueConfig::Kalshi(_)
             | VenueConfig::Univ3(_)
             | VenueConfig::Univ4(_) => {
-                let (venue, grace, rules) = build_worker_live_venue(venue_config)?;
-                (LiveVenueSlot::Worker(Box::new(venue)), rules, grace, None)
+                let handles = match hooks {
+                    Some(_) => LiveVenueHandles::for_venue(venue_config),
+                    None => LiveVenueHandles::default(),
+                };
+                let (venue, grace, rules) = build_worker_live_venue_with(venue_config, &handles)?;
+                let slot = match hooks {
+                    None => LiveVenueSlot::Worker(Box::new(venue)),
+                    Some(host) => {
+                        let limits = TakeoverLimits {
+                            qty_step: rules.size_units.map_or(0.0, |units| 1.0 / units),
+                            min_notional: rules.min_notional,
+                            max_order_quantity: venue
+                                .limits()
+                                .max_base_quantity
+                                .unwrap_or(f64::INFINITY),
+                            max_order_notional: venue
+                                .limits()
+                                .max_quote_notional
+                                .unwrap_or(f64::INFINITY),
+                            tick_size: venue_config.tick_size().unwrap_or(0.0),
+                        };
+                        hooked = Some(LiveExtension::new(
+                            SharedHooks::clone(host),
+                            instrument.clone(),
+                            handles,
+                            limits,
+                        ));
+                        wrapped_slot(host, &instrument, venue)?
+                    }
+                };
+                (slot, rules, grace, None)
             }
         };
         let venue_positions = venue_starting_positions(venue_config).map_err(CliError::Live)?;
@@ -559,19 +653,59 @@ pub(super) fn live_runtime(
         shutdown_grace = shutdown_grace.max(grace);
         venues.push((instrument, slot));
     }
-    let engine = build_strategy_engine_starting_at(
-        config,
-        signal_registry,
-        prod_strategy_id,
-        starting_positions,
-        order_rules,
-    )?;
+    let engine = with_hooks(hooks, |hooks| {
+        build_strategy_engine_inner(
+            config,
+            signal_registry,
+            prod_strategy_id,
+            starting_positions,
+            order_rules,
+            true,
+            hooks,
+        )
+    })?;
     let venue = MultiLiveVenue::new(venues)?;
-    LiveRuntime::new(
+    let mut runtime = LiveRuntime::new(
         StrategyRunner::new(engine, venue, sink),
         config,
         shutdown_grace,
-    )
+    )?;
+    runtime.extension = hooked;
+    Ok(runtime)
+}
+
+/// Refuse hooks for a run they could not take over, before anything is sent
+/// or read: see the `hooks` module.
+fn check_hooked_venues(config: &RuntimeConfig) -> Result<(), CliError> {
+    let refuse = |why: &str| {
+        Err(CliError::Usage(format!(
+            "this bot's extension takes the position over as a live run ends, and {why}"
+        )))
+    };
+    match config.venues.as_slice() {
+        [VenueConfig::Kuru2(_)] => refuse("cannot stand in front of KURU2"),
+        [_] => Ok(()),
+        venues => refuse(&format!("runs one venue, not {}", venues.len())),
+    }
+}
+
+/// `venue` behind the hooks' wrapper.
+fn wrapped_slot(
+    host: &SharedHooks,
+    instrument: &InstrumentId,
+    venue: WorkerLiveExecutionVenue,
+) -> Result<LiveVenueSlot, CliError> {
+    let label = venue.inner().name().to_ascii_lowercase();
+    let gas_spent = venue.inner().gas_spent().clone();
+    let venue = host
+        .hooks()
+        .wrap_live_venue(instrument, Box::new(venue), &label)
+        .map_err(|error| CliError::Live(format!("cannot wrap the {label} venue: {error}")))?;
+    Ok(LiveVenueSlot::Wrapped {
+        venue,
+        label,
+        gas_spent_mon: Some(Arc::new(move || gas_spent.mon())),
+    })
 }
 
 /// Venues signing with one key must not collide on its nonces: two that send

@@ -224,6 +224,7 @@ pub(super) fn live_sim_runtime(
     sink: RuntimePostTradeSink,
     sim_config_path: Option<&Path>,
     signal_registry: &SignalRegistry,
+    hooks: Option<&SharedHooks>,
 ) -> Result<LiveRuntime<LiveSimVenue>, CliError> {
     let sim_config = match sim_config_path {
         Some(path) => load_sim_config(path)?,
@@ -316,13 +317,16 @@ pub(super) fn live_sim_runtime(
     simulator.set_log_retention(false);
 
     let order_rules = resolve_order_rules(&instruments, &sim_config);
-    let engine = build_live_sim_strategy_engine(
-        config,
-        signal_registry,
-        0,
-        sim_config.starting_positions,
-        order_rules,
-    )?;
+    let engine = with_hooks(hooks, |hooks| {
+        build_live_sim_strategy_engine(
+            config,
+            signal_registry,
+            0,
+            sim_config.starting_positions,
+            order_rules,
+            hooks,
+        )
+    })?;
 
     let venue_names: Vec<String> = config
         .venues

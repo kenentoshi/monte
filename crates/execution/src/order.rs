@@ -69,6 +69,11 @@ pub struct LiveOrder {
 }
 
 impl LiveOrder {
+    /// The IDs of the fills counted in [`Self::filled_quantity`].
+    pub fn fill_ids(&self) -> impl Iterator<Item = &str> {
+        self.fill_ids.iter().map(String::as_str)
+    }
+
     pub fn is_open(&self) -> bool {
         matches!(
             self.status,

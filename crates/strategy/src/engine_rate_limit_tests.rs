@@ -440,6 +440,7 @@ fn an_ioc_goes_out_while_its_side_is_blocked_and_the_venue_is_muted() {
         side: Side::Buy,
         limit_price: 101.0,
         quantity: 1.0,
+        reduce_only: false,
     };
     let requests = engine.apply_order_intents(vec![ioc], now).unwrap();
     assert!(

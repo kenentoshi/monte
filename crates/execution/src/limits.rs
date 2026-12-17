@@ -335,6 +335,7 @@ mod tests {
             quantity: 100.0,
             post_only: false,
             reference_price: Some(100.0),
+            reduce_only: false,
         };
 
         let err = venue.submit(low_sell.clone()).unwrap_err();

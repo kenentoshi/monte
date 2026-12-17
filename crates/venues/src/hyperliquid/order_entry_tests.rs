@@ -62,6 +62,7 @@ fn submit(id: &str, side: Side, price: f64, quantity: f64) -> SubmitOrderRequest
         quantity,
         post_only: true,
         reference_price: None,
+        reduce_only: false,
     }
 }
 
@@ -5961,4 +5962,33 @@ fn a_builder_dex_perp_starts_with_every_request_for_its_dex() {
     let post = socket.expect("order");
     assert_eq!(action(&post)["orders"][0]["a"], 110_002);
     assert_eq!(action(&post)["orders"][0]["s"], "0.5");
+}
+
+/// Order entry sends no reduce-only orders: one is refused here, and the
+/// ordinary order after it is the first the venue sees.
+#[test]
+fn a_reduce_only_order_is_refused_before_it_is_signed() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(1)).unwrap();
+    let mut request = submit("reduce", Side::Sell, 60_000.0, 0.003);
+    request.reduce_only = true;
+    venue.submit(request).unwrap();
+    venue
+        .submit(submit("plain", Side::Buy, 60_000.0, 0.004))
+        .unwrap();
+    let post = socket.expect("order");
+    let orders = action(&post)["orders"].as_array().unwrap().clone();
+    assert_eq!(orders.len(), 1, "{orders:?}");
+    assert_eq!(orders[0]["s"], "0.004");
+    let events = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(
+        matches!(
+            events.as_slice(),
+            [OrderEvent::Rejected { internal_order_id, reason: RejectReason::InvalidOrder(text), .. }]
+                if internal_order_id.as_str() == "reduce"
+                    && text.starts_with("reduce_only unsupported on venue")
+        ),
+        "{events:?}"
+    );
 }

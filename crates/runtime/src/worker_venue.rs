@@ -10,6 +10,8 @@ use monte_config::VenueConfig;
 use monte_execution::{ExecutionLimits, GuardedExecutionVenue};
 use monte_strategy::OrderSizeRules;
 use monte_venues::WorkerVenue;
+use monte_venues::bitget::{DcpLease, OrderSnapshotHandle};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A worker venue as the live runner drives it: off-thread, behind limits.
@@ -23,11 +25,40 @@ pub(crate) fn offchain_shutdown_grace(secs: Option<u64>) -> Duration {
     secs.map_or(DEFAULT_OFFCHAIN_SHUTDOWN_GRACE, Duration::from_secs)
 }
 
+/// What a run that takes its position over as it ends shares with its venue's
+/// worker. Only Bitget's worker takes any; elsewhere both stay empty.
+#[derive(Clone, Debug, Default)]
+pub struct LiveVenueHandles {
+    pub dcp_lease: Option<Arc<DcpLease>>,
+    pub order_snapshot: Option<Arc<OrderSnapshotHandle>>,
+}
+
+impl LiveVenueHandles {
+    /// The handles `config`'s worker takes.
+    pub fn for_venue(config: &VenueConfig) -> Self {
+        match config {
+            VenueConfig::Bitget(_) => Self {
+                dcp_lease: Some(Arc::default()),
+                order_snapshot: Some(Arc::default()),
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
 /// Connect `config`'s venue and start it, with how long graceful shutdown
 /// should wait for its cancels and the size rules the strategy sizes
 /// reducing orders by (none yet for Crystal).
 pub fn build_worker_live_venue(
     config: &VenueConfig,
+) -> Result<(WorkerLiveExecutionVenue, Duration, OrderSizeRules), RuntimeBuildError> {
+    build_worker_live_venue_with(config, &LiveVenueHandles::default())
+}
+
+/// [`build_worker_live_venue`], with the `handles` its worker shares.
+pub fn build_worker_live_venue_with(
+    config: &VenueConfig,
+    handles: &LiveVenueHandles,
 ) -> Result<(WorkerLiveExecutionVenue, Duration, OrderSizeRules), RuntimeBuildError> {
     match config {
         VenueConfig::AftermathPerps(venue) => {
@@ -98,7 +129,7 @@ pub fn build_worker_live_venue(
             Ok((live, binance::binance_shutdown_grace(venue), order_rules))
         }
         VenueConfig::Bitget(venue) => {
-            let (live, order_rules) = bitget::build_bitget_live_venue(venue)?;
+            let (live, order_rules) = bitget::build_bitget_live_venue_with(venue, handles)?;
             Ok((live, bitget::bitget_shutdown_grace(venue), order_rules))
         }
         VenueConfig::Bybit(venue) => {
