@@ -1,4 +1,5 @@
 mod level_queue;
+mod level_queue_fast;
 mod level_venue;
 mod traits;
 
@@ -103,12 +104,30 @@ impl LevelKey {
         }
     }
 
-    fn price(self) -> f64 {
-        f64::from_bits(if self.price & Self::SIGN == 0 {
-            !self.price
+    #[inline(always)]
+    fn price_key(self) -> u64 {
+        self.price
+    }
+
+    #[inline(always)]
+    fn from_side_key(side: Side, price: u64) -> Self {
+        Self {
+            side: side_rank(side),
+            price,
+        }
+    }
+
+    #[inline(always)]
+    fn price_from_key(price: u64) -> f64 {
+        f64::from_bits(if price & Self::SIGN == 0 {
+            !price
         } else {
-            self.price & !Self::SIGN
+            price & !Self::SIGN
         })
+    }
+
+    fn price(self) -> f64 {
+        Self::price_from_key(self.price)
     }
 
     /// The keys on `side` priced within `prices`. An unbounded end is the
