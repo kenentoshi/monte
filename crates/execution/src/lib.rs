@@ -4,6 +4,7 @@ mod fees;
 mod limits;
 pub mod live_wake;
 mod manager;
+mod manager_fast;
 mod order;
 mod reject;
 mod replace;
