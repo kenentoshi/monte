@@ -17,7 +17,14 @@
 //! `order` channel (or in `order-info`) **and** the fills counted on the
 //! `fill` channel add up to its `cumExecQty` exactly. Fewer wait; more are
 //! fatal. Ended orders are kept for [`ENDED_RETENTION_MS`] so late or
-//! duplicate pushes from a second connection are recognised.
+//! duplicate pushes from a second connection are recognised; every ending
+//! goes through [`BitgetOrders::end_order`], which drops whatever was still
+//! queued, retried, or awaited for the order. Scans of open orders walk
+//! [`BitgetOrders::active`], never the ended ones kept.
+//!
+//! A request with no reply is awaited for [`SENT_TIMEOUT_MS`]; then the
+//! watchdog reads the order instead, and the request no longer counts as in
+//! flight.
 
 mod events;
 mod replies;
@@ -25,7 +32,7 @@ mod settle;
 
 pub(crate) use events::FillRow;
 pub(crate) use replies::{CodeKind, Loose, code_kind};
-pub(crate) use settle::{OrderRow, QueryKind, QueryRequest, RestOutcome};
+pub(crate) use settle::{OrderRow, QueryKind, QueryRequest, RecoveryStep, RestOutcome};
 
 use super::units::OrderUnits;
 use crate::worker::{Stamp, VenueEvent};
@@ -60,11 +67,12 @@ pub(crate) const BACKOFF_MS: [u64; 4] = [250, 500, 1_000, 2_000];
 pub(crate) const MAX_QUERY_FAILURES: u32 = 3;
 /// The websocket `category` of USDT-settled perpetuals.
 pub(crate) const WS_CATEGORY: &str = "usdt-futures";
-/// Orders (ended ones kept for [`ENDED_RETENTION_MS`] included) and fill
-/// IDs the maps hold before they first grow. Growing a map moves every entry
-/// into freshly faulted memory on the order-entry thread, in front of every
-/// cancel: about 12 ms for the orders and 1.7 ms for the fill IDs at 14,336
-/// entries in the release benchmark. Reserved up front, the memory is
+/// Orders (ended ones kept for [`ENDED_RETENTION_MS`] included), fill IDs,
+/// and open orders the maps and the scan list hold before they first grow.
+/// Growing one moves every entry into freshly faulted memory on the
+/// order-entry thread, in front of every cancel: about 12 ms for the
+/// orders, 1.7 ms for the fill IDs, and 1.3 ms for a set of open orders at
+/// 14,336 entries in the release benchmark. Reserved up front, the memory is
 /// faulted in a page at a time instead, a few microseconds each.
 const RESERVED_ORDERS: usize = 16_384;
 
@@ -190,6 +198,14 @@ pub(crate) enum InFlight {
     BatchCancel(Vec<String>),
 }
 
+/// Which of an order's requests in flight to stop waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unanswered {
+    Placement,
+    Cancels,
+    All,
+}
+
 /// A private websocket frame ready to write, and the strategy requests whose
 /// timing it carries.
 #[derive(Debug)]
@@ -249,6 +265,11 @@ pub(crate) struct BitgetOrders {
     next_request: u64,
     /// Orders by `clientOid`, ended ones included until pruned.
     pub(crate) orders: HashMap<String, Order>,
+    /// The `clientOid` of every order not ended, and of ended ones with a
+    /// REST read due or in flight (dropped at the next watchdog tick once
+    /// idle), each once: the session loop's scans are as long as this, not
+    /// `orders`. A vector, so a scan reads its entries and nothing else.
+    pub(crate) active: Vec<String>,
     pub(crate) by_internal: HashMap<InternalOrderId, String>,
     pub(crate) queued_submits: VecDeque<String>,
     pub(crate) queued_cancels: VecDeque<String>,
@@ -270,6 +291,7 @@ impl BitgetOrders {
             next_sequence: 1,
             next_request: 1,
             orders: HashMap::with_capacity(RESERVED_ORDERS),
+            active: Vec::with_capacity(RESERVED_ORDERS),
             by_internal: HashMap::with_capacity(RESERVED_ORDERS),
             queued_submits: VecDeque::new(),
             queued_cancels: VecDeque::new(),
@@ -304,8 +326,16 @@ impl BitgetOrders {
         }
     }
 
+    /// The orders not ended, from [`Self::active`].
+    pub(crate) fn open_orders(&self) -> impl Iterator<Item = &Order> {
+        self.active
+            .iter()
+            .filter_map(|cloid| self.orders.get(cloid))
+            .filter(|order| !order.terminal)
+    }
+
     pub(crate) fn has_open_orders(&self) -> bool {
-        self.orders.values().any(|order| !order.terminal)
+        self.open_orders().next().is_some()
     }
 
     pub(crate) fn in_flight_len(&self) -> usize {
@@ -331,7 +361,7 @@ impl BitgetOrders {
     pub(crate) fn is_quiescent(&self) -> bool {
         self.in_flight.is_empty()
             && self.pending_fee_fills.is_empty()
-            && self.orders.values().filter(|o| !o.terminal).all(|order| {
+            && self.open_orders().all(|order| {
                 !order.placing
                     && (order.accepted || order.placing_acked_at_ms.is_none())
                     && !matches!(
@@ -433,6 +463,7 @@ impl BitgetOrders {
                 watch: Watch::default(),
             },
         );
+        self.active.push(client_oid.clone());
         self.queued_submits.push_back(client_oid);
         Ok(())
     }
@@ -476,12 +507,8 @@ impl BitgetOrders {
             return CancelOutcome::Covered;
         }
         if order.submit_queued {
-            // Never written: pop it and answer both locally.
-            order.submit_queued = false;
-            order.terminal = true;
-            order.ended_at_ms = Some(now.mono_ms);
-            self.queued_submits.retain(|queued| queued != &cloid);
-            self.ended.push_back((now.mono_ms, cloid));
+            // Never written: drop it and answer both locally.
+            self.end_order(&cloid, now, None);
             return CancelOutcome::AbortedBeforeSend(VenueEvent::local(
                 OrderEvent::CancelAccepted {
                     timestamp: now.wall,
@@ -521,6 +548,17 @@ impl BitgetOrders {
             .filter_map(|cloid| self.orders.get(cloid))
             .find(|order| order.cancel == CancelState::Queued && !order.terminal)
             .is_some_and(|order| order.single_cancel)
+    }
+
+    /// Whether the next request to write is one a frame cap keeps its
+    /// reserve for: a cancel, or a placement that reduces the position.
+    pub(crate) fn next_is_urgent(&self) -> bool {
+        self.ready_cancels() > 0
+            || self.queued_submits.iter().any(|cloid| {
+                self.orders
+                    .get(cloid)
+                    .is_some_and(|order| self.reduces_position(order.side))
+            })
     }
 
     fn take_ready_cancels(&mut self, max: usize, now: Now) -> (Vec<String>, Vec<InternalOrderId>) {
@@ -653,22 +691,22 @@ impl BitgetOrders {
 
     /// `batch-cancel` frames naming every open order, for a shutdown.
     pub(crate) fn cancel_all_frames(&mut self, now: Now) -> Vec<Frame> {
-        for order in self
-            .orders
-            .values_mut()
-            .filter(|o| !o.terminal && !o.submit_queued)
-        {
+        let mut open = Vec::new();
+        for cloid in &self.active {
+            let Some(order) = self.orders.get_mut(cloid) else {
+                continue;
+            };
+            if order.terminal || order.submit_queued {
+                continue;
+            }
             if matches!(order.cancel, CancelState::None | CancelState::Deferred) {
                 order.cancel = CancelState::Queued;
                 order.om_cancel_pending = true;
             }
+            if order.cancel == CancelState::Queued {
+                open.push(cloid.clone());
+            }
         }
-        let open: Vec<String> = self
-            .orders
-            .values()
-            .filter(|o| o.cancel == CancelState::Queued && !o.terminal)
-            .map(|o| o.client_oid.clone())
-            .collect();
         self.queued_cancels = open.into();
         let mut frames = Vec::new();
         while let Some(frame) = self.build_batch_cancel(MAX_BATCH_CANCEL, now) {
@@ -682,27 +720,27 @@ impl BitgetOrders {
     pub(crate) fn clear_on_disconnect(&mut self, now: Now) -> Vec<VenueEvent> {
         let mut events = Vec::new();
         for cloid in std::mem::take(&mut self.queued_submits) {
-            let Some(order) = self.orders.get_mut(&cloid) else {
+            let Some(order) = self.orders.get(&cloid) else {
                 continue;
             };
-            order.submit_queued = false;
-            order.terminal = true;
-            order.ended_at_ms = Some(now.mono_ms);
             events.push(VenueEvent::local(OrderEvent::Rejected {
                 timestamp: now.wall,
                 internal_order_id: order.internal_order_id.clone(),
                 reason: RejectReason::NotSent("Bitget connection lost".to_owned()),
                 transaction_hash: None,
             }));
-            self.ended.push_back((now.mono_ms, cloid));
+            self.end_order(&cloid, now, None);
         }
         self.queued_cancels.clear();
         self.in_flight.clear();
-        for order in self.orders.values_mut() {
-            order.cancel = CancelState::None;
-            order.cancel_untimed = false;
-            order.cancel_retry_due_ms = None;
-            order.watch = Watch::default();
+        // Ended orders were reset as they ended.
+        for cloid in &self.active {
+            if let Some(order) = self.orders.get_mut(cloid) {
+                order.cancel = CancelState::None;
+                order.cancel_untimed = false;
+                order.cancel_retry_due_ms = None;
+                order.watch = Watch::default();
+            }
         }
         events
     }
@@ -753,7 +791,7 @@ impl BitgetOrders {
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), ExecutionError> {
         let pending = self.pending_fee_steps(cloid);
-        let Some(order) = self.orders.get_mut(cloid) else {
+        let Some(order) = self.orders.get(cloid) else {
             return Ok(());
         };
         let Some(ending) = order.ending else {
@@ -770,15 +808,6 @@ impl BitgetOrders {
         if pending > 0 || order.filled_steps < ending.venue_filled_steps {
             return Ok(());
         }
-        order.terminal = true;
-        order.ending = None;
-        order.ended_at_ms = Some(now.mono_ms);
-        order.terminal_updated_ms = ending.updated_ms;
-        order.cancel = CancelState::None;
-        order.cancel_retry_due_ms = None;
-        order.om_pending_fill = false;
-        order.om_pending_fill_since_ms = None;
-        order.watch = Watch::default();
         if order.filled_steps < order.quantity_steps {
             let event = if order.om_cancel_pending {
                 OrderEvent::CancelAccepted {
@@ -795,9 +824,53 @@ impl BitgetOrders {
             };
             events.push(ending.at.event(event));
         }
-        self.queued_cancels.retain(|queued| queued != cloid);
-        self.ended.push_back((now.mono_ms, cloid.to_owned()));
+        self.end_order(cloid, now, ending.updated_ms);
         Ok(())
+    }
+
+    /// Mark `cloid` ended: nothing more is queued, retried, read, or awaited
+    /// for it (its requests in flight are forgotten, so a late reply is
+    /// ignored), and it is kept for [`ENDED_RETENTION_MS`]. `updated_ms` is
+    /// Bitget's time of the ending, when it gave one.
+    pub(crate) fn end_order(&mut self, cloid: &str, now: Now, updated_ms: Option<u64>) {
+        let Some(order) = self.orders.get_mut(cloid) else {
+            return;
+        };
+        let was_queued = std::mem::take(&mut order.submit_queued);
+        order.terminal = true;
+        order.placing = false;
+        order.ending = None;
+        order.ended_at_ms = Some(now.mono_ms);
+        order.terminal_updated_ms = updated_ms;
+        order.cancel = CancelState::None;
+        order.cancel_untimed = false;
+        order.cancel_retry_due_ms = None;
+        order.om_pending_fill = false;
+        order.om_pending_fill_since_ms = None;
+        order.watch = Watch::default();
+        if was_queued {
+            self.queued_submits.retain(|queued| queued != cloid);
+        }
+        self.queued_cancels.retain(|queued| queued != cloid);
+        self.forget_requests(cloid, Unanswered::All);
+        self.ended.push_back((now.mono_ms, cloid.to_owned()));
+    }
+
+    /// Stop waiting for `which` of `cloid`'s requests in flight: a reply
+    /// that still comes is ignored, and the order's state is read instead.
+    pub(crate) fn forget_requests(&mut self, cloid: &str, which: Unanswered) {
+        let placement = which != Unanswered::Cancels;
+        let cancels = which != Unanswered::Placement;
+        self.in_flight.retain(|_, request| match request {
+            InFlight::Place(of) => !(placement && of == cloid),
+            InFlight::Cancel(of) => !(cancels && of == cloid),
+            InFlight::BatchCancel(of) => {
+                if cancels {
+                    of.retain(|queued| queued != cloid);
+                }
+                !of.is_empty()
+            }
+        });
     }
 
     /// Forget orders ended more than [`ENDED_RETENTION_MS`] ago.

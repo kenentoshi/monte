@@ -3,9 +3,11 @@
 //! transition), and the live session against a fake Bitget websocket and
 //! REST venue.
 
+use super::live::rest::{BitgetRest, RestError};
 use super::live::{BitgetLiveConfig, RecoveryLimits, Timing, spawn_live_venue_with};
 use super::orders::{
-    BitgetOrders, CancelOutcome, FillRow, MAX_BATCH_CANCEL, Now, OrderRow, QueryKind, RestOutcome,
+    BitgetOrders, CancelOutcome, CancelState, FillRow, MAX_BATCH_CANCEL, MAX_IN_FLIGHT,
+    NOT_FOUND_GRACE_MS, Now, OrderRow, QueryKind, RecoveryStep, RestOutcome, SENT_TIMEOUT_MS,
 };
 use super::units::OrderUnits;
 use super::{
@@ -1403,6 +1405,27 @@ struct FakeState {
     ws_frames: Vec<(usize, Value)>,
     pings: Vec<usize>,
     countdown_fail: bool,
+    uid: String,
+    /// The next `countdown-cancel-all` calls answered with HTTP 429.
+    countdown_429: usize,
+    /// The next `countdown-cancel-all` calls answered with an HTTP 502 page.
+    countdown_502: usize,
+    /// Rows a list page carries; the last page still names a cursor.
+    page_size: usize,
+    /// REST `fills` rows, listed whatever `orderId` asks for.
+    fills: Vec<Value>,
+    /// `current-position` `list`.
+    position: Value,
+    /// The next `current-position` reads report 0.01 long.
+    position_off: usize,
+    refuse_cancel_batch: bool,
+    refuse_cancel_order: Vec<String>,
+    single_cancels: Vec<String>,
+    /// Connections that report a connection error right after subscribing.
+    error_after_subscribe: Vec<usize>,
+    /// `cancel-symbol-order` and `unfilled-orders` miss the websocket's
+    /// orders (they reached the book after the sweep).
+    hide_book: bool,
 }
 
 impl Default for FakeState {
@@ -1428,8 +1451,35 @@ impl Default for FakeState {
             ws_frames: Vec::new(),
             pings: Vec::new(),
             countdown_fail: false,
+            uid: "uid-test-1".to_owned(),
+            countdown_429: 0,
+            countdown_502: 0,
+            page_size: 100,
+            fills: Vec::new(),
+            position: Value::Null,
+            position_off: 0,
+            refuse_cancel_batch: false,
+            refuse_cancel_order: Vec::new(),
+            single_cancels: Vec::new(),
+            error_after_subscribe: Vec::new(),
+            hide_book: false,
         }
     }
+}
+
+/// One page of `rows` from `cursor` (an offset); the cursor stays set on the
+/// last page, as Bitget's does, and only an empty page carries none.
+fn page_of(rows: &[Value], path: &str, page_size: usize) -> Value {
+    let offset: usize = query_param(path, "cursor")
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let page: Vec<Value> = rows.iter().skip(offset).take(page_size).cloned().collect();
+    let cursor = if page.is_empty() {
+        Value::Null
+    } else {
+        json!((offset + page.len()).to_string())
+    };
+    json!({"list": page, "cursor": cursor})
 }
 
 struct FakeBitget {
@@ -1555,7 +1605,7 @@ fn fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState>>
     let route = path.split('?').next().unwrap_or("");
     match (method, route) {
         ("GET", "/api/v3/account/settings") => ok(json!({
-            "uid": "uid-test-1", "accountMode": s.account_mode, "holdMode": s.hold_mode,
+            "uid": s.uid, "accountMode": s.account_mode, "holdMode": s.hold_mode,
             "symbolConfigList": [{"category": "USDT-FUTURES", "symbol": SYMBOL,
                                   "marginMode": "crossed", "leverage": s.leverage}]
         })),
@@ -1568,28 +1618,21 @@ fn fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState>>
         ("GET", "/api/v3/trade/unfilled-orders") => {
             let category = query_param(path, "category").unwrap_or("");
             let symbol = query_param(path, "symbol");
-            let offset: usize = query_param(path, "cursor")
-                .and_then(|c| c.parse().ok())
-                .unwrap_or(0);
             let mut rows: Vec<Value> = s
                 .resting
                 .iter()
                 .filter(|(c, sym, _, _)| c == category && symbol.is_none_or(|want| want == sym))
                 .map(|(c, sym, oid, cloid)| json!({"category": c, "symbol": sym, "orderId": oid, "clientOid": cloid, "orderStatus": "live"}))
                 .collect();
-            if category == "USDT-FUTURES" && symbol.is_none_or(|want| want == SYMBOL) {
+            if category == "USDT-FUTURES"
+                && symbol.is_none_or(|want| want == SYMBOL)
+                && !s.hide_book
+            {
                 rows.extend(s.book.iter().map(|(cloid, oid)| {
                     json!({"category": "USDT-FUTURES", "symbol": SYMBOL, "orderId": oid, "clientOid": cloid, "orderStatus": "live"})
                 }));
             }
-            let page: Vec<Value> = rows.iter().skip(offset).take(100).cloned().collect();
-            let next = offset + page.len();
-            let cursor = if next < rows.len() {
-                json!(next.to_string())
-            } else {
-                Value::Null
-            };
-            ok(json!({"list": page, "cursor": cursor}))
+            ok(page_of(&rows, path, s.page_size))
         }
         ("POST", "/api/v3/account/set-leverage") => {
             s.set_leverage_calls += 1;
@@ -1603,6 +1646,7 @@ fn fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState>>
                 Value::Array(items) => items,
                 single => vec![single],
             };
+            let single = route.ends_with("cancel-order");
             let mut lines = Vec::new();
             for item in items {
                 let id = item["orderId"]
@@ -1611,11 +1655,31 @@ fn fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState>>
                     .unwrap_or("")
                     .to_owned();
                 s.rest_cancels.push(id.clone());
+                if single {
+                    s.single_cancels.push(id.clone());
+                    if s.refuse_cancel_order.contains(&id) {
+                        return ok_err("22002", "No position to close");
+                    }
+                } else if s.refuse_cancel_batch {
+                    lines.push(json!({"orderId": id, "clientOid": item["clientOid"], "code": "22002", "msg": "refused"}));
+                    continue;
+                }
                 s.resting
                     .retain(|(_, _, oid, cloid)| oid != &id && cloid != &id);
+                let in_book: Vec<String> = s
+                    .book
+                    .iter()
+                    .filter(|(cloid, oid)| **oid == id || **cloid == id)
+                    .map(|(cloid, _)| cloid.clone())
+                    .collect();
+                for cloid in in_book {
+                    if let Some(oid) = s.book.remove(&cloid) {
+                        s.ended.insert(cloid, (oid, "cancelled".to_owned()));
+                    }
+                }
                 lines.push(json!({"orderId": id, "clientOid": item["clientOid"]}));
             }
-            if route.ends_with("cancel-order") {
+            if single {
                 ok(lines[0].clone())
             } else {
                 ok(Value::Array(lines))
@@ -1630,7 +1694,11 @@ fn fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState>>
                     json!({"code": "429", "msg": "Too Many Requests"}).to_string(),
                 );
             }
-            let book = std::mem::take(&mut s.book);
+            let book = if s.hide_book {
+                BTreeMap::new()
+            } else {
+                std::mem::take(&mut s.book)
+            };
             let lines: Vec<Value> = book
                 .iter()
                 .map(|(cloid, oid)| json!({"orderId": oid, "clientOid": cloid}))
@@ -1656,14 +1724,32 @@ fn fake_http(method: &str, path: &str, body: &str, state: &Arc<Mutex<FakeState>>
                       "createdTime": "1797000000000", "updatedTime": "1797000009000"}),
             )
         }
-        ("GET", "/api/v3/trade/fills") => ok(json!({"list": [], "cursor": null})),
-        ("GET", "/api/v3/position/current-position") => ok(json!({"list": null})),
+        ("GET", "/api/v3/trade/fills") => ok(page_of(&s.fills, path, s.page_size)),
+        ("GET", "/api/v3/position/current-position") => {
+            if s.position_off > 0 {
+                s.position_off -= 1;
+                let off = json!({"symbol": SYMBOL, "posSide": "long", "total": "0.01"});
+                return ok(json!({ "list": [off] }));
+            }
+            ok(json!({"list": s.position}))
+        }
         ("POST", "/api/v3/trade/countdown-cancel-all") => {
             let v: Value = serde_json::from_str(body).unwrap_or_default();
             s.countdowns
                 .push(v["countdown"].as_str().unwrap_or("").to_owned());
             if s.countdown_fail {
                 return ok_err("40054", "The function is not enabled for this account");
+            }
+            if s.countdown_429 > 0 {
+                s.countdown_429 -= 1;
+                return (
+                    429,
+                    json!({"code": "429", "msg": "Too Many Requests"}).to_string(),
+                );
+            }
+            if s.countdown_502 > 0 {
+                s.countdown_502 -= 1;
+                return (502, "<html>502 Bad Gateway</html>".to_owned());
             }
             ok(Value::Null)
         }
@@ -1705,13 +1791,22 @@ fn fake_ws_text(conn: usize, text: &str, state: &Arc<Mutex<FakeState>>) -> Vec<S
     match v["op"].as_str() {
         Some("login") if s.stall_login.contains(&conn) => Vec::new(),
         Some("login") => vec![json!({"event": "login", "code": 0}).to_string()],
-        Some("subscribe") => ["order", "fill"]
-            .iter()
-            .map(|topic| {
-                json!({"event": "subscribe", "arg": {"instType": "UTA", "topic": topic}})
-                    .to_string()
-            })
-            .collect(),
+        Some("subscribe") => {
+            let mut replies: Vec<String> = ["order", "fill"]
+                .iter()
+                .map(|topic| {
+                    json!({"event": "subscribe", "arg": {"instType": "UTA", "topic": topic}})
+                        .to_string()
+                })
+                .collect();
+            if s.error_after_subscribe.contains(&conn) {
+                replies.push(
+                    json!({"event": "error", "code": "30001", "msg": "connection fault"})
+                        .to_string(),
+                );
+            }
+            replies
+        }
         Some("trade") => {
             s.ws_frames.push((conn, v.clone()));
             let id = v["id"].clone();
@@ -2443,6 +2538,513 @@ fn the_rotation_connection_carries_hundreds_of_fills_while_waiting_for_quiet() {
     assert!(venue.check_health().is_ok());
 }
 
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn rest_client(server: &FakeBitget) -> BitgetRest {
+    BitgetRest::new(&server.rest_url, live_config(server).credentials).unwrap()
+}
+
+fn armed(server: &FakeBitget) -> usize {
+    let s = server.state.lock().unwrap();
+    s.countdowns.iter().filter(|c| *c == "30").count()
+}
+
+/// Arming the dead-man switch again after recovery backs off its own rate
+/// limit (one call a second) and a transport failure instead of stopping.
+#[test]
+fn recovery_backs_off_a_rate_limited_or_failed_dead_man_switch_re_arm() {
+    for (limited, failed) in [(1, 0), (0, 1)] {
+        let server = FakeBitget::start(FakeState::default());
+        // No refresh during the test: only startup and recovery arm it.
+        let timing = Timing {
+            dcp_refresh: Duration::from_secs(3600),
+            ..fast_timing()
+        };
+        let (mut venue, _) = spawn_live_venue_with(live_config(&server), limits(), timing).unwrap();
+        venue.submit(submit_req("r1", 1000.0, 0.02)).unwrap();
+        poll_until(&mut venue, Duration::from_secs(3), accepted("r1"));
+        {
+            let mut s = server.state.lock().unwrap();
+            s.countdown_429 = limited;
+            s.countdown_502 = failed;
+        }
+        server.close(1);
+        let events = poll_until(&mut venue, Duration::from_secs(8), expired("r1"));
+        assert!(events.iter().any(expired("r1")), "{events:?}");
+        // Startup, the refused call, and its retry.
+        assert!(
+            wait_for(Duration::from_secs(5), || armed(&server) >= 3),
+            "{:?}",
+            server.state.lock().unwrap().countdowns
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        {
+            let s = server.state.lock().unwrap();
+            assert_eq!((s.countdown_429, s.countdown_502), (0, 0));
+            assert!(!s.countdowns.iter().any(|c| c == "0"), "{:?}", s.countdowns);
+        }
+        assert!(venue.check_health().is_ok());
+    }
+}
+
+/// An order that reached the book after recovery's sweep, so the sweep
+/// missed it, is cancelled again from recovery's reads.
+#[test]
+fn recovery_cancels_again_an_order_its_sweep_missed() {
+    let server = FakeBitget::start(FakeState::default());
+    let (mut venue, _) =
+        spawn_live_venue_with(live_config(&server), limits(), fast_timing()).unwrap();
+    venue.submit(submit_req("late", 1000.0, 0.02)).unwrap();
+    poll_until(&mut venue, Duration::from_secs(3), accepted("late"));
+    server.state.lock().unwrap().hide_book = true;
+    server.close(1);
+    let events = poll_until(&mut venue, Duration::from_secs(4), expired("late"));
+    assert!(events.iter().any(expired("late")), "{events:?}");
+    {
+        let s = server.state.lock().unwrap();
+        assert!(s.book.is_empty());
+        assert!(s.rest_cancels.iter().any(|id| id.starts_with("oid-")));
+    }
+    assert!(venue.check_health().is_ok());
+}
+
+/// Recovery believes an unanswered placement absent only once
+/// [`NOT_FOUND_GRACE_MS`] has passed since it was sent.
+#[test]
+fn recovery_waits_out_the_grace_before_refusing_an_unanswered_placement() {
+    let mut h = Harness::new();
+    let id = h.submit(Kind::Gtc, Side::Buy, 1000.0, 0.02);
+    let cloid = h.cloid(&id);
+    h.flush(false);
+    let events = h.orders.clear_on_disconnect(h.now());
+    h.apply(events);
+    let settle = |h: &mut Harness| {
+        let now = h.now();
+        let mut events = Vec::new();
+        let step = h
+            .orders
+            .settle_in_recovery(&cloid, RestOutcome::NotFound, None, now, &mut events)
+            .unwrap();
+        h.apply(events);
+        step
+    };
+    h.advance(100);
+    assert_eq!(settle(&mut h), RecoveryStep::Retry);
+    assert_eq!(h.terminal_events(&id), 0);
+    h.advance(NOT_FOUND_GRACE_MS);
+    assert_eq!(settle(&mut h), RecoveryStep::Settled);
+    assert!(matches!(
+        h.events.last(),
+        Some(OrderEvent::Rejected {
+            reason: RejectReason::NotSent(_),
+            ..
+        })
+    ));
+}
+
+/// Two frames a second is the least cap (one would be all reserve), and
+/// openings still go under it; nothing changes before the check.
+#[test]
+fn a_frame_cap_needs_two_a_second_and_still_lets_openings_go() {
+    let server = FakeBitget::start(FakeState::default());
+    for rate in [0, 1, 601] {
+        let mut config = live_config(&server);
+        config.orders_per_second = Some(rate);
+        let error = spawn_live_venue_with(config, limits(), fast_timing())
+            .err()
+            .expect("refused");
+        assert!(error.message().contains("2..=600"), "{error}");
+    }
+    assert_eq!(server.state.lock().unwrap().connections, 0);
+    let mut config = live_config(&server);
+    config.orders_per_second = Some(2);
+    let (mut venue, _) = spawn_live_venue_with(config, limits(), fast_timing()).unwrap();
+    venue.submit(submit_req("p1", 1000.0, 0.02)).unwrap();
+    venue.submit(submit_req("p2", 1000.01, 0.02)).unwrap();
+    let events = poll_until(&mut venue, Duration::from_secs(4), accepted("p2"));
+    assert!(events.iter().any(accepted("p1")), "{events:?}");
+    assert!(venue.check_health().is_ok());
+}
+
+/// A request whose reply never came stops counting as in flight once the
+/// watchdog reads its order, or once the order ends: lost replies neither
+/// hold off the rotation nor fill the in-flight cap.
+#[test]
+fn lost_replies_stop_counting_once_the_watchdog_reads_the_order() {
+    let mut h = Harness::new();
+    let ids: Vec<InternalOrderId> = (0..MAX_IN_FLIGHT)
+        .map(|n| h.submit(Kind::Gtc, Side::Buy, 1000.0 + n as f64 * 0.01, 0.02))
+        .collect();
+    h.flush(false);
+    assert_eq!(h.orders.in_flight_len(), MAX_IN_FLIGHT);
+    h.advance(SENT_TIMEOUT_MS);
+    h.tick();
+    assert_eq!(h.orders.in_flight_len(), 0);
+    loop {
+        let due = h.due();
+        if due.is_empty() {
+            break;
+        }
+        for (cloid, kind) in due {
+            assert_eq!(kind, QueryKind::Info);
+            let row = order_row(&cloid, "live", "0", 1797000000100);
+            h.info(&cloid, RestOutcome::Found(row)).unwrap();
+        }
+    }
+    assert!(ids.iter().all(|id| h.status(id) == OrderStatus::Resting));
+    assert!(h.orders.is_quiescent());
+
+    // A cancel whose reply is lost, then the order ends by its push.
+    h.cancel(&ids[0]);
+    h.flush(false);
+    assert_eq!(h.orders.in_flight_len(), 1);
+    let cloid = h.cloid(&ids[0]);
+    h.recv(order_push(&cloid, "cancelled", "0", 1797000001000, ""));
+    assert_eq!(h.terminal_events(&ids[0]), 1);
+    assert_eq!(h.orders.in_flight_len(), 0);
+    assert!(h.orders.is_quiescent());
+
+    // A cancel whose reply is lost while the order rests.
+    h.cancel(&ids[1]);
+    h.flush(false);
+    assert_eq!(h.orders.in_flight_len(), 1);
+    h.advance(SENT_TIMEOUT_MS);
+    h.tick();
+    assert_eq!(h.orders.in_flight_len(), 0);
+    assert_eq!(h.due(), vec![(h.cloid(&ids[1]), QueryKind::Info)]);
+}
+
+/// Ended orders leave the set the session loop scans, kept only for late
+/// pushes; a newer active push of one brings it back for its read.
+#[test]
+fn ended_orders_leave_the_scanned_set_until_a_newer_push_needs_a_read() {
+    let mut h = Harness::new();
+    let mut cloids = Vec::new();
+    for n in 0..50 {
+        let id = h.submit(Kind::Gtc, Side::Buy, 1000.0 + f64::from(n) * 0.01, 0.02);
+        let frames = h.flush(false);
+        let cloid = h.cloid(&id);
+        h.recv(ack(&frames[0], &format!("oid-{cloid}")));
+        h.recv(fill_push(&cloid, &format!("e{n}"), "0.02", fee("0.002")));
+        h.recv(order_push(&cloid, "filled", "0.02", 1797000000300, ""));
+        assert_eq!(h.terminal_events(&id), 1);
+        cloids.push(cloid);
+    }
+    h.tick();
+    assert!(h.orders.active.is_empty());
+    assert_eq!(h.orders.orders.len(), 50, "kept for late pushes");
+    assert!(h.due().is_empty());
+    h.recv(order_push(&cloids[7], "live", "0.02", 1797000000900, ""));
+    h.recv(order_push(&cloids[7], "live", "0.02", 1797000000901, ""));
+    assert_eq!(h.orders.active, vec![cloids[7].clone()]);
+    assert_eq!(h.due(), vec![(cloids[7].clone(), QueryKind::Info)]);
+    let row = order_row(&cloids[7], "filled", "0.02", 1797000000300);
+    h.info(&cloids[7], RestOutcome::Found(row)).unwrap();
+    h.tick();
+    assert!(h.orders.active.is_empty());
+}
+
+/// A cancel Bitget acknowledges again and again while the order stays open
+/// goes to recovery 15 s after the watchdog first looked, not never.
+#[test]
+fn a_cancel_acknowledged_again_and_again_escalates() {
+    let mut h = Harness::new();
+    let id = h.submit(Kind::Gtc, Side::Buy, 1000.0, 0.02);
+    let frames = h.flush(false);
+    let cloid = h.cloid(&id);
+    h.recv(ack(&frames[0], "oid-1"));
+    h.cancel(&id);
+    let mut escalated_at = None;
+    for second in 1..=30 {
+        for frame in h.flush(false) {
+            h.recv(json!({"event": "trade", "code": "0", "msg": "Success", "id": frame["id"],
+                          "topic": frame["topic"], "args": [{"clientOid": cloid, "orderId": "oid-1"}]}));
+        }
+        h.advance(1_000);
+        h.tick();
+        for (queried, kind) in h.due() {
+            assert_eq!((queried.as_str(), kind), (cloid.as_str(), QueryKind::Info));
+            let row = order_row(&cloid, "live", "0", 1797000000100);
+            h.info(&cloid, RestOutcome::Found(row)).unwrap();
+        }
+        if h.orders.take_needs_recovery().is_some() {
+            escalated_at = Some(second);
+            break;
+        }
+    }
+    // First looked at 2 s (the acknowledged cancel's push timeout).
+    assert_eq!(escalated_at, Some(17));
+}
+
+/// A placement Bitget refuses takes the strategy's cancel queued behind it
+/// along: nothing waits to be written or timed for it any more.
+#[test]
+fn a_refused_placement_drops_the_cancel_queued_behind_it() {
+    let mut h = Harness::new();
+    let id = h.submit(Kind::Gtc, Side::Buy, 1000.0, 0.02);
+    let frames = h.flush(false);
+    h.cancel(&id);
+    assert!(h.orders.is_queued(&id));
+    h.recv(error_reply(&frames[0], "43027", "order value too small"));
+    assert_eq!(h.terminal_events(&id), 1);
+    assert!(!h.orders.is_queued(&id));
+    let order = &h.orders.orders[&h.cloid(&id)];
+    assert_eq!(order.cancel, CancelState::None);
+    assert!(!order.cancel_untimed);
+    assert!(h.flush(false).is_empty());
+}
+
+/// A connection error the new connection reports while recovery runs is
+/// not swallowed: another recovery follows.
+#[test]
+fn a_connection_error_reported_during_recovery_starts_another() {
+    let server = FakeBitget::start(FakeState {
+        error_after_subscribe: vec![2],
+        ..FakeState::default()
+    });
+    let (mut venue, _) =
+        spawn_live_venue_with(live_config(&server), limits(), fast_timing()).unwrap();
+    // The first position read disagrees, so recovery polls (reading the
+    // websocket) once.
+    server.state.lock().unwrap().position_off = 1;
+    server.close(1);
+    assert!(
+        wait_for(Duration::from_secs(6), || server
+            .state
+            .lock()
+            .unwrap()
+            .connections
+            >= 3),
+        "recovered again"
+    );
+    assert!(venue.check_health().is_ok());
+}
+
+/// A connection's 24-hour clock starts when it opened, not when it took
+/// over: one that waited past `rotate_after` for a quiet moment is replaced
+/// right after the switch.
+#[test]
+fn the_rotation_clock_counts_from_when_the_connection_opened() {
+    let server = FakeBitget::start(FakeState::default());
+    let timing = Timing {
+        rotate_after: Duration::from_secs(1),
+        ..fast_timing()
+    };
+    let (mut venue, _) = spawn_live_venue_with(live_config(&server), limits(), timing).unwrap();
+    // An unanswered placement keeps the session from switching.
+    server.state.lock().unwrap().silent_place = true;
+    venue.submit(submit_req("held", 1000.0, 0.02)).unwrap();
+    assert!(wait_for(Duration::from_secs(3), || server
+        .state
+        .lock()
+        .unwrap()
+        .connections
+        >= 2));
+    std::thread::sleep(Duration::from_millis(1_500));
+    let request = {
+        let s = server.state.lock().unwrap();
+        assert_eq!(s.connections, 2);
+        s.ws_frames
+            .iter()
+            .rev()
+            .find(|(conn, frame)| *conn == 1 && frame["topic"] == "place-order")
+            .map(|(_, frame)| frame.clone())
+            .unwrap()
+    };
+    let cloid = request["args"][0]["clientOid"].as_str().unwrap().to_owned();
+    server.push(1, ack(&request, "oid-held"));
+    server.push(1, order_push(&cloid, "live", "0", 1797000000100, ""));
+    poll_until(&mut venue, Duration::from_secs(2), accepted("held"));
+    // Quiet now: it switches, and the connection it switched to, already
+    // older than `rotate_after`, is replaced at once.
+    assert!(
+        wait_for(Duration::from_millis(700), || server
+            .state
+            .lock()
+            .unwrap()
+            .connections
+            >= 3),
+        "replaced at once"
+    );
+    assert!(venue.check_health().is_ok());
+}
+
+/// An account with no `uid` refuses startup before leverage is set or any
+/// order cancelled.
+#[test]
+fn an_account_without_a_uid_refuses_startup_before_changing_anything() {
+    let mut state = FakeState {
+        uid: String::new(),
+        leverage: "10".to_owned(),
+        ..FakeState::default()
+    };
+    state.resting.push((
+        "USDT-FUTURES".into(),
+        SYMBOL.into(),
+        "stale".into(),
+        String::new(),
+    ));
+    let server = FakeBitget::start(state);
+    let mut config = live_config(&server);
+    config.set_leverage_at_startup = true;
+    let error = spawn_live_venue_with(config, limits(), fast_timing())
+        .err()
+        .expect("refused");
+    assert!(error.message().contains("uid"), "{error}");
+    let s = server.state.lock().unwrap();
+    assert_eq!(s.set_leverage_calls, 0);
+    assert!(s.rest_cancels.is_empty() && s.countdowns.is_empty());
+    assert_eq!(s.connections, 0);
+}
+
+/// A position row missing its size or side is an error, never a flat
+/// position; a flat account lists none.
+#[test]
+fn a_position_row_without_its_size_or_side_is_an_error_never_flat() {
+    let server = FakeBitget::start(FakeState::default());
+    let rest = rest_client(&server);
+    let cases = [
+        (Value::Null, Ok(0)),
+        (json!([]), Ok(0)),
+        (
+            json!([{"symbol": SYMBOL, "posSide": "long", "total": "0.05", "holdMode": "one_way_mode"}]),
+            Ok(5),
+        ),
+        (
+            json!([{"symbol": SYMBOL, "posSide": "short", "total": "0.05"}]),
+            Ok(-5),
+        ),
+        (
+            json!([{"symbol": "BTCUSDT", "posSide": "long", "total": "1"}]),
+            Ok(0),
+        ),
+        (json!([{"symbol": SYMBOL, "posSide": "long"}]), Err("total")),
+        (json!([{"symbol": SYMBOL, "total": "0.05"}]), Err("posSide")),
+        (
+            json!([{"symbol": SYMBOL, "posSide": "net", "total": "-0.05"}]),
+            Err("posSide"),
+        ),
+        (json!([{"posSide": "long", "total": "0.05"}]), Err("symbol")),
+    ];
+    for (list, want) in cases {
+        server.state.lock().unwrap().position = list.clone();
+        let got = block_on(rest.position_steps(&units()));
+        match want {
+            Ok(steps) => assert_eq!(got, Ok(steps), "{list}"),
+            Err(word) => assert!(
+                matches!(&got, Err(RestError::Invalid(text)) if text.contains(word)),
+                "{list}: {got:?}"
+            ),
+        }
+    }
+}
+
+/// Lists are read by their cursor to the end, short pages included, and a
+/// list longer than the client reads is an error, never cut short. A `fills`
+/// answer that ignored its `orderId` keeps only that order's rows.
+#[test]
+fn lists_are_read_by_cursor_to_the_end_and_never_cut_short() {
+    let mut state = FakeState {
+        page_size: 30,
+        ..FakeState::default()
+    };
+    for n in 0..70 {
+        state.resting.push((
+            "USDT-FUTURES".into(),
+            SYMBOL.into(),
+            format!("own-{n}"),
+            format!("c{n}"),
+        ));
+    }
+    for n in 0..30 {
+        for (cloid, oid) in [("cl-a", "oid-a"), ("cl-b", "oid-b")] {
+            let mut fill = fill_json(cloid, &format!("{oid}-{n}"), "0.01", fee("0.001"));
+            fill["orderId"] = json!(oid);
+            state.fills.push(fill);
+        }
+    }
+    let server = FakeBitget::start(state);
+    let rest = rest_client(&server);
+    let open = block_on(rest.unfilled_orders("USDT-FUTURES", None)).unwrap();
+    assert_eq!(open.len(), 70);
+    let RestOutcome::Found(fills) = block_on(rest.fills("oid-a")) else {
+        panic!("fills unread");
+    };
+    let exec_ids: Vec<String> = fills
+        .iter()
+        .map(|fill| fill.exec_id.as_str().unwrap().to_owned())
+        .collect();
+    let want: Vec<String> = (0..30).map(|n| format!("oid-a-{n}")).collect();
+    assert_eq!(exec_ids, want);
+
+    server.state.lock().unwrap().page_size = 1;
+    let error = block_on(rest.unfilled_orders("USDT-FUTURES", None)).unwrap_err();
+    assert!(matches!(error, RestError::Invalid(_)), "{error}");
+    let outcome = block_on(rest.fills("oid-a"));
+    assert!(matches!(outcome, RestOutcome::Failed(_)), "{outcome:?}");
+
+    // At startup, an order on another market on a later short page.
+    let mut state = FakeState {
+        page_size: 30,
+        ..FakeState::default()
+    };
+    for n in 0..40 {
+        state.resting.push((
+            "USDT-FUTURES".into(),
+            SYMBOL.into(),
+            format!("own-{n}"),
+            format!("c{n}"),
+        ));
+    }
+    state.resting.push((
+        "USDT-FUTURES".into(),
+        "BTCUSDT".into(),
+        "foreign-41".into(),
+        "x".into(),
+    ));
+    let server = FakeBitget::start(state);
+    let error = spawn_live_venue_with(live_config(&server), limits(), fast_timing())
+        .err()
+        .expect("refused");
+    assert!(error.message().contains("BTCUSDT"), "{error}");
+    assert!(server.state.lock().unwrap().rest_cancels.is_empty());
+}
+
+/// A refused single cancel does not skip the orders after it: every one is
+/// tried, and every failure reported.
+#[test]
+fn a_refused_single_cancel_does_not_skip_the_orders_after_it() {
+    let mut state = FakeState {
+        refuse_cancel_batch: true,
+        refuse_cancel_order: vec!["o1".to_owned()],
+        ..FakeState::default()
+    };
+    for n in 1..=3 {
+        state.resting.push((
+            "USDT-FUTURES".into(),
+            SYMBOL.into(),
+            format!("o{n}"),
+            String::new(),
+        ));
+    }
+    let server = FakeBitget::start(state);
+    let rest = rest_client(&server);
+    let orders = block_on(rest.unfilled_orders("USDT-FUTURES", Some(SYMBOL))).unwrap();
+    assert_eq!(orders.len(), 3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let error = block_on(rest.cancel_orders(SYMBOL, &orders, deadline)).unwrap_err();
+    assert!(error.contains("1 of 3") && error.contains("o1"), "{error}");
+    let s = server.state.lock().unwrap();
+    assert_eq!(s.single_cancels, ["o1", "o2", "o3"]);
+    assert!(s.resting.iter().all(|(_, _, oid, _)| oid == "o1"));
+}
+
 /// Hot-path micro-benchmark (`cargo test --release ... -- --ignored`):
 /// encoding a placement, a cancel, and a 20-order `batch-cancel`, and
 /// parsing private `order` and `fill` pushes, each op timed on its own.
@@ -2539,4 +3141,79 @@ fn hot_path_benchmark() {
     report("batch_cancel_encode_20", batch_ns);
     report("order_push_parse_apply", order_ns);
     report("fill_push_parse_apply", fill_ns);
+
+    // The order work of one session-loop turn (a push applied, the flush's
+    // checks, the due REST reads) and of a watchdog tick, with ten minutes of
+    // ended orders kept (6,000 at ten a second) and 20 resting.
+    let kept: usize = std::env::var("BITGET_BENCH_KEPT")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(6_000);
+    let mut h = Harness::new();
+    let place = |h: &mut Harness, id: &str| {
+        h.orders
+            .prepare_submit(submit_req(id, 1000.0, 0.02))
+            .unwrap();
+        let now = h.now();
+        h.orders.build_submit(true, now).unwrap();
+        h.orders.by_internal[&InternalOrderId::from(id)].clone()
+    };
+    for n in 0..kept {
+        let cloid = place(&mut h, &format!("k{n}"));
+        let now = h.now();
+        let fill = fill_push(&cloid, &format!("k{n}"), "0.02", fee("0.002")).to_string();
+        h.orders.on_text(&fill, now).unwrap();
+        let ended = order_push(&cloid, "filled", "0.02", 1797000000300, "").to_string();
+        h.orders.on_text(&ended, now).unwrap();
+    }
+    let mut resting = Vec::new();
+    for n in 0..20 {
+        let cloid = place(&mut h, &format!("l{n}"));
+        let push = order_push(&cloid, "live", "0", 1797000000100, "").to_string();
+        h.orders.on_text(&push, h.now()).unwrap();
+        resting.push(push);
+    }
+    h.orders.in_flight.clear();
+    h.tick();
+    let ended = h
+        .orders
+        .orders
+        .values()
+        .filter(|order| order.terminal)
+        .count();
+    println!(
+        "BENCH session_loop: kept_ended={ended} scanned={} resting={}",
+        h.orders.active.len(),
+        resting.len()
+    );
+    let mut turn_ns = Vec::with_capacity(n);
+    let mut due_ns = Vec::with_capacity(n);
+    for round in 0..n {
+        let now = h.now();
+        let start = Instant::now();
+        let events = h
+            .orders
+            .on_text(&resting[round % resting.len()], now)
+            .unwrap();
+        let ready = h.orders.ready_cancels();
+        let frame = h.orders.build_submit(true, now);
+        let queued = h.orders.has_queued_work();
+        let due = h.orders.take_due_queries(now, 4);
+        turn_ns.push(start.elapsed().as_nanos() as u64);
+        std::hint::black_box((events, ready, frame, queued, due));
+        let start = Instant::now();
+        let due = h.orders.take_due_queries(now, 4);
+        due_ns.push(start.elapsed().as_nanos() as u64);
+        std::hint::black_box(due);
+    }
+    let mut tick_ns = Vec::with_capacity(2_000);
+    for _ in 0..2_000 {
+        let now = h.now();
+        let start = Instant::now();
+        h.orders.tick(now);
+        tick_ns.push(start.elapsed().as_nanos() as u64);
+    }
+    report("session_turn_with_kept_orders", turn_ns);
+    report("take_due_queries_with_kept_orders", due_ns);
+    report("watchdog_tick_with_kept_orders", tick_ns);
 }

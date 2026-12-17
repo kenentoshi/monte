@@ -120,7 +120,8 @@ pub struct BitgetLiveConfig {
     pub dead_man_switch: BitgetDeadManSwitch,
     /// `batch-cancel` frames a second at most; past it cancels go singly.
     pub batch_cancel_per_sec: u32,
-    /// An optional cap on request frames a second (`1..=600`).
+    /// An optional cap on request frames in any one second (`2..=600`; 30%
+    /// of it is kept for cancels and position-reducing placements).
     pub orders_per_second: Option<u32>,
 }
 
@@ -207,19 +208,24 @@ fn check_config(config: &BitgetLiveConfig) -> Result<(), String> {
         return Err("Bitget batch_cancel_per_sec must be at least 1".to_owned());
     }
     if let Some(rate) = config.orders_per_second {
-        if !(1..=600).contains(&rate) {
+        // One frame a second would be all reserve: openings could never go.
+        if !(2..=600).contains(&rate) {
             return Err(format!(
-                "Bitget orders_per_second {rate} must be within 1..=600"
+                "Bitget orders_per_second {rate} must be within 2..=600"
             ));
         }
     }
     Ok(())
 }
 
+/// The read-only checks of the account's settings, before anything changes.
 fn check_settings(
     settings: &BitgetAccountSettings,
     config: &BitgetLiveConfig,
 ) -> Result<(), String> {
+    if settings.uid.trim().is_empty() {
+        return Err("Bitget account settings carry no uid".to_owned());
+    }
     if !settings.account_mode.eq_ignore_ascii_case("unified") {
         return Err(format!(
             "Bitget account mode is {:?}; the unified trading account is required",
@@ -329,9 +335,6 @@ fn start(
         }
         Ok::<_, String>((settings.uid, definition, units))
     })?;
-    if account_uid.trim().is_empty() {
-        return Err("Bitget account settings carry no uid".to_owned());
-    }
     cancel_resting_at_startup(
         &mut RestingBitgetOrders {
             runtime,
@@ -343,16 +346,17 @@ fn start(
     .map_err(|error| error.message().to_owned())?;
 
     let mut orders = BitgetOrders::new(config.instrument.clone(), units, now_timestamp_ns());
-    let (socket, backlog) = runtime.block_on(async {
+    let (socket, backlog, opened) = runtime.block_on(async {
         let position = rest.position_steps(orders.units()).await?;
         orders.set_position_steps(position);
-        let session = open_session(config.network.ws_url(), &config.credentials).await?;
+        let (socket, backlog) = open_session(config.network.ws_url(), &config.credentials).await?;
+        let opened = Instant::now();
         if config.dead_man_switch == BitgetDeadManSwitch::Required {
             rest.countdown_cancel_all(DEAD_MAN_SWITCH_SECS)
                 .await
                 .map_err(|error| format!("cannot arm the Bitget dead-man switch: {error}"))?;
         }
-        Ok::<_, String>(session)
+        Ok::<_, String>((socket, backlog, opened))
     })?;
     let info = BitgetStartupInfo {
         definition,
@@ -371,15 +375,14 @@ fn start(
         limits,
         timing,
         orders,
-        live: Conn::new(socket),
-        live_since: epoch,
+        live: Conn::new(socket, opened),
         pending_rotation: None,
         draining: None,
         rotation_connect: None,
         rotation_retry_at: None,
         queries: FuturesUnordered::new(),
         dcp_refresh: None,
-        pacer: Pacer::new(config.batch_cancel_per_sec, config.orders_per_second, epoch),
+        pacer: Pacer::new(config.batch_cancel_per_sec, config.orders_per_second),
         commands,
         output,
         untimed: UntimedRequests::default(),
@@ -448,14 +451,18 @@ pub(super) async fn open_session(
 /// One private websocket and its heartbeat.
 pub(super) struct Conn {
     pub(super) socket: Socket,
+    /// When it was logged in and subscribed: Bitget's 24-hour limit counts
+    /// from here, however long it then waited to carry orders.
+    opened: Instant,
     last_frame: Instant,
     ping_sent: Option<Instant>,
 }
 
 impl Conn {
-    pub(super) fn new(socket: Socket) -> Self {
+    pub(super) fn new(socket: Socket, opened: Instant) -> Self {
         Self {
             socket,
+            opened,
             last_frame: Instant::now(),
             ping_sent: None,
         }
@@ -503,7 +510,6 @@ pub(super) struct Session {
     timing: Timing,
     orders: BitgetOrders,
     live: Conn,
-    live_since: Instant,
     pending_rotation: Option<Conn>,
     draining: Option<(Conn, Instant)>,
     rotation_connect: Option<BoxFuture<Result<(Socket, Vec<String>), String>>>,
@@ -594,11 +600,12 @@ impl Session {
             }
             self.start_queries();
             let deadline = self.live.deadline(&self.timing);
-            let pace = self
-                .orders
-                .has_queued_work()
-                .then(|| self.pacer.wait())
-                .flatten();
+            let pace = if self.orders.has_queued_work() {
+                let urgent = self.orders.next_is_urgent();
+                self.pacer.wait(urgent, Instant::now())
+            } else {
+                None
+            };
             let dcp_on = self.dcp == BitgetDeadManSwitch::Required;
             tokio::select! {
                 biased;
@@ -647,7 +654,7 @@ impl Session {
                     self.rotation_connect = None;
                     match result {
                         Ok((socket, backlog)) => {
-                            self.pending_rotation = Some(Conn::new(socket));
+                            self.pending_rotation = Some(Conn::new(socket, Instant::now()));
                             if let Err(end) = self.take_backlog(backlog) {
                                 return end;
                             }
@@ -781,7 +788,7 @@ impl Session {
         if pending_dead {
             self.drop_pending("silent or missed its pong");
         }
-        let age = now.saturating_duration_since(self.live_since);
+        let age = now.saturating_duration_since(self.live.opened);
         if age >= self.timing.rotate_after + self.timing.max_rotation_defer {
             return Err(disconnected(format!(
                 "{VENUE} websocket rotation deferred past {} s; reconnecting",
@@ -815,7 +822,6 @@ impl Session {
                 let mut old = std::mem::replace(&mut self.live, new);
                 let _ = old.socket.send(Message::Close(None)).await;
                 self.draining = Some((old, now + self.timing.drain_limit));
-                self.live_since = now;
                 eprintln!("{VENUE} websocket rotated to a new connection");
             }
         }
@@ -891,7 +897,7 @@ impl Session {
             let Some(frame) = frame else {
                 return Ok(());
             };
-            self.pacer.spend(frame.cancels.max(1));
+            self.pacer.spend(frame.cancels.max(1), clock);
             self.send(frame).await?;
         }
         Ok(())

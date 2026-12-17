@@ -405,12 +405,9 @@ impl BitgetOrders {
             order.watch.since_ms.get_or_insert(now.mono_ms);
             return;
         }
-        order.placing = false;
-        order.terminal = true;
-        order.ended_at_ms = Some(now.mono_ms);
         let internal_order_id = order.internal_order_id.clone();
-        self.queued_cancels.retain(|queued| queued != cloid);
-        self.ended_push(now, cloid);
+        // A strategy cancel queued meanwhile goes with it.
+        self.end_order(cloid, now, None);
         events.push(at.event(OrderEvent::Rejected {
             timestamp: at.timestamp(),
             internal_order_id,
@@ -508,10 +505,6 @@ impl BitgetOrders {
                 }));
             }
         }
-    }
-
-    pub(crate) fn ended_push(&mut self, now: Now, cloid: &str) {
-        self.ended.push_back((now.mono_ms, cloid.to_owned()));
     }
 }
 

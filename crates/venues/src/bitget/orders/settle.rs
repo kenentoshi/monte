@@ -11,12 +11,18 @@
 //!    then recovery reconciles the account.
 //! 4. A failed read backs off; three in a row, or [`ESCALATE_MS`]
 //!    unresolved, go to recovery.
+//!
+//! An order is unresolved from the first read the watchdog wants for it
+//! until nothing about it is pending any more (no placement unanswered, no
+//! cancel the order manager waits on, no ending short of its fills); a
+//! cancel acknowledged again and again while the order stays open does not
+//! restart that clock.
 
 pub(crate) use super::events::OrderRow;
 use super::events::{FillRow, FillSource, Origin, StateOutcome};
 use super::{
     BACKOFF_MS, BitgetOrders, CancelState, ESCALATE_MS, MAX_QUERY_FAILURES, NOT_FOUND_GRACE_MS,
-    Now, PUSH_TIMEOUT_MS, SENT_TIMEOUT_MS, Watch,
+    Now, PUSH_TIMEOUT_MS, SENT_TIMEOUT_MS, Unanswered, Watch,
 };
 use crate::worker::VenueEvent;
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
@@ -44,19 +50,39 @@ pub(crate) enum RestOutcome<T> {
     Failed(String),
 }
 
+/// Where one round of recovery left a tracked order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryStep {
+    /// Ended and answered to the order manager.
+    Settled,
+    /// Read it again next round.
+    Retry,
+    /// Bitget still lists it open: cancel it again, then read it again.
+    StillOpen,
+}
+
 fn backoff(watch: &mut Watch, now: Now) -> u64 {
     let delay = BACKOFF_MS[watch.attempt.min(BACKOFF_MS.len() - 1)];
     watch.attempt += 1;
     now.mono_ms + delay
 }
 
+impl Watch {
+    /// Nothing is due or in flight.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.info_due_ms.is_none() && self.fills_due_ms.is_none() && !self.in_flight
+    }
+}
+
 impl BitgetOrders {
-    /// The watchdog, once a second: look up what has gone unanswered, retry
-    /// cancels, and send what stays unresolved to recovery.
+    /// The watchdog, once a second: look up what has gone unanswered (and
+    /// stop waiting for its reply), retry cancels, and send what stays
+    /// unresolved to recovery.
     pub(crate) fn tick(&mut self, now: Now) {
         let t = now.mono_ms;
         let mut escalate: Option<String> = None;
         let mut recancel = Vec::new();
+        let mut lost = Vec::new();
         let pending_orders: std::collections::HashSet<String> = self
             .pending_fee_fills
             .values()
@@ -69,7 +95,19 @@ impl BitgetOrders {
                 });
             }
         }
-        for order in self.orders.values_mut().filter(|order| !order.terminal) {
+        let orders = &self.orders;
+        self.active.retain(|cloid| {
+            orders
+                .get(cloid)
+                .is_some_and(|order| !order.terminal || !order.watch.is_idle())
+        });
+        for cloid in &self.active {
+            let Some(order) = self.orders.get_mut(cloid) else {
+                continue;
+            };
+            if order.terminal {
+                continue;
+            }
             let mut want_info = false;
             let mut want_fills = pending_orders.contains(&order.client_oid);
             if order.placing
@@ -79,6 +117,7 @@ impl BitgetOrders {
                     .is_some_and(|sent| sent + SENT_TIMEOUT_MS <= t)
             {
                 want_info = true;
+                lost.push((cloid.clone(), Unanswered::Placement));
             }
             if !order.accepted
                 && order
@@ -88,7 +127,10 @@ impl BitgetOrders {
                 want_info = true;
             }
             match order.cancel {
-                CancelState::Sent { at_ms } if at_ms + SENT_TIMEOUT_MS <= t => want_info = true,
+                CancelState::Sent { at_ms } if at_ms + SENT_TIMEOUT_MS <= t => {
+                    want_info = true;
+                    lost.push((cloid.clone(), Unanswered::Cancels));
+                }
                 CancelState::Acked { at_ms } if at_ms + PUSH_TIMEOUT_MS <= t => want_info = true,
                 _ => {}
             }
@@ -115,31 +157,35 @@ impl BitgetOrders {
             if order.cancel_retry_due_ms.is_some_and(|due| due <= t) {
                 recancel.push(order.client_oid.clone());
             }
+            let unresolved = order.placing
+                || (!order.accepted && order.placing_acked_at_ms.is_some())
+                || order.om_cancel_pending
+                || order.ending.is_some();
             let watch = &mut order.watch;
             if want_info || want_fills {
-                let since = *watch.since_ms.get_or_insert(t);
-                if since + ESCALATE_MS <= t {
-                    escalate.get_or_insert_with(|| {
-                        format!(
-                            "Bitget order {} unresolved {} s",
-                            order.client_oid,
-                            ESCALATE_MS / 1_000
-                        )
-                    });
-                }
+                watch.since_ms.get_or_insert(t);
                 if want_info && !watch.in_flight {
                     watch.info_due_ms.get_or_insert(t);
                 }
                 if want_fills && !watch.in_flight {
                     watch.fills_due_ms.get_or_insert(t);
                 }
-            } else if watch.info_due_ms.is_none()
-                && watch.fills_due_ms.is_none()
-                && !watch.in_flight
-            {
+            } else if watch.is_idle() && !unresolved {
                 watch.since_ms = None;
                 watch.attempt = 0;
             }
+            if watch.since_ms.is_some_and(|since| since + ESCALATE_MS <= t) {
+                escalate.get_or_insert_with(|| {
+                    format!(
+                        "Bitget order {} unresolved {} s",
+                        order.client_oid,
+                        ESCALATE_MS / 1_000
+                    )
+                });
+            }
+        }
+        for (cloid, which) in lost {
+            self.forget_requests(&cloid, which);
         }
         for cloid in recancel {
             self.requeue_cancel(&cloid, true);
@@ -150,13 +196,17 @@ impl BitgetOrders {
         self.prune(now);
     }
 
-    /// Up to `max` REST reads now due, marked in flight.
+    /// Up to `max` REST reads now due, marked in flight. Only
+    /// [`Self::active`] can have one, so the ended orders kept are not read.
     pub(crate) fn take_due_queries(&mut self, now: Now, max: usize) -> Vec<QueryRequest> {
         let mut due = Vec::new();
-        for order in self.orders.values_mut() {
+        for cloid in &self.active {
             if due.len() >= max {
                 break;
             }
+            let Some(order) = self.orders.get_mut(cloid) else {
+                continue;
+            };
             let watch = &mut order.watch;
             if watch.in_flight {
                 continue;
@@ -289,15 +339,15 @@ impl BitgetOrders {
 
     /// Orders recovery must settle: `(clientOid, orderId)` of each not ended.
     pub(crate) fn recovery_targets(&self) -> Vec<(String, Option<String>)> {
-        self.orders
-            .values()
-            .filter(|order| !order.terminal)
+        self.open_orders()
             .map(|order| (order.client_oid.clone(), order.order_id.clone()))
             .collect()
     }
 
     /// Settle one order after a reconnect, every resting order having been
-    /// cancelled: `Ok(true)` once it ended, `Ok(false)` to read it again.
+    /// cancelled once. An order Bitget still lists open is cancelled again;
+    /// one it has no record of is not believed for [`NOT_FOUND_GRACE_MS`]
+    /// after its placement was sent, like the watchdog's reads.
     pub(crate) fn settle_in_recovery(
         &mut self,
         cloid: &str,
@@ -305,30 +355,28 @@ impl BitgetOrders {
         fills: Option<Vec<FillRow<'_>>>,
         now: Now,
         events: &mut Vec<VenueEvent>,
-    ) -> Result<bool, ExecutionError> {
+    ) -> Result<RecoveryStep, ExecutionError> {
         let Some(order) = self.orders.get(cloid) else {
-            return Ok(true);
+            return Ok(RecoveryStep::Settled);
         };
         if order.terminal {
-            return Ok(true);
+            return Ok(RecoveryStep::Settled);
         }
         match info {
-            RestOutcome::Failed(_) => return Ok(false),
+            RestOutcome::Failed(_) => return Ok(RecoveryStep::Retry),
             RestOutcome::NotFound => {
                 let pending = self.pending_fee_steps(cloid);
-                let Some(order) = self.orders.get_mut(cloid) else {
-                    return Ok(true);
-                };
                 if order.accepted || order.filled_steps > 0 || pending > 0 {
                     return Err(super::fatal(format!(
                         "Bitget acknowledged order {} ({cloid}) vanished during recovery",
                         order.internal_order_id
                     )));
                 }
+                let sent = order.sent_at_ms.unwrap_or(0);
+                if now.mono_ms.saturating_sub(sent) < NOT_FOUND_GRACE_MS {
+                    return Ok(RecoveryStep::Retry);
+                }
                 // It never reached the book.
-                order.terminal = true;
-                order.placing = false;
-                order.ended_at_ms = Some(now.mono_ms);
                 events.push(VenueEvent::local(OrderEvent::Rejected {
                     timestamp: now.wall,
                     internal_order_id: order.internal_order_id.clone(),
@@ -337,13 +385,13 @@ impl BitgetOrders {
                     ),
                     transaction_hash: None,
                 }));
-                self.ended_push(now, cloid);
-                return Ok(true);
+                self.end_order(cloid, now, None);
+                return Ok(RecoveryStep::Settled);
             }
             RestOutcome::Found(row) => {
                 let outcome = self.apply_order_state(&row, Origin::Recovery, now, events)?;
                 if outcome == StateOutcome::StillActive {
-                    return Ok(false);
+                    return Ok(RecoveryStep::StillOpen);
                 }
             }
         }
@@ -354,6 +402,12 @@ impl BitgetOrders {
             }
         }
         self.try_finish(cloid, now, events)?;
-        Ok(self.orders.get(cloid).is_none_or(|order| order.terminal))
+        Ok(
+            if self.orders.get(cloid).is_none_or(|order| order.terminal) {
+                RecoveryStep::Settled
+            } else {
+                RecoveryStep::Retry
+            },
+        )
     }
 }

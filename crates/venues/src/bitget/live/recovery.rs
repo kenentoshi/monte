@@ -10,14 +10,19 @@
 //!    `cancel-order` until Bitget lists none. Orders that cannot be cleared in
 //!    time are fatal, and the dead-man switch stays armed.
 //! 4. Settle every tracked order from `order-info` and its `fills`, including
-//!    fills still waiting for their fee, and confirm the position matches the
-//!    fills.
-//! 5. Arm the dead-man switch again.
+//!    fills still waiting for their fee, cancelling again over REST any order
+//!    Bitget still lists open (one that reached the book after the sweep),
+//!    and confirm the position matches the fills.
+//! 5. Arm the dead-man switch again, backing off its rate limit (one call a
+//!    second) and transport failures until the settle deadline.
+//!
+//! What asked for this recovery is cleared when it starts; anything the new
+//! connection reports while it runs asks for the next one.
 
-use super::rest::{CancelLine, with_backoff};
+use super::rest::{CancelLine, OpenOrder, Retry, with_backoff};
 use super::{Conn, DEAD_MAN_SWITCH_SECS, Session, VENUE, open_session};
 use crate::bitget::BitgetDeadManSwitch;
-use crate::bitget::orders::RestOutcome;
+use crate::bitget::orders::{RecoveryStep, RestOutcome};
 use crate::live_session::{
     SessionEnd, disconnected, drain_commands_during_recovery, fatal as session_fatal,
     position_confirmed, read_frame, reject_command_during_recovery, retry_until_or_shutdown,
@@ -43,6 +48,8 @@ fn fatal_connected(message: String) -> SessionEnd {
 impl Session {
     pub(super) async fn recover(&mut self, reason: String) -> Result<(), SessionEnd> {
         eprintln!("{VENUE} connection lost ({reason}); recovering");
+        // This recovery settles whatever asked for it.
+        let _ = self.orders.take_needs_recovery();
         // Nothing reads these during recovery; REST settles what they carried.
         self.pending_rotation = None;
         self.draining = None;
@@ -77,8 +84,7 @@ impl Session {
                 "{VENUE} reconnect failed: {error}"
             )))
         })?;
-        self.live = Conn::new(socket);
-        self.live_since = Instant::now();
+        self.live = Conn::new(socket, Instant::now());
         self.take_backlog(backlog)?;
         self.reject_ready_commands()?;
 
@@ -87,18 +93,21 @@ impl Session {
         self.settle_tracked(settle_deadline).await?;
         self.confirm_position(settle_deadline).await?;
         if self.dcp == BitgetDeadManSwitch::Required {
-            self.rest
-                .countdown_cancel_all(DEAD_MAN_SWITCH_SECS)
-                .await
-                .map_err(|error| {
-                    fatal_connected(format!(
-                        "{VENUE} could not arm the dead-man switch again after recovery: {error}"
-                    ))
-                })?;
+            let rest = self.rest.clone();
+            with_backoff(
+                settle_deadline,
+                "countdown-cancel-all",
+                Retry::Transient,
+                async || rest.countdown_cancel_all(DEAD_MAN_SWITCH_SECS).await,
+            )
+            .await
+            .map_err(|error| {
+                fatal_connected(format!(
+                    "{VENUE} could not arm the dead-man switch again after recovery: {error}"
+                ))
+            })?;
         }
         self.reject_ready_commands()?;
-        // Whatever asked for recovery while it ran is settled now.
-        let _ = self.orders.take_needs_recovery();
         eprintln!("{VENUE} recovered");
         Ok(())
     }
@@ -148,9 +157,12 @@ impl Session {
     pub(super) async fn sweep(&mut self, deadline: Instant) -> Result<(), String> {
         let symbol = self.orders.units().symbol().to_owned();
         let rest = self.rest.clone();
-        match with_backoff(deadline, "cancel-symbol-order", async || {
-            rest.cancel_symbol_order(&symbol).await
-        })
+        match with_backoff(
+            deadline,
+            "cancel-symbol-order",
+            Retry::RateLimits,
+            async || rest.cancel_symbol_order(&symbol).await,
+        )
         .await
         {
             Ok(lines) => {
@@ -171,7 +183,7 @@ impl Session {
             Err(error) => eprintln!("{VENUE} cancel-symbol-order failed: {error}"),
         }
         loop {
-            let open = with_backoff(deadline, "unfilled-orders", async || {
+            let open = with_backoff(deadline, "unfilled-orders", Retry::RateLimits, async || {
                 rest.unfilled_orders(REST_CATEGORY, Some(&symbol)).await
             })
             .await;
@@ -197,8 +209,10 @@ impl Session {
         }
     }
 
-    /// Settle every order the session still tracks from REST.
+    /// Settle every order the session still tracks from REST, cancelling
+    /// again each round whatever Bitget still lists open.
     async fn settle_tracked(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
+        let symbol = self.orders.units().symbol().to_owned();
         loop {
             self.reject_ready_commands()?;
             let targets = self.orders.recovery_targets();
@@ -206,6 +220,7 @@ impl Session {
                 return Ok(());
             }
             let mut settled = true;
+            let mut still_open = Vec::new();
             for (client_oid, known_order_id) in targets {
                 let info = self.rest.order_info(&client_oid).await;
                 let order_id = match &info {
@@ -237,8 +252,17 @@ impl Session {
                     self.output.emit_all(events);
                 }
                 match result {
-                    Ok(true) => {}
-                    Ok(false) => settled = false,
+                    Ok(RecoveryStep::Settled) => {}
+                    Ok(RecoveryStep::Retry) => settled = false,
+                    Ok(RecoveryStep::StillOpen) => {
+                        settled = false;
+                        still_open.push(OpenOrder {
+                            category: REST_CATEGORY.to_owned(),
+                            symbol: symbol.clone(),
+                            order_id: order_id.unwrap_or_default(),
+                            client_oid,
+                        });
+                    }
                     Err(error) => {
                         return Err(SessionEnd::Fatal {
                             error,
@@ -249,6 +273,17 @@ impl Session {
             }
             if settled {
                 return Ok(());
+            }
+            if !still_open.is_empty() {
+                // On the book after the sweep (a placement written just
+                // before the connection dropped): cancel it again.
+                if let Err(error) = self
+                    .rest
+                    .cancel_orders(&symbol, &still_open, deadline)
+                    .await
+                {
+                    eprintln!("{VENUE} recovery cancel failed: {error}");
+                }
             }
             if Instant::now() >= deadline {
                 return Err(fatal_connected(format!(

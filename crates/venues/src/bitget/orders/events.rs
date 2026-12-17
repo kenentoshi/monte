@@ -304,6 +304,10 @@ impl BitgetOrders {
             if origin == Origin::Push {
                 order.watch.info_due_ms = Some(now.mono_ms);
                 order.watch.since_ms.get_or_insert(now.mono_ms);
+                // An ended order may have left the scanned set.
+                if !self.active.iter().any(|active| active == cloid) {
+                    self.active.push(cloid.to_owned());
+                }
                 return Ok(StateOutcome::Ignored);
             }
             return Err(fatal(format!(
@@ -350,14 +354,8 @@ impl BitgetOrders {
             && order.tif == Tif::PostOnly
             && is_post_only_cross(row.cancel_reason.as_str())
         {
-            order.placing = false;
-            order.terminal = true;
-            order.ended_at_ms = Some(now.mono_ms);
-            order.terminal_updated_ms = updated;
-            order.cancel = super::CancelState::None;
             let internal_order_id = order.internal_order_id.clone();
-            self.queued_cancels.retain(|queued| queued != cloid);
-            self.ended_push(now, cloid);
+            self.end_order(cloid, now, updated);
             events.push(at.event(OrderEvent::Rejected {
                 timestamp: at.timestamp(),
                 internal_order_id,

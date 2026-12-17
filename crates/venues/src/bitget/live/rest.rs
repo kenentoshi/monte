@@ -5,7 +5,9 @@
 //! Every answer is `{code, msg, requestTime, data}` with `code` `"00000"` on
 //! success. A cancel of several orders answers order by order, so each line's
 //! own code is read, never the envelope's alone. Lists (`unfilled-orders`,
-//! `fills`) are read page by page with their `cursor` until it runs out.
+//! `fills`) are read page by page with their `cursor` until it runs out (a
+//! short page does not end the list; an empty one does), and a list longer
+//! than [`MAX_PAGES`] pages is an error, never silently cut short.
 
 use super::super::orders::{
     CodeKind, FillRow, Loose, OrderRow, QueryKind, QueryRequest, RestOutcome, code_kind,
@@ -44,14 +46,18 @@ pub(crate) enum RestError {
         msg: String,
     },
     Transport(String),
+    /// An answer that breaks its contract (a field missing, a list longer
+    /// than this client reads): never taken as an empty or partial answer.
+    Invalid(String),
 }
 
 impl fmt::Display for RestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RateLimited(text) | Self::NotFound(text) | Self::Transport(text) => {
-                f.write_str(text)
-            }
+            Self::RateLimited(text)
+            | Self::NotFound(text)
+            | Self::Transport(text)
+            | Self::Invalid(text) => f.write_str(text),
             Self::Refused { code, msg } => write!(f, "Bitget refused ({code}): {msg}"),
         }
     }
@@ -243,24 +249,52 @@ struct LeverageBody<'a> {
     leverage: String,
 }
 
-/// Retry `attempt` while Bitget rate-limits it, backing off, until a retry
-/// would start after `deadline`.
+/// Which failures [`with_backoff`] tries again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retry {
+    /// Rate limits only.
+    RateLimits,
+    /// Rate limits and transport failures: for calls that do the same
+    /// whether they ran once or twice.
+    Transient,
+}
+
+/// Retry `attempt` while it fails in a way `retry` names, backing off, until
+/// a retry would start after `deadline`; then its last error.
 pub(crate) async fn with_backoff<T>(
     deadline: Instant,
     what: &str,
+    retry: Retry,
     mut attempt: impl AsyncFnMut() -> Result<T, RestError>,
 ) -> Result<T, RestError> {
     let mut delay = FIRST_BACKOFF;
     loop {
-        match attempt().await {
-            Err(RestError::RateLimited(text)) if Instant::now() + delay < deadline => {
-                eprintln!("Bitget {what} rate-limited ({text}); retrying in {delay:?}");
-                sleep(delay).await;
-                delay = (delay * 2).min(LAST_BACKOFF);
-            }
-            other => return other,
+        let result = attempt().await;
+        let again = match &result {
+            Err(RestError::RateLimited(_)) => true,
+            Err(RestError::Transport(_)) => retry == Retry::Transient,
+            _ => false,
+        };
+        if !again || Instant::now() + delay >= deadline {
+            return result;
         }
+        if let Err(error) = &result {
+            eprintln!("Bitget {what} failed ({error}); retrying in {delay:?}");
+        }
+        sleep(delay).await;
+        delay = (delay * 2).min(LAST_BACKOFF);
     }
+}
+
+/// The cursor of the next page, or `None` once the list is read: Bitget
+/// returned no rows, no cursor, or the cursor it was asked with.
+fn next_cursor(rows: usize, next: Option<&str>, asked: Option<&str>) -> Option<String> {
+    let next = next.map(str::trim).filter(|next| !next.is_empty())?;
+    (rows > 0 && Some(next) != asked).then(|| next.to_owned())
+}
+
+fn too_many_pages(what: &str) -> String {
+    format!("Bitget {what} lists more than {MAX_PAGES} pages; refusing a partial list")
 }
 
 fn line_of(row: &CancelLineRow<'_>) -> CancelLine {
@@ -473,23 +507,21 @@ impl BitgetRest {
             let body = self.get(&path, what).await?;
             let page: Option<OrderPage<'_>> = Self::data(&body, what)?;
             let Some(page) = page else {
-                break;
+                return Ok(open);
             };
             let rows = page.list.unwrap_or_default();
-            let count = rows.len();
             open.extend(rows.iter().map(|row| OpenOrder {
                 category: row.category.as_str().unwrap_or(category).to_owned(),
                 symbol: row.symbol.as_str().unwrap_or("").to_owned(),
                 order_id: row.order_id.as_str().unwrap_or("").to_owned(),
                 client_oid: row.client_oid.as_str().unwrap_or("").to_owned(),
             }));
-            let next = page.cursor.as_str().map(str::to_owned);
-            if count < PAGE_LIMIT || next.is_none() || next == cursor {
-                break;
-            }
-            cursor = next;
+            cursor = match next_cursor(rows.len(), page.cursor.as_str(), cursor.as_deref()) {
+                Some(next) => Some(next),
+                None => return Ok(open),
+            };
         }
-        Ok(open)
+        Err(RestError::Invalid(too_many_pages(what)))
     }
 
     /// Read-only: the account's open orders on `symbol`, and one order it
@@ -596,14 +628,15 @@ impl BitgetRest {
     }
 
     /// Cancel `orders` over REST: in batches, then one by one whatever a
-    /// batch refused. `Ok` once every order's cancel was taken or it was gone.
+    /// batch refused, every one of them even after a refusal. `Ok` once every
+    /// order's cancel was taken or it was gone; otherwise every failure.
     pub(crate) async fn cancel_orders(
         &self,
         symbol: &str,
         orders: &[OpenOrder],
         deadline: Instant,
     ) -> Result<(), String> {
-        let lines = with_backoff(deadline, "cancel-batch", async || {
+        let lines = with_backoff(deadline, "cancel-batch", Retry::RateLimits, async || {
             self.cancel_batch(symbol, orders).await
         })
         .await
@@ -619,26 +652,33 @@ impl BitgetRest {
                 orders.len()
             ]
         });
+        let mut failures = Vec::new();
         for (order, line) in orders.iter().zip(lines) {
             if !matches!(line, CancelLine::Refused { .. }) {
                 continue;
             }
-            match with_backoff(deadline, "cancel-order", async || {
+            match with_backoff(deadline, "cancel-order", Retry::RateLimits, async || {
                 self.cancel_order(symbol, order).await
             })
             .await
             {
                 Ok(CancelLine::Refused { code, msg, .. })
                 | Err(RestError::Refused { code, msg }) => {
-                    return Err(format!(
-                        "Bitget refused to cancel {order:?} ({code}): {msg}"
-                    ));
+                    failures.push(format!("{order:?} refused ({code}): {msg}"));
                 }
                 Ok(_) => {}
-                Err(error) => return Err(format!("Bitget cancel of {order:?} failed: {error}")),
+                Err(error) => failures.push(format!("{order:?} failed: {error}")),
             }
         }
-        Ok(())
+        if failures.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "Bitget could not cancel {} of {} orders: {}",
+            failures.len(),
+            orders.len(),
+            failures.join("; ")
+        ))
     }
 
     pub(crate) async fn order_info(&self, client_oid: &str) -> RestOutcome<OrderRow<'static>> {
@@ -656,7 +696,10 @@ impl BitgetRest {
         }
     }
 
-    /// Every fill of `order_id`, read to the last page.
+    /// Every fill of `order_id`, read to the last page. Rows naming another
+    /// order are dropped (those are read with their own order), so a filter
+    /// Bitget ignored cannot book them here; a row naming no order is kept
+    /// for the order state to check.
     pub(crate) async fn fills(&self, order_id: &str) -> RestOutcome<Vec<FillRow<'static>>> {
         let what = "fills";
         let mut fills = Vec::new();
@@ -670,28 +713,33 @@ impl BitgetRest {
             }
             let body = match self.get(&path, what).await {
                 Ok(body) => body,
-                Err(RestError::NotFound(_)) => break,
+                Err(RestError::NotFound(_)) => return RestOutcome::Found(fills),
                 Err(error) => return RestOutcome::Failed(error.to_string()),
             };
             let page = match Self::data::<FillPage<'_>>(&body, what) {
                 Ok(Some(page)) => page,
-                Ok(None) => break,
+                Ok(None) => return RestOutcome::Found(fills),
                 Err(error) => return RestOutcome::Failed(error.to_string()),
             };
             let rows = page.list.unwrap_or_default();
             let count = rows.len();
-            fills.extend(rows.into_iter().map(FillRow::into_owned));
-            let next = page.cursor.as_str().map(str::to_owned);
-            if count < PAGE_LIMIT || next.is_none() || next == cursor {
-                break;
-            }
-            cursor = next;
+            fills.extend(
+                rows.into_iter()
+                    .filter(|row| row.order_id.as_str().is_none_or(|id| id == order_id))
+                    .map(FillRow::into_owned),
+            );
+            cursor = match next_cursor(count, page.cursor.as_str(), cursor.as_deref()) {
+                Some(next) => Some(next),
+                None => return RestOutcome::Found(fills),
+            };
         }
-        RestOutcome::Found(fills)
+        RestOutcome::Failed(too_many_pages(what))
     }
 
     /// The account's signed position on the contract in size steps; Bitget
-    /// lists none (`list: null`) when flat.
+    /// lists none (`list: null` or `[]`) when flat. A row without its
+    /// `symbol`, `total`, or a `posSide` of `long`/`short` is an error, never
+    /// a flat position.
     pub(crate) async fn position_steps(&self, units: &OrderUnits) -> Result<i128, RestError> {
         let what = "current position";
         let path = format!(
@@ -702,8 +750,11 @@ impl BitgetRest {
         let page: Option<PositionPage<'_>> = Self::data(&body, what)?;
         let mut steps: i128 = 0;
         for row in page.and_then(|page| page.list).unwrap_or_default() {
-            if row.symbol.as_str() != Some(units.symbol()) {
-                continue;
+            let invalid = |problem: String| RestError::Invalid(format!("Bitget {what} {problem}"));
+            match row.symbol.as_str() {
+                Some(symbol) if symbol == units.symbol() => {}
+                Some(_) => continue,
+                None => return Err(invalid("row has no symbol".to_owned())),
             }
             if row
                 .hold_mode
@@ -715,21 +766,22 @@ impl BitgetRest {
                     msg: "the position is in hedge mode; one-way mode is required".to_owned(),
                 });
             }
-            let total = row.total.as_str().unwrap_or("0");
-            let parse = |text: &str| {
-                units.parse_signed_steps(text).map_err(|error| {
-                    RestError::Transport(format!("Bitget position size {text:?}: {error}"))
-                })
+            let Some(total) = row.total.as_str() else {
+                return Err(invalid(format!("row of {} has no total", units.symbol())));
             };
-            steps += match row
-                .pos_side
-                .as_str()
-                .map(str::to_ascii_lowercase)
-                .as_deref()
-            {
-                Some("long") => parse(total.trim_start_matches('-'))?,
-                Some("short") => -parse(total.trim_start_matches('-'))?,
-                _ => parse(total)?,
+            let size = units
+                .parse_signed_steps(total.trim().trim_start_matches('-'))
+                .map_err(|error| invalid(format!("size {total:?}: {error}")))?;
+            let side = row.pos_side.as_str().map(str::to_ascii_lowercase);
+            steps += match side.as_deref() {
+                Some("long") => size,
+                Some("short") => -size,
+                other => {
+                    return Err(invalid(format!(
+                        "row of {} has posSide {other:?}, not long or short",
+                        units.symbol()
+                    )));
+                }
             };
         }
         Ok(steps)
