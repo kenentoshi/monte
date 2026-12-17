@@ -581,6 +581,43 @@ mod tests {
     }
 
     #[test]
+    fn malformed_symbols_are_refused_without_echoing_them() {
+        let max = "A".repeat(64);
+        assert_eq!(
+            instrument_id(Category::Perp, &max).unwrap(),
+            format!("BITGET.{max}P")
+        );
+        for symbol in ["", "btcusdt", "<BTC>USDT", &"A".repeat(65)] {
+            let market = MarketId {
+                category: Category::Perp,
+                symbol: symbol.to_string(),
+            };
+            let error = resolve_category(Category::Perp, &[market], &[]).unwrap_err();
+            assert!(error.starts_with("Bitget symbol "), "{error}");
+            assert!(symbol.is_empty() || !error.contains(symbol));
+        }
+
+        let market = MarketId {
+            category: Category::Perp,
+            symbol: "BTCUSDT".to_string(),
+        };
+        for (base, quote, field) in [
+            ("<BTC>", "USDT", "Bitget base "),
+            ("BTC", "<USDT>", "Bitget quote "),
+        ] {
+            let mut listed = serde_json::from_str::<InstrumentsResponse>(PERP_FIXTURE)
+                .unwrap()
+                .data;
+            listed[0].base_coin = base.to_string();
+            listed[0].quote_coin = quote.to_string();
+            let error = resolve_category(Category::Perp, std::slice::from_ref(&market), &listed)
+                .unwrap_err();
+            assert!(error.starts_with(field), "{error}");
+            assert!(!error.contains('<'), "{error}");
+        }
+    }
+
+    #[test]
     fn resolves_spot_definitions_from_real_response() {
         let resp: InstrumentsResponse = serde_json::from_str(SPOT_FIXTURE).unwrap();
         let defs = resolve_category(

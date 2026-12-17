@@ -861,10 +861,11 @@ pub(in crate::bot) fn quoting_strategy_runtime<V: LiveVenue>(
 }
 
 /// What a Bitget perp recorder published on mainnet for ETHUSDT, as a
-/// subscriber that joined mid-stream read it: 19 envelopes of level updates
-/// (112 levels) and a trade, then the recorder's minute book image, which
-/// repeats the last update's receive time, then three more updates. The
-/// publisher sequence runs unbroken, as it did on the wire.
+/// subscriber that joined mid-stream read it: 19 envelopes, 18 with level
+/// updates (112 levels) and one with only a trade (two trades in all), then
+/// the recorder's minute book image, which repeats the last update's receive
+/// time, then three more envelopes of updates. The publisher sequence runs
+/// unbroken, as it did on the wire.
 const BITGET_MINUTE_IMAGE_RUN: &str =
     include_str!("../../../../tests/fixtures/bitget/live_envelopes_ethusdtp_minute_image.jsonl");
 
