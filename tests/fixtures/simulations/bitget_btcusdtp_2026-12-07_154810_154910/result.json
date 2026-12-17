@@ -1,0 +1,22 @@
+{
+  "closed_usd": 95.01038876000001,
+  "instr_stats": {
+    "BITGET.BTCUSDTP": {
+      "aggr_volume": 0.0,
+      "ending_mark_price": 47560.75,
+      "ending_position": -0.002,
+      "max_position": 0.0,
+      "min_position": -0.0030000000000000005,
+      "num_cancel_attempts": 52,
+      "num_cancel_rejects": 0,
+      "num_cancel_successes": 33,
+      "num_fills": 30,
+      "num_submit_attempts": 57,
+      "num_submit_rejects": 12,
+      "num_submit_successes": 45,
+      "pass_volume": 0.012000000000000002,
+      "volume": 0.012000000000000002
+    }
+  },
+  "pnl": -0.1111112399999854
+}

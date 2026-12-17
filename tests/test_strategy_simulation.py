@@ -1998,12 +1998,18 @@ class StrategySimulationTests(unittest.TestCase):
             self.assertEqual(reject["response_detail"], "post_only_would_cross_resting_liquidity")
 
     def run_level_venue_quoter(
-        self, fixture: str, instrument: str, *, rejects_cross_the_strategys_book: bool = True
+        self,
+        fixture: str,
+        instrument: str,
+        *,
+        rejects_cross_the_strategys_book: bool = True,
+        window: str = "2026-10-26_023020_023120",
     ) -> tuple[dict, list[dict]]:
         """Run a level venue's Quoter fixture: 0.25 bp either side of the
-        venue's own midpoint, 0.001 BTC a side, over 02:30:20-02:31:20 UTC on
-        2026-10-26. Replay starts at the recording's start, so the book is
-        seeded from the snapshot the venue sent on subscribe.
+        venue's own midpoint, 0.001 BTC a side, over the fixture's `window`
+        (02:30:20-02:31:20 UTC on 2026-10-26 unless named). Replay starts at
+        the recording's start, so the book is seeded from the snapshot the
+        venue sent on subscribe.
 
         Checks what holds on every level venue, and returns the instrument's
         stats and the responses for the venue's own checks: fills come at the
@@ -2018,7 +2024,7 @@ class StrategySimulationTests(unittest.TestCase):
         if cargo is None:
             self.skipTest("cargo is required to run the Rust simulation backend")
 
-        expected_dir = self.FIXTURES / "simulations" / f"{fixture}_2026-10-26_023020_023120"
+        expected_dir = self.FIXTURES / "simulations" / f"{fixture}_{window}"
         expected_config = json.loads((expected_dir / "simulation.json").read_text())
         expected_strategy_path = expected_dir / "strategy.json"
         expected_strategy = json.loads(expected_strategy_path.read_text())
@@ -2433,6 +2439,24 @@ class StrategySimulationTests(unittest.TestCase):
             rejected = run_strategy_simulation_binary(bad_path, self.REPO_ROOT)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("account_type is only supported on Lighter", rejected.stderr)
+
+    def test_bitget_btcusdtp_simulation_matches_fixtures(self) -> None:
+        """BITGET.BTCUSDTP, Bitget's USDT-settled BTC perpetual (quantities in
+        BTC), recorded over 15:48:10-15:49:10 UTC on 2026-12-07. 30 fills,
+        mostly in parts of 0.0002 BTC as successive levels cross an order,
+        fill 12 orders in full (0.012 BTC), each part charged Bitget's 2 bp
+        maker fee. Its 12 post-only crosses hold sides but do not stop the
+        strategy.
+        """
+        stats, responses = self.run_level_venue_quoter(
+            "bitget_btcusdtp", "BITGET.BTCUSDTP", window="2026-12-07_154810_154910"
+        )
+        self.assertEqual(stats["num_fills"], 30)
+        self.assertAlmostEqual(stats["pass_volume"], 0.012)
+        self.assertEqual(stats["num_submit_rejects"], 12)
+        first = self.fills_at(responses, "47557.4")[0]
+        self.assertEqual((first["side"], first["quantity"]), ("sell", "0.0002"))
+        self.assertAlmostEqual(float(first["fee_quote"]), 0.0002 * 47557.4 * 2e-4)
 
     def test_okx_btcusdt_simulation_matches_fixtures(self) -> None:
         """OKX.BTCUSDT, a level venue that sends changes after its trades.
