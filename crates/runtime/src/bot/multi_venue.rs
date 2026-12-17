@@ -724,7 +724,8 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
         if !KeyUse::can_share(&uses) {
             if let Some(uid) = address.strip_prefix("bitget:account:") {
                 return Err(CliError::Live(format!(
-                    "{} Bitget venues trade one account ({uid}), and each would cancel and net                      the other's orders; give each Bitget venue its own account or sub-account",
+                    "{} Bitget venues trade one account ({uid}), and each would cancel and net \
+                     the other's orders; give each Bitget venue its own account or sub-account",
                     venues.len()
                 )));
             }

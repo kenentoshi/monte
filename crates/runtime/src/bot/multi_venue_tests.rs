@@ -656,7 +656,10 @@ fn two_bitget_venues_on_one_account_are_refused_before_either_changes_anything()
         Err(error) => error.to_string(),
     };
     assert!(
-        error.contains("2 Bitget venues trade one account (uid-shared)"),
+        error.contains(
+            "2 Bitget venues trade one account (uid-shared), and each would cancel and net \
+             the other's orders; give each Bitget venue its own account or sub-account"
+        ),
         "{error}; requests: {requests:?}"
     );
     assert_eq!(
