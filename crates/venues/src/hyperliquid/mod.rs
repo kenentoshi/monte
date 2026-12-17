@@ -38,19 +38,25 @@ mod signing;
 mod units;
 mod wire;
 
-pub use live::{HyperliquidLiveConfig, connect_hyperliquid_live_venue};
+pub use live::{
+    HyperliquidListingGuards, HyperliquidLiveConfig, connect_hyperliquid_live_venue,
+    connect_hyperliquid_live_venue_with_guards,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::num::NonZeroU32;
 
 /// The instrument ID prefix.
 pub const VENUE: &str = "HYPERLIQUID";
 /// The production info API.
 pub const DEFAULT_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
 
-/// The least an order on a main-dex perp may be worth, in USDC: the same for
-/// every such perp, and refused before it reaches the book.
+/// The least an order on a perp may be worth, in its collateral: the same for
+/// every perp, on the main dex and on builder dexes alike, and refused before
+/// it reaches the book.
 pub const MIN_ORDER_NOTIONAL: f64 = 10.0;
 
 /// The least an order on a HIP-4 outcome may be worth, in USDC (`Order must
@@ -58,17 +64,22 @@ pub const MIN_ORDER_NOTIONAL: f64 = 10.0;
 pub const OUTCOME_MIN_ORDER_NOTIONAL: f64 = 1.0;
 
 /// The least an order on `instrument` may be worth, in quote:
-/// [`MIN_ORDER_NOTIONAL`] (10 USDC) for main-dex perps and
+/// [`MIN_ORDER_NOTIONAL`] (10 USDC) for a perp, on the main dex
+/// (`HYPERLIQUID.BTCUSDCP`) or a builder dex (`HYPERLIQUID.XYZ.TSLAUSDCP`), and
 /// [`OUTCOME_MIN_ORDER_NOTIONAL`] (1 USDC) for HIP-4 outcomes. `None` for any
-/// other instrument, including Hyperliquid spot pairs and builder-dex perps,
-/// whose minimums order entry has not confirmed.
+/// other instrument, including Hyperliquid spot pairs.
 pub fn min_order_notional(instrument: &str) -> Option<f64> {
     let instrument = monte_core::canonical_id(instrument);
     let symbol = instrument.strip_prefix(VENUE)?.strip_prefix('.')?;
     if symbol.starts_with("OUTCOME.") {
         return Some(OUTCOME_MIN_ORDER_NOTIONAL);
     }
-    (!symbol.contains('.') && monte_core::is_perp_symbol(symbol)).then_some(MIN_ORDER_NOTIONAL)
+    let perp = match symbol.split_once('.') {
+        None => symbol,
+        Some((dex, perp)) if !dex.is_empty() && !perp.contains('.') => perp,
+        Some(_) => return None,
+    };
+    monte_core::is_perp_symbol(perp).then_some(MIN_ORDER_NOTIONAL)
 }
 
 /// A Hyperliquid deployment: mainnet is production.
@@ -355,6 +366,207 @@ pub struct PerpAsset {
     pub max_leverage: Option<u32>,
     #[serde(rename = "isDelisted", default)]
     pub is_delisted: bool,
+    /// HIP-3: positions may only be isolated, each with its own margin.
+    #[serde(rename = "onlyIsolated", default)]
+    pub only_isolated: bool,
+    /// HIP-3: `noCross` (isolated only, margin can be removed) or
+    /// `strictIsolated` (it cannot); absent where cross margin is allowed.
+    #[serde(rename = "marginMode", default)]
+    pub margin_mode: Option<String>,
+    /// HIP-3: `enabled` while the dex runs the market at reduced fees.
+    #[serde(rename = "growthMode", default)]
+    pub growth_mode: Option<String>,
+}
+
+impl PerpAsset {
+    /// Whether the dex runs the market in growth mode.
+    pub fn growth_mode_enabled(&self) -> bool {
+        self.growth_mode.as_deref() == Some("enabled")
+    }
+
+    /// Whether a position may be held on cross margin: not when the asset
+    /// is isolated only or names an isolated margin mode.
+    pub fn cross_margin(&self) -> bool {
+        !self.only_isolated && self.margin_mode.is_none()
+    }
+}
+
+/// Builder-dex asset IDs: the perp at `index` in the `meta` of the dex at
+/// position `k >= 1` in `perpDexs` is `100_000 + k * 10_000 + index`.
+const BUILDER_DEX_ASSET_BASE: u32 = 100_000;
+const BUILDER_DEX_ASSET_STRIDE: u32 = 10_000;
+
+/// Builder-dex tickers that name another company than the Binance perp of
+/// the same ticker: refused on every builder dex.
+pub const BUILDER_DEX_TICKER_COLLISIONS: [&str; 4] = ["BB", "QNT", "CVX", "SKHY"];
+
+/// Builder-dex perps whose unit is not one of their underlying: `io:ANTH` is
+/// 17.615362573 ANT, where `xyz:ANT` is one.
+pub const BUILDER_DEX_NOT_ONE_TO_ONE: [&str; 1] = ["io:ANTH"];
+
+/// A named entry of the `perpDexs` response. The response is a list whose
+/// first entry is `null`, the main dex; a builder dex's place in it numbers
+/// its assets.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PerpDexEntry {
+    pub name: String,
+}
+
+/// The dex a perp lists on, as order entry numbers its assets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PerpDex {
+    /// Asset IDs are the index in the main `meta`.
+    Main,
+    /// A builder-deployed (HIP-3) dex at `position` in `perpDexs`.
+    Builder { name: String, position: NonZeroU32 },
+}
+
+impl PerpDex {
+    /// The dex `coin` names, located in `listed`, the `perpDexs` response.
+    /// A main-dex coin needs no listing.
+    pub fn locate(coin: &str, listed: &[Option<PerpDexEntry>]) -> Result<Self, BuilderDexRefusal> {
+        let Some(name) = coin_dex(coin) else {
+            return Ok(Self::Main);
+        };
+        let position = listed
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|entry| entry.name == name))
+            .ok_or_else(|| BuilderDexRefusal::UnknownDex { dex: name.to_owned() })?;
+        let position = u32::try_from(position)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| BuilderDexRefusal::NotABuilderPosition {
+                dex: name.to_owned(),
+                position,
+            })?;
+        Ok(Self::Builder {
+            name: name.to_owned(),
+            position,
+        })
+    }
+
+    /// The asset ID an order signs for the perp at `index` in this dex's
+    /// `meta` universe.
+    pub fn asset(&self, index: usize) -> Result<u32, String> {
+        let index_u32 = u32::try_from(index).map_err(|_| format!("asset index {index} out of range"));
+        match self {
+            Self::Main => index_u32,
+            Self::Builder { name, position } => {
+                let index = index_u32?;
+                if index >= BUILDER_DEX_ASSET_STRIDE {
+                    return Err(format!(
+                        "asset index {index} on dex {name} does not fit its {BUILDER_DEX_ASSET_STRIDE} asset IDs"
+                    ));
+                }
+                position
+                    .get()
+                    .checked_mul(BUILDER_DEX_ASSET_STRIDE)
+                    .and_then(|offset| offset.checked_add(BUILDER_DEX_ASSET_BASE))
+                    .and_then(|offset| offset.checked_add(index))
+                    .ok_or_else(|| format!("dex {name} at position {position} has no asset IDs"))
+            }
+        }
+    }
+}
+
+/// Why startup refuses to trade a builder-dex perp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuilderDexRefusal {
+    /// `perpDexs` lists no dex of that name.
+    UnknownDex { dex: String },
+    /// The name sits where only the main dex may: position 0.
+    NotABuilderPosition { dex: String, position: usize },
+    /// See [`BUILDER_DEX_TICKER_COLLISIONS`].
+    TickerCollision { coin: String },
+    /// See [`BUILDER_DEX_NOT_ONE_TO_ONE`].
+    NotOneToOne { coin: String },
+    /// `onlyIsolated`: order entry margins every position cross.
+    IsolatedOnly { coin: String },
+    /// A `marginMode` that allows no cross margin.
+    NoCrossMargin { coin: String, margin_mode: String },
+    /// Growth mode is required and the market is not in it.
+    GrowthModeOff { coin: String, growth_mode: Option<String> },
+}
+
+impl fmt::Display for BuilderDexRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownDex { dex } => write!(f, "Hyperliquid perpDexs lists no builder dex {dex}"),
+            Self::NotABuilderPosition { dex, position } => write!(
+                f,
+                "Hyperliquid perpDexs lists dex {dex} at position {position}, where only the main dex may be"
+            ),
+            Self::TickerCollision { coin } => write!(
+                f,
+                "{coin} is refused: its ticker names another company than the Binance perp of the same ticker"
+            ),
+            Self::NotOneToOne { coin } => write!(
+                f,
+                "{coin} is refused: one contract is not one unit of its underlying"
+            ),
+            Self::IsolatedOnly { coin } => write!(
+                f,
+                "{coin} is refused: it is onlyIsolated, and order entry margins every position cross"
+            ),
+            Self::NoCrossMargin { coin, margin_mode } => write!(
+                f,
+                "{coin} is refused: its marginMode {margin_mode} allows no cross margin, and order entry \
+                 margins every position cross"
+            ),
+            Self::GrowthModeOff { coin, growth_mode } => write!(
+                f,
+                "{coin} is refused: require_growth_mode is set and its growthMode is {}, not enabled",
+                growth_mode.as_deref().unwrap_or("absent")
+            ),
+        }
+    }
+}
+
+/// Refuse a builder-dex perp order entry cannot trade safely: a colliding
+/// ticker, a contract that is not one unit of its underlying, an asset that
+/// cannot be margined cross, and, under `require_growth_mode`, one not in
+/// growth mode. Main-dex perps are not checked.
+pub fn check_builder_dex_perp(
+    asset: &PerpAsset,
+    require_growth_mode: bool,
+) -> Result<(), BuilderDexRefusal> {
+    let coin = asset.name.as_str();
+    let ticker = coin.split_once(':').map_or(coin, |(_, ticker)| ticker);
+    if BUILDER_DEX_TICKER_COLLISIONS
+        .iter()
+        .any(|collision| collision.eq_ignore_ascii_case(ticker))
+    {
+        return Err(BuilderDexRefusal::TickerCollision { coin: coin.to_owned() });
+    }
+    if BUILDER_DEX_NOT_ONE_TO_ONE.contains(&coin) {
+        return Err(BuilderDexRefusal::NotOneToOne { coin: coin.to_owned() });
+    }
+    if asset.only_isolated {
+        return Err(BuilderDexRefusal::IsolatedOnly { coin: coin.to_owned() });
+    }
+    if let Some(margin_mode) = &asset.margin_mode {
+        return Err(BuilderDexRefusal::NoCrossMargin {
+            coin: coin.to_owned(),
+            margin_mode: margin_mode.clone(),
+        });
+    }
+    if require_growth_mode && !asset.growth_mode_enabled() {
+        return Err(BuilderDexRefusal::GrowthModeOff {
+            coin: coin.to_owned(),
+            growth_mode: asset.growth_mode.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// `request` for the dex `coin` lists on: a builder-dex coin's adds its
+/// `dex`, which `allMids`, `openOrders` and `clearinghouseState` otherwise
+/// read as the main dex. A main-dex request is left as it is.
+pub(crate) fn for_coin_dex(mut request: Value, coin: &str) -> Value {
+    if let Some(dex) = coin_dex(coin) {
+        request["dex"] = Value::from(dex);
+    }
+    request
 }
 
 /// The `spotMeta` response.
@@ -683,12 +895,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn main_dex_perps_and_hip4_outcomes_have_order_minimums() {
+    fn every_perp_has_the_order_minimum_and_spot_pairs_none() {
         for (instrument, minimum) in [
             ("HYPERLIQUID.BTCUSDCP", Some(10.0)),
             ("HYPERLIQUID.MONUSDCP", Some(10.0)),
             ("HYPERLIQUID.OUTCOME.71338_YES", Some(1.0)),
-            ("HYPERLIQUID.XYZ.TSLAUSDCP", None),
+            ("HYPERLIQUID.XYZ.TSLAUSDCP", Some(10.0)),
+            ("HYPERLIQUID.IO.NVDAUSDCP", Some(10.0)),
+            ("HYPERLIQUID..TSLAUSDCP", None),
+            ("HYPERLIQUID.XYZ.A.TSLAUSDCP", None),
             ("HYPERLIQUID.HYPEUSDC", None),
             ("BINANCE.BTCUSDTP", None),
             ("HYPERLIQUIDX.BTCUSDCP", None),
@@ -880,6 +1095,25 @@ mod tests {
         assert_eq!(definitions[1].sz_decimals, 2);
         assert_eq!(definitions[1].max_price_decimals, 6);
         assert_eq!(definitions[1].symbol(), "HYPEUSDC");
+    }
+
+    #[test]
+    fn builder_dex_asset_ids_stay_within_their_dexs_range() {
+        let listed: Vec<Option<PerpDexEntry>> =
+            serde_json::from_value(json!([null, {"name": "xyz"}, {"name": "io"}])).unwrap();
+        assert_eq!(PerpDex::locate("BTC", &[]), Ok(PerpDex::Main));
+        assert_eq!(PerpDex::Main.asset(7), Ok(7));
+        let xyz = PerpDex::locate("xyz:ANT", &listed).unwrap();
+        let io = PerpDex::locate("io:NVDA", &listed).unwrap();
+        assert_eq!(xyz.asset(0), Ok(110_000));
+        assert_eq!(xyz.asset(2), Ok(110_002));
+        assert_eq!(xyz.asset(9_999), Ok(119_999));
+        assert!(xyz.asset(10_000).is_err());
+        assert_eq!(io.asset(5), Ok(120_005));
+        assert_eq!(
+            PerpDex::locate("abc:TSLA", &listed),
+            Err(BuilderDexRefusal::UnknownDex { dex: "abc".to_owned() })
+        );
     }
 
     #[test]

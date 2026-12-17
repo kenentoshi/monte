@@ -18,7 +18,9 @@ const PRICE_SIGNIFICANT_FIGURES: usize = 5;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OrderUnits {
     /// The asset ID an order signs: perp universe index or
-    /// `100_000_000 + 10 * outcome + side` for HIP-4 outcomes.
+    /// `100_000_000 + 10 * outcome + side` for HIP-4 outcomes. A builder-dex
+    /// perp's is `100_000 + k * 10_000 + index`, the dex at position `k` in
+    /// `perpDexs`.
     pub asset: u32,
     /// The coin, e.g. `BTC` or `#713380`.
     pub coin: String,

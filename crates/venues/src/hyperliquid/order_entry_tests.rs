@@ -1,5 +1,6 @@
 use super::live::{
-    HyperliquidLiveConfig, RecoveryLimits, schedule_cancel_action, spawn_live_venue_with,
+    HyperliquidListingGuards, HyperliquidLiveConfig, RecoveryLimits, order_units,
+    schedule_cancel_action, spawn_live_venue_with, spawn_live_venue_with_guards,
     spawn_live_venue_with_heartbeat,
 };
 use super::orders::{
@@ -2712,7 +2713,12 @@ impl MockApi {
                         body["action"]["type"].as_str().unwrap_or_default()
                     )
                 } else {
-                    body["type"].as_str().unwrap_or_default().to_owned()
+                    let kind = body["type"].as_str().unwrap_or_default();
+                    // A request for a builder dex is answered as that dex's.
+                    match body["dex"].as_str() {
+                        Some(dex) => format!("{kind}@{dex}"),
+                        None => kind.to_owned(),
+                    }
                 };
                 if route == "userFillsByTime" {
                     shared_starts
@@ -5480,4 +5486,269 @@ fn shutdown_checks_the_account_even_without_local_orders() {
     drop(venue);
     assert_eq!(api.route_count("exchange:cancel"), 1);
     assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+// Builder-deployed (HIP-3) dexes.
+
+use super::{BuilderDexRefusal, PerpDexEntry, PerpMeta, SpotMeta, check_builder_dex_perp};
+use std::collections::BTreeMap;
+
+/// `perpDexs` as the venue lists it: the main dex first, as `null`.
+fn perp_dexes() -> Vec<Option<PerpDexEntry>> {
+    serde_json::from_value(json!([null, {"name": "xyz"}, {"name": "io"}])).unwrap()
+}
+
+fn builder_spot() -> SpotMeta {
+    serde_json::from_value(json!({
+        "universe": [{"name": "PURR/USDC", "tokens": [1, 0], "index": 0}],
+        "tokens": [{"name": "USDC", "szDecimals": 8, "weiDecimals": 8, "index": 0},
+                   {"name": "PURR", "szDecimals": 0, "weiDecimals": 5, "index": 1}],
+    }))
+    .unwrap()
+}
+
+/// The `xyz` dex's `meta`: `xyz:ANT` at index 2, then the perps the
+/// startup checks refuse, each for one reason.
+fn xyz_meta() -> Value {
+    json!({"universe": [
+        {"szDecimals": 3, "name": "xyz:TSLA", "maxLeverage": 10, "growthMode": "enabled"},
+        {"szDecimals": 4, "name": "xyz:GOLD", "maxLeverage": 20, "growthMode": "enabled"},
+        {"szDecimals": 2, "name": "xyz:ANT", "maxLeverage": 10, "growthMode": "enabled"},
+        {"szDecimals": 2, "name": "xyz:BB", "maxLeverage": 10, "growthMode": "enabled"},
+        {"szDecimals": 2, "name": "xyz:QNT", "maxLeverage": 10, "growthMode": "enabled"},
+        {"szDecimals": 2, "name": "xyz:CVX", "maxLeverage": 10, "growthMode": "enabled"},
+        {"szDecimals": 2, "name": "xyz:SKHY", "maxLeverage": 10, "growthMode": "enabled"},
+        {"szDecimals": 2, "name": "xyz:SOXL", "maxLeverage": 10, "onlyIsolated": true,
+         "growthMode": "enabled"},
+        {"szDecimals": 2, "name": "xyz:OLD", "maxLeverage": 3, "marginMode": "strictIsolated",
+         "growthMode": "enabled"},
+        {"szDecimals": 2, "name": "xyz:NCR", "maxLeverage": 3, "marginMode": "noCross",
+         "growthMode": "enabled"},
+        {"szDecimals": 2, "name": "xyz:MSTR", "maxLeverage": 10},
+        {"szDecimals": 2, "name": "xyz:SLOW", "maxLeverage": 10, "growthMode": "disabled"},
+    ], "collateralToken": 0})
+}
+
+fn builder_perps() -> BTreeMap<String, PerpMeta> {
+    let main = json!({"universe": [
+        {"szDecimals": 4, "name": "ETH", "maxLeverage": 25},
+        {"szDecimals": 5, "name": "BTC", "maxLeverage": 40},
+        // The builder-dex checks are not the main dex's: this one trades.
+        {"szDecimals": 0, "name": "BB", "maxLeverage": 5, "onlyIsolated": true},
+    ], "collateralToken": 0});
+    let io = json!({"universe": [
+        {"szDecimals": 2, "name": "io:SKHX", "maxLeverage": 10},
+        {"szDecimals": 2, "name": "io:ANTH", "maxLeverage": 10},
+        {"szDecimals": 2, "name": "io:SNDK", "maxLeverage": 10},
+        {"szDecimals": 2, "name": "io:NBIS", "maxLeverage": 10},
+        {"szDecimals": 2, "name": "io:DRAM", "maxLeverage": 10},
+        {"szDecimals": 3, "name": "io:NVDA", "maxLeverage": 10, "growthMode": "enabled"},
+    ], "collateralToken": 0});
+    // A dex `perpDexs` does not list, and one under the main dex's place.
+    let abc = json!({"universe": [{"szDecimals": 2, "name": "abc:TSLA", "maxLeverage": 10}],
+                     "collateralToken": 0});
+    [("", main), ("xyz", xyz_meta()), ("io", io), ("abc", abc)]
+        .into_iter()
+        .map(|(dex, meta)| (dex.to_owned(), serde_json::from_value(meta).unwrap()))
+        .collect()
+}
+
+/// A config for `coin` under the instrument ID its definition gives it.
+fn coin_config(coin: &str) -> HyperliquidLiveConfig {
+    let coins = [coin.to_owned()];
+    let instrument = super::resolve(&coins, &builder_spot(), &builder_perps(), None)
+        .map(|definitions| definitions[0].instrument.clone())
+        .unwrap_or_else(|_| format!("HYPERLIQUID.{coin}"));
+    HyperliquidLiveConfig {
+        instrument: InstrumentId::from(instrument.as_str()),
+        coin: coin.to_owned(),
+        tick_size: 0.01,
+        api_url: String::new(),
+        websocket_url: String::new(),
+        mainnet: true,
+        private_key_hex: KEY.to_owned(),
+        account: None,
+        leverage: Some(3),
+    }
+}
+
+fn listed(coin: &str, guards: HyperliquidListingGuards) -> Result<super::live::ListedPerp, String> {
+    order_units(&coin_config(coin), guards, &builder_spot(), &builder_perps(), &perp_dexes())
+}
+
+/// Invariant 1: a builder-dex perp signs `100_000 + k * 10_000 + index`, `k`
+/// its dex's place in `perpDexs`; a main-dex perp still signs its index.
+#[test]
+fn builder_dex_asset_ids_count_from_the_dexs_place_in_perp_dexs() {
+    let guards = HyperliquidListingGuards::default();
+    let ant = listed("xyz:ANT", guards).unwrap();
+    assert_eq!(ant.units, OrderUnits::new(110_002, "xyz:ANT", 2));
+    assert_eq!(ant.growth_mode, Some(true));
+    let nvda = listed("io:NVDA", guards).unwrap();
+    assert_eq!(nvda.units, OrderUnits::new(120_005, "io:NVDA", 3));
+    let btc = listed("BTC", guards).unwrap();
+    assert_eq!(btc.units, OrderUnits::new(1, "BTC", 5));
+    assert_eq!(btc.growth_mode, None);
+    assert_eq!(coin_config("xyz:ANT").instrument.as_str(), "HYPERLIQUID.XYZ.ANTUSDCP");
+    assert_eq!(coin_config("io:NVDA").instrument.as_str(), "HYPERLIQUID.IO.NVDAUSDCP");
+}
+
+/// Invariant 1, on the wire: the order signs `a` = 110002, with the size
+/// and price written to `xyz:ANT`'s 2 size decimals, and the signature
+/// covers the asset ID.
+#[test]
+fn a_builder_dex_order_signs_its_asset_id_and_units() {
+    let ant = InstrumentId::from("HYPERLIQUID.XYZ.ANTUSDCP");
+    let signed = |asset: u32| {
+        let mut orders = HyperliquidOrders::new(
+            ant.clone(),
+            OrderUnits::new(asset, "xyz:ANT", 2),
+            HyperliquidSigner::new(KEY, true).unwrap(),
+            ACCOUNT,
+            NOW,
+        );
+        let mut request = submit("o1", Side::Buy, 123.45, 1.5);
+        request.instrument = ant.clone();
+        orders.submit(&request, NOW).unwrap();
+        posts(&mut orders).remove(0)
+    };
+    let post = signed(110_002);
+    let order = &action(&post)["orders"][0];
+    assert_eq!(order["a"], 110_002);
+    assert_eq!(order["p"], "123.45");
+    assert_eq!(order["s"], "1.5");
+    // The same order under the dex-local index signs differently.
+    let local = signed(2);
+    assert_eq!(action(&local)["orders"][0]["a"], 2);
+    assert_eq!(post["request"]["payload"]["nonce"], local["request"]["payload"]["nonce"]);
+    assert_ne!(post["request"]["payload"]["signature"], local["request"]["payload"]["signature"]);
+    // Off `xyz:ANT`'s grid: three size decimals, five significant figures.
+    let mut orders = HyperliquidOrders::new(
+        ant.clone(),
+        OrderUnits::new(110_002, "xyz:ANT", 2),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        ACCOUNT,
+        NOW,
+    );
+    for (price, quantity) in [(123.45, 1.555), (123.456, 1.5)] {
+        let mut request = submit("o2", Side::Buy, price, quantity);
+        request.instrument = ant.clone();
+        assert!(orders.submit(&request, NOW).is_err(), "{price} x {quantity}");
+    }
+}
+
+/// Invariant 2: each refused builder-dex perp is refused at startup, for its
+/// own reason, before any order; the main dex is not checked.
+#[test]
+fn startup_refuses_builder_dex_perps_it_cannot_trade_safely() {
+    let off = HyperliquidListingGuards::default();
+    let growth = HyperliquidListingGuards { require_growth_mode: true };
+    let coin = |name: &str| name.to_owned();
+    let cases = [
+        ("xyz:BB", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:BB") }),
+        ("xyz:QNT", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:QNT") }),
+        ("xyz:CVX", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:CVX") }),
+        ("xyz:SKHY", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:SKHY") }),
+        ("io:ANTH", off, BuilderDexRefusal::NotOneToOne { coin: coin("io:ANTH") }),
+        ("xyz:SOXL", off, BuilderDexRefusal::IsolatedOnly { coin: coin("xyz:SOXL") }),
+        (
+            "xyz:OLD",
+            off,
+            BuilderDexRefusal::NoCrossMargin { coin: coin("xyz:OLD"), margin_mode: coin("strictIsolated") },
+        ),
+        (
+            "xyz:NCR",
+            off,
+            BuilderDexRefusal::NoCrossMargin { coin: coin("xyz:NCR"), margin_mode: coin("noCross") },
+        ),
+        ("xyz:MSTR", growth, BuilderDexRefusal::GrowthModeOff { coin: coin("xyz:MSTR"), growth_mode: None }),
+        (
+            "xyz:SLOW",
+            growth,
+            BuilderDexRefusal::GrowthModeOff { coin: coin("xyz:SLOW"), growth_mode: Some(coin("disabled")) },
+        ),
+        ("abc:TSLA", off, BuilderDexRefusal::UnknownDex { dex: coin("abc") }),
+    ];
+    for (name, guards, refusal) in cases {
+        let error = listed(name, guards).unwrap_err();
+        assert_eq!(error, refusal.to_string(), "{name}");
+    }
+    // A name `perpDexs` puts where only the main dex may be.
+    let misplaced: Vec<Option<PerpDexEntry>> =
+        serde_json::from_value(json!([{"name": "xyz"}])).unwrap();
+    let error =
+        order_units(&coin_config("xyz:ANT"), off, &builder_spot(), &builder_perps(), &misplaced)
+            .unwrap_err();
+    assert_eq!(
+        error,
+        BuilderDexRefusal::NotABuilderPosition { dex: coin("xyz"), position: 0 }.to_string()
+    );
+    // What the checks let through.
+    assert_eq!(listed("xyz:MSTR", off).unwrap().growth_mode, Some(false));
+    assert_eq!(listed("xyz:ANT", growth).unwrap().units.asset, 110_002);
+    assert_eq!(listed("BB", growth).unwrap().units, OrderUnits::new(2, "BB", 0));
+    // The checks read the asset alone.
+    let soxl = &builder_perps()["xyz"].universe[7];
+    assert_eq!(
+        check_builder_dex_perp(soxl, false),
+        Err(BuilderDexRefusal::IsolatedOnly { coin: coin("xyz:SOXL") })
+    );
+    assert!(!soxl.cross_margin());
+}
+
+/// A builder-dex perp starts with every dex-scoped request naming its dex:
+/// `allMids`, `openOrders` and `clearinghouseState` for the main dex are
+/// answered here as nothing startup can use, so any request that left the
+/// dex out stops startup. Resting orders are cancelled, and leverage set,
+/// under the builder-dex asset ID, which the first order signs too.
+#[test]
+fn a_builder_dex_perp_starts_with_every_request_for_its_dex() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply("perpDexs", json!([null, {"name": "xyz"}, {"name": "io"}]));
+    api.reply("meta@xyz", xyz_meta());
+    api.reply("allMids@xyz", json!({"xyz:ANT": "123.45", "xyz:TSLA": "250.1"}));
+    let resting = json!([{"coin": "xyz:ANT", "side": "B", "limitPx": "120.0", "sz": "1",
+                          "oid": 9, "timestamp": 1, "origSz": "1"}]);
+    api.replies("openOrders@xyz", vec![resting, json!([])]);
+    api.reply(
+        "clearinghouseState@xyz",
+        json!({"assetPositions": [{"position": {"coin": "xyz:ANT", "szi": "0.5"}}]}),
+    );
+    api.reply("openOrders", json!("the main dex's"));
+    api.reply("clearinghouseState", json!("the main dex's"));
+
+    let mut config = live_config(&socket, &api);
+    config.coin = "xyz:ANT".to_owned();
+    config.instrument = InstrumentId::from("HYPERLIQUID.XYZ.ANTUSDCP");
+    config.tick_size = 0.01;
+    // Under required growth mode, a perp not in it never starts.
+    let mut mstr = config.clone();
+    mstr.coin = "xyz:MSTR".to_owned();
+    mstr.instrument = InstrumentId::from("HYPERLIQUID.XYZ.MSTRUSDCP");
+    let error = spawn_live_venue_with_guards(
+        mstr,
+        HyperliquidListingGuards { require_growth_mode: true },
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits::default(),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(error.contains("require_growth_mode"), "{error}");
+
+    let mut venue = spawn(config, Duration::from_secs(1)).unwrap();
+    let cancel = api.expect_action("cancel");
+    assert_eq!(cancel["action"]["cancels"], json!([{"a": 110_002, "o": 9}]));
+    let leverage = api.expect_action("updateLeverage");
+    assert_eq!(
+        leverage["action"],
+        json!({"type": "updateLeverage", "asset": 110_002, "isCross": true, "leverage": 5})
+    );
+    let mut request = submit("o1", Side::Sell, 124.0, 0.5);
+    request.instrument = InstrumentId::from("HYPERLIQUID.XYZ.ANTUSDCP");
+    venue.submit(request).unwrap();
+    let post = socket.expect("order");
+    assert_eq!(action(&post)["orders"][0]["a"], 110_002);
+    assert_eq!(action(&post)["orders"][0]["s"], "0.5");
 }

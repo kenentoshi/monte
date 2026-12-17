@@ -1,12 +1,15 @@
 //! Hyperliquid order entry over its websocket, on a worker thread.
 //!
-//! Startup reads the market from `meta` (main-dex perps) or `outcomeMeta`
-//! (HIP-4 outcomes), checks that the configured instrument and tick fit it,
-//! cancels the orders the account already rests on it (see
-//! [`crate::resting_at_startup`]), and sets cross-margin leverage for perps.
-//! After subscribing to `orderUpdates` and `userFills`, it sweeps again and
-//! reads the account's position (`clearinghouseState` for perps,
-//! `spotClearinghouseState` for HIP-4 outcomes). From then
+//! Startup reads the market from `meta` (perps; for a builder-dex coin such
+//! as `xyz:ANT` also the dex's place in `perpDexs`, which numbers its assets)
+//! or `outcomeMeta` (HIP-4 outcomes), refuses a builder-dex perp it cannot
+//! trade safely (see [`super::check_builder_dex_perp`]), checks that the
+//! configured instrument and tick fit it, cancels the orders the account
+//! already rests on it (see [`crate::resting_at_startup`]), and sets
+//! cross-margin leverage for perps. After subscribing to `orderUpdates` and
+//! `userFills`, it sweeps again and reads the account's position
+//! (`clearinghouseState` for perps, `spotClearinghouseState` for HIP-4
+//! outcomes). From then
 //! on, the worker sends the strategy's requests as signed `post`s on that
 //! socket, batched per flush (see [`super::orders`]), and turns replies,
 //! updates, and fills into order events. Nothing paces requests here: one over
@@ -34,7 +37,11 @@ use super::orders::{CancelAction, HyperliquidOrders};
 use super::signing::HyperliquidSigner;
 use super::units::OrderUnits;
 use super::wire::Wire;
-use super::{MarketKind, fetch_metas, outcome_asset_id, resolve};
+use super::{
+    MarketKind, PerpDex, PerpDexEntry, PerpMeta, SpotMeta, check_builder_dex_perp, coin_dex,
+    fetch_metas, for_coin_dex, outcome_asset_id, resolve,
+};
+use std::collections::BTreeMap;
 pub(crate) use crate::live_session::RecoveryLimits;
 use crate::live_session::{
     SessionEnd, Socket, connect, disconnected, next_json, post_json, read_frame, send_text,
@@ -89,13 +96,13 @@ fn is_volume_gate_error(error: &str) -> bool {
     error.to_ascii_lowercase().contains("enough volume traded")
 }
 
-/// Everything the venue needs to trade one Hyperliquid main-dex perp or HIP-4
-/// outcome market.
+/// Everything the venue needs to trade one Hyperliquid perp, on the main dex
+/// or a builder dex, or HIP-4 outcome market.
 #[derive(Clone)]
 pub struct HyperliquidLiveConfig {
     pub instrument: InstrumentId,
-    /// The Hyperliquid coin: a main-dex perp (`BTC`) or a HIP-4 outcome side
-    /// (`#713380`).
+    /// The Hyperliquid coin: a perp on the main dex (`BTC`) or a builder dex
+    /// (`xyz:ANT`), or a HIP-4 outcome side (`#713380`).
     pub coin: String,
     pub tick_size: f64,
     /// The API root, e.g. `https://api.hyperliquid.xyz`, serving `/info`
@@ -114,14 +121,32 @@ pub struct HyperliquidLiveConfig {
     pub leverage: Option<u32>,
 }
 
+/// Optional startup checks on a builder-dex perp, beyond the ones always
+/// made (see [`super::check_builder_dex_perp`]). Kept apart from
+/// [`HyperliquidLiveConfig`] so hosts that build that config keep compiling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HyperliquidListingGuards {
+    /// Refuse a builder-dex perp whose `growthMode` is not `enabled`.
+    pub require_growth_mode: bool,
+}
+
 /// Check the account, open the session, and start the venue. Sends no order.
 pub fn connect_hyperliquid_live_venue(
     config: HyperliquidLiveConfig,
+) -> Result<(WorkerVenue, u32), ExecutionError> {
+    connect_hyperliquid_live_venue_with_guards(config, HyperliquidListingGuards::default())
+}
+
+/// [`connect_hyperliquid_live_venue`] with the optional startup `guards`.
+pub fn connect_hyperliquid_live_venue_with_guards(
+    config: HyperliquidLiveConfig,
+    guards: HyperliquidListingGuards,
 ) -> Result<(WorkerVenue, u32), ExecutionError> {
     let signer = HyperliquidSigner::new(&config.private_key_hex, config.mainnet)
         .map_err(ExecutionError::new)?;
     spawn_live_venue_with_sz_decimals(
         config,
+        guards,
         signer,
         RecoveryLimits::default(),
         HEARTBEAT_INTERVAL,
@@ -132,6 +157,7 @@ pub fn connect_hyperliquid_live_venue(
 /// the coin's `sz_decimals` read at startup.
 fn spawn_live_venue_with_sz_decimals(
     config: HyperliquidLiveConfig,
+    guards: HyperliquidListingGuards,
     signer: HyperliquidSigner,
     limits: RecoveryLimits,
     heartbeat_interval: Duration,
@@ -146,6 +172,7 @@ fn spawn_live_venue_with_sz_decimals(
             start(
                 runtime,
                 config,
+                guards,
                 signer,
                 limits,
                 heartbeat_interval,
@@ -167,7 +194,18 @@ pub(crate) fn spawn_live_venue_with(
     signer: HyperliquidSigner,
     limits: RecoveryLimits,
 ) -> Result<WorkerVenue, ExecutionError> {
-    spawn_live_venue_with_sz_decimals(config, signer, limits, HEARTBEAT_INTERVAL)
+    spawn_live_venue_with_guards(config, HyperliquidListingGuards::default(), signer, limits)
+}
+
+/// [`spawn_live_venue_with`] with the optional startup `guards`.
+#[cfg(test)]
+pub(crate) fn spawn_live_venue_with_guards(
+    config: HyperliquidLiveConfig,
+    guards: HyperliquidListingGuards,
+    signer: HyperliquidSigner,
+    limits: RecoveryLimits,
+) -> Result<WorkerVenue, ExecutionError> {
+    spawn_live_venue_with_sz_decimals(config, guards, signer, limits, HEARTBEAT_INTERVAL)
         .map(|(venue, _)| venue)
 }
 
@@ -179,14 +217,21 @@ pub(crate) fn spawn_live_venue_with_heartbeat(
     limits: RecoveryLimits,
     heartbeat_interval: Duration,
 ) -> Result<WorkerVenue, ExecutionError> {
-    spawn_live_venue_with_sz_decimals(config, signer, limits, heartbeat_interval)
-        .map(|(venue, _)| venue)
+    spawn_live_venue_with_sz_decimals(
+        config,
+        HyperliquidListingGuards::default(),
+        signer,
+        limits,
+        heartbeat_interval,
+    )
+    .map(|(venue, _)| venue)
 }
 
 /// Everything before the session trades. See the module docs.
 fn start(
     runtime: &tokio::runtime::Runtime,
     config: HyperliquidLiveConfig,
+    guards: HyperliquidListingGuards,
     signer: HyperliquidSigner,
     limits: RecoveryLimits,
     heartbeat_interval: Duration,
@@ -199,7 +244,7 @@ fn start(
         .unwrap_or_else(|| signer.address_hex())
         .to_ascii_lowercase();
     let rest = Rest::new(&config.api_url, account.clone())?;
-    let (units, mid) = runtime.block_on(rest.listing(&config, signer.address_hex()))?;
+    let (units, mid) = runtime.block_on(rest.listing(&config, guards, signer.address_hex()))?;
     units.check_tick_size(config.tick_size, mid)?;
     let mut orders = HyperliquidOrders::new(
         config.instrument.clone(),
@@ -590,7 +635,13 @@ impl Session {
         };
         let sweep = async {
             let visible = self.rest.cancel_resting(&mut self.orders).await?;
-            if visible != 0 && !self.rest.open_orders().await?.is_empty() {
+            if visible != 0
+                && !self
+                    .rest
+                    .open_orders(&self.orders.units().coin)
+                    .await?
+                    .is_empty()
+            {
                 return Err("openOrders still contains orders after shutdown cancels".to_owned());
             }
             Ok::<(), String>(())
@@ -833,11 +884,12 @@ impl Rest {
     }
 
     /// The market's units and optional mid price (perps only), after checking
-    /// that `config` names a listed main-dex perp or HIP-4 outcome under its
-    /// instrument ID.
+    /// that `config` names a listed perp or HIP-4 outcome it can trade (see
+    /// [`order_units`]).
     async fn listing(
         &self,
         config: &HyperliquidLiveConfig,
+        guards: HyperliquidListingGuards,
         signer: String,
     ) -> Result<(OrderUnits, Option<f64>), String> {
         let coin = config.coin.as_str();
@@ -850,31 +902,19 @@ impl Rest {
                 definition.instrument, config.instrument
             ));
         }
+        let mut growth_mode = None;
         let units = match definition.kind {
-            MarketKind::Perp if definition.dex.is_none() => {
-                let leverage = config.leverage.ok_or_else(|| {
-                    format!("Hyperliquid main-dex perp {coin} requires leverage")
-                })?;
-                // A main-dex perp's asset index is its place in the dex's universe.
-                let (asset, listing) = perps[""]
-                    .universe
-                    .iter()
-                    .enumerate()
-                    .find(|(_, asset)| asset.name == coin)
-                    .ok_or_else(|| format!("Hyperliquid lists no perp {coin}"))?;
-                if listing.is_delisted {
-                    return Err(format!("Hyperliquid {coin} is delisted"));
-                }
-                if let Some(max) = listing.max_leverage
-                    && leverage > max
-                {
-                    return Err(format!(
-                        "leverage {leverage}x is above Hyperliquid's {max}x maximum for {coin}"
-                    ));
-                }
-                let asset = u32::try_from(asset)
-                    .map_err(|_| format!("{coin} asset index out of range"))?;
-                OrderUnits::new(asset, coin, definition.sz_decimals)
+            MarketKind::Perp => {
+                let perp_dexes: Vec<Option<PerpDexEntry>> = if coin_dex(coin).is_some() {
+                    let reply = self.info(json!({"type": "perpDexs"})).await?;
+                    serde_json::from_value(reply)
+                        .map_err(|error| format!("bad Hyperliquid perpDexs response: {error}"))?
+                } else {
+                    Vec::new()
+                };
+                let listed = order_units(config, guards, &spot, &perps, &perp_dexes)?;
+                growth_mode = listed.growth_mode;
+                listed.units
             }
             MarketKind::Outcome => {
                 if config.leverage.is_some() {
@@ -897,16 +937,16 @@ impl Rest {
                 let asset = outcome_asset_id(outcome_id, side)?;
                 OrderUnits::new_outcome(asset, coin)
             }
-            MarketKind::Perp | MarketKind::Spot => {
+            MarketKind::Spot => {
                 return Err(format!(
-                    "Hyperliquid {coin} is neither a main-dex perp nor a HIP-4 outcome; order entry trades only those"
+                    "Hyperliquid {coin} is neither a perp nor a HIP-4 outcome; order entry trades only those"
                 ));
             }
         };
         let mid = if units.kind() == MarketKind::Outcome {
             None
         } else {
-            let mids = self.info(json!({"type": "allMids"})).await?;
+            let mids = self.info(for_coin_dex(json!({"type": "allMids"}), coin)).await?;
             let mid = mids[coin]
                 .as_str()
                 .and_then(|text| text.parse::<f64>().ok())
@@ -914,8 +954,10 @@ impl Rest {
             Some(mid)
         };
         eprintln!(
-            "Hyperliquid: trading {coin} (asset {}) for account {} with signer {signer}",
-            units.asset, self.account
+            "Hyperliquid: trading {coin} (asset {}{}) for account {} with signer {signer}",
+            units.asset,
+            growth_mode.map_or(String::new(), |on| format!(", growth mode {}", if on { "on" } else { "off" })),
+            self.account
         );
         Ok((units, mid))
     }
@@ -958,7 +1000,10 @@ impl Rest {
             orders.spot_balance_position(&state, &balance_coin)
         } else {
             let state = self
-                .info(json!({"type": "clearinghouseState", "user": self.account}))
+                .info(for_coin_dex(
+                    json!({"type": "clearinghouseState", "user": self.account}),
+                    &orders.units().coin,
+                ))
                 .await?;
             orders.state_position(&state)
         }
@@ -979,10 +1024,13 @@ impl Rest {
         }
     }
 
-    /// The account's resting orders, on every coin of the main dex.
-    async fn open_orders(&self) -> Result<Vec<Value>, String> {
+    /// The account's resting orders, on every coin of `coin`'s dex.
+    async fn open_orders(&self, coin: &str) -> Result<Vec<Value>, String> {
         let reply = self
-            .info(json!({"type": "openOrders", "user": self.account}))
+            .info(for_coin_dex(
+                json!({"type": "openOrders", "user": self.account}),
+                coin,
+            ))
             .await?;
         reply
             .as_array()
@@ -1033,7 +1081,7 @@ impl Rest {
         let coin = orders.units().coin.clone();
         let mut oids = Vec::new();
         let mut malformed = false;
-        let snapshot = self.open_orders().await;
+        let snapshot = self.open_orders(&coin).await;
         for order in snapshot.iter().flatten() {
             match order["coin"].as_str() {
                 Some(name) if name == coin => match order["oid"].as_u64() {
@@ -1066,6 +1114,80 @@ impl Rest {
     }
 }
 
+/// The perp order entry trades, as startup found it.
+#[derive(Debug)]
+pub(crate) struct ListedPerp {
+    pub(crate) units: OrderUnits,
+    /// Whether a builder-dex perp is in growth mode; `None` on the main dex.
+    pub(crate) growth_mode: Option<bool>,
+}
+
+/// Check that `config` names a listed perp order entry can trade, from the
+/// info API responses: the `spotMeta`, the `meta` of the coin's dex, and,
+/// for a builder-dex coin, `perpDexs`. The perp must be under its
+/// instrument ID, have leverage, be listed, and allow the leverage; a
+/// builder-dex perp must also pass [`check_builder_dex_perp`]. Its asset ID
+/// is its index in the main `meta`, or `100_000 + k * 10_000 + index` on the
+/// builder dex at position `k` in `perpDexs`.
+pub(crate) fn order_units(
+    config: &HyperliquidLiveConfig,
+    guards: HyperliquidListingGuards,
+    spot: &SpotMeta,
+    perps: &BTreeMap<String, PerpMeta>,
+    perp_dexes: &[Option<PerpDexEntry>],
+) -> Result<ListedPerp, String> {
+    let coin = config.coin.as_str();
+    let coins = [coin.to_owned()];
+    let definition = resolve(&coins, spot, perps, None)?.remove(0);
+    if definition.kind != MarketKind::Perp {
+        return Err(format!(
+            "Hyperliquid {coin} is not a perp; order entry trades only perps"
+        ));
+    }
+    if definition.instrument != config.instrument.as_str() {
+        return Err(format!(
+            "Hyperliquid names {coin} {}, not {}",
+            definition.instrument, config.instrument
+        ));
+    }
+    let leverage = config
+        .leverage
+        .ok_or_else(|| format!("Hyperliquid perp {coin} requires leverage"))?;
+    let (index, listing) = perps
+        .get(definition.dex.as_deref().unwrap_or(""))
+        .and_then(|meta| {
+            meta.universe
+                .iter()
+                .enumerate()
+                .find(|(_, asset)| asset.name == coin)
+        })
+        .ok_or_else(|| format!("Hyperliquid lists no perp {coin}"))?;
+    if listing.is_delisted {
+        return Err(format!("Hyperliquid {coin} is delisted"));
+    }
+    if let Some(max) = listing.max_leverage
+        && leverage > max
+    {
+        return Err(format!(
+            "leverage {leverage}x is above Hyperliquid's {max}x maximum for {coin}"
+        ));
+    }
+    let dex = PerpDex::locate(coin, perp_dexes).map_err(|refusal| refusal.to_string())?;
+    let growth_mode = match dex {
+        PerpDex::Main => None,
+        PerpDex::Builder { .. } => {
+            check_builder_dex_perp(listing, guards.require_growth_mode)
+                .map_err(|refusal| refusal.to_string())?;
+            Some(listing.growth_mode_enabled())
+        }
+    };
+    let asset = dex.asset(index).map_err(|error| format!("{coin}: {error}"))?;
+    Ok(ListedPerp {
+        units: OrderUnits::new(asset, coin, definition.sz_decimals),
+        growth_mode,
+    })
+}
+
 /// One order the account rests, as `openOrders` lists it; only printed.
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -1086,7 +1208,7 @@ impl RestingAtStartup for RestingHyperliquidOrders<'_> {
     fn resting_orders(&mut self) -> Result<RestingOrders<RestingHyperliquidOrder>, ExecutionError> {
         let resting = self
             .runtime
-            .block_on(self.rest.open_orders())
+            .block_on(self.rest.open_orders(&self.orders.units().coin))
             .map_err(ExecutionError::new)?;
         let coin = self.orders.units().coin.as_str();
         let mut own = Vec::new();
