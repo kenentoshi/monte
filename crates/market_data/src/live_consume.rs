@@ -15,6 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod canonical;
 #[cfg(test)]
 mod canonical_tests;
+mod decode_fast;
+#[cfg(test)]
+mod decode_fast_tests;
 #[cfg(test)]
 mod one_pass_tests;
 #[cfg(test)]
@@ -975,11 +978,13 @@ fn decode_drained_updates(
     let source = SourceExchange::from_instrument(instrument);
     let seq_gated = source.trades_lead_the_book_by_sequence();
     let onchain = source.is_onchain();
-    let mut parsed_updates = Vec::with_capacity(updates.len());
+    let out_len = decode_fast::output_len(updates.as_slice());
+    let mut parsed_updates = Vec::with_capacity(out_len.unwrap_or(updates.len()));
     let mut pending_book_updates = Vec::new();
-    for update in updates {
-        let mut normalized = match update {
-            WireUpdate::Update(update) => vec![*update],
+    let mut run_len = 0;
+    while let Some(update) = updates.next() {
+        let (mut single, mut normalized) = match update {
+            WireUpdate::Update(update) => (None, vec![*update]),
             WireUpdate::Flat(FlatUpdate::BookDelta {
                 side,
                 price,
@@ -996,6 +1001,10 @@ fn decode_drained_updates(
                 );
                 if let Some(level) = level {
                     update = update.with_level(level as usize);
+                }
+                if out_len.is_some() && pending_book_updates.is_empty() {
+                    run_len = 1 + decode_fast::delta_run_len(updates.as_slice());
+                    pending_book_updates = Vec::with_capacity(run_len);
                 }
                 pending_book_updates.push(update);
                 continue;
@@ -1014,7 +1023,7 @@ fn decode_drained_updates(
                     u.header.source_sequence = trade_id_core_seq.or(envelope_source_sequence);
                     u.header.venue_timestamp_ns = venue_ts_ns;
                 }
-                vec![u]
+                (Some(u), Vec::new())
             }
             WireUpdate::Flat(FlatUpdate::BookSnapshot { bids, asks }) => {
                 let mut u = MarketDataUpdate::book_snapshot(BookSnapshot::new(
@@ -1027,17 +1036,18 @@ fn decode_drained_updates(
                     u.header.source_sequence = envelope_source_sequence;
                     u.header.venue_timestamp_ns = venue_ts_ns;
                 }
-                vec![u]
+                (Some(u), Vec::new())
             }
             WireUpdate::Flat(FlatUpdate::Scalar { key, value }) => {
-                vec![MarketDataUpdate::scalar_update(ScalarUpdate::new(
+                let u = MarketDataUpdate::scalar_update(ScalarUpdate::new(
                     timestamp_ns,
                     instrument.clone(),
                     key,
                     value,
-                ))]
+                ));
+                (Some(u), Vec::new())
             }
-            WireUpdate::Flat(FlatUpdate::Status | FlatUpdate::RowBoundary) => Vec::new(),
+            WireUpdate::Flat(FlatUpdate::Status | FlatUpdate::RowBoundary) => (None, Vec::new()),
             WireUpdate::Legacy(value) => {
                 if update_type(&value)? == "bookdelta" {
                     pending_book_updates.push(book_update_from_value(&value, timestamp_ns)?);
@@ -1058,9 +1068,12 @@ fn decode_drained_updates(
                         }
                     }
                 }
-                legacy
+                (None, legacy)
             }
         };
+        if out_len.is_some() && !pending_book_updates.is_empty() {
+            decode_fast::check_len("a run of deltas", pending_book_updates.len(), run_len);
+        }
         flush_pending_book_updates(
             &mut parsed_updates,
             &mut pending_book_updates,
@@ -1071,11 +1084,17 @@ fn decode_drained_updates(
         if onchain {
             // An on-chain recorder publishes whole updates stamped with block
             // time; move them onto the envelope's.
-            for update in &mut normalized {
+            for update in single.iter_mut().chain(&mut normalized) {
                 update.set_timestamp(timestamp_ns);
             }
         }
+        if let Some(update) = single {
+            parsed_updates.push(update);
+        }
         parsed_updates.extend(normalized);
+    }
+    if out_len.is_some() && !pending_book_updates.is_empty() {
+        decode_fast::check_len("a run of deltas", pending_book_updates.len(), run_len);
     }
     flush_pending_book_updates(
         &mut parsed_updates,
@@ -1084,6 +1103,9 @@ fn decode_drained_updates(
         timestamp_ns,
         seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
     );
+    if let Some(out_len) = out_len {
+        decode_fast::check_len("updates", parsed_updates.len(), out_len);
+    }
     Ok(parsed_updates)
 }
 
