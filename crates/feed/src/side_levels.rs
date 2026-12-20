@@ -54,6 +54,16 @@ impl SideLevels {
         }
     }
 
+    /// [`Self::new`] for levels known to be in strict book order, which a NaN
+    /// price is never in.
+    pub(crate) fn in_book_order(levels: Vec<FeedBookLevel>) -> Self {
+        Self {
+            levels: Arc::new(VecDeque::from(levels)),
+            aggregate: RefCell::new(None),
+            nan_price_seen: false,
+        }
+    }
+
     pub(crate) fn levels(&self) -> &VecDeque<FeedBookLevel> {
         &self.levels
     }
@@ -82,7 +92,7 @@ impl SideLevels {
     }
 
     /// Whether a NaN price may rest here. `false` is certain.
-    #[cfg(test)]
+    #[inline]
     pub(crate) fn nan_price_seen(&self) -> bool {
         self.nan_price_seen
     }

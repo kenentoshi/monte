@@ -1,9 +1,10 @@
-//! Zero-allocation O(N + K) L2 batch fast path for [`Feed::apply_level_batch`].
+//! Zero-allocation L2 batch fast path for [`Feed::apply_level_batch`].
 //!
-//! Uses optimistic in-place flat-slice updates when no level is inserted/deleted,
-//! and a single-pass O(N + K) galloping bulk-move merge into a ping-pong scratch
-//! `Vec` when structural edits occur (avoiding both `VecDeque` O(K * N) shifts
-//! and element-by-element `Drain::next()` overhead).
+//! One search cursor moves down the side. Quantities are set where they rest;
+//! levels made and emptied are gathered. A few of them move only the levels
+//! that change place, each stretch once, against whichever end of the side
+//! moves fewer; many make the side anew in a ping-pong scratch `Vec`, each
+//! stretch copied whole.
 
 use crate::level_batch::{ListedOrder, side_index};
 use crate::{
@@ -11,14 +12,24 @@ use crate::{
     set_found_level_quantity,
 };
 use monte_core::Side;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::ptr;
 
 const MAX_RETAINED_SCRATCH_CAP: usize = 131_072;
 
+/// A level a batch makes or empties, `at` its index before the batch.
+#[derive(Clone, Copy)]
+struct Structural {
+    at: usize,
+    /// The level made, by price and quantity; `None` for one emptied.
+    made: Option<(f64, f64)>,
+}
+
 thread_local! {
+    static STRUCTURAL: Cell<Vec<Structural>> = const { Cell::new(Vec::new()) };
     static MERGE_SCRATCH: RefCell<Vec<FeedBookLevel>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -74,6 +85,50 @@ fn slice_search_from<const IS_BUY: bool>(
     Err(low)
 }
 
+/// How many levels past the last change are looked at one by one before the
+/// search gallops. A batch that reaches across a side changes every few levels
+/// of it, and levels read in a row cost less than a gallop's guesses.
+const NEAR: usize = 32;
+
+/// `slice_search_from` for a side that holds no NaN price.
+#[inline(always)]
+fn near_search_from<const IS_BUY: bool>(
+    levels: &[FeedBookLevel],
+    price: f64,
+    from: usize,
+) -> Result<usize, usize> {
+    let near = levels.len().min(from + NEAR);
+    let mut at = from;
+    while at < near {
+        match cmp_price::<IS_BUY>(levels[at].price, price) {
+            Ordering::Less => at += 1,
+            Ordering::Equal => return Ok(at),
+            Ordering::Greater => return Err(at),
+        }
+    }
+    slice_search_from::<IS_BUY>(levels, price, at)
+}
+
+/// [`near_search_from`] over the two halves of a side's ring.
+#[inline(always)]
+fn search_both_from<const IS_BUY: bool>(
+    front: &[FeedBookLevel],
+    back: &[FeedBookLevel],
+    price: f64,
+    from: usize,
+) -> Result<usize, usize> {
+    let split = front.len();
+    if from < split {
+        let found = near_search_from::<IS_BUY>(front, price, from);
+        if found != Err(split) {
+            return found;
+        }
+    }
+    near_search_from::<IS_BUY>(back, price, from.saturating_sub(split))
+        .map(|at| at + split)
+        .map_err(|at| at + split)
+}
+
 #[inline(always)]
 fn deque_search_from<const IS_BUY: bool>(
     levels: &VecDeque<FeedBookLevel>,
@@ -111,36 +166,6 @@ fn deque_search_from<const IS_BUY: bool>(
     Err(low)
 }
 
-#[inline(always)]
-fn gallop_prefix_less<const IS_BUY: bool>(rem: &[FeedBookLevel], price: f64) -> usize {
-    let len = rem.len();
-    if len == 0 || cmp_price::<IS_BUY>(rem[0].price, price) != Ordering::Less {
-        return 0;
-    }
-    let mut low = 1usize;
-    let mut high = 1usize;
-    let mut step = 1usize;
-    while high < len {
-        if cmp_price::<IS_BUY>(rem[high].price, price) == Ordering::Less {
-            low = high + 1;
-            high = low + step;
-            step <<= 1;
-        } else {
-            break;
-        }
-    }
-    let mut high = high.min(len);
-    while low < high {
-        let mid = low + ((high - low) >> 1);
-        if cmp_price::<IS_BUY>(rem[mid].price, price) == Ordering::Less {
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
-    }
-    low
-}
-
 /// Panic-safe raw bulk-mover from an owned `Vec<FeedBookLevel>` (`old`) into a
 /// pre-reserved `Vec<FeedBookLevel>` (`out`) using `ptr::copy_nonoverlapping`.
 ///
@@ -172,12 +197,6 @@ impl<'a> RawMoveCursor<'a> {
     }
 
     #[inline(always)]
-    fn remaining_slice(&self) -> &[FeedBookLevel] {
-        // SAFETY: `pos <= len` and `ptr[pos..len]` holds initialized elements.
-        unsafe { std::slice::from_raw_parts(self.ptr.add(self.pos), self.len - self.pos) }
-    }
-
-    #[inline(always)]
     fn move_n_into(&mut self, n: usize, out: &mut Vec<FeedBookLevel>) {
         debug_assert!(n <= self.len - self.pos);
         if n == 0 {
@@ -194,16 +213,6 @@ impl<'a> RawMoveCursor<'a> {
             out.set_len(out_len + n);
         }
         self.pos += n;
-    }
-
-    #[inline(always)]
-    fn take_one(&mut self) -> FeedBookLevel {
-        debug_assert!(self.pos < self.len);
-        // SAFETY: `self.pos < self.len` holds an initialized element; advancing
-        // `self.pos` transfers ownership out so it will not be dropped again.
-        let val = unsafe { ptr::read(self.ptr.add(self.pos)) };
-        self.pos += 1;
-        val
     }
 
     #[inline(always)]
@@ -254,7 +263,6 @@ pub(crate) fn apply_level_batch_fast(
     let mut previous: [Option<f64>; 2] = [None, None];
     let mut listed_opt: [Option<ListedOrder>; 2] = [None, None];
     let mut counts: [usize; 2] = [0, 0];
-    let mut non_delete_counts: [usize; 2] = [0, 0];
     let mut first_idx: [usize; 2] = [0, 0];
     let mut last_idx: [usize; 2] = [0, 0];
     let mut any_curve: [bool; 2] = [false, false];
@@ -268,9 +276,6 @@ pub(crate) fn apply_level_batch_fast(
         }
         last_idx[s] = idx;
         counts[s] += 1;
-        if !(u.qty_after <= 0.0) {
-            non_delete_counts[s] += 1;
-        }
         if u.curve.is_some() {
             any_curve[s] = true;
         }
@@ -322,6 +327,7 @@ pub(crate) fn apply_level_batch_fast(
     }
 
     if counts[0] > 0 {
+        let nan = any_nan[0] || feed.buy_book.levels.nan_price_seen();
         let sub = &updates[first_idx[0]..=last_idx[0]];
         let contiguous = sub.len() == counts[0];
         match listed[0] {
@@ -343,15 +349,13 @@ pub(crate) fn apply_level_batch_fast(
                 if contiguous {
                     set_in_book_order_fast::<true>(
                         feed.buy_book.levels.levels_mut_noting(any_nan[0]),
-                        counts[0],
-                        non_delete_counts[0],
+                        nan,
                         sub.iter(),
                     );
                 } else {
                     set_in_book_order_fast::<true>(
                         feed.buy_book.levels.levels_mut_noting(any_nan[0]),
-                        counts[0],
-                        non_delete_counts[0],
+                        nan,
                         sub.iter().filter(|u| u.side == Side::Buy),
                     );
                 }
@@ -367,15 +371,13 @@ pub(crate) fn apply_level_batch_fast(
                 if contiguous {
                     set_in_book_order_fast::<true>(
                         feed.buy_book.levels.levels_mut_noting(any_nan[0]),
-                        counts[0],
-                        non_delete_counts[0],
+                        nan,
                         sub.iter().rev(),
                     );
                 } else {
                     set_in_book_order_fast::<true>(
                         feed.buy_book.levels.levels_mut_noting(any_nan[0]),
-                        counts[0],
-                        non_delete_counts[0],
+                        nan,
                         sub.iter().rev().filter(|u| u.side == Side::Buy),
                     );
                 }
@@ -384,6 +386,7 @@ pub(crate) fn apply_level_batch_fast(
     }
 
     if counts[1] > 0 {
+        let nan = any_nan[1] || feed.sell_book.levels.nan_price_seen();
         let sub = &updates[first_idx[1]..=last_idx[1]];
         let contiguous = sub.len() == counts[1];
         match listed[1] {
@@ -405,15 +408,13 @@ pub(crate) fn apply_level_batch_fast(
                 if contiguous {
                     set_in_book_order_fast::<false>(
                         feed.sell_book.levels.levels_mut_noting(any_nan[1]),
-                        counts[1],
-                        non_delete_counts[1],
+                        nan,
                         sub.iter(),
                     );
                 } else {
                     set_in_book_order_fast::<false>(
                         feed.sell_book.levels.levels_mut_noting(any_nan[1]),
-                        counts[1],
-                        non_delete_counts[1],
+                        nan,
                         sub.iter().filter(|u| u.side == Side::Sell),
                     );
                 }
@@ -429,15 +430,13 @@ pub(crate) fn apply_level_batch_fast(
                 if contiguous {
                     set_in_book_order_fast::<false>(
                         feed.sell_book.levels.levels_mut_noting(any_nan[1]),
-                        counts[1],
-                        non_delete_counts[1],
+                        nan,
                         sub.iter().rev(),
                     );
                 } else {
                     set_in_book_order_fast::<false>(
                         feed.sell_book.levels.levels_mut_noting(any_nan[1]),
-                        counts[1],
-                        non_delete_counts[1],
+                        nan,
                         sub.iter().rev().filter(|u| u.side == Side::Sell),
                     );
                 }
@@ -449,90 +448,170 @@ pub(crate) fn apply_level_batch_fast(
     listed
 }
 
+/// Sets `changes`, distinct prices in book order, on one side.
+///
+/// `nan` is whether a NaN price may rest on the side or be among `changes`.
+/// What a search finds beside one depends on where it probes, so such a side
+/// is changed one change at a time, as listed.
 fn set_in_book_order_fast<'a, const IS_BUY: bool>(
     levels: &mut VecDeque<FeedBookLevel>,
-    total_changes: usize,
-    non_delete_changes: usize,
-    mut changes: impl Iterator<Item = &'a BookUpdate>,
+    nan: bool,
+    changes: impl Iterator<Item = &'a BookUpdate>,
 ) {
     let mut cursor = 0usize;
-    let mut remaining = total_changes;
-    let mut remaining_inserts = non_delete_changes;
-    let mut first_structural: Option<(Result<usize, usize>, &'a BookUpdate)> = None;
-
-    // Never call `levels.make_contiguous()` on the in-place path: preserving
-    // `VecDeque`'s ring-buffer segmentation keeps front inserts/deletes O(1) on
-    // deep books and keeps `binary_search_by` / `partition_point` segmentation
-    // bit-exact with upstream.
-    for change in changes.by_ref() {
-        remaining -= 1;
-        let keep = !(change.qty_after <= 0.0);
-        if keep {
-            remaining_inserts -= 1;
-        }
-        let found = deque_search_from::<IS_BUY>(levels, change.price, cursor);
-        match found {
-            Ok(idx) if keep => {
-                levels[idx].set_aggregate_quantity(change.qty_after);
-                // Match upstream's `cursor = idx` so an existing NaN level in a
-                // `from_levels` snapshot keeps identical probe positions.
-                cursor = idx;
-            }
-            Err(idx) if !keep => {
-                cursor = idx;
-            }
-            other => {
-                if keep {
-                    // This structural insert still needs a slot in `out`.
-                    remaining_inserts += 1;
-                }
-                first_structural = Some((other, change));
-                break;
-            }
-        }
-    }
-
-    let Some((first_found, first_change)) = first_structural else {
-        return;
-    };
-
-    let first_idx = match first_found {
-        Ok(idx) | Err(idx) => idx,
-    };
-
-    // Stay on the in-place VecDeque path (without calling `make_contiguous()`)
-    // when the tail is tiny, when a small near-front batch hits a deep book
-    // (avoiding copying thousands of untouched tail levels when VecDeque front
-    // edits are O(1)), or when the existing book contains a NaN price from
-    // `from_levels` whose probe order depends on exact cursor/segment layout.
-    let use_inplace = remaining <= 2
-        || (levels.len() >= 1024 && first_idx <= 4 && remaining <= 8)
-        || levels.iter().any(|level| level.price.is_nan());
-    if use_inplace {
-        let mut cursor = first_idx;
-        set_found_level_quantity(
-            levels,
-            first_found,
-            first_change.price,
-            first_change.qty_after,
-        );
+    if nan {
         for change in changes {
             let found = deque_search_from::<IS_BUY>(levels, change.price, cursor);
             cursor = match found {
-                Ok(idx) | Err(idx) => idx,
+                Ok(index) | Err(index) => index,
             };
             set_found_level_quantity(levels, found, change.price, change.qty_after);
         }
         return;
     }
 
-    // Single-pass O(N + K) zero-allocation galloping bulk-move merge (AVX2 memcpy).
+    // Nothing moves until every change has been searched for, so each index
+    // is one into the side as it was.
+    let (front, back) = levels.as_mut_slices();
+    let mut structural: Vec<Structural> = Vec::new();
+    for change in changes {
+        let keep = !(change.qty_after <= 0.0);
+        let found = search_both_from::<IS_BUY>(front, back, change.price, cursor);
+        let (Ok(at) | Err(at)) = found;
+        cursor = at;
+        if found.is_ok() == keep {
+            if keep {
+                let level = match at.checked_sub(front.len()) {
+                    None => &mut front[at],
+                    Some(at) => &mut back[at],
+                };
+                level.set_aggregate_quantity(change.qty_after);
+            }
+            continue;
+        }
+        if structural.capacity() == 0 {
+            structural = take_structural();
+        }
+        structural.push(Structural {
+            at,
+            made: keep.then_some((change.price, change.qty_after)),
+        });
+    }
+    if structural.is_empty() {
+        return;
+    }
+    move_levels(levels, &structural);
+    give_back_structural(structural);
+}
+
+/// An empty list for a batch's structural changes, the kept one if there is
+/// one. A thread that is already dropping its locals gets a new one.
+fn take_structural() -> Vec<Structural> {
+    let structural = STRUCTURAL.try_with(Cell::take).unwrap_or_default();
+    debug_assert!(structural.is_empty(), "a kept list still holds changes");
+    structural
+}
+
+/// Empties `structural` and keeps it for the next batch, unless it is too
+/// large to keep or one is kept already. The only place a list is cleared, so
+/// the slot only ever holds an empty one.
+fn give_back_structural(mut structural: Vec<Structural>) {
+    structural.clear();
+    if structural.capacity() > MAX_RETAINED_SCRATCH_CAP {
+        return;
+    }
+    let _ = STRUCTURAL.try_with(|slot| {
+        let held = slot.take();
+        slot.set(if held.capacity() == 0 { structural } else { held });
+    });
+}
+
+/// Makes and empties the levels `structural` lists, by index before any of it.
+///
+/// The levels between two of them form a stretch that moves as one, by how
+/// many more were made than emptied ahead of it. Seen from the other end of
+/// the side that is how many more were emptied than made behind it, so either
+/// end can be the one that stays, and the one that leaves more levels where
+/// they are does.
+fn move_levels(levels: &mut VecDeque<FeedBookLevel>, structural: &[Structural]) {
+    if let [only] = structural {
+        match only.made {
+            Some((price, quantity)) => {
+                levels.insert(only.at, FeedBookLevel::aggregate(price, quantity));
+            }
+            None => {
+                levels.remove(only.at);
+            }
+        }
+        return;
+    }
+    let len = levels.len();
+    let made = structural.iter().filter(|change| change.made.is_some()).count();
+    let net = made as isize - (structural.len() - made) as isize;
+    let (mut from_front, mut from_back) = (0, 0);
+    each_stretch(len, structural, |stretch, by| {
+        from_front += if by == 0 { 0 } else { stretch.len() };
+        from_back += if by == net { 0 } else { stretch.len() };
+    });
+
+    let front_stays = from_front <= from_back;
+    // Moving a stretch costs about what copying this many levels does.
+    const STRETCH: usize = 32;
+    if from_front.min(from_back) + STRETCH * structural.len() > len {
+        return make_anew(levels, structural, made);
+    }
+    let spare = || FeedBookLevel::aggregate(0.0, 0.0);
+    let grown = net.max(0) as usize;
+    levels.reserve(grown);
+    for _ in 0..grown {
+        match front_stays {
+            true => levels.push_back(spare()),
+            false => levels.push_front(spare()),
+        }
+    }
+    let (ahead, stays) = match front_stays {
+        true => (0, 0),
+        false => (grown, net),
+    };
+    // A stretch can only land on one further the way it goes, which goes that
+    // way too: so each direction starts from its own end, and what a stretch
+    // lands on is always spare or emptied.
+    each_stretch(len, structural, |stretch, by| {
+        if by < stays {
+            let by = (stays - by) as usize;
+            towards_front(levels, stretch.start + ahead..stretch.end + ahead, by);
+        }
+    });
+    each_stretch_from_back(len, structural, net, |stretch, by| {
+        if by > stays {
+            let by = (by - stays) as usize;
+            towards_back(levels, stretch.start + ahead..stretch.end + ahead, by);
+        }
+    });
+    let mut by = -stays;
+    for change in structural {
+        match change.made {
+            Some((price, quantity)) => {
+                let at = (change.at + ahead) as isize + by;
+                levels[at as usize] = FeedBookLevel::aggregate(price, quantity);
+                by += 1;
+            }
+            None => by -= 1,
+        }
+    }
+    let shrunk = (-net).max(0) as usize;
+    match front_stays {
+        true => levels.truncate(len + grown - shrunk),
+        false => drop(levels.drain(..shrunk)),
+    }
+}
+
+/// The side with every change in `structural` made, `made` of them levels, as a
+/// single pass over it: each stretch is copied whole into the scratch buffer,
+/// which then trades places with the side's own.
+fn make_anew(levels: &mut VecDeque<FeedBookLevel>, structural: &[Structural], made: usize) {
     let mut old: Vec<FeedBookLevel> = Vec::from(std::mem::take(levels));
-    // Cap initial over-reservation at +64 so batches that mostly modify
-    // existing levels on a deep book (e.g. 9,000 levels: delete best + modify
-    // 8,999 existing levels) do not reserve 2x the book size; actual growth
-    // beyond +64 is handled on demand by `out.reserve(n)` / `out.push`.
-    let needed = old.len().saturating_add(remaining_inserts.min(64));
+    let needed = old.len() + made;
     let mut out = MERGE_SCRATCH.with(|cell| {
         let mut out = std::mem::take(&mut *cell.borrow_mut());
         out.clear();
@@ -541,40 +620,20 @@ fn set_in_book_order_fast<'a, const IS_BUY: bool>(
         }
         out
     });
-
     {
         let mut src = RawMoveCursor::new(&mut old);
-        src.move_n_into(first_idx, &mut out);
-
-        match first_found {
-            Ok(_) => src.drop_one(),
-            Err(_) => out.push(FeedBookLevel::aggregate(
-                first_change.price,
-                first_change.qty_after,
-            )),
-        }
-
-        for change in changes {
-            let keep = !(change.qty_after <= 0.0);
-            let skip = gallop_prefix_less::<IS_BUY>(src.remaining_slice(), change.price);
-            src.move_n_into(skip, &mut out);
-            let matched = src
-                .remaining_slice()
-                .first()
-                .is_some_and(|lvl| cmp_price::<IS_BUY>(lvl.price, change.price) == Ordering::Equal);
-            if matched {
-                if keep {
-                    let mut lvl = src.take_one();
-                    lvl.set_aggregate_quantity(change.qty_after);
-                    out.push(lvl);
-                } else {
+        let mut at = 0;
+        for change in structural {
+            src.move_n_into(change.at - at, &mut out);
+            at = change.at;
+            match change.made {
+                Some((price, quantity)) => out.push(FeedBookLevel::aggregate(price, quantity)),
+                None => {
                     src.drop_one();
+                    at += 1;
                 }
-            } else if keep {
-                out.push(FeedBookLevel::aggregate(change.price, change.qty_after));
             }
         }
-
         src.move_rest_into(&mut out);
     }
 
@@ -599,6 +658,90 @@ fn set_in_book_order_fast<'a, const IS_BUY: bool>(
             });
         }
         *levels = VecDeque::from(out);
+    }
+}
+
+/// Each stretch of levels between structural changes, best first, with how
+/// many more levels were made than emptied ahead of it.
+#[inline]
+fn each_stretch(len: usize, structural: &[Structural], mut take: impl FnMut(Range<usize>, isize)) {
+    let (mut start, mut by) = (0, 0);
+    for change in structural {
+        take(start..change.at, by);
+        start = change.at + usize::from(change.made.is_none());
+        by += if change.made.is_some() { 1 } else { -1 };
+    }
+    take(start..len, by);
+}
+
+/// [`each_stretch`], worst first; `net` is the last stretch's count.
+#[inline]
+fn each_stretch_from_back(
+    len: usize,
+    structural: &[Structural],
+    net: isize,
+    mut take: impl FnMut(Range<usize>, isize),
+) {
+    let (mut end, mut by) = (len, net);
+    for change in structural.iter().rev() {
+        take(change.at + usize::from(change.made.is_none())..end, by);
+        end = change.at;
+        by -= if change.made.is_some() { 1 } else { -1 };
+    }
+    take(0..end, by);
+}
+
+/// Moves `stretch` `by` places towards the front, over levels of no use.
+fn towards_front(levels: &mut VecDeque<FeedBookLevel>, stretch: Range<usize>, by: usize) {
+    let Range { start, end } = stretch;
+    if start == end {
+        return;
+    }
+    let split = levels.as_slices().0.len();
+    if start < split {
+        let end = end.min(split);
+        levels.as_mut_slices().0[start - by..end].rotate_left(by);
+    }
+    // Those whose places lie across the split of the ring.
+    for at in start.max(split)..end.min(split + by) {
+        levels.swap(at, at - by);
+    }
+    let start = start.max(split + by);
+    if start < end {
+        levels.as_mut_slices().1[start - by - split..end - split].rotate_left(by);
+    }
+}
+
+/// Moves `stretch` `by` places towards the back, over levels of no use.
+fn towards_back(levels: &mut VecDeque<FeedBookLevel>, stretch: Range<usize>, by: usize) {
+    let Range { start, end } = stretch;
+    if start == end {
+        return;
+    }
+    let split = levels.as_slices().0.len();
+    if end > split {
+        let start = start.max(split);
+        levels.as_mut_slices().1[start - split..end + by - split].rotate_right(by);
+    }
+    // Those whose places lie across the split of the ring.
+    for at in (start.max(split.saturating_sub(by))..end.min(split)).rev() {
+        levels.swap(at, at + by);
+    }
+    let end = end.min(split.saturating_sub(by));
+    if start < end {
+        levels.as_mut_slices().0[start..end + by].rotate_right(by);
+    }
+}
+
+/// Whether each level is strictly ahead of the next in book order. No NaN
+/// price passes: it is ahead of nothing, and alone it is refused.
+pub(crate) fn in_strict_book_order<const IS_BUY: bool>(levels: &[FeedBookLevel]) -> bool {
+    match levels {
+        [] => true,
+        [only] => !only.price.is_nan(),
+        _ => levels.windows(2).all(|pair| {
+            cmp_price::<IS_BUY>(pair[0].price, pair[1].price) == Ordering::Less
+        }),
     }
 }
 
@@ -786,6 +929,425 @@ mod tests {
         feed.remove_stale_orders(1, crate::CrossingEvidence::Trade { price: 99.0 });
         feed.set_max_book_depth_bps(Some(100.0));
         assert!(clean(&feed), "stale orders and the depth cap");
+    }
+
+    /// Batches of every mix of made, emptied, changed and missing levels, near
+    /// the touch, deep and across the side, one after another on the same
+    /// books, so that the ring wraps wherever it will; some on a book a clone
+    /// still shares, some with levels that name their orders.
+    #[test]
+    fn long_runs_of_random_batches_match_upstream_at_every_step() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut draw = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let mut wrapped = 0;
+        for (depth, steps) in [(0, 400), (1, 400), (3, 400), (25, 400), (300, 900), (3000, 400)] {
+            let price = |buy: bool, at: usize| match buy {
+                true => 10_000.0 - at as f64 * 0.5,
+                false => 10_001.0 + at as f64 * 0.5,
+            };
+            let side = |buy: bool| -> Vec<FeedBookLevel> {
+                (0..depth)
+                    .map(|i| match i % 7 {
+                        3 => FeedBookLevel::new(
+                            price(buy, 2 * i + 40),
+                            vec![crate::BookOrder::new("a", 1.0), crate::BookOrder::new("b", 2.0)],
+                        ),
+                        _ => FeedBookLevel::aggregate(price(buy, 2 * i + 40), 1.0 + i as f64),
+                    })
+                    .collect()
+            };
+            let mut fast = Feed::from_levels("TEST", side(true), side(false));
+            let mut expected = fast.clone();
+            let mut shared = None;
+            for step in 0..steps {
+                let mut updates = Vec::new();
+                for buy in [true, false] {
+                    let mut at: Vec<usize> = match draw(5) {
+                        0 => vec![],
+                        1 => (0..1 + draw(4)).map(|_| draw(60)).collect(),
+                        2 => (0..1 + draw(40)).map(|_| draw(2 * depth + 80)).collect(),
+                        3 => (0..1 + draw(12)).map(|_| 2 * depth + draw(80)).collect(),
+                        _ => (0..1 + draw(30)).map(|i| draw(30) + i * 3).collect(),
+                    };
+                    at.sort_unstable();
+                    at.dedup();
+                    if draw(2) == 0 {
+                        at.reverse();
+                    }
+                    let emptying = 1 + draw(9);
+                    updates.extend(at.into_iter().map(|at| {
+                        let quantity = match draw(10) < emptying {
+                            true => 0.0,
+                            false => 1.0 + draw(1000) as f64,
+                        };
+                        let side = if buy { Side::Buy } else { Side::Sell };
+                        BookUpdate::new(step, side, price(buy, at), 0.0, quantity)
+                    }));
+                }
+                if draw(3) == 0 {
+                    shared = Some((fast.clone(), expected.clone()));
+                }
+                let batch = MultiLevelBookUpdate::new(step, updates);
+                fast.apply_level_batch(&batch);
+                apply_upstream_ref(&mut expected, &batch);
+                for (ours, theirs) in [
+                    (fast.buy_book().levels(), expected.buy_book().levels()),
+                    (fast.sell_book().levels(), expected.sell_book().levels()),
+                ] {
+                    assert!(ours == theirs, "depth {depth} step {step}");
+                    assert_eq!(levels_bits(ours), levels_bits(theirs));
+                    wrapped += usize::from(!ours.as_slices().1.is_empty());
+                }
+                if let Some((ours, theirs)) = &shared {
+                    assert!(ours == theirs, "a shared copy changed: depth {depth} step {step}");
+                }
+            }
+        }
+        assert!(wrapped > 500, "only {wrapped} wrapped sides");
+    }
+
+    /// What is found beside a NaN price depends on where the search probes, so
+    /// a side that holds one is searched exactly as upstream searches it.
+    #[test]
+    fn a_side_holding_nan_prices_is_changed_as_upstream_changes_it() {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut draw = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        for case in 0..3_000 {
+            // At most 20 levels: the standard sort refuses a longer list that
+            // NaN leaves without an order.
+            let held = 2 + draw(19);
+            let mut levels: Vec<FeedBookLevel> = (0..held)
+                .map(|i| FeedBookLevel::aggregate(100.0 + 2.0 * i as f64, 1.0 + i as f64))
+                .collect();
+            for _ in 0..1 + draw(3) {
+                levels[draw(held)].price = f64::NAN;
+            }
+            let mut fast = Feed::from_levels("TEST", levels.clone(), levels);
+            let mut expected = fast.clone();
+            for step in 0..4 {
+                let mut updates = Vec::new();
+                for side in [Side::Buy, Side::Sell] {
+                    let mut at: Vec<usize> = (0..1 + draw(8)).map(|_| draw(44)).collect();
+                    at.sort_unstable();
+                    at.dedup();
+                    if draw(2) == 0 {
+                        at.reverse();
+                    }
+                    updates.extend(at.into_iter().map(|at| {
+                        let quantity = draw(3) as f64;
+                        BookUpdate::new(step, side, 98.0 + at as f64, 0.0, quantity)
+                    }));
+                }
+                let batch = MultiLevelBookUpdate::new(step, updates);
+                fast.apply_level_batch(&batch);
+                apply_upstream_ref(&mut expected, &batch);
+                assert_eq!(levels_bits(fast.buy_book().levels()), levels_bits(expected.buy_book().levels()), "case {case} step {step}");
+                assert_eq!(levels_bits(fast.sell_book().levels()), levels_bits(expected.sell_book().levels()), "case {case} step {step}");
+                assert_flags_hold(&fast, "a side that held one");
+            }
+        }
+    }
+
+    /// What a search finds beside a NaN price depends on how the side's ring is
+    /// split, and this module splits it otherwise than changing one level at a
+    /// time does. So a NaN price that reaches a side after such a batch can take
+    /// another level than upstream's helpers take, until the side is built anew.
+    /// That is known and accepted: neither answer is the right one, and no live
+    /// feed carries a NaN price. This pins which level it is, on the toolchain
+    /// this crate is built with. Should a later standard library search or grow
+    /// a ring differently, work the levels out again; do not bend the code to
+    /// them.
+    #[test]
+    fn a_nan_price_after_a_batch_takes_a_known_level() {
+        struct Case {
+            held: Vec<f64>,
+            batch: Vec<(f64, f64)>,
+            after: Vec<f64>,
+            /// How many levels the ring's first half holds: ours, upstream's.
+            first_half: [usize; 2],
+            /// The level the NaN price takes: ours, upstream's.
+            taken: [f64; 2],
+        }
+        let whole = |from: i32, to: i32| (from..=to).map(f64::from);
+        let mut deep: Vec<f64> = whole(98, 299).chain([100.5, 101.5]).collect();
+        deep.sort_by(f64::total_cmp);
+        let cases = [
+            // Made anew as one run here; upstream's insert goes around the end.
+            Case {
+                held: whole(100, 104).collect(),
+                batch: vec![(99.0, 1.0), (104.0, 0.0)],
+                after: whole(99, 103).collect(),
+                first_half: [5, 1],
+                taken: [103.0, 100.0],
+            },
+            // Moved in place, one level across the split.
+            Case {
+                held: whole(100, 299).collect(),
+                batch: vec![(98.0, 1.0), (99.0, 1.0), (100.5, 1.0), (101.5, 1.0)],
+                after: deep,
+                first_half: [4, 4],
+                taken: [101.0, 101.0],
+            },
+        ];
+        for (number, case) in cases.iter().enumerate() {
+            for side in [Side::Sell, Side::Buy] {
+                for quantity in [0.0, 2.0] {
+                    let what = format!("case {number} {side:?} quantity {quantity}");
+                    // The buy side is the same prices mirrored.
+                    let at = |price: f64| if side == Side::Buy { 400.0 - price } else { price };
+                    let levels: Vec<FeedBookLevel> =
+                        case.held.iter().map(|price| FeedBookLevel::aggregate(at(*price), 1.0)).collect();
+                    let built = || match side {
+                        Side::Buy => Feed::from_levels("TEST", levels.clone(), vec![]),
+                        Side::Sell => Feed::from_levels("TEST", vec![], levels.clone()),
+                    };
+                    let batch = |updates: &[(f64, f64)]| {
+                        let updates = updates.iter().map(|(price, quantity)| {
+                            BookUpdate::new(1, side, at(*price), 0.0, *quantity)
+                        });
+                        MultiLevelBookUpdate::new(1, updates.collect())
+                    };
+                    // Neither feed is cloned on the way: that would lay its
+                    // levels out as one run.
+                    let mut feeds = [built(), built()];
+                    let apply = |feeds: &mut [Feed; 2], batch: &MultiLevelBookUpdate| {
+                        feeds[0].apply_level_batch(batch);
+                        apply_upstream_ref(&mut feeds[1], batch);
+                    };
+                    let held = |feed: &Feed| -> Vec<(f64, f64)> {
+                        let levels = match side {
+                            Side::Buy => feed.buy_book().levels(),
+                            Side::Sell => feed.sell_book().levels(),
+                        };
+                        levels.iter().map(|level| (level.price, level.quantity())).collect()
+                    };
+                    let seen = |feed: &Feed| match side {
+                        Side::Buy => feed.buy_book.levels.nan_price_seen(),
+                        Side::Sell => feed.sell_book.levels.nan_price_seen(),
+                    };
+
+                    apply(&mut feeds, &batch(&case.batch));
+                    let after: Vec<(f64, f64)> = case.after.iter().map(|price| (at(*price), 1.0)).collect();
+                    for (feed, first_half) in feeds.iter().zip(case.first_half) {
+                        assert_eq!(held(feed), after, "{what}");
+                        let levels = match side {
+                            Side::Buy => feed.buy_book().levels(),
+                            Side::Sell => feed.sell_book().levels(),
+                        };
+                        assert_eq!(levels.as_slices().0.len(), first_half, "{what}: the split");
+                    }
+                    assert!(!seen(&feeds[0]), "{what}: marked by the batch");
+
+                    apply(&mut feeds, &batch(&[(f64::NAN, quantity)]));
+                    for (feed, taken) in feeds.iter().zip(case.taken) {
+                        let expected: Vec<(f64, f64)> = after
+                            .iter()
+                            .map(|(price, was)| (*price, if *price == at(taken) { quantity } else { *was }))
+                            .filter(|(_, quantity)| *quantity > 0.0)
+                            .collect();
+                        assert_eq!(held(feed), expected, "{what}");
+                        assert_eq!(expected.len(), after.len() - usize::from(quantity == 0.0), "{what}");
+                    }
+                    // No NaN price came to rest. The mark only says one might.
+                    assert!(seen(&feeds[0]), "{what}: not marked by the NaN price");
+                    feeds[0].buy_book = crate::BuyBook::new(levels.clone());
+                    feeds[0].sell_book = crate::SellBook::new(levels.clone());
+                    assert!(!seen(&feeds[0]), "{what}: marked when built anew");
+                }
+            }
+        }
+    }
+
+    /// Runs `test` on a thread that has kept no list yet.
+    fn on_a_new_thread(test: impl FnOnce() + Send + 'static) {
+        if let Err(panic) = std::thread::spawn(test).join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn some_changes(count: usize) -> Vec<Structural> {
+        (0..count).map(|at| Structural { at, made: None }).collect()
+    }
+
+    /// The kept list's length and capacity.
+    fn kept_structural() -> (usize, usize) {
+        STRUCTURAL.with(|slot| {
+            let structural = slot.take();
+            let kept = (structural.len(), structural.capacity());
+            slot.set(structural);
+            kept
+        })
+    }
+
+    #[test]
+    fn the_list_of_changes_is_kept_empty_once_and_bounded() {
+        on_a_new_thread(|| {
+            give_back_structural(some_changes(5));
+            let (len, room) = kept_structural();
+            assert!(len == 0 && room >= 5, "{len} of {room}");
+            give_back_structural(Vec::with_capacity(64));
+            assert_eq!(kept_structural(), (0, room), "a second list replaced the first");
+            let taken = take_structural();
+            assert!(taken.is_empty() && taken.capacity() == room);
+            assert_eq!(kept_structural(), (0, 0));
+            give_back_structural(Vec::with_capacity(MAX_RETAINED_SCRATCH_CAP + 1));
+            assert_eq!(kept_structural(), (0, 0), "kept a list over the cap");
+            give_back_structural(Vec::with_capacity(MAX_RETAINED_SCRATCH_CAP));
+            assert_eq!(kept_structural(), (0, MAX_RETAINED_SCRATCH_CAP));
+        });
+    }
+
+    #[test]
+    fn a_batch_takes_the_list_only_for_levels_made_or_emptied() {
+        on_a_new_thread(|| {
+            let levels = |from: f64| (0..100).map(|i| FeedBookLevel::aggregate(from + f64::from(i), 1.0)).collect::<Vec<_>>();
+            let mut feed = Feed::from_levels("TEST", vec![], levels(100.0));
+            let batch = |from: f64, quantity: f64| {
+                let updates = (0..5).map(|i| BookUpdate::new(1, Side::Sell, from + f64::from(i), 0.0, quantity));
+                MultiLevelBookUpdate::new(1, updates.collect())
+            };
+            feed.apply_level_batch(&batch(110.0, 3.0));
+            feed.apply_level_batch(&batch(110.5, 0.0));
+            assert_eq!(kept_structural(), (0, 0), "taken for quantities alone");
+            feed.apply_level_batch(&batch(110.5, 3.0));
+            let (len, room) = kept_structural();
+            assert!(len == 0 && room >= 5, "{len} of {room}");
+            feed.apply_level_batch(&batch(110.5, 0.0));
+            assert_eq!(kept_structural(), (0, room));
+            assert_eq!(feed.sell_book().levels().len(), 100);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a kept list still holds changes")]
+    fn taking_a_list_that_was_not_emptied_is_caught() {
+        on_a_new_thread(|| {
+            STRUCTURAL.with(|slot| slot.set(some_changes(1)));
+            take_structural();
+        });
+    }
+
+    /// A thread's locals are dropped in an order of the platform's choosing, so
+    /// one guard is made before the slot is first used and one after: whichever
+    /// way it goes, one of them finds the slot gone.
+    #[test]
+    fn a_thread_that_is_ending_still_takes_and_gives_back_the_list() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        static UNREACHABLE: AtomicUsize = AtomicUsize::new(0);
+        struct AtExit;
+        impl Drop for AtExit {
+            fn drop(&mut self) {
+                UNREACHABLE.fetch_add(usize::from(STRUCTURAL.try_with(|_| ()).is_err()), SeqCst);
+                let mut structural = take_structural();
+                assert!(structural.is_empty());
+                structural.extend(some_changes(3));
+                give_back_structural(structural);
+                RAN.fetch_add(1, SeqCst);
+            }
+        }
+        thread_local! {
+            static BEFORE: AtExit = const { AtExit };
+            static AFTER: AtExit = const { AtExit };
+        }
+        on_a_new_thread(|| {
+            BEFORE.with(|_| ());
+            give_back_structural(Vec::with_capacity(8));
+            AFTER.with(|_| ());
+        });
+        assert_eq!(RAN.load(SeqCst), 2);
+        assert!(UNREACHABLE.load(SeqCst) >= 1, "neither guard outlived the slot");
+    }
+
+    /// Changes near one end of a deep side leave the other where it rests.
+    #[test]
+    fn a_batch_moves_only_the_nearer_end_of_a_deep_side() {
+        let init = (0..4000).map(|i| FeedBookLevel::aggregate(100.0 + f64::from(i), 1.0)).collect::<Vec<_>>();
+        let mut feed = Feed::from_levels("TEST", vec![], init);
+        let batch = |from: f64, made: bool| {
+            let quantity = if made { 1.0 } else { 0.0 };
+            MultiLevelBookUpdate::new(
+                1,
+                (0..6).map(|i| BookUpdate::new(1, Side::Sell, from + f64::from(i), 0.0, quantity)).collect(),
+            )
+        };
+        // Grows the buffer, after which it has room for what follows.
+        feed.apply_level_batch(&batch(110.5, true));
+        feed.apply_level_batch(&batch(110.5, false));
+        for (from, near_front) in [(110.5, true), (4080.5, false)] {
+            for made in [true, false] {
+                let place = |feed: &Feed| {
+                    let levels = feed.sell_book().levels();
+                    let level = if near_front { levels.back() } else { levels.front() };
+                    std::ptr::from_ref(level.unwrap())
+                };
+                let before = place(&feed);
+                feed.apply_level_batch(&batch(from, made));
+                assert_eq!(before, place(&feed), "from {from}, made {made}");
+            }
+        }
+        assert_eq!(feed.sell_book().levels().len(), 4000);
+    }
+
+    /// A snapshot comes to the same side whichever way it is taken in: level by
+    /// level, to the bit, as sorting it and merging its repeats makes it.
+    #[test]
+    fn a_snapshot_in_any_order_is_what_sorting_and_merging_makes_it() {
+        let level = |price: f64, quantity: f64| FeedBookLevel::aggregate(price, quantity);
+        let named = |price: f64, id: &str| FeedBookLevel::new(price, vec![crate::BookOrder::new(id, 1.0)]);
+        let nan = f64::NAN;
+        let rising: Vec<_> = (0..50).map(|i| level(100.0 + f64::from(i), 1.0 + f64::from(i))).collect();
+        let falling: Vec<_> = rising.iter().rev().cloned().collect();
+        let mut swapped = rising.clone();
+        swapped.swap(48, 49);
+        let mut cases = vec![
+            vec![],
+            vec![level(100.0, 1.0)],
+            vec![level(nan, 1.0)],
+            vec![level(nan, 1.0), level(nan, 2.0)],
+            vec![level(0.0, 1.0), level(-0.0, 2.0)],
+            vec![level(-0.0, 1.0), level(0.0, 2.0)],
+            vec![level(f64::NEG_INFINITY, 1.0), level(1.0, 1.0), level(f64::INFINITY, 1.0)],
+            vec![named(100.0, "a"), named(100.0, "b"), named(101.0, "c")],
+            vec![level(100.0, 1.0), level(101.0, 1.0), level(101.0, 4.0)],
+            rising,
+            falling,
+            swapped,
+        ];
+        // Short lists: the standard sort refuses a longer one that NaN leaves
+        // without an order, before this change as after it.
+        for at in [0, 1, 6, 11] {
+            for from in [9, 10] {
+                let mut with_nan: Vec<FeedBookLevel> = cases[from][..12].to_vec();
+                with_nan[at].price = nan;
+                cases.push(with_nan);
+            }
+        }
+        for (case, levels) in cases.into_iter().enumerate() {
+            let same = |taken: &VecDeque<FeedBookLevel>, seen: bool, side: Side| {
+                let expected = VecDeque::from(crate::sorted_levels(levels.clone(), side));
+                assert_eq!(levels_bits(taken), levels_bits(&expected), "case {case} {side:?}");
+                let listed = |side: &VecDeque<FeedBookLevel>| -> Vec<(Vec<crate::BookOrder>, Option<u32>)> {
+                    side.iter().map(|l| (l.orders().to_vec(), l.order_count)).collect()
+                };
+                assert_eq!(listed(taken), listed(&expected), "case {case} {side:?}");
+                assert_eq!(seen, expected.iter().any(|l| l.price.is_nan()), "case {case} {side:?}");
+            };
+            let feed = Feed::from_levels("TEST", levels.clone(), levels.clone());
+            same(feed.buy_book().levels(), feed.buy_book.levels.nan_price_seen(), Side::Buy);
+            same(feed.sell_book().levels(), feed.sell_book.levels.nan_price_seen(), Side::Sell);
+        }
     }
 
     /// Seeding after a batch against upstream's helpers, over every kind of

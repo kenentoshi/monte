@@ -259,8 +259,15 @@ impl<const IS_BUY: bool> SideBook<IS_BUY> {
     const SIDE: Side = if IS_BUY { Side::Buy } else { Side::Sell };
 
     pub fn new(levels: impl Into<Vec<FeedBookLevel>>) -> Self {
+        let levels = levels.into();
+        // A venue lists a snapshot in book order, and one pass says so. Such
+        // a side sorts to itself, repeats no price and holds no NaN.
+        let levels = match level_batch_fast::in_strict_book_order::<IS_BUY>(&levels) {
+            true => SideLevels::in_book_order(levels),
+            false => SideLevels::new(sorted_levels(levels, Self::SIDE)),
+        };
         Self {
-            levels: SideLevels::new(sorted_levels(levels.into(), Self::SIDE)),
+            levels,
             curves: CurveTable::default(),
         }
     }
