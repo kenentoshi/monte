@@ -258,6 +258,7 @@ pub(crate) fn apply_level_batch_fast(
     let mut first_idx: [usize; 2] = [0, 0];
     let mut last_idx: [usize; 2] = [0, 0];
     let mut any_curve: [bool; 2] = [false, false];
+    let mut any_nan: [bool; 2] = [false, false];
     let mut last_attrs_idx: Option<usize> = None;
 
     for (idx, u) in updates.iter().enumerate() {
@@ -276,6 +277,7 @@ pub(crate) fn apply_level_batch_fast(
         if u.blockchain_attrs.is_some() {
             last_attrs_idx = Some(idx);
         }
+        any_nan[s] |= u.price.is_nan();
         if listed_opt[s] == Some(ListedOrder::Unordered) {
             continue;
         }
@@ -340,14 +342,14 @@ pub(crate) fn apply_level_batch_fast(
                 }
                 if contiguous {
                     set_in_book_order_fast::<true>(
-                        feed.buy_book.levels.levels_mut(),
+                        feed.buy_book.levels.levels_mut_noting(any_nan[0]),
                         counts[0],
                         non_delete_counts[0],
                         sub.iter(),
                     );
                 } else {
                     set_in_book_order_fast::<true>(
-                        feed.buy_book.levels.levels_mut(),
+                        feed.buy_book.levels.levels_mut_noting(any_nan[0]),
                         counts[0],
                         non_delete_counts[0],
                         sub.iter().filter(|u| u.side == Side::Buy),
@@ -364,14 +366,14 @@ pub(crate) fn apply_level_batch_fast(
                 }
                 if contiguous {
                     set_in_book_order_fast::<true>(
-                        feed.buy_book.levels.levels_mut(),
+                        feed.buy_book.levels.levels_mut_noting(any_nan[0]),
                         counts[0],
                         non_delete_counts[0],
                         sub.iter().rev(),
                     );
                 } else {
                     set_in_book_order_fast::<true>(
-                        feed.buy_book.levels.levels_mut(),
+                        feed.buy_book.levels.levels_mut_noting(any_nan[0]),
                         counts[0],
                         non_delete_counts[0],
                         sub.iter().rev().filter(|u| u.side == Side::Buy),
@@ -402,14 +404,14 @@ pub(crate) fn apply_level_batch_fast(
                 }
                 if contiguous {
                     set_in_book_order_fast::<false>(
-                        feed.sell_book.levels.levels_mut(),
+                        feed.sell_book.levels.levels_mut_noting(any_nan[1]),
                         counts[1],
                         non_delete_counts[1],
                         sub.iter(),
                     );
                 } else {
                     set_in_book_order_fast::<false>(
-                        feed.sell_book.levels.levels_mut(),
+                        feed.sell_book.levels.levels_mut_noting(any_nan[1]),
                         counts[1],
                         non_delete_counts[1],
                         sub.iter().filter(|u| u.side == Side::Sell),
@@ -426,14 +428,14 @@ pub(crate) fn apply_level_batch_fast(
                 }
                 if contiguous {
                     set_in_book_order_fast::<false>(
-                        feed.sell_book.levels.levels_mut(),
+                        feed.sell_book.levels.levels_mut_noting(any_nan[1]),
                         counts[1],
                         non_delete_counts[1],
                         sub.iter().rev(),
                     );
                 } else {
                     set_in_book_order_fast::<false>(
-                        feed.sell_book.levels.levels_mut(),
+                        feed.sell_book.levels.levels_mut_noting(any_nan[1]),
                         counts[1],
                         non_delete_counts[1],
                         sub.iter().rev().filter(|u| u.side == Side::Sell),
@@ -600,6 +602,13 @@ fn set_in_book_order_fast<'a, const IS_BUY: bool>(
     }
 }
 
+/// Whether `price` is within `max_bps` of `midpoint`: the one form of the
+/// test, so that no two callers round it differently.
+#[inline(always)]
+pub(crate) fn within_depth(price: f64, midpoint: f64, max_bps: f64) -> bool {
+    ((price - midpoint).abs() / midpoint) * 10_000.0 <= max_bps
+}
+
 #[inline(always)]
 pub(crate) fn retained_level_count_fast(
     levels: &VecDeque<FeedBookLevel>,
@@ -613,15 +622,11 @@ pub(crate) fn retained_level_count_fast(
     let (front, back) = levels.as_slices();
     if back.is_empty() {
         front
-            .partition_point(|level| {
-                ((level.price - midpoint).abs() / midpoint) * 10_000.0 <= max_bps
-            })
+            .partition_point(|level| within_depth(level.price, midpoint, max_bps))
             .max(MIN_RETAINED_LEVELS)
     } else {
         levels
-            .partition_point(|level| {
-                ((level.price - midpoint).abs() / midpoint) * 10_000.0 <= max_bps
-            })
+            .partition_point(|level| within_depth(level.price, midpoint, max_bps))
             .max(MIN_RETAINED_LEVELS)
     }
 }
@@ -713,6 +718,74 @@ mod tests {
             fast.blockchain_attrs, ref_feed.blockchain_attrs,
             "blockchain_attrs mismatch"
         );
+    }
+
+    /// `nan_price_seen` unset is a promise that no price on the side is NaN.
+    #[track_caller]
+    fn assert_flags_hold(feed: &Feed, context: &str) {
+        let holds = |seen: bool, levels: &VecDeque<FeedBookLevel>| {
+            seen || levels.iter().all(|level| !level.price.is_nan())
+        };
+        assert!(
+            holds(feed.buy_book.levels.nan_price_seen(), feed.buy_book().levels())
+                && holds(feed.sell_book.levels.nan_price_seen(), feed.sell_book().levels()),
+            "a NaN price rests unnoted: {context}"
+        );
+    }
+
+    #[test]
+    fn a_nan_price_is_noted_whichever_way_it_comes_to_rest() {
+        let nan = || vec![FeedBookLevel::aggregate(f64::NAN, 1.0)];
+        let built = Feed::from_levels("TEST", nan(), nan());
+        assert_flags_hold(&built, "a snapshot");
+        assert!(built.buy_book.levels.nan_price_seen() && built.sell_book.levels.nan_price_seen());
+        for side in [Side::Buy, Side::Sell] {
+            let mut feed = Feed::new("TEST");
+            feed.apply_book_update(&BookUpdate::new(1, side, f64::NAN, 0.0, 1.0));
+            assert_flags_hold(&feed, "a level");
+            let mut feed = Feed::new("TEST");
+            feed.update_order_quantity(1, side, f64::NAN, "a", 1.0);
+            assert_flags_hold(&feed, "an order");
+            for others in 0..4 {
+                let mut updates = vec![BookUpdate::new(1, side, f64::NAN, 0.0, 1.0)];
+                updates.extend((0..others).map(|i| BookUpdate::new(1, side, 100.0 + f64::from(i), 0.0, 1.0)));
+                let mut feed = Feed::new("TEST");
+                feed.apply_multi_level_book_update(&MultiLevelBookUpdate::new(1, updates));
+                assert_flags_hold(&feed, "a batch");
+            }
+        }
+    }
+
+    /// The fast routes are only worth having if ordinary books stay on them.
+    #[test]
+    fn ordinary_changes_leave_a_side_known_to_hold_no_nan() {
+        let side = |from: f64, step: f64| -> Vec<FeedBookLevel> {
+            (0..60).map(|i| FeedBookLevel::aggregate(from + step * f64::from(i), 1.0)).collect()
+        };
+        let mut feed = Feed::from_levels("TEST", side(100.0, -0.5), side(101.0, 0.5))
+            .with_max_book_depth_bps(Some(2_000.0));
+        let clean = |feed: &Feed| {
+            !feed.buy_book.levels.nan_price_seen() && !feed.sell_book.levels.nan_price_seen()
+        };
+        assert!(clean(&feed), "a snapshot");
+        for (side, best, away) in [(Side::Buy, 100.0, -1.0), (Side::Sell, 101.0, 1.0)] {
+            feed.apply_book_update(&BookUpdate::new(1, side, best + away * 0.25, 0.0, 1.0));
+            assert!(clean(&feed), "a level");
+            feed.update_order_quantity(1, side, best + away * 0.75, "a", 1.0);
+            assert!(clean(&feed), "an order");
+            let batch: Vec<BookUpdate> = (0..8)
+                .map(|i| BookUpdate::new(1, side, best + away * (1.1 + f64::from(i)), 0.0, 1.0))
+                .collect();
+            let both = batch.iter().cloned().chain([BookUpdate::new(1, if side == Side::Buy { Side::Sell } else { Side::Buy }, 50.5, 0.0, 0.0)]);
+            for updates in [batch.clone(), batch.iter().rev().cloned().collect(), both.collect()] {
+                feed.apply_multi_level_book_update(&MultiLevelBookUpdate::new(1, updates));
+                assert!(clean(&feed), "a batch");
+            }
+        }
+        feed.remove_stale_orders(1, crate::CrossingEvidence::Trade { price: 102.0 });
+        feed.remove_stale_orders(1, crate::CrossingEvidence::Trade { price: 99.0 });
+        feed.set_max_book_depth_bps(Some(100.0));
+        assert!(clean(&feed), "stale orders and the depth cap");
     }
 
     /// Seeding after a batch against upstream's helpers, over every kind of

@@ -9,6 +9,9 @@ license.workspace = true
 name = "monte_feed"
 path = "src/lib.rs"
 
+[features]
+profiling = []
+
 [dependencies]
 monte-core.workspace = true
 serde.workspace = true

@@ -12,6 +12,8 @@ pub mod aftermath_perps;
 mod book_orders;
 mod curve;
 mod decimal_string;
+#[cfg(feature = "profiling")]
+mod depth_trims;
 mod hex_bytes;
 #[allow(dead_code)]
 mod level_batch;
@@ -24,6 +26,8 @@ mod stale_orders;
 pub use aftermath_perps::*;
 pub use book_orders::BookOrders;
 pub use curve::{BookCurves, CurveRange, CurveTable, LevelCurve};
+#[cfg(feature = "profiling")]
+pub use depth_trims::{DepthTrimCounts, depth_trim_counts};
 pub use market_data::*;
 pub use scalars::{FeedScalarUpdate, FeedScalars, ScalarUpdate};
 pub use source_exchange::SourceExchange;
@@ -293,7 +297,12 @@ impl<const IS_BUY: bool> SideBook<IS_BUY> {
         quantity: f64,
         curve: Option<CurveRange>,
     ) -> (f64, f64) {
-        let before = set_level_quantity(self.levels.levels_mut(), Self::SIDE, price, quantity);
+        let before = set_level_quantity(
+            self.levels.levels_mut_noting(price.is_nan()),
+            Self::SIDE,
+            price,
+            quantity,
+        );
         self.curves.set(price, quantity, curve);
         (before, quantity.max(0.0))
     }
@@ -320,7 +329,7 @@ impl<const IS_BUY: bool> SideBook<IS_BUY> {
             return (0.0, 0.0);
         }
         set_found_order_quantity(
-            self.levels.levels_mut(),
+            self.levels.levels_mut_noting(price.is_nan()),
             found,
             price,
             order_id,
@@ -337,9 +346,15 @@ impl<const IS_BUY: bool> SideBook<IS_BUY> {
 
     /// Drop the tail further than `max_bps` from `midpoint`.
     fn trim_beyond(&mut self, midpoint: f64, max_bps: f64) {
+        let keeps_all = self.levels.tail_within_depth(midpoint, max_bps);
+        #[cfg(feature = "profiling")]
+        depth_trims::note(self.levels.levels().len(), keeps_all);
+        if keeps_all {
+            return;
+        }
         let keep = retained_level_count(self.levels.levels(), midpoint, max_bps);
         if keep < self.levels.levels().len() {
-            self.levels.levels_mut().truncate(keep);
+            self.levels.levels_mut_noting(false).truncate(keep);
         }
     }
 }
@@ -1105,11 +1120,21 @@ impl Feed {
         }
         let bids = match stale_bids {
             0 => Vec::new(),
-            count => self.buy_book.levels.levels_mut().drain(..count).collect(),
+            count => self
+                .buy_book
+                .levels
+                .levels_mut_noting(false)
+                .drain(..count)
+                .collect(),
         };
         let asks = match stale_asks {
             0 => Vec::new(),
-            count => self.sell_book.levels.levels_mut().drain(..count).collect(),
+            count => self
+                .sell_book
+                .levels
+                .levels_mut_noting(false)
+                .drain(..count)
+                .collect(),
         };
         Some(StaleOrderRemoval {
             timestamp,
