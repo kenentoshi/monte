@@ -20,8 +20,13 @@ mod one_pass_tests;
 #[cfg(test)]
 mod parse_bench;
 mod permissions;
+mod scratch_fast;
+#[cfg(test)]
+mod scratch_fast_tests;
 mod wire;
 pub use permissions::{PermissionDenials, PermissionsViolation};
+#[cfg(feature = "profiling")]
+pub use scratch_fast::counts::{WireUpdateBufferCounts, wire_update_buffer_counts};
 use wire::{FlatLevel, FlatUpdate, OnePassUpdate, WireEnvelope, WireUpdate};
 
 /// How long the rest of a message may take once its `MSG` line has been read.
@@ -943,7 +948,25 @@ pub(crate) fn decode_wire_updates(
 }
 
 fn decode_wire_update_list(
-    updates: Vec<WireUpdate>,
+    mut updates: Vec<WireUpdate>,
+    instrument: &InstrumentId,
+    timestamp_ns: Timestamp,
+    envelope_source_sequence: Option<u64>,
+    venue_ts_ns: Option<Timestamp>,
+) -> Result<Vec<MarketDataUpdate>> {
+    let decoded = decode_drained_updates(
+        &mut updates.drain(..),
+        instrument,
+        timestamp_ns,
+        envelope_source_sequence,
+        venue_ts_ns,
+    );
+    scratch_fast::give_back(updates);
+    decoded
+}
+
+fn decode_drained_updates(
+    updates: &mut std::vec::Drain<'_, WireUpdate>,
     instrument: &InstrumentId,
     timestamp_ns: Timestamp,
     envelope_source_sequence: Option<u64>,

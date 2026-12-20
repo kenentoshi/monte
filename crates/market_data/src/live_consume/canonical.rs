@@ -31,6 +31,7 @@
 //! The top-level header is parsed in the same pass, falling back to
 //! serde on any duplicate known key, escaped string, whitespace, or malformed
 //! value.
+use super::scratch_fast;
 use super::wire::{FlatLevel, FlatUpdate, WireEnvelope, WireUpdate};
 use monte_core::Side;
 use std::collections::BTreeMap;
@@ -509,15 +510,23 @@ impl<'a> Reader<'a> {
 
     fn updates(&mut self, exact_levels: bool) -> Option<Vec<WireUpdate>> {
         self.eat(b"[")?;
-        let mut updates = Vec::new();
         if self.eat(b"]").is_some() {
-            return Some(updates);
+            return Some(Vec::new());
         }
+        let mut updates = scratch_fast::take_wire_updates();
+        if self.updates_into(&mut updates, exact_levels).is_none() {
+            scratch_fast::give_back(updates);
+            return None;
+        }
+        Some(updates)
+    }
+
+    /// The rest of a non-empty `updates` array, after its `[`.
+    fn updates_into(&mut self, updates: &mut Vec<WireUpdate>, exact_levels: bool) -> Option<()> {
         loop {
             updates.push(WireUpdate::Flat(self.update(exact_levels)?));
             if self.eat(b",").is_none() {
-                self.eat(b"]")?;
-                return Some(updates);
+                return self.eat(b"]");
             }
         }
     }
