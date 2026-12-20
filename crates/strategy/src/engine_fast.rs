@@ -31,6 +31,24 @@ pub(crate) struct StrategyFastScratch {
     synced_side_blocks_gen: u64,
     /// Whether `synced_side_blocks_gen` has been initialized.
     synced_side_blocks_valid: bool,
+    /// Room for the next packet's signal notifications, from how many the
+    /// packets before it made.
+    notification_capacity: usize,
+}
+
+/// The most notifications room is made for ahead of a packet.
+const MAX_NOTIFICATION_CAPACITY: usize = 256;
+
+/// The room after a packet that made `made` notifications with `room` ready:
+/// none after a packet that made none; else the recent most, easing off by a
+/// sixteenth a packet.
+fn next_notification_capacity(room: usize, made: usize) -> usize {
+    if made == 0 {
+        return 0;
+    }
+    made.next_power_of_two()
+        .max(room - room / 16)
+        .min(MAX_NOTIFICATION_CAPACITY)
 }
 
 impl StrategyFastScratch {
@@ -67,6 +85,7 @@ impl StrategyFastScratch {
             actor_books_scratch: BTreeMap::new(),
             synced_side_blocks_gen: 0,
             synced_side_blocks_valid: false,
+            notification_capacity: 0,
         }
     }
 
@@ -191,6 +210,24 @@ impl StrategyFastScratch {
     }
 }
 
+impl crate::StrategyEngine {
+    /// The signal notifications `packet` makes, in a buffer sized for what
+    /// recent packets made. The buffer leaves with the cycle, so it cannot be
+    /// reused; only how much room it starts with is remembered.
+    pub(crate) fn packet_signal_notifications(
+        &mut self,
+        packet: monte_engine::MarketDataPacket,
+    ) -> Vec<monte_signals::SignalNotification> {
+        let room = self.fast_scratch.notification_capacity;
+        let mut notifications = Vec::with_capacity(room);
+        self.market_data
+            .on_packet_signal_notifications_into(packet, &mut notifications);
+        self.fast_scratch.notification_capacity =
+            next_notification_capacity(room, notifications.len());
+        notifications
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +339,86 @@ mod tests {
                 .unwrap_or_default(),
             "{what}: muted sides"
         );
+    }
+
+    /// `count` books in one packet, each moving `OTHER`'s midpoint; `round`
+    /// keeps one packet's first from repeating the last one's.
+    fn books(round: u64, count: usize) -> MarketDataPacket {
+        let updates = (0..count).flat_map(|i| {
+            let bid = 100.0 + i as f64 + (round % 4) as f64 * 0.25;
+            snapshot(OTHER, SECOND + round, bid, bid + 1.0).into_updates()
+        });
+        MarketDataPacket::new(updates.collect())
+    }
+
+    #[test]
+    fn the_room_kept_follows_the_packets_before() {
+        let next = next_notification_capacity;
+        assert_eq!(next(0, 0), 0);
+        assert_eq!(next(512, 0), 0, "a quiet packet is followed by no room at all");
+        assert_eq!(next(0, 1), 1);
+        assert_eq!(next(0, 5), 8);
+        assert_eq!(next(8, 8), 8);
+        assert_eq!(next(8, 9), 16);
+        assert_eq!(next(128, 3), 120, "eases off by a sixteenth");
+        assert_eq!(next(16, 3), 15);
+        assert_eq!(next(15, 3), 15, "and not below sixteen");
+        assert_eq!(next(0, MAX_NOTIFICATION_CAPACITY + 1), MAX_NOTIFICATION_CAPACITY);
+        assert_eq!(next(MAX_NOTIFICATION_CAPACITY, 5_000), MAX_NOTIFICATION_CAPACITY);
+    }
+
+    #[test]
+    fn notifications_are_the_same_in_a_list_made_ready() {
+        let (mut sized, mut grown) = (engine(), engine());
+        let mut last = 0.0;
+        for (round, count) in (0..).zip([1, 5, 40, 1, 1, 700, 3, 0, 2, 2_000, 1, 9]) {
+            // The same touch again moves no midpoint, so nothing is notified.
+            let packet = match count {
+                0 => snapshot(OTHER, SECOND + round, last, last + 1.0),
+                _ => books(round, count),
+            };
+            if let Some(update) = count.checked_sub(1) {
+                last = 100.0 + update as f64 + (round % 4) as f64 * 0.25;
+            }
+            let ours = sized.packet_signal_notifications(packet.clone());
+            assert_eq!(ours, grown.market_data.on_packet_signal_notifications(packet), "round {round}");
+            assert_eq!(ours.len(), count, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_steady_flow_finds_its_room_ready_and_a_burst_does_not_keep_its_own() {
+        let mut engine = engine();
+        assert_eq!(engine.packet_signal_notifications(books(0, 5)).len(), 5);
+        for round in 1..20 {
+            let room = engine.fast_scratch.notification_capacity;
+            assert_eq!(room, 8, "round {round}");
+            let made = engine.packet_signal_notifications(books(round, 5));
+            assert_eq!((made.len(), made.capacity()), (5, room), "round {round}");
+        }
+        assert_eq!(engine.packet_signal_notifications(books(20, 2_000)).len(), 2_000);
+        let after = engine.packet_signal_notifications(books(21, 1));
+        assert_eq!(after.len(), 1);
+        assert!(after.capacity() <= MAX_NOTIFICATION_CAPACITY, "{}", after.capacity());
+        println!(
+            "size_of SignalNotification = {}, room for at most {MAX_NOTIFICATION_CAPACITY}",
+            std::mem::size_of::<monte_signals::SignalNotification>()
+        );
+    }
+
+    /// Both ways a packet reaches the engine keep the one room; a clock tick,
+    /// which makes as many notifications as there are clocks, leaves it.
+    #[test]
+    fn packets_keep_the_room_and_clock_ticks_leave_it() {
+        let mut engine = engine();
+        engine.on_market_data_packet(books(0, 5)).unwrap();
+        assert_eq!(engine.fast_scratch.notification_capacity, 8);
+        engine.on_market_data_packet_with_start_time(books(1, 20), 0).unwrap();
+        assert_eq!(engine.fast_scratch.notification_capacity, 32);
+        engine.on_time_clock(SECOND + 2, &[]).unwrap();
+        assert_eq!(engine.fast_scratch.notification_capacity, 32);
+        engine.warm_up_market_data_packet(books(3, 1));
+        assert_eq!(engine.fast_scratch.notification_capacity, 32);
     }
 
     #[test]

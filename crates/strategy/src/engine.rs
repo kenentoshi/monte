@@ -324,7 +324,7 @@ impl StrategyEngine {
         let own_order_notifications = self.sync_own_resting_orders_for_packet(&packet);
         let signal_notifications = with_own_order_notifications(
             own_order_notifications,
-            self.market_data.on_packet_signal_notifications(packet),
+            self.packet_signal_notifications(packet),
         );
         let mut strategy_cycle = self.collect_cycle(
             signal_notifications,
@@ -441,7 +441,7 @@ impl StrategyEngine {
             let own_order_notifications = self.sync_own_resting_orders_for_packet(&packet);
             let signal_notifications = with_own_order_notifications(
                 own_order_notifications,
-                self.market_data.on_packet_signal_notifications(packet),
+                self.packet_signal_notifications(packet),
             );
             let mut strategy_cycle = self.collect_cycle(
                 signal_notifications,
