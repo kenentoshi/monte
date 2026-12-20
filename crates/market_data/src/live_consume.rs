@@ -868,7 +868,7 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
 
     let exchange = required_header(envelope.exchange, "exchange")?;
     let raw_instrument = required_header(envelope.instrument, "instrument")?;
-    let instrument = canonical_instrument(&exchange, &raw_instrument);
+    let (instrument, instrument_id) = instrument_memo::canonical(&exchange, &raw_instrument);
     let channel = envelope.channel.unwrap_or_else(|| "default".to_owned());
     let feed_id = envelope
         .feed_id
@@ -897,7 +897,7 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
     let meta = EnvelopeMeta {
         feed_id,
         exchange,
-        instrument: InstrumentId::from(instrument.as_str()),
+        instrument: instrument_id,
         channel,
         market_type: envelope.market_type,
         publisher_sequence: envelope.publisher_sequence,
@@ -1263,6 +1263,12 @@ fn book_levels(value: &JsonValue, keys: &[&str]) -> Result<Vec<FeedBookLevel>> {
         })
         .collect()
 }
+
+mod instrument_memo;
+#[cfg(test)]
+mod instrument_memo_tests;
+#[cfg(feature = "profiling")]
+pub use instrument_memo::counts::{InstrumentMemoCounts, instrument_memo_counts};
 
 pub(crate) fn canonical_instrument(exchange: &str, instrument: &str) -> String {
     let id = crate::live_publish::envelope_instrument_id(exchange, instrument);
