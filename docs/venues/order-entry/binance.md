@@ -8,6 +8,7 @@ Live trading on Binance Spot and USD-M perpetuals over Binance's WebSocket API a
 | **Transport** | WS API + User Data Stream (`binance-oe` worker) |
 | **Auth & gas** | `BINANCE_API_KEY` + `BINANCE_API_SECRET` (HMAC-SHA256 or Ed25519 PEM) · no gas |
 | **Order types** | Limit `GTC`, post-only (`LIMIT_MAKER` spot / `GTX` USD-M), `IOC` (`post_only` not required) |
+| **Reduce-only** | USD-M only (`reduceOnly: "true"` for a `reduce_only` order, omitted otherwise; refused on Spot) |
 | **Client order IDs** | Yes (`newClientOrderId`, pre-ack cancels supported) |
 | **Native modify** | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`) · USD-M: in-place `order.modify` (same IDs) · crossing post-only cancels parent on both (`rejected_modify_keeps_parent: false`) |
 | **Fills** | Spot: `executionReport` · USD-M: `ORDER_TRADE_UPDATE` |
@@ -40,6 +41,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **GTC limit** | `type=LIMIT, timeInForce=GTC` | `type=LIMIT, timeInForce=GTC` |
 | **Post-only** | `type=LIMIT_MAKER` (no `timeInForce`) | `type=LIMIT, timeInForce=GTX` |
 | **IOC** | `type=LIMIT, timeInForce=IOC` | `type=LIMIT, timeInForce=IOC` |
+| **Reduce-only** | Refused (`InvalidOrder`) | `reduceOnly=true` on `order.place` and `order.modify` |
 | **Native modify** | `order.cancelReplace` (`cancelReplaceMode=STOP_ON_FAILURE`) | `order.modify` (in-place, same `orderId` and `clientOrderId`) |
 | **Cancel-all** | `openOrders.cancelAll` (WS API, per symbol) | `DELETE /fapi/v1/allOpenOrders` (REST, per symbol) |
 
@@ -51,6 +53,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Pre-ack cancels** | Supported. If an early cancel races ahead of placement (`-2011 Unknown order sent`), the adapter defers it and resends on placement ack |
 | **Spot modify** | `order.cancelReplace` (`STOP_ON_FAILURE`) cancels parent's `origClientOrderId` first and then places child under a new `newClientOrderId`. Because the cancel runs first, a crossing `LIMIT_MAKER` child (`-2010`) leaves the **parent cancelled** and rejects the child with `PostOnlyWouldCross` |
 | **USD-M modify** | In-place `order.modify` transfers `orderId` and `clientOrderId` to child. Because Binance expects the order's *total* original size (not just the open remainder), the adapter sends `quantity = cumulative_fills + requested_remaining` — i.e. what has already filled plus what you still want resting. A crossing `GTX` modify returns `status: CANCELED` (**parent cancelled**, child `PostOnlyWouldCross`). Total quantity ≤ already filled cancels the order (`InvalidSize`). No-op returns `-5027` (child takes over). `x: AMENDMENT` on User Data Stream (or fill/query proving the new total) hands over early if it beats the reply |
+| **USD-M reduce-only modify** | `order.modify` keeps the flag the order was placed with, so a modify to or from `reduce_only` is refused locally (`InvalidOrder`) and the parent stays resting. On a reduce-only order, `reduceOnly=true` is sent as Binance's check: it answers `-5047` if the order was not placed as one |
 | **Local filter checks** | Prices, quantities, and quote notionals checked against `PRICE_FILTER`, `LOT_SIZE`, and `NOTIONAL` / `MIN_NOTIONAL` from `exchangeInfo` before signing (`InvalidPrice`, `InvalidSize`, `BelowMinimumValue`) |
 
 ## Fills and Fees

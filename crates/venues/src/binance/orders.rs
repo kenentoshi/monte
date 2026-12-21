@@ -8,6 +8,8 @@
 //! Spot and USD-M perpetuals share the same state machine and differ only in:
 //! - Post-only encoding: Spot uses `type = LIMIT_MAKER` (no `timeInForce`);
 //!   USD-M uses `type = LIMIT`, `timeInForce = GTX`.
+//! - Reduce-only: USD-M sends `reduceOnly = "true"`; Spot, which holds no
+//!   position, refuses such an order.
 //! - Native modify: Spot sends `order.cancelReplace` (`STOP_ON_FAILURE`, new
 //!   client order ID for the child); USD-M sends `order.modify` (in-place,
 //!   same `orderId` and `clientOrderId` transferred from parent to child).
@@ -67,6 +69,8 @@ pub(crate) struct Order {
     pub(crate) client_order_id: String,
     pub(crate) side: Side,
     pub(crate) post_only: bool,
+    /// Placed with `reduceOnly`, which an `order.modify` leaves as it is.
+    pub(crate) reduce_only: bool,
     /// Exchange order's total `origQty` in steps (for USD-M `order.modify`
     /// children this includes fills already executed before the modify).
     pub(crate) quantity_steps: u64,
@@ -283,6 +287,18 @@ impl BinanceOrders {
         }
     }
 
+    /// Refuse a reduce-only order on Spot, which has no position to reduce and
+    /// no parameter that says so: it would go as an ordinary order.
+    fn check_reduce_only(&self, request: &SubmitOrderRequest) -> Result<(), RejectReason> {
+        if request.reduce_only && self.category == Category::Spot {
+            return Err(RejectReason::InvalidOrder(format!(
+                "a Binance reduce_only order needs a USD-M perp, not {}",
+                self.instrument
+            )));
+        }
+        Ok(())
+    }
+
     /// Validate and build a signed `order.place` WS API request, or return a
     /// local rejection event without sending anything.
     pub(crate) fn prepare_submit(
@@ -311,15 +327,16 @@ impl BinanceOrders {
                 request.internal_order_id
             ))));
         }
-        if request.order_type != OrderType::Limit {
-            return Err(reject(RejectReason::InvalidOrder(format!(
-                "unsupported order type {:?}",
-                request.order_type
-            ))));
-        }
-        let ioc = match request.time_in_force {
-            TimeInForce::Gtc => false,
-            TimeInForce::Ioc => true,
+        self.check_reduce_only(request).map_err(reject)?;
+        let ioc = match (request.order_type, request.time_in_force) {
+            (OrderType::Limit, TimeInForce::Gtc) => false,
+            // The order manager sends an IOC intent as `OrderType::Ioc`.
+            (OrderType::Limit | OrderType::Ioc, TimeInForce::Ioc) => true,
+            (kind @ OrderType::Ioc, tif @ TimeInForce::Gtc) => {
+                return Err(reject(RejectReason::InvalidOrder(format!(
+                    "unsupported order type {kind:?} with {tif:?}"
+                ))));
+            }
         };
         if request.post_only && ioc {
             return Err(reject(RejectReason::InvalidOrder(
@@ -363,6 +380,9 @@ impl BinanceOrders {
                     "GTC"
                 };
                 params.insert("timeInForce".into(), Value::String(tif.into()));
+                if request.reduce_only {
+                    params.insert("reduceOnly".into(), Value::String("true".into()));
+                }
             }
         }
 
@@ -371,6 +391,7 @@ impl BinanceOrders {
             client_order_id: cloid.clone(),
             side: request.side,
             post_only: request.post_only,
+            reduce_only: request.reduce_only,
             quantity_steps: qty_steps,
             order_id: None,
             placing: true,
@@ -461,6 +482,8 @@ impl BinanceOrders {
                 request.submit.instrument, self.instrument
             ))));
         }
+        self.check_reduce_only(&request.submit)
+            .map_err(reject_pair)?;
         let parent_id = request.cancel.internal_order_id.clone();
         let child_id = request.submit.internal_order_id.clone();
         let Some(parent) = self.orders.get(&parent_id) else {
@@ -482,6 +505,14 @@ impl BinanceOrders {
         if self.orders.contains_key(&child_id) {
             return Err(reject_pair(RejectReason::InvalidOrder(format!(
                 "duplicate internal order id {child_id}"
+            ))));
+        }
+        // An `order.modify` keeps the flag the order was placed with, so the
+        // new order could not be what it asks to be.
+        if request.submit.reduce_only != parent.reduce_only {
+            return Err(reject_pair(RejectReason::InvalidOrder(format!(
+                "a Binance modify cannot change reduce_only from {} to {}",
+                parent.reduce_only, request.submit.reduce_only
             ))));
         }
         let price = request.submit.price;
@@ -537,6 +568,7 @@ impl BinanceOrders {
                     client_order_id: child_cloid.clone(),
                     side: request.submit.side,
                     post_only: request.submit.post_only,
+                    reduce_only: request.submit.reduce_only,
                     quantity_steps: qty_steps,
                     order_id: None,
                     placing: true,
@@ -583,12 +615,18 @@ impl BinanceOrders {
                     "origClientOrderId".into(),
                     Value::String(parent_cloid.clone()),
                 );
+                // Changes nothing: Binance refuses the modify (`-5047`) if the
+                // order was not placed as reduce-only.
+                if request.submit.reduce_only {
+                    params.insert("reduceOnly".into(), Value::String("true".into()));
+                }
 
                 let child = Order {
                     internal_order_id: child_id.clone(),
                     client_order_id: parent_cloid,
                     side: request.submit.side,
                     post_only: request.submit.post_only,
+                    reduce_only: request.submit.reduce_only,
                     quantity_steps: total_orig_steps,
                     order_id: parent_oid,
                     placing: true,

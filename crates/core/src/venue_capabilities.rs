@@ -5,7 +5,7 @@
 //! so a strategy that simulates also passes live validation and behaves in
 //! simulation as its venue lets it behave live.
 
-use crate::InstrumentId;
+use crate::{InstrumentId, is_perp_symbol};
 
 /// Whether a Quoter can reprice with a modify (`price_change_mode: modify`):
 /// one request that cancels the resting order and rests a new one.
@@ -94,7 +94,8 @@ pub struct VenueCapabilities {
     /// Whether the adapter sends a `reduce_only` order as one the venue lets
     /// only reduce the position. An order that asks for it on any other venue
     /// is refused before it is sent, never sent as an ordinary order; see
-    /// `SubmitOrderRequest::reduce_only_refusal`.
+    /// `SubmitOrderRequest::reduce_only_refusal`. Read it for an instrument
+    /// ([`venue_capabilities_for_instrument`]): a venue's markets can differ.
     pub reduce_only: bool,
 }
 
@@ -187,9 +188,13 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // cross cancels the old order and rests nothing (measured on testnet).
         // No cancel-all: `cancel` and `cancelByCloid` name each order, and
         // `scheduleCancel` is a dead man's switch, not an immediate cancel.
+        // Every order, a modify's new one included, carries its own
+        // reduce-only flag (`r`; Exchange endpoint docs). Sent for perps only:
+        // a HIP-4 outcome holds shares, not a position.
         "HYPERLIQUID" => VenueCapabilities {
             rejected_modify_keeps_parent: false,
             modify_pipelining: ModifyPipelining::Unordered,
+            reduce_only: true,
             ..NO_ADAPTER
         },
         // Orders are named by client external ID (`id`), assigned before
@@ -307,10 +312,13 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // Resting orders need not be post-only. Every fill reports its
         // commission and commission asset. Both Spot (`openOrders.cancelAll`)
         // and USD-M perps (`DELETE /fapi/v1/allOpenOrders`) cancel every open
-        // order on one symbol and emit a cancel report for each.
+        // order on one symbol and emit a cancel report for each. USD-M perps
+        // take `reduceOnly` in One-way mode, the only mode the adapter runs in
+        // (USD-M WebSocket API docs, New Order); Spot has no such parameter.
         "BINANCE" => VenueCapabilities {
             rejected_modify_keeps_parent: false,
             cancel_all: true,
+            reduce_only: true,
             ..NO_ADAPTER
         },
         // Orders are named by `orderLinkId`, assigned before sending, and
@@ -475,13 +483,19 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
     }
 }
 
-/// [`venue_capabilities`] for the venue of `instrument`.
+/// [`venue_capabilities`] for the venue of `instrument`. Hyperliquid and
+/// Binance also trade markets that hold no position to reduce (spot, HIP-4
+/// outcomes), so there `reduce_only` holds for perps alone.
 pub fn venue_capabilities_for_instrument(instrument: &InstrumentId) -> VenueCapabilities {
-    let venue = instrument
+    let (venue, symbol) = instrument
         .as_str()
         .split_once('.')
-        .map_or(instrument.as_str(), |(venue, _)| venue);
-    venue_capabilities(venue)
+        .unwrap_or((instrument.as_str(), ""));
+    let mut capabilities = venue_capabilities(venue);
+    if matches!(venue, "HYPERLIQUID" | "BINANCE") {
+        capabilities.reduce_only &= is_perp_symbol(symbol);
+    }
+    capabilities
 }
 
 #[cfg(test)]
@@ -736,7 +750,7 @@ mod tests {
                     cancel_all,
                     // The adapters that send reduce-only orders. Any other
                     // would send one as an ordinary order.
-                    reduce_only: venue == "BITGET",
+                    reduce_only: matches!(venue, "BITGET" | "HYPERLIQUID" | "BINANCE"),
                 },
                 "{venue}"
             );
@@ -753,6 +767,42 @@ mod tests {
             venue_capabilities_for_instrument(&InstrumentId::from("HYPERLIQUID.XYZ.TSLAUSDCP")),
             venue_capabilities("HYPERLIQUID")
         );
+    }
+
+    /// Only a perp holds a position an order can be held to reducing. The
+    /// rest of a venue's rules do not depend on the market.
+    #[test]
+    fn reduce_only_is_for_a_venues_perps() {
+        for (instrument, reduce_only) in [
+            ("HYPERLIQUID.BTCUSDCP", true),
+            ("HYPERLIQUID.XYZ.ANTUSDCP", true),
+            ("HYPERLIQUID.XYZ.TSLAUSDCP", true),
+            ("HYPERLIQUID.HYPEUSDC", false),
+            ("HYPERLIQUID.OUTCOME.71338_YES", false),
+            // A side label may end in `P`, as a perp's symbol does.
+            ("HYPERLIQUID.OUTCOME.71338_NOP", false),
+            ("HYPERLIQUID", false),
+            ("BINANCE.BTCUSDTP", true),
+            ("BINANCE.ANTUSDTP", true),
+            ("BINANCE.BTCUSDT", false),
+            // Quoted in GBP, not a perp.
+            ("BINANCE.BTCGBP", false),
+            ("BITGET.BTCUSDTP", true),
+            ("OKX.BTCUSDTP", false),
+        ] {
+            let instrument = InstrumentId::from(instrument);
+            let capabilities = venue_capabilities_for_instrument(&instrument);
+            assert_eq!(capabilities.reduce_only, reduce_only, "{instrument}");
+            let venue = instrument.as_str().split('.').next().unwrap();
+            assert_eq!(
+                capabilities,
+                VenueCapabilities {
+                    reduce_only,
+                    ..venue_capabilities(venue)
+                },
+                "{instrument}"
+            );
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::live::{
     BinanceLiveConfig, RecoveryLimits, spawn_live_venue_rotating, spawn_live_venue_with,
 };
 use super::Category;
-use crate::worker::WorkerVenue;
+use crate::worker::{VenueEvent, WorkerVenue};
 use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
 use monte_execution::{
     CancelOrderRequest, ExecutionVenue, FillLiquidity, OrderEvent, OrderRequest, RejectReason,
@@ -2635,3 +2635,230 @@ fn graceful_shutdown_sweeps_open_orders_even_when_none_tracked() {
     );
 }
 
+/// Order state for BTCUSDT on `category`, and its instrument ID.
+fn order_state(category: Category) -> (super::orders::BinanceOrders, &'static str) {
+    use super::MarketDefinition;
+    use super::signing::BinanceSigner;
+    use super::units::OrderUnits;
+
+    let instrument = match category {
+        Category::Spot => "BINANCE.BTCUSDT",
+        Category::Perp => "BINANCE.BTCUSDTP",
+    };
+    let def = MarketDefinition {
+        schema_version: 2,
+        instrument: instrument.into(),
+        category,
+        symbol: "BTCUSDT".into(),
+        base: "BTC".into(),
+        quote: "USDT".into(),
+        tick_size: "0.10".into(),
+        step_size: "0.001".into(),
+        min_qty: Some("0.001".into()),
+        min_notional: Some("100".into()),
+    };
+    let orders = super::orders::BinanceOrders::new(
+        InstrumentId::from(instrument),
+        category,
+        "BTCUSDT".into(),
+        "BTC".into(),
+        "USDT".into(),
+        OrderUnits::from_definition(&def).unwrap(),
+        BinanceSigner::new("k".into(), "s".into()).unwrap(),
+        42,
+    );
+    (orders, instrument)
+}
+
+/// Each time in force of a USD-M perp order, reduce-only and not, as signed.
+/// An IOC comes as `OrderType::Ioc` from the order manager. An order that is
+/// not reduce-only is signed without the parameter.
+#[test]
+fn a_reduce_only_perp_order_is_signed_as_one() {
+    use super::signing::BinanceSigner;
+
+    let signer = BinanceSigner::new("k".into(), "s".into()).unwrap();
+    for (order_type, time_in_force, post_only, wire_tif) in [
+        (OrderType::Limit, TimeInForce::Gtc, true, "GTX"),
+        (OrderType::Limit, TimeInForce::Gtc, false, "GTC"),
+        (OrderType::Limit, TimeInForce::Ioc, false, "IOC"),
+        (OrderType::Ioc, TimeInForce::Ioc, false, "IOC"),
+    ] {
+        for reduce_only in [true, false] {
+            let (mut orders, instrument) = order_state(Category::Perp);
+            let request = SubmitOrderRequest {
+                order_type,
+                time_in_force,
+                reduce_only,
+                ..submit("p1", instrument, Side::Sell, 80000.0, 0.010, post_only)
+            };
+            let sent = orders
+                .prepare_submit(&request, 1_000, 1_700_000_000_000)
+                .unwrap();
+            let sent: Value = serde_json::from_str(&sent.payload).unwrap();
+            assert_eq!(sent["method"], "order.place");
+            let params = &sent["params"];
+            assert_eq!(
+                params.get("reduceOnly"),
+                reduce_only.then(|| json!("true")).as_ref()
+            );
+            let cloid = params["newClientOrderId"].as_str().unwrap();
+            let flag = if reduce_only { "&reduceOnly=true" } else { "" };
+            let payload = format!(
+                "apiKey=k&newClientOrderId={cloid}&newOrderRespType=ACK&price=80000\
+                 &quantity=0.01{flag}&side=SELL&symbol=BTCUSDT&timeInForce={wire_tif}\
+                 &timestamp=1700000000000&type=LIMIT"
+            );
+            assert_eq!(
+                params["signature"],
+                signer.sign_payload(&payload),
+                "{params} is not signed as {payload}"
+            );
+        }
+    }
+}
+
+/// An IOC order rests nowhere: it takes neither `Gtc` nor `post_only`.
+#[test]
+fn an_ioc_order_that_would_rest_is_refused() {
+    for category in [Category::Perp, Category::Spot] {
+        for (time_in_force, post_only, reason) in [
+            (TimeInForce::Gtc, false, "unsupported order type Ioc with Gtc"),
+            (TimeInForce::Ioc, true, "post_only order cannot be IOC"),
+        ] {
+            let (mut orders, instrument) = order_state(category);
+            let request = SubmitOrderRequest {
+                order_type: OrderType::Ioc,
+                time_in_force,
+                ..submit("o1", instrument, Side::Sell, 80000.0, 0.010, post_only)
+            };
+            let events = orders
+                .prepare_submit(&request, 1_000, 1_700_000_000_000)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &events[..],
+                    [VenueEvent { event: OrderEvent::Rejected {
+                        reason: RejectReason::InvalidOrder(text), .. }, .. }] if text == reason
+                ),
+                "{events:?}"
+            );
+            assert!(orders.orders.is_empty() && orders.inflight.is_empty());
+        }
+    }
+}
+
+/// A USD-M `order.modify` keeps the flag its order was placed with: a new
+/// order that asks for the same goes out, along a chain of modifies too, and
+/// one that asks for the other is refused with the old order left resting.
+#[test]
+fn a_perp_modify_keeps_reduce_only_and_cannot_change_it() {
+    for reduce_only in [true, false] {
+        let (mut orders, instrument) = order_state(Category::Perp);
+        let order = |id: &str, price, reduce_only| SubmitOrderRequest {
+            reduce_only,
+            ..submit(id, instrument, Side::Sell, price, 0.010, true)
+        };
+        let accept = |orders: &mut super::orders::BinanceOrders, sent: &Value| {
+            let result = json!({"orderId": 500, "origQty": "0.010", "executedQty": "0",
+                                "status": "NEW", "updateTime": 1_700_000_000_001u64});
+            let reply = json!({"id": sent["id"], "status": 200, "result": result});
+            orders.on_ws_reply(&reply, 2_000).unwrap()
+        };
+        let sent = orders
+            .prepare_submit(&order("p1", 80000.0, reduce_only), 1_000, 1_700_000_000_000)
+            .unwrap();
+        accept(&mut orders, &serde_json::from_str(&sent.payload).unwrap());
+
+        for (old, new, price) in [("p1", "p2", 80001.0), ("p2", "p3", 80002.0)] {
+            let replace = |reduce_only| ReplaceOrderRequest {
+                cancel: cancel(old, instrument, Side::Sell),
+                submit: order(new, price, reduce_only),
+            };
+            let refused = orders
+                .prepare_replace(&replace(!reduce_only), 3_000, 1_700_000_000_010)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &refused[..],
+                    [
+                        VenueEvent { event: OrderEvent::CancelRejected { internal_order_id: parent, .. }, .. },
+                        VenueEvent { event: OrderEvent::Rejected {
+                            internal_order_id: child, reason: RejectReason::InvalidOrder(text), .. }, .. },
+                    ] if parent.as_str() == old && child.as_str() == new
+                        && text.contains("cannot change reduce_only")
+                ),
+                "{refused:?}"
+            );
+            assert!(orders.inflight.is_empty());
+
+            let sent = orders
+                .prepare_replace(&replace(reduce_only), 4_000, 1_700_000_000_020)
+                .unwrap();
+            let sent: Value = serde_json::from_str(&sent.payload).unwrap();
+            assert_eq!(sent["method"], "order.modify");
+            assert_eq!(
+                sent["params"].get("reduceOnly"),
+                reduce_only.then(|| json!("true")).as_ref()
+            );
+            let events = accept(&mut orders, &sent);
+            assert!(
+                matches!(
+                    &events[..],
+                    [
+                        VenueEvent { event: OrderEvent::CancelAccepted { .. }, .. },
+                        VenueEvent { event: OrderEvent::Accepted { .. }, .. },
+                    ]
+                ),
+                "{events:?}"
+            );
+        }
+    }
+}
+
+/// Spot holds no position to reduce: a reduce-only order, and a modify to
+/// one, is refused before anything is signed, by the venue's worker and by
+/// the order state behind it.
+#[test]
+fn a_reduce_only_spot_order_is_refused_before_it_is_signed() {
+    let fake = FakeBinance::start(Category::Spot);
+    let (mut venue, _) =
+        spawn_live_venue_with(fake.config(Category::Spot), RecoveryLimits::default()).unwrap();
+    let mut request = submit("s1", "BINANCE.BTCUSDT", Side::Sell, 80000.0, 0.010, false);
+    request.reduce_only = true;
+    venue.submit(request.clone()).unwrap();
+    let events = wait_for_events(&mut venue, 1);
+    assert!(
+        matches!(
+            &events[..],
+            [OrderEvent::Rejected { reason: RejectReason::InvalidOrder(text), .. }]
+                if text.starts_with("reduce_only unsupported on venue")
+        ),
+        "{events:?}"
+    );
+    assert!(fake.state.lock().unwrap().all_orders.is_empty());
+
+    let (mut orders, instrument) = order_state(Category::Spot);
+    let refused = |events: Vec<VenueEvent>| {
+        assert!(
+            matches!(
+                events.last(),
+                Some(VenueEvent { event: OrderEvent::Rejected {
+                    reason: RejectReason::InvalidOrder(text), .. }, .. })
+                    if text.contains("needs a USD-M perp")
+            ),
+            "{events:?}"
+        );
+    };
+    refused(orders.prepare_submit(&request, 1_000, 1_700_000_000_000).unwrap_err());
+    assert!(orders.orders.is_empty() && orders.inflight.is_empty());
+
+    let plain = submit("s2", instrument, Side::Sell, 80000.0, 0.010, false);
+    orders.prepare_submit(&plain, 1_000, 1_700_000_000_000).unwrap();
+    let replace = ReplaceOrderRequest {
+        cancel: cancel("s2", instrument, Side::Sell),
+        submit: SubmitOrderRequest { internal_order_id: InternalOrderId::from("s3"), ..request },
+    };
+    refused(orders.prepare_replace(&replace, 2_000, 1_700_000_000_010).unwrap_err());
+    assert_eq!((orders.orders.len(), orders.inflight.len()), (1, 1));
+}

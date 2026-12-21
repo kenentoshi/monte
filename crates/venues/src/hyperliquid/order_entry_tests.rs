@@ -1852,13 +1852,15 @@ fn a_cancelled_order_waits_for_the_fills_its_update_counts() {
 
 #[test]
 fn the_venue_ending_an_order_on_its_own_expires_it() {
-    let mut orders = orders();
-    resting(&mut orders, "o1", 0.003, 77);
-    let ended = events(
-        &mut orders,
-        update(cloid(1), 77, "marginCanceled", "0.003", "0.003"),
-    );
-    assert!(matches!(ended.as_slice(), [OrderEvent::Expired { .. }]));
+    for status in ["marginCanceled", "reduceOnlyCanceled"] {
+        let mut orders = orders();
+        resting(&mut orders, "o1", 0.003, 77);
+        let ended = events(
+            &mut orders,
+            update(cloid(1), 77, status, "0.003", "0.003"),
+        );
+        assert!(matches!(ended.as_slice(), [OrderEvent::Expired { .. }]), "{status}");
+    }
 }
 
 #[test]
@@ -5958,29 +5960,39 @@ fn a_builder_dex_perp_starts_with_every_request_for_its_dex() {
     );
     let mut request = submit("o1", Side::Sell, 124.0, 0.5);
     request.instrument = InstrumentId::from("HYPERLIQUID.XYZ.ANTUSDCP");
+    request.reduce_only = true;
     venue.submit(request).unwrap();
     let post = socket.expect("order");
     assert_eq!(action(&post)["orders"][0]["a"], 110_002);
     assert_eq!(action(&post)["orders"][0]["s"], "0.5");
+    assert_eq!(action(&post)["orders"][0]["r"], true);
 }
 
-/// Order entry sends no reduce-only orders: one is refused here, and the
-/// ordinary order after it is the first the venue sees.
+/// A HIP-4 outcome holds shares, not a position: a reduce-only order is
+/// refused here, and the ordinary order after it is the first the venue sees.
 #[test]
-fn a_reduce_only_order_is_refused_before_it_is_signed() {
+fn a_reduce_only_outcome_order_is_refused_before_it_is_signed() {
     let socket = MockSocket::start();
     let api = MockApi::start();
-    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(1)).unwrap();
-    let mut request = submit("reduce", Side::Sell, 60_000.0, 0.003);
-    request.reduce_only = true;
-    venue.submit(request).unwrap();
-    venue
-        .submit(submit("plain", Side::Buy, 60_000.0, 0.004))
-        .unwrap();
+    api.reply("outcomeMeta", hip4_outcome_meta());
+    api.reply(
+        "spotClearinghouseState",
+        json!({"balances": [{"coin": "USDC", "total": "1000"}, {"coin": "+713380", "total": "10"}]}),
+    );
+    let config = hip4_live_config(&socket, &api);
+    let outcome = config.instrument.clone();
+    let order = |id: &str, quantity, reduce_only| SubmitOrderRequest {
+        instrument: outcome.clone(),
+        reduce_only,
+        ..submit(id, Side::Sell, 0.52, quantity)
+    };
+    let mut venue = spawn(config, Duration::from_secs(1)).unwrap();
+    venue.submit(order("reduce", 3.0, true)).unwrap();
+    venue.submit(order("plain", 4.0, false)).unwrap();
     let post = socket.expect("order");
-    let orders = action(&post)["orders"].as_array().unwrap().clone();
-    assert_eq!(orders.len(), 1, "{orders:?}");
-    assert_eq!(orders[0]["s"], "0.004");
+    let sent = action(&post)["orders"].as_array().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["s"], "4");
     let events = wait_for(&mut venue, |events| !events.is_empty());
     assert!(
         matches!(
@@ -5991,4 +6003,114 @@ fn a_reduce_only_order_is_refused_before_it_is_signed() {
         ),
         "{events:?}"
     );
+
+    // The order state refuses one too, whatever let it through.
+    let mut orders = HyperliquidOrders::new(
+        outcome.clone(),
+        OrderUnits::new_outcome(100_713_380, "#713380"),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        ACCOUNT,
+        NOW,
+    );
+    let refused = |result: Result<(), RejectReason>| {
+        assert!(
+            matches!(&result, Err(RejectReason::InvalidOrder(text)) if text.contains("needs a perp")),
+            "{result:?}"
+        );
+    };
+    refused(orders.submit(&order("reduce", 3.0, true), NOW));
+    assert!(!orders.has_queued());
+    orders.submit(&order("o1", 3.0, false), NOW).unwrap();
+    assert_eq!(posts(&mut orders).len(), 1);
+    refused(orders.replace(
+        &ReplaceOrderRequest {
+            cancel: cancel("o1", Side::Sell),
+            submit: order("o2", 3.0, true),
+        },
+        NOW,
+    ));
+    assert!(!orders.has_queued());
+    // The refused modify left its parent as it was.
+    assert_eq!(
+        orders.cancel(&cancel("o1", Side::Sell)),
+        CancelAction::Queued
+    );
+}
+
+/// On main-dex and builder-dex perps, each order says whether it may only
+/// reduce the position, whatever its time in force and its batch.
+#[test]
+fn a_perp_order_carries_its_own_reduce_only_flag() {
+    for (name, units) in [
+        ("HYPERLIQUID.BTCUSDCP", OrderUnits::new(0, "BTC", 5)),
+        ("HYPERLIQUID.XYZ.ANTUSDCP", OrderUnits::new(110_002, "xyz:ANT", 2)),
+        ("HYPERLIQUID.XYZ.TSLAUSDCP", OrderUnits::new(110_000, "xyz:TSLA", 3)),
+    ] {
+        let asset = units.asset;
+        let mut orders = HyperliquidOrders::new(
+            InstrumentId::from(name),
+            units,
+            HyperliquidSigner::new(KEY, true).unwrap(),
+            ACCOUNT,
+            NOW,
+        );
+        let order = |id: &str, tif: &str, reduce_only| SubmitOrderRequest {
+            instrument: InstrumentId::from(name),
+            order_type: if tif == "Ioc" { OrderType::Ioc } else { OrderType::Limit },
+            time_in_force: if tif == "Ioc" { TimeInForce::Ioc } else { TimeInForce::Gtc },
+            post_only: tif == "Alo",
+            reduce_only,
+            ..submit(id, Side::Sell, 120.0, 1.0)
+        };
+        let tifs = ["Alo", "Gtc", "Ioc"];
+        for tif in tifs {
+            for reduce_only in [true, false] {
+                let id = format!("{tif}-{reduce_only}");
+                orders.submit(&order(&id, tif, reduce_only), NOW).unwrap();
+            }
+        }
+        let posts = posts(&mut orders);
+        assert_eq!(posts.len(), tifs.len(), "{name}");
+        for (n, (post, tif)) in posts.iter().zip(tifs).enumerate() {
+            let wire = |n, reduce_only: bool| {
+                json!({"a": asset, "b": false, "p": "120", "s": "1", "r": reduce_only,
+                       "t": {"limit": {"tif": tif}}, "c": cloid_text(cloid(n))})
+            };
+            let first = 2 * n as u64 + 1;
+            assert_eq!(
+                action(post)["orders"],
+                json!([wire(first, true), wire(first + 1, false)]),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// A `batchModify` entry is a whole new order, so it carries the new order's
+/// flag, whatever the old order's, also when modifies are pipelined.
+#[test]
+fn a_modify_carries_the_new_orders_reduce_only_flag() {
+    for flags in [
+        [true, true, true],
+        [true, false, true],
+        [false, true, false],
+        [false, false, false],
+    ] {
+        let mut orders = orders();
+        let mut request = submit("o1", Side::Buy, 60_000.0, 0.003);
+        request.reduce_only = flags[0];
+        orders.submit(&request, NOW).unwrap();
+        let place = posts(&mut orders).remove(0);
+        assert_eq!(action(&place)["orders"][0]["r"], flags[0], "{flags:?}");
+        events(&mut orders, reply(&place, json!([{"resting": {"oid": 77}}])));
+        for (old, new, reduce_only) in [("o1", "o2", flags[1]), ("o2", "o3", flags[2])] {
+            let mut modify = replace(old, new, 60_001.0);
+            modify.submit.reduce_only = reduce_only;
+            orders.replace(&modify, NOW).unwrap();
+            let post = posts(&mut orders).remove(0);
+            assert_eq!(action(&post)["type"], "batchModify");
+            let entry = &action(&post)["modifies"][0];
+            assert_eq!(entry["order"]["r"], reduce_only, "{flags:?} {new}");
+        }
+    }
 }

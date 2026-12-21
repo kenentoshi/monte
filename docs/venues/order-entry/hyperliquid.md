@@ -8,6 +8,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome
 | **Transport** | Signed L1 actions as WS `post`s (`hyperliquid-oe` worker) |
 | **Auth & gas** | API wallet ECDSA key (`STRATEGY_PRIVATE_KEY`) for `account_address` · no gas |
 | **Order types** | Limit `Gtc`, post-only `Alo`, `Ioc` (`post_only` not required) |
+| **Reduce-only** | Perps only (`"r": true` for a `reduce_only` order; refused on HIP-4 outcomes) |
 | **Client order IDs** | Yes (128-bit `cloid`, pre-ack cancels supported) |
 | **Native modify** | `batchModify` by cloid (same cloid, new oid, **pipelined**, crossing cancels parent) |
 | **Fills** | `userFills` WS stream |
@@ -40,6 +41,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **In-flight limit** | Up to **64** posts await replies at once; more wait in the venue |
 | **Post-only** | Sends `Alo`; crossing rejects count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects) |
 | **IOC** | Unmatched IOC expires (Hyperliquid calls it a rejection, not counted toward submit-rejects) |
+| **Reduce-only** | Each order of a batch, and a modify's new order, carries its own `r` flag |
 | **Modify (`batchModify`)** | Reuses the original cloid with a new `oid`. Supports [pipelined modifies](../../concepts/order-management.md#pipelined-modifies) (`ModifyPipelining::Unordered`). An older modify can land last. The Quoter rechecks the surviving order against the latest signal. Crossing post-only child cancels old order and rejects new (`Error placing new order during modify`). Modify of gone order places nothing |
 | **Price grid** | Perps: at most `6 - szDecimals` decimals and ≤ 5 significant figures unless whole (e.g. BTC `szDecimals=5` quotes whole dollars). HIP-4 outcomes: strictly in `(0, 1)`, at most 5 decimals and ≤ 5 significant figures; never rounded |
 | **Size & notional limits** | Perps: min notional **10 USDC**, lots of `10^-szDecimals`. HIP-4 outcomes: min notional **1 USDC**, whole shares (`szDecimals=0`), `asset = 100_000_000 + encoding`. Off-grid or under-min fails fast (local check; 3 in a row stop strategy; simulation uses same rules) |
