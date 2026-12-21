@@ -727,6 +727,16 @@ pub enum ArchiveSource {
     External,
 }
 
+/// How a feed keeps a book this strategy reads only the first levels of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NearBookSettings {
+    /// The levels a side is kept to; half of them are always there to read.
+    pub levels: usize,
+    /// The decimal places of the venue's prices.
+    pub price_decimals: u32,
+}
+
 /// What a feed does with its market data, beyond subscribing to it. Keyed by
 /// instrument so the feeds themselves stay generated.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -765,6 +775,12 @@ pub struct FeedSettings {
     /// either way. Defaults to `true`.
     #[serde(default = "requires_book_by_default")]
     pub requires_book: bool,
+    /// Keep only each side's first levels in order, for a deep book this
+    /// strategy reads no further into: a reference it takes the midpoint and
+    /// the first few levels of. Never for a book it prices, simulates or
+    /// trades against. Needs the depth cap. Every level by default.
+    #[serde(default)]
+    pub near_book: Option<NearBookSettings>,
 }
 
 impl Default for FeedSettings {
@@ -777,6 +793,7 @@ impl Default for FeedSettings {
             archive_source: None,
             archive_channel: None,
             requires_book: requires_book_by_default(),
+            near_book: None,
         }
     }
 }

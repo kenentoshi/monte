@@ -134,6 +134,15 @@ impl MarketDataEngine {
     pub fn apply_feed_settings(&mut self, feed_settings: &BTreeMap<InstrumentId, FeedSettings>) {
         self.set_max_book_depth_bps(max_book_depth_bps_from_settings(feed_settings));
         self.set_feed_policy_overrides(feed_policy_overrides_from_settings(feed_settings));
+        let near = feed_settings.iter().filter_map(|(instrument, settings)| {
+            let near = settings.near_book?;
+            let near = monte_feed::NearBook {
+                levels: near.levels,
+                price_decimals: near.price_decimals,
+            };
+            Some((instrument.clone(), near))
+        });
+        self.set_near_books(near.collect());
     }
 
     /// Builder variant of [`Self::set_feed_policy_overrides`].

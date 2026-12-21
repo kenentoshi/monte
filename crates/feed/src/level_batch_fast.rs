@@ -8,7 +8,7 @@
 
 use crate::level_batch::{ListedOrder, side_index};
 use crate::{
-    BookUpdate, Feed, FeedBookLevel, MIN_RETAINED_LEVELS, MultiLevelBookUpdate,
+    BookUpdate, Feed, FeedBookLevel, MIN_RETAINED_LEVELS, MultiLevelBookUpdate, SideBook,
     set_found_level_quantity,
 };
 use monte_core::Side;
@@ -326,7 +326,9 @@ pub(crate) fn apply_level_batch_fast(
         feed.blockchain_attrs = updates[idx].blockchain_attrs.clone();
     }
 
-    if counts[0] > 0 {
+    let whole = |s: usize| &updates[first_idx[s]..=last_idx[s]];
+    let odd = [0, 1].map(|s| any_curve[s] || any_nan[s]);
+    if counts[0] > 0 && !set_near_and_far(&mut feed.buy_book, whole(0), counts[0], listed[0], odd[0]) {
         let nan = any_nan[0] || feed.buy_book.levels.nan_price_seen();
         let sub = &updates[first_idx[0]..=last_idx[0]];
         let contiguous = sub.len() == counts[0];
@@ -385,7 +387,7 @@ pub(crate) fn apply_level_batch_fast(
         }
     }
 
-    if counts[1] > 0 {
+    if counts[1] > 0 && !set_near_and_far(&mut feed.sell_book, whole(1), counts[1], listed[1], odd[1]) {
         let nan = any_nan[1] || feed.sell_book.levels.nan_price_seen();
         let sub = &updates[first_idx[1]..=last_idx[1]];
         let contiguous = sub.len() == counts[1];
@@ -446,6 +448,83 @@ pub(crate) fn apply_level_batch_fast(
 
     feed.maybe_seed_after_level_updates();
     listed
+}
+
+/// Sets `count` changes of one side, listed in `updates` as `listed` says, on a
+/// side that keeps its far levels apart: the first ones in order as any side's,
+/// the rest each in its place. `false`, with nothing set, for any other side.
+#[inline(always)]
+fn set_near_and_far<const IS_BUY: bool>(
+    book: &mut SideBook<IS_BUY>,
+    updates: &[BookUpdate],
+    count: usize,
+    listed: ListedOrder,
+    odd: bool,
+) -> bool {
+    book.keeps_far() && split_batch(book, updates, count, listed, odd)
+}
+
+#[inline(never)]
+fn split_batch<const IS_BUY: bool>(
+    book: &mut SideBook<IS_BUY>,
+    updates: &[BookUpdate],
+    count: usize,
+    listed: ListedOrder,
+    odd: bool,
+) -> bool {
+    if odd {
+        book.hold_whole();
+        return false;
+    }
+    let ours = |update: &&BookUpdate| (update.side == Side::Buy) == IS_BUY;
+    let far = book.far.as_ref().expect("a side that keeps far levels");
+    let last = match book.levels.levels().back() {
+        Some(last) if listed != ListedOrder::Unordered => last.price,
+        // With none past them, the levels in order are the whole side.
+        Some(_) | None if far.is_empty() && listed != ListedOrder::Unordered => return false,
+        _ => {
+            for update in updates.iter().filter(ours) {
+                book.set_level(update.price, update.qty_after, None);
+            }
+            return true;
+        }
+    };
+    if far.is_empty() && book.levels.levels().len() < far.near().levels {
+        return false;
+    }
+    let is_near = |update: &BookUpdate| match IS_BUY {
+        true => update.price >= last,
+        false => update.price <= last,
+    };
+    let levels = book.levels.levels_mut_noting(false);
+    // One side's changes in a row, as venues list them, part in one place.
+    let (near, past) = match (updates.len() == count, listed) {
+        (true, ListedOrder::BookOrder) => updates.split_at(updates.partition_point(is_near)),
+        (true, _) => {
+            let (past, near) = updates.split_at(updates.partition_point(|update| !is_near(update)));
+            (near, past)
+        }
+        (false, _) => (updates, updates),
+    };
+    let first = near.iter().filter(ours).filter(|update| is_near(update));
+    match listed {
+        ListedOrder::BookOrder => set_in_book_order_fast::<IS_BUY>(levels, false, first),
+        _ => set_in_book_order_fast::<IS_BUY>(levels, false, first.rev()),
+    }
+    let mut rest = past.iter().filter(ours).filter(|update| !is_near(update));
+    let far = book.far.as_mut().expect("a side that keeps far levels");
+    let held = match far.has_strays() {
+        false => rest.all(|update| far.set_distinct(update.price, update.qty_after).is_some()),
+        true => rest.all(|update| far.set(update.price, update.qty_after).is_some()),
+    };
+    if !held {
+        // Each change names its own price: set again, it is the same level.
+        book.hold_whole();
+        for update in past.iter().filter(ours).filter(|update| !is_near(update)) {
+            book.set_level(update.price, update.qty_after, None);
+        }
+    }
+    true
 }
 
 /// Sets `changes`, distinct prices in book order, on one side.

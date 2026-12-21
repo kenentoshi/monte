@@ -14,6 +14,7 @@ mod curve;
 mod decimal_string;
 #[cfg(feature = "profiling")]
 mod depth_trims;
+mod far_levels;
 mod hex_bytes;
 #[allow(dead_code)]
 mod level_batch;
@@ -28,11 +29,13 @@ pub use book_orders::BookOrders;
 pub use curve::{BookCurves, CurveRange, CurveTable, LevelCurve};
 #[cfg(feature = "profiling")]
 pub use depth_trims::{DepthTrimCounts, depth_trim_counts};
+pub use far_levels::{MIN_NEAR_LEVELS, NearBook};
 pub use market_data::*;
 pub use scalars::{FeedScalarUpdate, FeedScalars, ScalarUpdate};
 pub use source_exchange::SourceExchange;
 pub use stale_orders::{OrderKeyedBook, remove_orders_crossed_by};
 
+use far_levels::FarLevels;
 use level_batch::ListedOrder;
 use side_levels::SideLevels;
 
@@ -250,6 +253,9 @@ pub struct SideBook<const IS_BUY: bool> {
     /// The curve range of each level drawn from an AMM pool; empty for every
     /// other venue's book.
     curves: CurveTable,
+    /// The levels past the first ones, for a feed told to keep them apart;
+    /// see [`Feed::set_near_book`].
+    far: Option<Box<FarLevels>>,
 }
 
 pub type BuyBook = SideBook<true>;
@@ -269,6 +275,108 @@ impl<const IS_BUY: bool> SideBook<IS_BUY> {
         Self {
             levels,
             curves: CurveTable::default(),
+            far: None,
+        }
+    }
+
+    /// Whether levels of this side are kept apart from the ones in order.
+    #[inline(always)]
+    fn keeps_far(&self) -> bool {
+        self.far.as_ref().is_some_and(|far| !far.is_whole())
+    }
+
+    /// Whether a level at `price` belongs past the ones kept in order.
+    #[inline]
+    fn is_far(&self, price: f64) -> bool {
+        let Some(far) = self.far.as_ref().filter(|far| !far.is_whole()) else {
+            return false;
+        };
+        let levels = self.levels.levels();
+        match levels.back() {
+            Some(_) if far.is_empty() && levels.len() < far.near().levels => false,
+            Some(last) if IS_BUY => price < last.price,
+            Some(last) => price > last.price,
+            None => !far.is_empty() && !price.is_nan(),
+        }
+    }
+
+    /// Puts the side in order whole, until the next snapshot.
+    #[cold]
+    fn hold_whole(&mut self) {
+        if let Some(far) = self.far.as_mut().filter(|far| !far.is_whole()) {
+            let strays = far.take_strays();
+            far.give_back::<IS_BUY>(self.levels.levels_mut_noting(false));
+            for (price, quantity) in strays {
+                self.set_level(price, quantity, None);
+            }
+        }
+    }
+
+    /// Decides the levels set past the cap since the last trim; see
+    /// `FarLevels::settle_strays`.
+    #[inline(always)]
+    fn settle_strays(&mut self, cut: Option<(f64, f64)>) {
+        if self.far.as_mut().is_some_and(|far| !far.settle_strays(cut)) {
+            self.hold_whole();
+        }
+    }
+
+    /// Brings the levels in order back to their number, after a change.
+    #[inline(always)]
+    fn level_out(&mut self) {
+        let Some(far) = &mut self.far else {
+            return;
+        };
+        let len = self.levels.levels().len();
+        if far.runs_short(len) {
+            far.top_up::<IS_BUY>(self.levels.levels_mut_noting(false));
+        } else if far.runs_over(len) && !far.cut_back(self.levels.levels_mut_noting(false)) {
+            self.hold_whole();
+        }
+        if self.waits_short() {
+            // The side's next levels are among the ones that wait.
+            self.settle_strays(None);
+            if let Some(far) = self.far.as_mut().filter(|far| !far.is_whole()) {
+                far.top_up::<IS_BUY>(self.levels.levels_mut_noting(false));
+            }
+        }
+    }
+
+    /// Whether the levels in order are too few with all there is past them
+    /// waiting on a trim.
+    fn waits_short(&self) -> bool {
+        let len = self.levels.levels().len();
+        self.far.as_ref().is_some_and(|far| far.has_strays() && len < far.near().levels / 2)
+    }
+
+    /// Moves a few more of the levels the last snapshot left in the base into
+    /// the ring; see `FarLevels::drain`.
+    #[inline(always)]
+    fn drain_far(&mut self) {
+        if self.far.as_mut().is_some_and(|far| far.has_base() && !far.drain()) {
+            self.hold_whole();
+        }
+    }
+
+    /// A change has ended without a trim.
+    fn leave_untrimmed(&mut self, capped: bool) {
+        if self.far.as_ref().is_some_and(|far| !capped || far.has_too_many_strays()) {
+            self.settle_strays(None);
+            self.level_out();
+        }
+    }
+
+    /// Keeps the side as `far` says, from a book just built. One a snapshot
+    /// built, `lazily`, moves its levels past the first ones into the ring a
+    /// few at each change after it; any other, all at once.
+    fn start_far(&mut self, mut far: Box<FarLevels>, lazily: bool) {
+        let plain = self.curves.is_empty() && !self.levels.nan_price_seen();
+        // Taken over from another book, it may hold that one's levels.
+        far.reset();
+        let held = plain && far.start(self.levels.levels_mut_noting(false), lazily);
+        self.far = Some(far);
+        if !held {
+            self.hold_whole();
         }
     }
 
@@ -287,6 +395,9 @@ impl<const IS_BUY: bool> SideBook<IS_BUY> {
     }
 
     pub fn quantity_at(&self, price: f64) -> f64 {
+        if let Some(far) = self.far.as_ref().filter(|_| self.is_far(price)) {
+            return far.get(price);
+        }
         quantity_at(self.levels.levels(), Self::SIDE, price)
     }
 
@@ -304,6 +415,17 @@ impl<const IS_BUY: bool> SideBook<IS_BUY> {
         quantity: f64,
         curve: Option<CurveRange>,
     ) -> (f64, f64) {
+        if self.keeps_far() {
+            if curve.is_some() || price.is_nan() {
+                self.hold_whole();
+            } else if self.is_far(price) {
+                let far = self.far.as_mut().expect("a far level has a far side");
+                if let Some(before) = far.set(price, quantity) {
+                    return (before, quantity.max(0.0));
+                }
+                self.hold_whole();
+            }
+        }
         let before = set_level_quantity(
             self.levels.levels_mut_noting(price.is_nan()),
             Self::SIDE,
@@ -330,6 +452,8 @@ impl<const IS_BUY: bool> SideBook<IS_BUY> {
         quantity: f64,
         queue_sequence: Option<u64>,
     ) -> (f64, f64) {
+        // A side that names its orders is kept whole.
+        self.hold_whole();
         let quantity = quantity.max(0.0);
         let found = level_search(self.levels.levels(), Self::SIDE, price);
         if found.is_err() && quantity <= 0.0 {
@@ -353,6 +477,13 @@ impl<const IS_BUY: bool> SideBook<IS_BUY> {
 
     /// Drop the tail further than `max_bps` from `midpoint`.
     fn trim_beyond(&mut self, midpoint: f64, max_bps: f64) {
+        if self.far.is_some() {
+            self.settle_strays(Some((midpoint, max_bps)));
+            if let Some(far) = &mut self.far {
+                far.clip::<IS_BUY>(midpoint, max_bps);
+            }
+            self.level_out();
+        }
         let keeps_all = self.levels.tail_within_depth(midpoint, max_bps);
         #[cfg(feature = "profiling")]
         depth_trims::note(self.levels.levels().len(), keeps_all);
@@ -834,6 +965,51 @@ impl Feed {
         )
     }
 
+    /// Keeps only each side's first levels in order, for a strategy that reads
+    /// no further: [`Self::buy_book`] and [`Self::sell_book`] then show those
+    /// alone, the same ones as ever. A book priced, aggregated or simulated
+    /// against deeper than that must not be kept so. `None` keeps every level
+    /// in order, as a feed does unless told otherwise. Of use with a depth cap,
+    /// without which a venue's side is wider than what holds the rest.
+    pub fn set_near_book(&mut self, near: Option<NearBook>) {
+        self.buy_book.hold_whole();
+        self.sell_book.hold_whole();
+        (self.buy_book.far, self.sell_book.far) = (None, None);
+        if let Some(near) = near {
+            self.buy_book.start_far(Box::new(FarLevels::new(near, true)), false);
+            self.sell_book.start_far(Box::new(FarLevels::new(near, false)), false);
+        }
+    }
+
+    pub fn near_book(&self) -> Option<NearBook> {
+        self.buy_book.far.as_ref().map(|far| far.near())
+    }
+
+    /// Whether either side is back in order whole until the next snapshot.
+    pub fn near_book_suspended(&self) -> bool {
+        let whole = |far: &Option<Box<FarLevels>>| far.as_ref().is_some_and(|far| far.is_whole());
+        whole(&self.buy_book.far) || whole(&self.sell_book.far)
+    }
+
+    /// How many of the levels the last snapshot listed past the first ones
+    /// are not in the ring yet, both sides together.
+    pub fn near_book_pending(&self) -> usize {
+        let pending = |far: &Option<Box<FarLevels>>| far.as_ref().map_or(0, |far| far.pending());
+        pending(&self.buy_book.far) + pending(&self.sell_book.far)
+    }
+
+    /// Keeps its book as `previous` did, and takes over the room for it: for a
+    /// snapshot, which builds the feed anew.
+    pub fn keeping_near_book_of(mut self, previous: &mut Feed) -> Self {
+        if let Some(far) = previous.buy_book.far.take() {
+            self.buy_book.start_far(far, true);
+        }
+        if let Some(far) = previous.sell_book.far.take() {
+            self.sell_book.start_far(far, true);
+        }
+        self
+    }
+
     pub fn max_book_depth_bps(&self) -> Option<f64> {
         self.max_book_depth_bps
     }
@@ -913,23 +1089,35 @@ impl Feed {
     /// distance from the midpoint does not grow steadily down a side and the
     /// levels past the cap are no longer its tail.
     fn trim_to_depth(&mut self) {
-        let Some(max_bps) = self.max_book_depth_bps else {
+        // Before the cap applies, which reaches what is moved then too.
+        self.buy_book.drain_far();
+        self.sell_book.drain_far();
+        self.buy_book.level_out();
+        self.sell_book.level_out();
+        let Some((midpoint, max_bps)) = self.depth_cut() else {
+            // With a cap to come, what is past it waits for the trim that will
+            // drop it, as it would rest in the book till then.
+            let capped = self.max_book_depth_bps.is_some();
+            self.buy_book.leave_untrimmed(capped);
+            self.sell_book.leave_untrimmed(capped);
             return;
         };
-        let (Some(bid), Some(ask)) = (self.buy_book.best(), self.sell_book.best()) else {
-            return;
-        };
+        self.buy_book.trim_beyond(midpoint, max_bps);
+        self.sell_book.trim_beyond(midpoint, max_bps);
+    }
+
+    /// The midpoint and the basis points from it to trim to; `None` when the
+    /// book is left whole.
+    fn depth_cut(&self) -> Option<(f64, f64)> {
+        let max_bps = self.max_book_depth_bps?;
+        let (bid, ask) = (self.buy_book.best()?, self.sell_book.best()?);
         if bid.price > ask.price {
-            return;
+            return None;
         }
         // Not finite covers a midpoint that is NaN, which no comparison
         // against it would reject.
         let midpoint = (bid.price + ask.price) / 2.0;
-        if !midpoint.is_finite() || midpoint <= 0.0 {
-            return;
-        }
-        self.buy_book.trim_beyond(midpoint, max_bps);
-        self.sell_book.trim_beyond(midpoint, max_bps);
+        (midpoint.is_finite() && midpoint > 0.0).then_some((midpoint, max_bps))
     }
 
     /// Apply `update` and drop whatever it crosses on the other side. A level
@@ -1037,7 +1225,11 @@ impl Feed {
             Side::Buy => self.buy_book.levels().back(),
             Side::Sell => self.sell_book.levels().back(),
         }?;
-        let kept = level_order(update.side, update.price, worst_kept.price) != Ordering::Greater;
+        let kept = level_order(update.side, update.price, worst_kept.price) != Ordering::Greater
+            || match update.side {
+                Side::Buy => self.buy_book.keeps_far() && self.buy_book.quantity_at(update.price) > 0.0,
+                Side::Sell => self.sell_book.keeps_far() && self.sell_book.quantity_at(update.price) > 0.0,
+            };
         (update.qty_after > 0.0 && kept).then_some(CrossingEvidence::RestingOrder {
             side: update.side,
             price: update.price,
@@ -1105,6 +1297,16 @@ impl Feed {
         timestamp: Timestamp,
         evidence: CrossingEvidence,
     ) -> Option<StaleOrderRemoval> {
+        // Evidence that reaches the last level in order may reach past it.
+        let reaches = |side: Side, last: Option<&FeedBookLevel>| {
+            last.is_none_or(|last| evidence.crosses(side, last.price))
+        };
+        if self.buy_book.keeps_far() && reaches(Side::Buy, self.buy_book.levels().back()) {
+            self.buy_book.hold_whole();
+        }
+        if self.sell_book.keeps_far() && reaches(Side::Sell, self.sell_book.levels().back()) {
+            self.sell_book.hold_whole();
+        }
         // Count before mutating: the levels are shared with every feed clone
         // a cycle handed out, and `make_mut` would copy them. Levels are best
         // first, so the stale ones are a prefix.
@@ -1143,6 +1345,8 @@ impl Feed {
                 .drain(..count)
                 .collect(),
         };
+        self.buy_book.level_out();
+        self.sell_book.level_out();
         Some(StaleOrderRemoval {
             timestamp,
             instrument: self.instrument.clone(),
@@ -1185,6 +1389,8 @@ impl Feed {
             Side::Buy => self.buy_book.set_level_quantity(update.price, qty_after),
             Side::Sell => self.sell_book.set_level_quantity(update.price, qty_after),
         };
+        self.buy_book.level_out();
+        self.sell_book.level_out();
         true
     }
 

@@ -592,6 +592,8 @@ pub struct MarketDataEngine {
     /// What each level venue's feed keeps, from the strategy's feed configs.
     /// An instrument absent here takes `DEFAULT_MAX_BOOK_DEPTH_BPS`.
     max_book_depth_bps: BTreeMap<InstrumentId, Option<f64>>,
+    /// The books kept to their first levels, from the strategy's feed configs.
+    near_books: BTreeMap<InstrumentId, monte_feed::NearBook>,
     /// Per-instrument feed policy overrides from `feed_settings` and/or `runtime.json`.
     pub(crate) feed_policy_overrides: BTreeMap<InstrumentId, FeedPolicyOverride>,
     /// This process's clock for the live event being applied: when it
@@ -617,6 +619,7 @@ impl MarketDataEngine {
             id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
             stale_order_removals: None,
             max_book_depth_bps: BTreeMap::new(),
+            near_books: BTreeMap::new(),
             feed_policy_overrides: BTreeMap::new(),
             live_now_ns: None,
             notification_buf_pool: Vec::new(),
@@ -699,6 +702,7 @@ impl MarketDataEngine {
             && subs.book_update_subscribers().is_empty()
             && subs.trade_update_subscribers().is_empty();
         feed.set_seed_on_scalar(scalar_only);
+        feed.set_near_book(self.near_book_for(&instrument));
         let policy = self.resolved_policy_for(&instrument);
         let feed_index = self.feeds.push(feed, policy);
         self.signal_graph
@@ -747,6 +751,29 @@ impl MarketDataEngine {
             let limit = self.max_book_depth_bps_for(self.feeds.at(index).instrument());
             self.feeds.at_mut(index).set_max_book_depth_bps(limit);
         }
+    }
+
+    /// Only a book with a depth cap is kept near: see `Feed::set_near_book`.
+    fn near_book_for(&self, instrument: &InstrumentId) -> Option<monte_feed::NearBook> {
+        self.max_book_depth_bps_for(instrument)?;
+        self.near_books.get(instrument).copied()
+    }
+
+    pub(crate) fn set_near_books(&mut self, near_books: BTreeMap<InstrumentId, monte_feed::NearBook>) {
+        self.near_books = near_books;
+        let indices: Vec<FeedIndex> = self.feeds.indices().collect();
+        for index in indices {
+            let near = self.near_book_for(self.feeds.at(index).instrument());
+            if self.feeds.at(index).near_book() != near {
+                self.feeds.at_mut(index).set_near_book(near);
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn feeds_mut_for_test(&mut self, instrument: &InstrumentId) -> &mut Feed {
+        let index = self.feed_index(instrument);
+        self.feeds.at_mut(index)
     }
 
     pub fn ensure_feed(&mut self, instrument: impl Into<InstrumentId>) {
@@ -1197,7 +1224,8 @@ impl MarketDataEngine {
             .with_max_book_depth_bps(max_book_depth_bps)
             .with_level_updates_seed(level_updates_seed)
             .with_level_updates_to_seed(level_updates_to_seed)
-            .with_seed_on_scalar(seed_on_scalar);
+            .with_seed_on_scalar(seed_on_scalar)
+            .keeping_near_book_of(self.feeds.at_mut(index));
         let seeded = feed.is_valid();
         if seeded {
             feed = feed.with_last_book_timestamp(Some(timestamp));
