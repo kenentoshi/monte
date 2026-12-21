@@ -1606,7 +1606,7 @@ impl MarketDataEngine {
 
     pub fn on_before_end_of_packet_into(&mut self, notifications: &mut Vec<SignalNotification>) {
         self.signal_graph
-            .on_before_end_of_packet_into(notifications);
+            .on_before_end_of_packet_with_feeds_into(&self.feeds, notifications);
     }
 
     /// Timestamp of the event being applied. See `SignalContext::now_ns`.

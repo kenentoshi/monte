@@ -285,6 +285,12 @@ impl Feeds {
     }
 }
 
+impl monte_signals::PacketFeeds for Feeds {
+    fn feed(&self, instrument: &InstrumentId) -> Option<&Feed> {
+        self.get(instrument)
+    }
+}
+
 impl std::ops::Index<&InstrumentId> for Feeds {
     type Output = Feed;
 

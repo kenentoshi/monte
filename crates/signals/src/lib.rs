@@ -245,6 +245,18 @@ pub trait Signal {
         SignalUpdate::none()
     }
 
+    /// [`Self::on_before_end_of_packet`] with every feed as the packet's last
+    /// update left it, for a signal that reads a book once a packet instead of
+    /// at each of its updates. This is the one the graph calls; a signal that
+    /// reads no feed there implements the other.
+    fn on_before_end_of_packet_with_feeds(
+        &mut self,
+        ctx: &SignalContext,
+        _feeds: &dyn PacketFeeds,
+    ) -> SignalUpdate {
+        self.on_before_end_of_packet(ctx)
+    }
+
     fn on_after_packet_signal_changed(&mut self, _ctx: &SignalContext) -> SignalUpdate {
         SignalUpdate::none()
     }
@@ -271,6 +283,20 @@ pub trait Signal {
 
     fn value(&self) -> SignalValue;
     fn is_valid(&self) -> bool;
+}
+
+/// The feeds as a packet left them, read at its end.
+pub trait PacketFeeds {
+    fn feed(&self, instrument: &InstrumentId) -> Option<&Feed>;
+}
+
+/// What a graph run without an engine has.
+struct NoFeeds;
+
+impl PacketFeeds for NoFeeds {
+    fn feed(&self, _instrument: &InstrumentId) -> Option<&Feed> {
+        None
+    }
 }
 
 pub type SignalConstructor = fn(&SignalConfig) -> Result<Box<dyn Signal>, BuildError>;
@@ -951,6 +977,16 @@ impl SignalGraph {
     }
 
     pub fn on_before_end_of_packet_into(&mut self, notifications: &mut Vec<SignalNotification>) {
+        self.on_before_end_of_packet_with_feeds_into(&NoFeeds, notifications);
+    }
+
+    /// [`Self::on_before_end_of_packet_into`] for a caller that holds the
+    /// feeds the packet's updates were applied to.
+    pub fn on_before_end_of_packet_with_feeds_into(
+        &mut self,
+        feeds: &dyn PacketFeeds,
+        notifications: &mut Vec<SignalNotification>,
+    ) {
         if self.before_end_of_packet_subscribers.is_empty() {
             return;
         }
@@ -973,7 +1009,7 @@ impl SignalGraph {
             );
             let update = {
                 let signal = self.signals[index].as_mut();
-                signal.on_before_end_of_packet(&self.context)
+                signal.on_before_end_of_packet_with_feeds(&self.context, feeds)
             };
             if update.value_dirty || update.validity_changed {
                 self.mark_after_packet_dirty(index);
