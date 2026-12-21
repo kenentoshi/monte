@@ -785,7 +785,7 @@ mod tests {
             ..submit(id)
         };
         venue
-            .submit(order("refused", "BINANCE.BTCUSDTP", true))
+            .submit(order("refused", "BINANCE.BTCUSDT", true))
             .unwrap();
         venue
             .replace(ReplaceOrderRequest {
@@ -805,6 +805,22 @@ mod tests {
             .unwrap();
         venue
             .submit(order("reducing", "BITGET.BTCUSDTP", true))
+            .unwrap();
+        venue
+            .submit(order("reducing-2", "BINANCE.BTCUSDTP", true))
+            .unwrap();
+        venue
+            .replace(ReplaceOrderRequest {
+                cancel: CancelOrderRequest {
+                    timestamp: 1,
+                    internal_order_id: InternalOrderId::from("parent-2"),
+                    venue_order_id: None,
+                    actor_id: ActorId::from("test"),
+                    instrument: InstrumentId::from("HYPERLIQUID.XYZ.ANTUSDCP"),
+                    side: Side::Buy,
+                },
+                submit: order("reducing-3", "HYPERLIQUID.XYZ.ANTUSDCP", true),
+            })
             .unwrap();
         let refused: Vec<String> = venue
             .poll()
@@ -835,6 +851,8 @@ mod tests {
         let wait = std::time::Duration::from_secs(5);
         assert_eq!(seen.recv_timeout(wait).unwrap(), "plain");
         assert_eq!(seen.recv_timeout(wait).unwrap(), "reducing");
+        assert_eq!(seen.recv_timeout(wait).unwrap(), "reducing-2");
+        assert_eq!(seen.recv_timeout(wait).unwrap(), "reducing-3");
         drop(venue);
         assert!(seen.recv().is_err(), "a refused order reached the worker");
     }

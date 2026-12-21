@@ -46,6 +46,7 @@ mod modify;
 mod replies;
 mod settle;
 
+use super::MarketKind;
 use super::signing::HyperliquidSigner;
 use super::units::OrderUnits;
 use super::wire::Wire;
@@ -148,6 +149,8 @@ struct Order {
     internal_order_id: InternalOrderId,
     side: Side,
     tif: &'static str,
+    /// Sent as `r`: the venue lets the order only reduce the position.
+    reduce_only: bool,
     price: String,
     /// In lots.
     quantity: u64,
@@ -344,6 +347,12 @@ impl HyperliquidOrders {
                 request.internal_order_id
             )));
         }
+        if request.reduce_only && self.units.kind() != MarketKind::Perp {
+            return Err(RejectReason::InvalidOrder(format!(
+                "a Hyperliquid reduce_only order needs a perp, not {}",
+                self.instrument
+            )));
+        }
         let resting = matches!(
             (request.order_type, request.time_in_force),
             (OrderType::Limit, TimeInForce::Gtc)
@@ -378,6 +387,7 @@ impl HyperliquidOrders {
                 internal_order_id: request.internal_order_id.clone(),
                 side: request.side,
                 tif,
+                reduce_only: request.reduce_only,
                 price,
                 quantity,
                 submitted_ms: now / 1_000_000,
@@ -605,7 +615,7 @@ impl HyperliquidOrders {
             ("b", Wire::Bool(order.side == Side::Buy)),
             ("p", Wire::Str(order.price.clone())),
             ("s", Wire::Str(self.units.quantity_text(order.quantity))),
-            ("r", Wire::Bool(false)),
+            ("r", Wire::Bool(order.reduce_only)),
             (
                 "t",
                 Wire::Map(vec![(
