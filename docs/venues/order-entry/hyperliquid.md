@@ -114,7 +114,7 @@ Shutdown:
 | **Ambiguous modify history** | Fatal | If multiple unanswered requests match the same venue order after reconnect, cancel and stop to avoid misattributing fills. |
 | **Lost or silent WS** | Recoverable | Routine (Hyperliquid drops sockets without notice): rejects submits meanwhile, reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position, and re-arms `scheduleCancel` if enabled |
 | **Failed `scheduleCancel` refresh** | Recoverable | Treated as health failure: triggers reconnect recovery; fatal if `scheduleCancel` cannot be re-armed |
-| **Unexpected open order on this coin** | Recoverable | Block new orders, cancel by venue order ID, and reconcile. An unresolved order or unexpected fill stops the worker. |
+| **Unexpected open order on this coin** | Recoverable | Block new orders, cancel by venue order ID, and reconcile. An unresolved order or unexpected fill stops the worker. A late update for one of the last 2,000 orders this session ended is not one, and is dropped. |
 | **Unknown fill or unexplained state** | Fatal | Socket cancels + REST open-orders sweep and stop |
 | **Account liquidation** | Fatal | Socket cancels + REST sweep and stop (fills against another user's liquidation are normal) |
 | **Unsettled sent order** | Fatal | Keep the remaining quantity reserved, report unresolved IDs, attempt socket cancels and a REST sweep, and stop |

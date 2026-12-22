@@ -35,8 +35,6 @@ pub(super) struct ModifyGroup {
     /// Failed placements can have a history row even though their post
     /// errors gave us no oid to retire. Track their price and size.
     pub(super) rejected_without_oid: std::collections::HashSet<(String, u64)>,
-    /// Recently ended oids that can reappear in historicalOrders.
-    pub(super) retired: std::collections::VecDeque<u64>,
 }
 
 impl HyperliquidOrders {
