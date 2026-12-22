@@ -9,7 +9,8 @@
 //!
 //! Cancels leave first, then placements that reduce the position, then the
 //! rest. Ready cancels share `batch-cancel` frames while their own rate cap
-//! allows, and go one by one otherwise.
+//! allows, and go one by one otherwise. Frames ready together leave in one
+//! write.
 //!
 //! Bitget drops a connection after 24 hours, so after 23 a second one is opened
 //! and subscribed while the first keeps trading; both are read until the session
@@ -26,6 +27,8 @@
 //! then only our own orders may be cancelled, by their IDs, and the switch
 //! stays armed.
 
+#[cfg(test)]
+mod flush_tests;
 pub(super) mod pacer;
 mod recovery;
 pub(crate) mod rest;
@@ -39,8 +42,8 @@ use super::signing::BitgetCredentials;
 use super::units::OrderUnits;
 use super::{BitgetNetwork, MarketDefinition, MarketId, block_on, fetch_definitions};
 use crate::live_session::{
-    RecoveryLimits, SessionEnd, Socket, connect, disconnected, fatal, read_frame, send_text,
-    spawn_session_with, within,
+    RecoveryLimits, SessionEnd, Socket, connect, disconnected, fatal, feed_text, flush_socket,
+    pin_order_entry_thread, read_frame, send_text, spawn_session_with, within,
 };
 use crate::resting_at_startup::cancel_resting_at_startup;
 use crate::worker::{
@@ -50,7 +53,7 @@ use futures_util::future::{Fuse, FusedFuture};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use monte_core::endpoint_url::{EndpointTransport, check_endpoint_url};
-use monte_core::{InstrumentId, InternalOrderId};
+use monte_core::{InstrumentId, InternalOrderId, Timestamp};
 use monte_execution::{ExecutionError, RejectReason};
 use serde_json::{Value, json};
 use std::convert::Infallible;
@@ -63,6 +66,8 @@ use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 const VENUE: &str = "Bitget";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most request frames one write carries.
+const MAX_BATCHED_FRAMES: usize = 16;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 /// The account-wide dead-man switch's countdown.
 const DEAD_MAN_SWITCH_SECS: u64 = 30;
@@ -149,6 +154,7 @@ pub(super) fn spawn_live_venue_with(
 ) -> Result<(WorkerVenue, MarketDefinition), ExecutionError> {
     let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
     let start = move |runtime: &_, output| {
+        pin_order_entry_thread()?;
         let started = start(runtime, config, limits, timing, received, output);
         started.map(|(definition, session)| (definition, session.run()))
     };
@@ -723,33 +729,65 @@ impl Session {
     /// Write every queued request the pacing allows, in priority order; an
     /// opening placement also waits for the dead-man switch to guard it.
     async fn flush(&mut self) -> Result<(), SessionEnd> {
-        while self.orders.in_flight.len() < MAX_IN_FLIGHT {
-            let clock = self.epoch.elapsed();
-            let now = self.now();
-            let frame = match self.orders.ready_cancels() {
-                0 => {
-                    let Some(reduces) = self.orders.next_placement_reduces() else {
-                        return Ok(());
-                    };
-                    if !reduces && self.openings_locked() {
-                        return Ok(());
-                    }
-                    match self.pacer.place(reduces, clock) {
-                        PacerDecision::Defer { .. } => return Ok(()),
-                        PacerDecision::Allow { .. } => self.orders.build_submit(!reduces, now),
-                    }
-                }
-                ready => match self.pacer.cancel(ready, clock) {
-                    PacerDecision::Defer { .. } => return Ok(()),
-                    PacerDecision::Allow { orders } => self.orders.build_cancel(orders, now),
-                },
-            };
-            let Some(frame) = frame else {
-                return Ok(());
-            };
-            self.send(frame).await?;
-        }
+        while self.flush_batch().await? == MAX_BATCHED_FRAMES {}
         Ok(())
+    }
+
+    /// Write up to [`MAX_BATCHED_FRAMES`] of those requests at once, and return
+    /// how many there were.
+    ///
+    /// The orders count a request as written once its frame is taken, so each
+    /// is taken only as it is fed. If the write fails anywhere, Bitget may
+    /// have any of those taken: all stay in flight for recovery to settle,
+    /// and the rest stay queued, known never to have been sent.
+    async fn flush_batch(&mut self) -> Result<usize, SessionEnd> {
+        let mut next = self.next_frame();
+        if next.is_none() {
+            return Ok(0);
+        }
+        let mut taken: Vec<(Timestamp, Vec<InternalOrderId>)> = Vec::new();
+        let write = async {
+            while let Some(frame) = next.take() {
+                taken.push((now_timestamp_ns(), frame.ids));
+                feed_text(&mut self.live.socket, frame.text).await?;
+                if taken.len() < MAX_BATCHED_FRAMES {
+                    next = self.next_frame();
+                }
+            }
+            flush_socket(&mut self.live.socket).await
+        };
+        let result = within(WRITE_TIMEOUT, "Bitget order write", write).await;
+        let done = result.is_ok().then(now_timestamp_ns);
+        for (start, ids) in &taken {
+            self.untimed.sent(&self.output, ids, *start, done);
+        }
+        result.map_err(|error| disconnected(format!("{VENUE} send failed: {error}")))?;
+        Ok(taken.len())
+    }
+
+    /// Take the next queued request if it may be written now.
+    fn next_frame(&mut self) -> Option<Frame> {
+        if self.orders.in_flight.len() >= MAX_IN_FLIGHT {
+            return None;
+        }
+        let clock = self.epoch.elapsed();
+        let now = self.now();
+        match self.orders.ready_cancels() {
+            0 => {
+                let reduces = self.orders.next_placement_reduces()?;
+                if !reduces && self.openings_locked() {
+                    return None;
+                }
+                match self.pacer.place(reduces, clock) {
+                    PacerDecision::Defer { .. } => None,
+                    PacerDecision::Allow { .. } => self.orders.build_submit(!reduces, now),
+                }
+            }
+            ready => match self.pacer.cancel(ready, clock) {
+                PacerDecision::Defer { .. } => None,
+                PacerDecision::Allow { orders } => self.orders.build_cancel(orders, now),
+            },
+        }
     }
 
     async fn send(&mut self, frame: Frame) -> Result<(), SessionEnd> {

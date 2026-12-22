@@ -7,6 +7,13 @@
 //! Each venue keeps its own session loop and recovery: how it pings, batches
 //! requests, settles orders, and cancels on a fatal all differ.
 
+mod pin_cpu;
+mod quick_ack;
+
+use self::pin_cpu::leave_pinned_cpu;
+pub(crate) use self::pin_cpu::pin_order_entry_thread;
+use self::quick_ack::QuickAckStream;
+use crate::tcp_dial::dial;
 use crate::worker::{CommandQueue, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns};
 use monte_execution::{ExecutionError, FatalKind, RejectReason};
 use futures_util::{SinkExt, StreamExt};
@@ -18,10 +25,14 @@ use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, Message, Utf8Bytes};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 
-pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// A private websocket, open on the nearest of its venue's addresses
+/// ([`dial`]) and ACKing the venue's messages at once ([`QuickAckStream`]).
+pub(crate) type Socket = WebSocketStream<MaybeTlsStream<QuickAckStream<TcpStream>>>;
 
 /// Bounds opening a websocket.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -47,6 +58,7 @@ where
     let venue = WorkerVenue::spawn(name, thread_name, commands, move |output| {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .on_thread_start(leave_pinned_cpu)
             .build()
         {
             Ok(runtime) => runtime,
@@ -321,66 +333,42 @@ pub(crate) async fn post_json(
 /// zeroed in full on every read even though TLS records are at most 16 KiB.
 const WEBSOCKET_READ_BUFFER_BYTES: usize = 16 * 1024;
 
-#[cfg(target_os = "linux")]
-const BUSY_POLL_USECS: libc::c_int = 50;
-
-#[cfg(target_os = "linux")]
-fn tune_tcp_socket(socket: &Socket) {
-    use std::os::fd::AsRawFd;
-    let fd = match socket.get_ref() {
-        MaybeTlsStream::Plain(tcp) => tcp.as_raw_fd(),
-        MaybeTlsStream::Rustls(tls) => tls.get_ref().0.as_raw_fd(),
-        _ => return,
-    };
-    let usecs: libc::c_int = BUSY_POLL_USECS;
-    let one: libc::c_int = 1;
-    // SAFETY: setsockopt on the TCP socket owned by `socket`, with int values.
-    // Failures are non-fatal and simply leave kernel defaults in place.
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_BUSY_POLL,
-            (&usecs as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_QUICKACK,
-            (&one as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn tune_tcp_socket(_socket: &Socket) {}
+/// How much [`feed_text`] gathers before it writes without waiting for
+/// [`flush_socket`]: one TLS record's worth.
+const WEBSOCKET_WRITE_BUFFER_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn connect(url: &str) -> Result<Socket, String> {
-    let config = tungstenite::protocol::WebSocketConfig::default()
-        .read_buffer_size(WEBSOCKET_READ_BUFFER_BYTES);
-    let (socket, _) = within(CONNECT_TIMEOUT, url, async {
-        connect_async_with_config(url, Some(config), true)
-            .await
-            .map_err(|error| {
-                // A refused upgrade says why in its body, e.g. that trading is
-                // not available from this host's region.
-                let body = match &error {
-                    tungstenite::Error::Http(response) => response
-                        .body()
-                        .as_deref()
-                        .map(|body| format!(": {}", String::from_utf8_lossy(body))),
-                    _ => None,
-                };
-                format!(
-                    "cannot connect to {url}: {error}{}",
-                    body.unwrap_or_default()
-                )
-            })
+    within(CONNECT_TIMEOUT, url, async {
+        connect_request(url).await.map_err(|error| {
+            // A refused upgrade says why in its body, e.g. that trading is
+            // not available from this host's region.
+            let body = match &error {
+                tungstenite::Error::Http(response) => response
+                    .body()
+                    .as_deref()
+                    .map(|body| format!(": {}", String::from_utf8_lossy(body))),
+                _ => None,
+            };
+            format!(
+                "cannot connect to {url}: {error}{}",
+                body.unwrap_or_default()
+            )
+        })
     })
-    .await?;
-    tune_tcp_socket(&socket);
+    .await
+}
+
+/// [`connect`] for a request with headers of its own; the caller bounds how
+/// long it may take.
+pub(crate) async fn connect_request(
+    request: impl IntoClientRequest,
+) -> Result<Socket, tungstenite::Error> {
+    let request = request.into_client_request()?;
+    let tcp = QuickAckStream::new(dial(request.uri()).await?);
+    let config = WebSocketConfig::default()
+        .read_buffer_size(WEBSOCKET_READ_BUFFER_BYTES)
+        .write_buffer_size(WEBSOCKET_WRITE_BUFFER_BYTES);
+    let (socket, _) = client_async_tls_with_config(request, tcp, Some(config), None).await?;
     Ok(socket)
 }
 
@@ -425,6 +413,21 @@ pub(crate) async fn send_text(
         .send(Message::Text(text.into()))
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Queue `text` on `socket` without writing it yet: [`flush_socket`] writes
+/// everything queued at once. After an error in either, any part of what was
+/// queued may have been sent.
+pub(crate) async fn feed_text(
+    socket: &mut Socket,
+    text: impl Into<Utf8Bytes>,
+) -> Result<(), String> {
+    let queued = socket.feed(Message::Text(text.into())).await;
+    queued.map_err(|error| error.to_string())
+}
+
+pub(crate) async fn flush_socket(socket: &mut Socket) -> Result<(), String> {
+    socket.flush().await.map_err(|error| error.to_string())
 }
 
 pub(crate) async fn send_json(socket: &mut Socket, message: &Value) -> Result<(), String> {
@@ -490,6 +493,8 @@ mod tests {
     use monte_execution::{CancelOrderRequest, ExecutionVenue, OrderEvent};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
 
     #[test]
     fn balance_confirmed_checks_tolerance_deadline_and_finiteness() {
@@ -523,6 +528,60 @@ mod tests {
         };
         assert_eq!(balance(Ok(1.5)), FatalKind::PositionMismatch);
         assert_eq!(balance(Err("timed out".into())), FatalKind::Transport);
+    }
+
+    /// The upgrade names the host the URL does, not the address dialed, and
+    /// the socket reads and writes 16 KiB at a time.
+    #[tokio::test]
+    async fn an_upgrade_names_the_host_of_its_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut host = None;
+            let read = |request: &tungstenite::handshake::server::Request, response| {
+                host = request.headers().get("host").cloned();
+                Ok(response)
+            };
+            let socket = tokio_tungstenite::accept_hdr_async(tcp, read).await;
+            (host.unwrap(), socket.unwrap())
+        });
+        let url = format!("ws://localhost:{port}/private");
+        let socket = connect(&url).await.unwrap();
+        let (host, _venue) = server.await.unwrap();
+        assert_eq!(host, format!("localhost:{port}"));
+        let config = socket.get_config();
+        assert_eq!(config.read_buffer_size, 16 * 1024);
+        assert_eq!(config.write_buffer_size, 16 * 1024);
+    }
+
+    /// So does the TLS handshake, for the certificate the venue shows.
+    #[tokio::test]
+    async fn a_tls_handshake_names_the_host_of_its_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut hello = Vec::with_capacity(16 * 1024);
+            tcp.read_buf(&mut hello).await.unwrap();
+            hello
+        });
+        let error = connect(&format!("wss://localhost:{port}/")).await;
+        assert!(error.is_err(), "the server hung up on the handshake");
+        let hello = server.await.unwrap();
+        assert!(hello.windows(9).any(|bytes| bytes == b"localhost"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_connect_names_the_url_and_what_the_address_said() {
+        // Bound, so that nothing else takes the port, but not listening.
+        let bound = tokio::net::TcpSocket::new_v4().unwrap();
+        bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = bound.local_addr().unwrap();
+        let url = format!("ws://{address}/private");
+        let error = connect(&url).await.err().unwrap();
+        assert!(error.contains(&url), "{error}");
+        assert!(error.contains(&format!("{address}: ")), "{error}");
     }
 
     #[test]

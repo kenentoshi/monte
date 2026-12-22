@@ -35,8 +35,9 @@ use super::signing::{
 use super::units::{QTY_SCALE, signed_lots_to_contracts};
 use super::{KalshiCategory, KalshiEnvironment};
 use crate::live_session::{
-    RecoveryLimits, SessionEnd, Socket, drain_commands_after_fatal, drain_commands_during_recovery,
-    retry_until_or_shutdown, send_text, spawn_session_with, wait_poll_commands,
+    RecoveryLimits, SessionEnd, Socket, connect_request, drain_commands_after_fatal,
+    drain_commands_during_recovery, retry_until_or_shutdown, send_text, spawn_session_with,
+    wait_poll_commands,
 };
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::wallet_balances::WalletBalance;
@@ -1010,7 +1011,7 @@ async fn connect_and_subscribe_user_ws(
         HeaderValue::from_str(&auth.signature).map_err(|e| e.to_string())?,
     );
 
-    let (mut socket, _) = tokio_tungstenite::connect_async(req)
+    let mut socket = connect_request(req)
         .await
         .map_err(|e| format!("Kalshi User WS connect to {ws_url} failed: {e}"))?;
 

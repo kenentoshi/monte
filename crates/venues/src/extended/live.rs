@@ -11,7 +11,7 @@ use super::signing::{OrderSettlementInput, StarkSigner, parse_felt_hex, sign_ord
 use super::units::MarketUnits;
 use super::{MarketKind, USER_AGENT, instrument_id_for_market};
 use crate::live_session::{
-    SessionEnd, disconnected, drain_commands_during_recovery, fatal,
+    SessionEnd, connect_request, disconnected, drain_commands_during_recovery, fatal,
     reject_command_during_recovery, spawn_session_with,
 };
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
@@ -151,7 +151,7 @@ async fn connect_account_ws(
         HeaderName::from_static("user-agent"),
         HeaderValue::from_static(USER_AGENT),
     );
-    let (ws, _) = timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req))
+    let ws = timeout(CONNECT_TIMEOUT, connect_request(req))
         .await
         .map_err(|_| format!("Extended account WS connect timed out: {url}"))?
         .map_err(|err| format!("Extended account WS connect failed: {err}"))?;
