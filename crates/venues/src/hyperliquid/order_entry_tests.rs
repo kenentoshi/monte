@@ -2232,7 +2232,7 @@ fn an_ioc_ends_once_however_its_streams_interleave() {
         for (reply_at, fill_at) in (0..=2).flat_map(|r| (0..=3).map(move |f| (r, f))) {
             for cloid_sent in [true, false] {
                 // Without a cloid only the reply tells whose the oid is.
-                if !cloid_sent && (reply_at > 0 || fill_at == 0) {
+                if !cloid_sent && reply_at > 0 {
                     continue;
                 }
                 let case = format!("{status}, reply {reply_at}, fill {fill_at}, {cloid_sent}");
