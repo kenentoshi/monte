@@ -974,3 +974,229 @@ fn refresh_config_subscribes_new_markets_on_both_lanes_and_guards_sbe_url_change
         },
     );
 }
+
+fn linear_trade(id: usize) -> JsonValue {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    json!({
+        "topic": "publicTrade.DOGEUSDT", "type": "snapshot", "ts": now_ms,
+        "data": [{
+            "T": now_ms, "s": "DOGEUSDT", "S": "Buy", "v": "10", "p": "0.2",
+            "L": "PlusTick", "i": id.to_string(), "BT": false, "seq": id
+        }]
+    })
+}
+
+/// Wait out the end of a minute: an image made due by hand comes due again on
+/// the boundary, which a test counting images must not cross.
+fn clear_the_minute_boundary() {
+    let now_ns = now_timestamp_ns().unwrap();
+    let left = Duration::from_nanos((next_image_ns(now_ns) - now_ns) as u64);
+    if left < Duration::from_secs(5) {
+        std::thread::sleep(left);
+    }
+}
+
+/// The instruments of the envelopes a recorder publishes, in order, when
+/// `books` markets' minute images come due as the venue starts on `steps`, a
+/// millisecond apart. Checks that every image went out, once, as its market's
+/// second envelope.
+fn publish_with_images_due(name: &str, books: usize, steps: Vec<Vec<JsonValue>>) -> Vec<String> {
+    // The recorder's own runtime: its one thread also polls the sockets.
+    let runtime = crate::feed_thread::runtime(false).unwrap();
+    let subscribes = (2 * (books + 1)).div_ceil(MAX_SUBSCRIBE_ARGS_PER_REQUEST);
+    let (linear, _) = runtime.block_on(crate::latency_bench::paced_socket(subscribes, steps));
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let symbols: Vec<String> = (0..books).map(|n| format!("BOOK{n}USDT")).collect();
+    with_bybit_vars(
+        &runtime,
+        name,
+        &[("linear", "DOGEUSDT")],
+        ("ws://unused", &linear),
+        Some("perp"),
+        &[
+            ("BYBIT_ORDERBOOK_DEPTHS", Some("50")),
+            ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+        ],
+        |root| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            let schema = include_str!("../../schemas/bybit_market_event.avsc");
+            let schema = Box::leak(Box::new(Schema::parse_str(schema).unwrap()));
+            let mut app = CategoryApp::from_config(config.clone(), schema)
+                .unwrap()
+                .remove(0);
+            let side = |sign: f64| {
+                (1..=1_500)
+                    .map(|n| {
+                        [
+                            format!("{:.1}", 5_000.0 + sign * n as f64 * 0.1),
+                            "1.5".into(),
+                        ]
+                    })
+                    .collect::<Vec<[String; 2]>>()
+            };
+            for symbol in &symbols {
+                let mut market = config.markets[0].clone();
+                market.symbol = symbol.clone();
+                market.instrument_symbol = format!("{symbol}P");
+                app.add_market(&config, market).unwrap();
+                let now_ns = now_timestamp_ns().unwrap();
+                let snapshot = json!({
+                    "topic": format!("orderbook.50.{symbol}"), "type": "snapshot",
+                    "ts": now_ns / 1_000_000, "cts": now_ns / 1_000_000,
+                    "data": {"s": symbol, "b": side(-1.0), "a": side(1.0), "u": 1, "seq": 1}
+                });
+                let lane = WsLane::Fast(FastProtocol::Json);
+                app.handle_text(&snapshot.to_string(), lane, now_ns)
+                    .unwrap();
+                app.flush_live().unwrap();
+                app.markets.get_mut(symbol).unwrap().next_image_ns = Some(0);
+            }
+            clear_the_minute_boundary();
+            run_until_done(&runtime, || app.run_loop(true)).expect_err("closed");
+            app.flush_live().unwrap();
+            app.close_writers().unwrap();
+            for symbol in &symbols {
+                let files =
+                    segment_files(&root.join("market_data/bybit/linear/events").join(symbol));
+                let rows = files.iter().map(|file| crate::test_env::segment_rows(file));
+                assert_eq!(rows.sum::<usize>(), 2, "{symbol}'s snapshot and image");
+            }
+        },
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let mut sequences: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut published = Vec::new();
+    for payload in payloads.lock().unwrap().iter() {
+        let envelope: JsonValue = serde_json::from_slice(payload).unwrap();
+        // The publisher's instrument lists carry no sequence.
+        let Some(sequence) = envelope["publisher_sequence"].as_u64() else {
+            continue;
+        };
+        let instrument = envelope["instrument"].as_str().unwrap().to_owned();
+        sequences
+            .entry(instrument.clone())
+            .or_default()
+            .push(sequence);
+        published.push(instrument);
+    }
+    let trades = sequences.remove("DOGEUSDTP").unwrap();
+    assert_eq!(trades, (0..trades.len() as u64).collect::<Vec<_>>());
+    assert_eq!(sequences.len(), books);
+    assert!(
+        sequences.values().all(|image| image == &[0, 1]),
+        "{sequences:?}"
+    );
+    published.split_off(books)
+}
+
+/// Markets' minute images come due together, but the updates that arrive
+/// while one is written go out before the next.
+#[test]
+fn live_updates_go_out_between_minute_images() {
+    let steps = (0..400).map(|id| vec![linear_trade(id)]).collect();
+    let published = publish_with_images_due("bybit_image_turns", 16, steps);
+    let runs = published.split(|instrument| instrument == "DOGEUSDTP");
+    let longest = runs.map(<[String]>::len).max().unwrap();
+    assert!(longest <= 8, "{longest} of 16 images in a row");
+}
+
+/// A socket that never runs dry delays the images but does not stop them.
+#[test]
+fn a_flood_of_frames_does_not_stop_the_minute_images() {
+    let flood = (0..30_000).map(linear_trade).collect();
+    let published = publish_with_images_due("bybit_image_flood", 4, vec![flood]);
+    let last = published
+        .iter()
+        .rposition(|instrument| instrument != "DOGEUSDTP")
+        .unwrap();
+    assert!(
+        last < published.len() / 2,
+        "the last image went out {last} envelopes into {}",
+        published.len()
+    );
+}
+
+/// A minute image's envelope, byte for byte, and its archive row: what
+/// consumers and replay read does not depend on the turn that writes it.
+#[test]
+fn a_minute_images_envelope_and_row_are_fixed() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    with_bybit_vars(
+        &runtime,
+        "bybit_image_bytes",
+        &[("linear", "DOGEUSDT")],
+        ("ws://unused", "ws://unused"),
+        Some("perp"),
+        &[
+            ("BYBIT_ORDERBOOK_DEPTHS", Some("50")),
+            ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+        ],
+        |root| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            let schema = include_str!("../../schemas/bybit_market_event.avsc");
+            let schema = Box::leak(Box::new(Schema::parse_str(schema).unwrap()));
+            let mut app = CategoryApp::from_config(config, schema).unwrap().remove(0);
+            let received_ns = now_timestamp_ns().unwrap();
+            let image_ns = next_image_ns(received_ns);
+            let ms = received_ns / 1_000_000;
+            let snapshot = json!({
+                "topic": "orderbook.50.DOGEUSDT", "type": "snapshot", "ts": ms, "cts": ms,
+                "data": {"s": "DOGEUSDT", "u": 7, "seq": 9,
+                         "b": [["0.2", "5"], ["0.1999", "7"]], "a": [["0.2001", "6"]]}
+            });
+            app.handle_text(
+                &snapshot.to_string(),
+                WsLane::Fast(FastProtocol::Json),
+                received_ns,
+            )
+            .unwrap();
+            app.flush_live().unwrap();
+            app.write_due_images(image_ns).unwrap();
+            app.flush_live().unwrap();
+            app.close_writers().unwrap();
+
+            crate::test_env::captured_envelopes(&payloads, "BYBIT.DOGEUSDTP", 2);
+            let payload = payloads
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|payload| String::from_utf8(payload.clone()).unwrap())
+                .rfind(|payload| payload.contains(r#""publisher_sequence":1,"#))
+                .unwrap();
+            let envelope: JsonValue = serde_json::from_str(&payload).unwrap();
+            let session = envelope["publisher_session_id"].as_str().unwrap();
+            let published_ns = &envelope["published_ts_ns"];
+            assert_eq!(
+                payload,
+                format!(
+                    concat!(
+                        r#"{{"schema_version":1,"feed_id":"BYBIT.DOGEUSDTP.default","exchange":"BYBIT","instrument":"DOGEUSDTP","market_type":"linear","channel":"default","#,
+                        r#""publisher_sequence":1,"publisher_session_id":"{session}","#,
+                        r#""packet_type":"Data","event_ts_ns":{received_ns},"received_ts_ns":{received_ns},"normalized_ts_ns":{received_ns},"#,
+                        r#""source":{{"source_sequence":9}},"#,
+                        r#""updates":[{{"#,
+                        r#""asks":[{{"price":0.2001,"quantity":6.0}}],"#,
+                        r#""bids":[{{"price":0.2,"quantity":5.0}},{{"price":0.1999,"quantity":7.0}}],"type":"BookSnapshot"}}],"#,
+                        r#""published_ts_ns":{published_ns}}}"#,
+                    ),
+                    session = session,
+                    received_ns = received_ns,
+                    published_ns = published_ns,
+                )
+            );
+            let file = segment_files(root).pop().unwrap();
+            let rows = apache_avro::Reader::new(std::fs::File::open(file).unwrap()).unwrap();
+            let row = JsonValue::try_from(rows.last().unwrap().unwrap()).unwrap();
+            assert_eq!(
+                row,
+                json!({
+                    "eventType": "Snapshot", "sequenceNumber": 1, "sourceSequence": 9,
+                    "updateId": null, "bookDepth": null, "timestampNs": image_ns,
+                    "receivedTimestampNs": image_ns, "category": "linear", "symbol": "DOGEUSDT",
+                    "payload": {"bids": [{"price": 0.2, "size": 5.0}, {"price": 0.1999, "size": 7.0}], "asks": [{"price": 0.2001, "size": 6.0}]}
+                })
+            );
+        },
+    );
+}

@@ -50,6 +50,9 @@ const MAX_SUBSCRIBE_ARGS_PER_REQUEST: usize = 10;
 /// Maximum consecutive fast-lane reads before giving the deep lane a turn
 /// when both sockets are continuously ready.
 const MAX_FAST_STREAK: u8 = 4;
+/// Most turns of the run loop the venue's frames take while a minute image is
+/// due, so a socket that never runs dry delays an image but cannot stop it.
+const MAX_FRAME_TURNS_BEFORE_IMAGE: u32 = 32;
 /// Exit if no WebSocket frame arrives within 3x the 20 s ping cadence so the
 /// supervisor restarts a half-open connection.
 const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
@@ -81,6 +84,9 @@ struct WsConn {
     receive_clock: ReceiveClock,
     last_message: Instant,
     lane: WsLane,
+    /// The answer to a ping read this turn, sent once the frames read with
+    /// it are published.
+    pong: Option<Message>,
 }
 
 pub async fn run_from_env() -> Result<()> {
@@ -195,7 +201,7 @@ impl CategoryApp {
     }
 
     async fn run(mut self) -> Result<()> {
-        let result = self.run_loop().await;
+        let result = self.run_loop(false).await;
         let flush_result = self.flush_live();
         let close_result = self.close_writers();
         result.and(flush_result).and(close_result)
@@ -217,10 +223,16 @@ impl CategoryApp {
             receive_clock,
             last_message: Instant::now(),
             lane,
+            pong: None,
         })
     }
 
-    async fn run_loop(&mut self) -> Result<()> {
+    /// Read the venue and publish until shutdown or an error. `images_due`
+    /// looks for due minute images from the first turn rather than the first
+    /// image tick. One market's image is written a turn, after the frames that
+    /// are ready, so an image holds up live updates only as long as it takes
+    /// itself, not as long as every market's.
+    async fn run_loop(&mut self, mut images_due: bool) -> Result<()> {
         let mut shutdown = ShutdownSignal::new()?;
         let fast_lane = WsLane::Fast(self.fast_protocol());
         let mut fast_args = Vec::new();
@@ -258,6 +270,8 @@ impl CategoryApp {
         let mut config_refresh =
             spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
         let mut fast_streak: u8 = 0;
+        // Turns the venue's frames took since the last image, while one is due.
+        let mut frame_turns = 0;
         loop {
             tokio::select! {
                 biased;
@@ -283,7 +297,7 @@ impl CategoryApp {
                     self.close_expired_writers(now_timestamp_ns()?)?;
                 }
                 _ = image_tick.tick(), if periodic_images_enabled() => {
-                    self.write_due_images(now_timestamp_ns()?)?;
+                    images_due = true;
                 }
                 refresh = recv_refresh(&mut config_refresh) => {
                     if let Some(new_config) = refresh {
@@ -301,36 +315,65 @@ impl CategoryApp {
                     &mut fast_conn,
                     deep_conn.as_mut(),
                     fast_streak < MAX_FAST_STREAK,
-                ) => {
+                ), if !images_due || frame_turns < MAX_FRAME_TURNS_BEFORE_IMAGE => {
+                    if images_due {
+                        frame_turns += 1;
+                    }
                     if is_fast {
                         fast_streak = if fast_streak < MAX_FAST_STREAK {
                             fast_streak + 1
                         } else {
                             0
                         };
-                        self.drain_socket(&mut fast_conn, message).await?;
+                        self.drain_socket(&mut fast_conn, message)?;
                     } else {
                         fast_streak = 0;
                         let conn = deep_conn.as_mut().expect("deep connection active");
-                        self.drain_socket(conn, message).await?;
+                        self.drain_socket(conn, message)?;
                     }
+                }
+                // Last, so an image waits for every frame that is ready.
+                // Yielding first lets the runtime poll the sockets, without
+                // which frames that arrived during the last image go unseen.
+                _ = tokio::task::yield_now(), if images_due => {
+                    frame_turns = 0;
+                    images_due = self.write_next_due_image(now_timestamp_ns()?)?;
                 }
             }
             // Publish what the frames, timers and snapshots just handled gathered,
-            // then send any delta-loss resubscribes off the live-publish critical path.
+            // then answer pings and send any delta-loss resubscribes off the
+            // live-publish critical path.
             self.flush_live()?;
-            self.resubscribe_lost_books(&mut fast_conn).await?;
+            self.answer_venue(&mut fast_conn).await?;
             if let Some(conn) = deep_conn.as_mut() {
-                self.resubscribe_lost_books(conn).await?;
+                self.answer_venue(conn).await?;
             }
+        }
+        if images_due {
+            self.write_due_images(now_timestamp_ns()?)?;
         }
 
         Ok(())
     }
 
+    /// Send what this turn owes the venue on `conn`: the answer to a ping,
+    /// then the resubscribes of the books that lost a delta.
+    async fn answer_venue(&mut self, conn: &mut WsConn) -> Result<()> {
+        if let Some(pong) = conn.pong.take() {
+            conn.ws.send(pong).await.with_context(|| {
+                format!(
+                    "failed to send Bybit {} pong ({})",
+                    self.category.as_str(),
+                    conn.lane.label()
+                )
+            })?;
+        }
+        self.resubscribe_lost_books(conn).await
+    }
+
     /// Take every frame ready on `conn` before publishing, so the frames of
     /// one socket read go out as one envelope per market.
-    async fn drain_socket(
+    fn drain_socket(
         &mut self,
         conn: &mut WsConn,
         first_message: Option<Result<Message, WsError>>,
@@ -372,18 +415,7 @@ impl CategoryApp {
                         self.handle_text(text, conn.lane, received_timestamp_ns)?;
                     }
                 },
-                Message::Ping(payload) => {
-                    conn.ws
-                        .send(Message::Pong(payload))
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "failed to send Bybit {} pong ({})",
-                                self.category.as_str(),
-                                conn.lane.label()
-                            )
-                        })?;
-                }
+                Message::Ping(payload) => conn.pong = Some(Message::Pong(payload)),
                 Message::Close(frame) => bail!(
                     "Bybit {} websocket closed by the venue ({}): {frame:?}",
                     self.category.as_str(),
@@ -597,6 +629,12 @@ impl CategoryApp {
 
     /// Write the merged book of each market whose minute image is due.
     fn write_due_images(&mut self, now_ns: i64) -> Result<()> {
+        while self.write_next_due_image(now_ns)? {}
+        Ok(())
+    }
+
+    /// Write one market's image, if any is due. False once none is.
+    fn write_next_due_image(&mut self, now_ns: i64) -> Result<bool> {
         let category = self.category;
         for market in self.markets.values_mut() {
             if market.next_image_ns.is_none_or(|due_ns| now_ns < due_ns) {
@@ -620,8 +658,9 @@ impl CategoryApp {
                 payload: BybitPayload::Snapshot { bids, asks },
             };
             market.append_minute_image(event, last_received_ns)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {

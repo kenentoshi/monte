@@ -1068,3 +1068,348 @@ fn the_minute_image_is_published_live_as_a_whole_book() {
         assert_eq!(books.collect::<Vec<_>>(), want, "snapshot, update, image");
     });
 }
+
+/// A perp recorder of `symbols`, reading `ws_url` and archiving under `root`.
+fn perp_app(root: &std::path::Path, ws_url: &str, symbols: &[String]) -> CategoryApp {
+    let schema = include_str!("../../schemas/bitget_market_event.avsc");
+    let schema = Box::leak(Box::new(Schema::parse_str(schema).unwrap()));
+    let config = Config {
+        data_dir: root.join("bitget"),
+        spot_ws_url: "ws://127.0.0.1:1".to_owned(),
+        perp_ws_url: ws_url.to_owned(),
+        book_channels: vec![BookChannel::Books50],
+        run_seconds: None,
+        segment_duration: None,
+        initial_lookback: Duration::from_secs(60),
+        avro_codec: crate::recorder_common::AvroCodecChoice::Null,
+        category: Some(Category::Perp),
+        markets: symbols
+            .iter()
+            .map(|symbol| MarketConfig {
+                category: Category::Perp,
+                venue_symbol: symbol.clone(),
+                instrument_symbol: format!("{symbol}P"),
+                instrument: format!("BITGET.{symbol}P"),
+                definition_json: "{}".to_owned(),
+            })
+            .collect(),
+    };
+    CategoryApp::from_config(config, schema).unwrap().remove(0)
+}
+
+fn books50(symbol: &str, action: &str, (pseq, seq): (i64, i64), levels: usize) -> JsonValue {
+    let ms = now_timestamp_ns().unwrap() / 1_000_000;
+    let side = |sign: f64| {
+        (1..=levels)
+            .map(|n| {
+                [
+                    format!("{:.1}", 5_000.0 + sign * n as f64 * 0.1),
+                    "1.5".to_owned(),
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "action": action, "ts": ms,
+        "arg": {"instType": "usdt-futures", "topic": "books50", "symbol": symbol},
+        "data": [{"b": side(-1.0), "a": side(1.0), "seq": seq, "pseq": pseq, "ts": ms.to_string()}]
+    })
+}
+
+fn trade(symbol: &str, id: usize) -> JsonValue {
+    let ms = now_timestamp_ns().unwrap() / 1_000_000;
+    json!({
+        "action": "update", "ts": ms,
+        "arg": {"instType": "usdt-futures", "topic": "publicTrade", "symbol": symbol},
+        "data": [{"i": id.to_string(), "p": "5000.1", "v": "0.1", "S": "buy", "T": ms.to_string()}]
+    })
+}
+
+/// The envelopes among `payloads`, in the order they were published.
+fn published(payloads: &std::sync::Mutex<Vec<Vec<u8>>>) -> Vec<JsonValue> {
+    let payloads = payloads.lock().unwrap();
+    let envelopes = payloads
+        .iter()
+        .map(|payload| serde_json::from_slice(payload).unwrap());
+    envelopes
+        .filter(|envelope: &JsonValue| envelope["publisher_sequence"].is_u64())
+        .collect()
+}
+
+/// Wait up to five seconds for `count` envelopes, and return what there is.
+fn await_published(payloads: &std::sync::Mutex<Vec<Vec<u8>>>, count: usize) -> Vec<JsonValue> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let envelopes = published(payloads);
+        if envelopes.len() >= count || std::time::Instant::now() >= deadline {
+            return envelopes;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Every write to the venue waits on its socket, so a turn's envelopes go out
+/// before the answer to a ping and before a lost book's resubscribe.
+#[test]
+fn a_turn_publishes_before_it_writes_to_the_venue() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let env = [("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))];
+    with_recorder_env::<JsonValue>("bitget_turn_order", &[], &env, |root| {
+        let symbols = ["BTCUSDT".to_owned(), "ETHUSDT".to_owned()];
+        let mut app = perp_app(root, "ws://unused", &symbols);
+        let received_ns = now_timestamp_ns().unwrap();
+        for frame in [
+            books50("BTCUSDT", "snapshot", (0, 100), 2),
+            books50("BTCUSDT", "update", (105, 106), 1),
+            trade("ETHUSDT", 1),
+        ] {
+            app.handle_text(&frame.to_string(), received_ns).unwrap();
+        }
+        // The venue takes a message only once both envelopes are out.
+        let mut sent = Vec::new();
+        let venue = futures_util::sink::unfold((), |(), message: Message| {
+            assert_eq!(
+                await_published(&payloads, 2).len(),
+                2,
+                "{message} went first"
+            );
+            sent.push(message);
+            std::future::ready(Ok::<_, WsError>(()))
+        });
+        let pong = Message::Pong("7".into());
+        runtime
+            .block_on(app.finish_turn(&mut std::pin::pin!(venue), Some(pong.clone())))
+            .unwrap();
+        assert_eq!(sent[0], pong);
+        let requests: Vec<_> = sent[1..]
+            .iter()
+            .map(|request| {
+                let request: JsonValue = serde_json::from_str(request.to_text().unwrap()).unwrap();
+                (request["op"].clone(), request["args"][0]["symbol"].clone())
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                (json!("unsubscribe"), json!("BTCUSDT")),
+                (json!("subscribe"), json!("BTCUSDT"))
+            ]
+        );
+        app.close_writers().unwrap();
+    });
+}
+
+/// One market's lost book does not hold up the other markets' updates read
+/// with it: they are published before the resubscribe reaches the venue.
+#[test]
+fn a_lost_book_resubscribes_after_the_updates_read_with_it() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let ws_url = format!("ws://{}", listener.local_addr().unwrap());
+    let venue = runtime.spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        ws.next().await.unwrap().unwrap();
+        let text = |frame: JsonValue| Message::Text(frame.to_string().into());
+        ws.send(text(books50("BTCUSDT", "snapshot", (0, 100), 2)))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // One write, so one socket read: the gap, then the other market's trades.
+        ws.feed(text(books50("BTCUSDT", "update", (105, 106), 1)))
+            .await
+            .unwrap();
+        for id in 0..40 {
+            ws.feed(text(trade("ETHUSDT", id))).await.unwrap();
+        }
+        ws.flush().await.unwrap();
+        let request = ws.next().await.unwrap().unwrap();
+        let resubscribed_ns = now_timestamp_ns().unwrap();
+        assert!(request.to_text().unwrap().contains("\"unsubscribe\""));
+        ws.send(Message::Close(None)).await.unwrap();
+        while ws.next().await.is_some() {}
+        resubscribed_ns
+    });
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let env = [("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))];
+    with_recorder_env::<JsonValue>("bitget_gap_order", &[], &env, |root| {
+        let app = perp_app(root, &ws_url, &["BTCUSDT".to_owned(), "ETHUSDT".to_owned()]);
+        run_until_done(&runtime, || app.run()).expect_err("closed");
+    });
+    let resubscribed_ns = runtime.block_on(venue).unwrap();
+    let envelopes = await_published(&payloads, 3);
+    let trades: Vec<_> = envelopes
+        .iter()
+        .filter(|envelope| envelope["instrument"] == "ETHUSDTP")
+        .collect();
+    assert_eq!(trades.len(), 1, "one read, one envelope");
+    assert_eq!(trades[0]["updates"].as_array().unwrap().len(), 40);
+    let published_ns = trades[0]["published_ts_ns"].as_i64().unwrap();
+    assert!(
+        published_ns <= resubscribed_ns,
+        "the trades waited {} us on the resubscribe",
+        (published_ns - resubscribed_ns) / 1_000
+    );
+}
+
+/// Wait out the end of a minute: an image made due by hand comes due again on
+/// the boundary, which a test counting images must not cross.
+fn clear_the_minute_boundary() {
+    let now_ns = now_timestamp_ns().unwrap();
+    let left = Duration::from_nanos((next_image_ns(now_ns) - now_ns) as u64);
+    if left < Duration::from_secs(5) {
+        std::thread::sleep(left);
+    }
+}
+
+/// The instruments of the envelopes a recorder publishes, in order, when
+/// `books` markets' minute images come due as the venue starts on `steps`, a
+/// millisecond apart. Checks that every image went out, once, as its market's
+/// second envelope.
+fn publish_with_images_due(name: &str, books: usize, steps: Vec<Vec<JsonValue>>) -> Vec<String> {
+    // The recorder's own runtime: its one thread also polls the sockets.
+    let runtime = crate::feed_thread::runtime(false).unwrap();
+    let mut symbols: Vec<String> = (0..books).map(|n| format!("BOOK{n}USDT")).collect();
+    symbols.push("ETHUSDT".to_owned());
+    let subscribes = (2 * symbols.len()).div_ceil(20);
+    let (ws_url, _) = runtime.block_on(crate::latency_bench::paced_socket(subscribes, steps));
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let env = [("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))];
+    let mut rows = Vec::new();
+    with_recorder_env::<JsonValue>(name, &[], &env, |root| {
+        let mut app = perp_app(root, &ws_url, &symbols);
+        for symbol in &symbols[..books] {
+            let snapshot = books50(symbol, "snapshot", (0, 100), 1_500).to_string();
+            app.handle_text(&snapshot, now_timestamp_ns().unwrap())
+                .unwrap();
+            app.flush_live().unwrap();
+            app.markets.get_mut(symbol).unwrap().next_image_ns = Some(0);
+        }
+        clear_the_minute_boundary();
+        run_until_done(&runtime, || app.run_loop(true)).expect_err("closed");
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+        for symbol in &symbols[..books] {
+            let files = segment_files(&root.join("bitget/perp/events").join(symbol));
+            rows.push(
+                files
+                    .iter()
+                    .map(|file| crate::test_env::segment_rows(file))
+                    .sum::<usize>(),
+            );
+        }
+    });
+    assert_eq!(
+        rows,
+        vec![2; books],
+        "each book's snapshot and image archived"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let envelopes = published(&payloads);
+    for symbol in &symbols {
+        let sequences: Vec<_> = envelopes
+            .iter()
+            .filter(|envelope| envelope["instrument"] == format!("{symbol}P").as_str())
+            .map(|envelope| envelope["publisher_sequence"].as_u64().unwrap())
+            .collect();
+        assert_eq!(sequences, (0..sequences.len() as u64).collect::<Vec<_>>());
+        if symbol != "ETHUSDT" {
+            assert_eq!(sequences.len(), 2, "{symbol}'s snapshot and image");
+        }
+    }
+    envelopes[books..]
+        .iter()
+        .map(|envelope| envelope["instrument"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Markets' minute images come due together, but the updates that arrive
+/// while one is written go out before the next.
+#[test]
+fn live_updates_go_out_between_minute_images() {
+    let steps = (0..400).map(|id| vec![trade("ETHUSDT", id)]).collect();
+    let published = publish_with_images_due("bitget_image_turns", 16, steps);
+    let runs = published.split(|instrument| instrument == "ETHUSDTP");
+    let longest = runs.map(<[String]>::len).max().unwrap();
+    assert!(longest <= 8, "{longest} of 16 images in a row");
+}
+
+/// A socket that never runs dry delays the images but does not stop them.
+#[test]
+fn a_flood_of_frames_does_not_stop_the_minute_images() {
+    let flood = (0..30_000).map(|id| trade("ETHUSDT", id)).collect();
+    let published = publish_with_images_due("bitget_image_flood", 4, vec![flood]);
+    let last = published
+        .iter()
+        .rposition(|instrument| instrument != "ETHUSDTP")
+        .unwrap();
+    assert!(
+        last < published.len() / 2,
+        "the last image went out {last} envelopes into {}",
+        published.len()
+    );
+}
+
+/// A minute image's envelope, byte for byte, and its archive row: what
+/// consumers and replay read does not depend on the turn that writes it.
+#[test]
+fn a_minute_images_envelope_and_row_are_fixed() {
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let env = [("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))];
+    with_recorder_env::<JsonValue>("bitget_image_bytes", &[], &env, |root| {
+        let mut app = perp_app(root, "ws://unused", &["ETHUSDT".to_owned()]);
+        let received_ns = now_timestamp_ns().unwrap();
+        let image_ns = next_image_ns(received_ns);
+        let snapshot = books50("ETHUSDT", "snapshot", (0, 100), 2).to_string();
+        app.handle_text(&snapshot, received_ns).unwrap();
+        app.flush_live().unwrap();
+        app.write_due_images(image_ns).unwrap();
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+
+        let envelope = await_published(&payloads, 2).pop().unwrap();
+        let session = envelope["publisher_session_id"].as_str().unwrap();
+        let published_ns = &envelope["published_ts_ns"];
+        let payload = payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|payload| String::from_utf8(payload.clone()).unwrap())
+            .rfind(|payload| payload.contains(r#""publisher_sequence":1,"#))
+            .unwrap();
+        assert_eq!(
+            payload,
+            format!(
+                concat!(
+                    r#"{{"schema_version":1,"feed_id":"BITGET.ETHUSDTP.default","exchange":"BITGET","instrument":"ETHUSDTP","market_type":"perp","channel":"default","#,
+                    r#""publisher_sequence":1,"publisher_session_id":"{session}","#,
+                    r#""packet_type":"Data","event_ts_ns":{received_ns},"received_ts_ns":{received_ns},"normalized_ts_ns":{received_ns},"#,
+                    r#""source":{{"source_sequence":100}},"#,
+                    r#""updates":[{{"#,
+                    r#""asks":[{{"price":5000.1,"quantity":1.5}},{{"price":5000.2,"quantity":1.5}}],"#,
+                    r#""bids":[{{"price":4999.9,"quantity":1.5}},{{"price":4999.8,"quantity":1.5}}],"type":"BookSnapshot"}}],"#,
+                    r#""published_ts_ns":{published_ns}}}"#,
+                ),
+                session = session,
+                received_ns = received_ns,
+                published_ns = published_ns,
+            )
+        );
+        let file = segment_files(root).pop().unwrap();
+        let rows = apache_avro::Reader::new(std::fs::File::open(file).unwrap()).unwrap();
+        let row = JsonValue::try_from(rows.last().unwrap().unwrap()).unwrap();
+        assert_eq!(
+            row,
+            json!({
+                "eventType": "Snapshot", "sequenceNumber": 1, "sourceSequence": 100,
+                "eventTimestampNs": null, "timestampNs": image_ns,
+                "receivedTimestampNs": image_ns, "category": "perp",
+                "venueSymbol": "ETHUSDT", "symbol": "ETHUSDTP",
+                "payload": {"bids": [{"price": 4999.9, "size": 1.5}, {"price": 4999.8, "size": 1.5}], "asks": [{"price": 5000.1, "size": 1.5}, {"price": 5000.2, "size": 1.5}]}
+            })
+        );
+    });
+}
