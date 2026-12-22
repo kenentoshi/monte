@@ -5,8 +5,8 @@ use super::live::{
     spawn_live_venue_with_heartbeat,
 };
 use super::orders::{
-    ACCEPT_WAIT_NS, CancelAction, Cloid, HyperliquidOrders, MAX_BATCH_SIZE, MAX_POSTS_IN_FLIGHT,
-    cloid_text,
+    ACCEPT_WAIT_NS, CancelAction, Cloid, HISTORY_LIMIT, HyperliquidOrders, MAX_BATCH_SIZE,
+    MAX_POSTS_IN_FLIGHT, cloid_text,
 };
 use super::signing::{HyperliquidSigner, parse_vault_address};
 use super::units::OrderUnits;
@@ -1111,6 +1111,35 @@ fn recovery_does_not_assign_an_already_rejected_modify_to_an_identical_order() {
     assert!(!orders.has_open_orders());
 }
 
+/// A modify back to an earlier price looks in history just like the order
+/// that ended there before it.
+#[test]
+fn recovery_does_not_assign_an_ended_order_to_an_identical_unanswered_modify() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    orders.replace(&replace("a", "b", 60_001.), NOW).unwrap();
+    let post = posts(&mut orders).remove(0);
+    events(&mut orders, reply(&post, json!([{"resting":{"oid":78}}])));
+    let row = |oid| update(cloid(1), oid, "canceled", "0.003", "0.003");
+    events(&mut orders, row(77));
+    orders.replace(&replace("b", "c", 60_000.), NOW).unwrap();
+    posts(&mut orders);
+    orders.lose_connection(NOW);
+
+    let mut history = row(77)["data"].clone();
+    assert!(orders.settle_history(&history, NOW).unwrap().is_empty());
+    let rows = history.as_array_mut().unwrap();
+    rows.push(row(79)["data"][0].clone());
+    let settled = orders.settle_history(&history, NOW).unwrap();
+    assert!(
+        matches!(
+            settled.first().map(|event| &event.event),
+            Some(OrderEvent::Accepted { internal_order_id, venue_order_id, .. })
+                if internal_order_id.as_str() == "c" && venue_order_id.to_string() == "79"
+        ),
+        "{settled:?}"
+    );
+}
 #[test]
 fn recovery_does_not_guess_between_identical_unanswered_modifies() {
     let mut orders = orders();
@@ -2178,6 +2207,314 @@ fn an_order_filled_on_arrival_ends_with_its_fills() {
     assert!(!orders.has_open_orders());
 }
 
+/// `message`, an `orderUpdates` entry, without the order's cloid.
+fn without_cloid(mut message: Value) -> Value {
+    message["data"][0]["order"]["cloid"] = Value::Null;
+    message
+}
+
+/// The reply to an IOC that filled `total` on arrival, as oid 77.
+fn ioc_filled(post: &Value, total: &str) -> Value {
+    reply(
+        post,
+        json!([{"filled": {"totalSz": total, "avgPx": "60000.0", "oid": 77}}]),
+    )
+}
+
+/// The reply, `orderUpdates`, and `userFills` keep no order between them, so
+/// an IOC filled on arrival, in whole or in part, must end the same way in
+/// every interleaving. Only its own updates keep theirs: `open` first.
+#[test]
+fn an_ioc_ends_once_however_its_streams_interleave() {
+    for (filled, status, remaining) in
+        [("0.001", "filled", "0.0"), ("0.0004", "canceled", "0.0006")]
+    {
+        for (reply_at, fill_at) in (0..=2).flat_map(|r| (0..=3).map(move |f| (r, f))) {
+            for cloid_sent in [true, false] {
+                // Without a cloid only the reply tells whose the oid is.
+                if !cloid_sent && (reply_at > 0 || fill_at == 0) {
+                    continue;
+                }
+                let case = format!("{status}, reply {reply_at}, fill {fill_at}, {cloid_sent}");
+                let mut orders = orders();
+                let post = ioc(&mut orders, "o1");
+                let mut messages: Vec<Value> = [("open", "0.001"), (status, remaining)]
+                    .into_iter()
+                    .map(|(status, left)| update(cloid(1), 77, status, "0.001", left))
+                    .map(|message| {
+                        if cloid_sent {
+                            message
+                        } else {
+                            without_cloid(message)
+                        }
+                    })
+                    .collect();
+                messages.insert(reply_at, ioc_filled(&post, filled));
+                messages.insert(fill_at, fills(vec![fill_json(77, 1, "B", filled, true)]));
+
+                let mut seen = Vec::new();
+                for message in messages {
+                    match orders.on_text(&message.to_string(), NOW) {
+                        Ok(events) => seen.extend(events.into_iter().map(|event| event.event)),
+                        Err(error) => panic!("{case}: {error}"),
+                    }
+                    assert!(orders.unexpected_oids().is_empty(), "{case}");
+                }
+                assert!(
+                    matches!(
+                        seen.as_slice(),
+                        [OrderEvent::Accepted { .. }, OrderEvent::Filled { .. }, rest @ ..]
+                            if match rest {
+                                [] => status == "filled",
+                                [OrderEvent::Expired { .. }] => status == "canceled",
+                                _ => false,
+                            }
+                    ),
+                    "{case}: {seen:?}"
+                );
+                assert!(!orders.has_open_orders(), "{case}");
+                let lots = if status == "filled" { 100 } else { 40 };
+                assert_eq!(orders.position(), lots, "{case}");
+            }
+        }
+    }
+}
+
+/// However an order ended, its own updates can still be in transit.
+#[test]
+fn late_updates_for_an_ended_order_are_dropped() {
+    let endings: [(&str, fn(&mut HyperliquidOrders)); 4] = [
+        ("an IOC filled on arrival", |orders| {
+            let post = ioc(orders, "o1");
+            events(orders, ioc_filled(&post, "0.001"));
+            events(orders, fills(vec![fill_json(77, 1, "B", "0.001", true)]));
+        }),
+        ("an IOC filled in part", |orders| {
+            let post = ioc(orders, "o1");
+            events(orders, ioc_filled(&post, "0.0004"));
+            events(orders, fills(vec![fill_json(77, 1, "B", "0.0004", true)]));
+        }),
+        ("a resting order filled", |orders| {
+            resting(orders, "o1", 0.001, 77);
+            events(orders, fills(vec![fill_json(77, 1, "B", "0.001", false)]));
+        }),
+        ("a cancelled order", |orders| {
+            resting(orders, "o1", 0.001, 77);
+            assert_eq!(
+                orders.cancel(&cancel("o1", Side::Buy)),
+                CancelAction::Queued
+            );
+            posts(orders);
+            events(orders, update(cloid(1), 77, "canceled", "0.001", "0.001"));
+        }),
+    ];
+    for (name, end) in endings {
+        for status in ["filled", "canceled"] {
+            for cloid_sent in [true, false] {
+                let mut orders = orders();
+                end(&mut orders);
+                assert!(!orders.has_open_orders(), "{name}");
+                orders.take_venue_times();
+                let position = orders.position();
+                for status in ["open", status] {
+                    let mut late = update(cloid(1), 77, status, "0.001", "0.0");
+                    if !cloid_sent {
+                        late = without_cloid(late);
+                    }
+                    let seen = orders.on_message(&late, NOW);
+                    assert!(
+                        matches!(&seen, Ok(events) if events.is_empty()),
+                        "{name}, {status}, cloid {cloid_sent}: {seen:?}"
+                    );
+                    assert!(orders.unexpected_oids().is_empty(), "{name}, {status}");
+                }
+                assert!(orders.take_venue_times().is_empty(), "{name}");
+                assert_eq!(orders.position(), position, "{name}");
+                assert!(!orders.has_open_orders(), "{name}");
+                resting(&mut orders, "next", 0.003, 78);
+            }
+        }
+    }
+}
+
+/// The last version of a modified order to end takes the group with it, but
+/// not what is known of the versions before it.
+#[test]
+fn late_updates_for_any_version_of_an_ended_modify_are_dropped() {
+    for (oid, cloid_sent) in [(77, true), (77, false), (78, true), (78, false)] {
+        for status in ["open", "canceled", "filled"] {
+            let mut orders = orders();
+            resting(&mut orders, "a", 0.003, 77);
+            orders.replace(&replace("a", "b", 60_001.0), NOW).unwrap();
+            let post = posts(&mut orders).remove(0);
+            events(&mut orders, reply(&post, json!([{"resting": {"oid": 78}}])));
+            assert_eq!(
+                events(
+                    &mut orders,
+                    update(cloid(1), 77, "canceled", "0.003", "0.003")
+                ),
+                vec![cancel_accepted("a")]
+            );
+            events(
+                &mut orders,
+                fills(vec![fill_json(78, 1, "B", "0.003", false)]),
+            );
+            assert!(!orders.has_open_orders());
+
+            // `open` first: remembered as unexpected, it would make any end
+            // but a cancellation fatal.
+            for status in ["open", status] {
+                let mut late = update(cloid(1), oid, status, "0.003", "0.003");
+                if !cloid_sent {
+                    late = without_cloid(late);
+                }
+                let seen = orders.on_message(&late, NOW);
+                assert!(
+                    matches!(&seen, Ok(events) if events.is_empty()),
+                    "{oid}, {status}, cloid {cloid_sent}: {seen:?}"
+                );
+                assert!(orders.unexpected_oids().is_empty(), "{oid}, {status}");
+            }
+        }
+    }
+}
+
+/// Only the oid an order ended under, with its own cloid or none, is late
+/// news. Anything else on the coin is still an order this run did not place.
+#[test]
+fn an_order_this_run_did_not_place_is_unexpected_whatever_ended_before() {
+    let foreign = Cloid::from(NOW - 1) << 64 | 1;
+    for (case, wire, oid) in [
+        ("another run's order", Some(foreign), 900),
+        ("an order without a cloid", None, 900),
+        (
+            "an ended order's cloid under another oid",
+            Some(cloid(1)),
+            900,
+        ),
+        (
+            "an ended order's oid under another cloid",
+            Some(foreign),
+            77,
+        ),
+    ] {
+        let mut orders = orders();
+        let post = ioc(&mut orders, "o1");
+        events(&mut orders, ioc_filled(&post, "0.001"));
+        events(
+            &mut orders,
+            fills(vec![fill_json(77, 1, "B", "0.001", true)]),
+        );
+        let seen = |status| match wire {
+            Some(wire) => update(wire, oid, status, "0.001", "0.001"),
+            None => without_cloid(update(foreign, oid, status, "0.001", "0.001")),
+        };
+        assert!(events(&mut orders, seen("open")).is_empty(), "{case}");
+        assert!(orders.unexpected_oids().iter().eq([&oid]), "{case}");
+        assert!(orders.has_open_orders(), "{case}");
+        let error = orders.on_message(&seen("filled"), NOW).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unexpected order {oid} ended as filled")),
+            "{case}: {error}"
+        );
+    }
+}
+
+/// An update that names a live order's cloid but an ended order's oid is a
+/// conflict, not late news.
+#[test]
+fn an_ended_orders_oid_does_not_excuse_an_update_for_a_live_order() {
+    let ended = || {
+        let mut orders = orders();
+        resting(&mut orders, "o1", 0.003, 77);
+        events(
+            &mut orders,
+            fills(vec![fill_json(77, 1, "B", "0.003", false)]),
+        );
+        resting(&mut orders, "a", 0.003, 78);
+        orders
+    };
+    let conflict = update(cloid(2), 77, "open", "0.003", "0.003");
+    let error = ended().on_message(&conflict, NOW).unwrap_err();
+    assert!(error.to_string().contains("as oid 77 after 78"), "{error}");
+
+    // A modified order has several oids, so there the oid is unexpected.
+    let mut orders = ended();
+    orders.replace(&replace("a", "b", 60_001.0), NOW).unwrap();
+    let post = posts(&mut orders).remove(0);
+    events(&mut orders, reply(&post, json!([{"resting": {"oid": 79}}])));
+    assert!(events(&mut orders, conflict).is_empty());
+    assert!(orders.unexpected_oids().iter().eq([&77]));
+}
+
+/// A repeated fill is dropped by its trade ID. A new one for an order that
+/// already ended is exposure nothing accounts for, so it stays fatal.
+#[test]
+fn an_ended_order_takes_no_new_fills() {
+    let mut orders = orders();
+    let post = ioc(&mut orders, "o1");
+    events(&mut orders, ioc_filled(&post, "0.001"));
+    let fill = fills(vec![fill_json(77, 1, "B", "0.001", true)]);
+    assert_eq!(events(&mut orders, fill.clone()).len(), 1);
+    assert!(events(&mut orders, fill).is_empty());
+    assert_eq!(orders.position(), 100);
+    let error = orders
+        .on_message(&fills(vec![fill_json(77, 2, "B", "0.001", true)]), NOW)
+        .unwrap_err();
+    assert!(error.to_string().contains("did not place"), "{error}");
+}
+
+/// An `open` without its cloid can beat the reply that says whose it is. The
+/// order's end settles the oid, as nothing after it would.
+#[test]
+fn an_oid_is_no_longer_unexpected_once_it_ends_as_ours() {
+    let mut orders = orders();
+    let post = ioc(&mut orders, "o1");
+    let open = without_cloid(update(cloid(1), 77, "open", "0.001", "0.001"));
+    assert!(events(&mut orders, open).is_empty());
+    assert!(orders.unexpected_oids().iter().eq([&77]));
+    events(&mut orders, ioc_filled(&post, "0.001"));
+    events(
+        &mut orders,
+        fills(vec![fill_json(77, 1, "B", "0.001", true)]),
+    );
+    assert!(orders.unexpected_oids().is_empty());
+    let filled = without_cloid(update(cloid(1), 77, "filled", "0.001", "0.0"));
+    assert!(events(&mut orders, filled).is_empty());
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn only_the_last_orders_to_end_are_remembered() {
+    let mut orders = orders();
+    // One more than are remembered.
+    let oids: Vec<u64> = (1_000..=1_000 + HISTORY_LIMIT as u64).collect();
+    for chunk in oids.chunks(MAX_BATCH_SIZE) {
+        for oid in chunk {
+            orders
+                .submit(&submit(&oid.to_string(), Side::Buy, 60_000.0, 0.001), NOW)
+                .unwrap();
+        }
+        let post = posts(&mut orders).remove(0);
+        let statuses = chunk.iter().map(|oid| json!({"resting": {"oid": oid}}));
+        events(&mut orders, reply(&post, statuses.collect()));
+        let filled = chunk
+            .iter()
+            .map(|oid| fill_json(*oid, *oid, "B", "0.001", false));
+        events(&mut orders, fills(filled.collect()));
+    }
+    assert!(!orders.has_open_orders());
+    for oid in &oids[1..] {
+        let late = without_cloid(update(cloid(1), *oid, "open", "0.001", "0.001"));
+        assert!(events(&mut orders, late).is_empty());
+    }
+    assert!(orders.unexpected_oids().is_empty());
+    let forgotten = without_cloid(update(cloid(1), oids[0], "open", "0.001", "0.001"));
+    events(&mut orders, forgotten);
+    assert!(orders.unexpected_oids().iter().eq([&oids[0]]));
+}
 /// The post's reply accepts the order at once, on our clock; the venue's
 /// `open` update then brings the accept's venue time, as a `VenueTime`.
 #[test]
@@ -3162,6 +3499,89 @@ fn a_lost_connection_reconnects_and_settles_the_missed_fills() {
     assert!(venue.check_health().is_ok());
 }
 
+/// Start the venue and fill an IOC for 0.001 as oid 77, its `orderUpdates`
+/// still to come; returns the venue and those updates.
+fn trading_with_updates_in_transit(
+    socket: &MockSocket,
+    api: &MockApi,
+) -> (crate::worker::WorkerVenue, Value) {
+    let mut venue = spawn(live_config(socket, api), Duration::from_secs(1)).unwrap();
+    let mut request = submit("o1", Side::Buy, 60_000.0, 0.001);
+    request.time_in_force = TimeInForce::Ioc;
+    request.post_only = false;
+    venue.submit(request).unwrap();
+    let post = socket.expect("order");
+    let wire = action(&post)["orders"][0]["c"].as_str().unwrap();
+    let key = Cloid::from_str_radix(&wire[2..], 16).unwrap();
+    socket.send(ioc_filled(&post, "0.001"));
+    socket.send(fills(vec![fill_json(77, 1, "B", "0.001", true)]));
+    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    assert!(matches!(
+        events.as_slice(),
+        [OrderEvent::Accepted { .. }, OrderEvent::Filled { .. }]
+    ));
+    let mut late = update(key, 77, "open", "0.001", "0.001");
+    let filled = update(key, 77, "filled", "0.001", "0.0")["data"][0].clone();
+    late["data"].as_array_mut().unwrap().push(filled);
+    (venue, late)
+}
+
+#[test]
+fn updates_after_an_ioc_filled_do_not_interrupt_trading() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, late) = trading_with_updates_in_transit(&socket, &api);
+    socket.send(late);
+    // The venue reads the late updates before the reply to the next order.
+    venue
+        .submit(submit("o2", Side::Buy, 60_000.0, 0.003))
+        .unwrap();
+    let post = socket.expect("order");
+    socket.send(reply(&post, json!([{"resting": {"oid": 78}}])));
+    let events = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(
+        matches!(
+            events.as_slice(),
+            [OrderEvent::Accepted { internal_order_id, .. }] if internal_order_id.as_str() == "o2"
+        ),
+        "{events:?}"
+    );
+    assert!(venue.check_health().is_ok());
+    assert_eq!(socket.connections.lock().unwrap().len(), 1);
+    assert_eq!(api.route_count("exchange:cancel"), 0);
+}
+
+#[test]
+fn recovery_drops_updates_for_an_order_that_ended_before_the_connection_was_lost() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, late) = trading_with_updates_in_transit(&socket, &api);
+    venue
+        .submit(submit("o2", Side::Buy, 60_000.0, 0.003))
+        .unwrap();
+    let post = socket.expect("order");
+    let wire = action(&post)["orders"][0]["c"].as_str().unwrap();
+    let key = Cloid::from_str_radix(&wire[2..], 16).unwrap();
+    socket.send(reply(&post, json!([{"resting": {"oid": 78}}])));
+    wait_for(&mut venue, |events| !events.is_empty());
+
+    // Recovery cannot finish before it reads the end of `o2`, sent last.
+    let hold = hold_recovery_snapshot(&socket, &api);
+    socket.send(late);
+    socket.send(update(key, 78, "canceled", "0.003", "0.003"));
+    drop(hold);
+    let events = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(
+        matches!(
+            events.as_slice(),
+            [OrderEvent::Expired { internal_order_id, .. }] if internal_order_id.as_str() == "o2"
+        ),
+        "{events:?}"
+    );
+    api.expect_action("scheduleCancel");
+    assert!(venue.check_health().is_ok());
+    assert_eq!(api.route_count("exchange:cancel"), 0);
+}
 /// Commands queued while reconnecting and drained by `try_recv()` at the end
 /// of `recover()` are timed as locally answered so no action record leaks.
 #[test]

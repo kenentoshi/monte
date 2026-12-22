@@ -116,13 +116,13 @@ impl HyperliquidOrders {
             let Some(wire) = row["cloid"].as_str().and_then(super::parse_cloid) else {
                 continue;
             };
-            let Some(group) = self.groups.get(&wire) else {
+            if !self.groups.contains_key(&wire) {
                 continue;
-            };
+            }
             let Some(oid) = row["oid"].as_u64() else {
                 continue;
             };
-            if self.oids.contains_key(&oid) || group.retired.contains(&oid) {
+            if self.oids.contains_key(&oid) || self.retired.contains(oid, Some(wire)) {
                 continue;
             }
             if update["status"] == "open" {

@@ -25,7 +25,10 @@
 //!   cancel can overtake the last fill's report;
 //! - a fill for an `oid` not yet known waits while any placement is
 //!   unacknowledged, since it may be that order's; otherwise it is a fill
-//!   this strategy did not place, which is fatal.
+//!   this strategy did not place, which is fatal;
+//! - an update can come after the reply and the fills ended its order. The
+//!   last oids to end are remembered, so it is not taken for an order this
+//!   strategy did not place.
 //!
 //! An IOC that matches nothing expires rather than being rejected: the venue
 //! calls it a rejection, but it is no fault of the order's.
@@ -46,6 +49,7 @@
 mod grouping;
 mod modify;
 mod replies;
+mod retired;
 mod settle;
 
 use super::MarketKind;
@@ -68,7 +72,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Posts awaiting a reply, below the venue's limit of 100 per connection.
 pub(crate) const MAX_POSTS_IN_FLIGHT: usize = 64;
 /// Number of rows returned by historicalOrders.
-const HISTORY_LIMIT: usize = 2000;
+pub(crate) const HISTORY_LIMIT: usize = 2000;
 
 /// Maximum entries in a single signed `order`, `cancelByCloid`, `cancel`, or
 /// `batchModify` action, keeping every signed action safely below Hyperliquid's
@@ -247,6 +251,8 @@ pub(crate) struct HyperliquidOrders {
     /// Live orders on this coin with no local request, e.g. from a previous run.
     /// Reconcile by venue ID without creating a strategy order or emitting an ack.
     unexpected_oids: BTreeSet<u64>,
+    /// Orders of ours that ended, whose updates can still be in transit.
+    retired: retired::RetiredOids,
     queued_places: Vec<Cloid>,
     /// Wire cloid and local target. The target may end before a slot opens.
     queued_cancels: Vec<CancelTarget>,
@@ -290,6 +296,7 @@ impl HyperliquidOrders {
             cloids: HashMap::new(),
             oids: HashMap::new(),
             unexpected_oids: Default::default(),
+            retired: Default::default(),
             queued_places: Vec::new(),
             queued_cancels: Vec::new(),
             queued_modifies: Vec::new(),
@@ -1055,7 +1062,16 @@ impl HyperliquidOrders {
         self.on_order_update_view(&view, now, events)
     }
 
-    fn untracked_update(&mut self, update: &OrderUpdateView<'_>) -> Result<(), ExecutionError> {
+    /// An update that no live order explains: late news of one that already
+    /// ended here, or an order this strategy did not place.
+    fn untracked_update(
+        &mut self,
+        update: &OrderUpdateView<'_>,
+        wire: Option<Cloid>,
+    ) -> Result<(), ExecutionError> {
+        if update.oid.is_some_and(|oid| self.retired.contains(oid, wire)) {
+            return Ok(());
+        }
         if update.status == "open" {
             let oid = update.oid.ok_or_else(|| {
                 fatal(format!(
@@ -1104,7 +1120,7 @@ impl HyperliquidOrders {
             if update.oid.is_some_and(|oid| self.oids.contains_key(&oid)) {
                 return Ok(());
             }
-            return self.untracked_update(update);
+            return self.untracked_update(update, None);
         };
         let cloid = if let Some(group) = self.groups.get_mut(&wire) {
             if let Some(&key) = update.oid.and_then(|oid| self.oids.get(&oid)) {
@@ -1124,10 +1140,7 @@ impl HyperliquidOrders {
                     group.waiting.push(value);
                     return Ok(());
                 }
-                if update.oid.is_some_and(|oid| group.retired.contains(&oid)) {
-                    return Ok(());
-                }
-                return self.untracked_update(update);
+                return self.untracked_update(update, Some(wire));
             }
         } else if self
             .orders
@@ -1136,7 +1149,7 @@ impl HyperliquidOrders {
         {
             wire
         } else {
-            return self.untracked_update(update);
+            return self.untracked_update(update, Some(wire));
         };
         let at = Stamp::from_ms(update.status_timestamp, now);
         let Some(oid) = update.oid else {
@@ -1419,13 +1432,6 @@ impl HyperliquidOrders {
     fn remove(&mut self, cloid: Cloid) -> Order {
         let order = self.orders.remove(&cloid).expect("removed orders are open");
         if let Some(group) = self.groups.get_mut(&order.wire_cloid) {
-            if let Some(oid) = order.oid {
-                // The venue returns at most 2,000 historical orders.
-                if group.retired.len() == HISTORY_LIMIT {
-                    group.retired.pop_front();
-                }
-                group.retired.push_back(oid);
-            }
             group.members.retain(|key| *key != cloid);
             if group.members.is_empty() {
                 self.groups.remove(&order.wire_cloid);
@@ -1436,6 +1442,10 @@ impl HyperliquidOrders {
         self.cloids.remove(&order.internal_order_id);
         if let Some(oid) = order.oid {
             self.oids.remove(&oid);
+            self.retired.insert(oid, order.wire_cloid);
+            // An `open` without its cloid can come before the reply that
+            // names the oid. No later update would clear it.
+            self.unexpected_oids.remove(&oid);
         }
         order
     }
