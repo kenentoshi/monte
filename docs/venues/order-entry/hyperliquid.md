@@ -9,6 +9,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin by default) and HI
 | **Auth & gas** | API wallet ECDSA key (`STRATEGY_PRIVATE_KEY`) for `account_address` · no gas |
 | **Order types** | Limit `Gtc`, post-only `Alo`, `Ioc` (`post_only` not required) |
 | **Reduce-only** | Perps only (`"r": true` for a `reduce_only` order; refused on HIP-4 outcomes) |
+| **Priority fee** | Per order (`priority_fee_rate`, sent as `"grouping": {"p": rate}`): `Ioc`, or `Alo` that is not reduce-only; refused on HIP-4 outcomes and modifies. See [Priority Fees](#priority-fees) |
 | **Client order IDs** | Yes (128-bit `cloid`, pre-ack cancels supported) |
 | **Native modify** | `batchModify` by cloid (same cloid, new oid, **pipelined**, crossing cancels parent) |
 | **Fills** | `userFills` WS stream |
@@ -37,7 +38,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Client order IDs** | 128-bit `cloid` (run start time + counter) chosen before send; cancels use `cancelByCloid` with `"f": true` (fast-cancel mempool priority, safe because no trigger orders are placed) |
 | **Pre-ack cancels** | Cancel before send removes the order locally (`CancelAccepted`). Canceling an unsent modify cancels its parent. For a fresh placement, an early cancel refused as never placed retries once after acknowledgment. |
 | **Cancels during modifies** | One cancel covers the shared `cloid`. If another version survives, a queued cancel follows it. An in-flight or accepted cancel waits for the terminal update. A refusal applies to the surviving order even if the original target has ended. |
-| **Batching** | Queued requests batch as one action per kind (one cancel action, one order action per TIF, one signature each; address budget still counts every order) |
+| **Batching** | Queued requests batch as one action per kind (one cancel action, one order action per TIF and [priority fee rate](#priority-fees), one signature each; address budget still counts every order) |
 | **In-flight limit** | Up to **64** posts await replies at once; more wait in the venue |
 | **Post-only** | Sends `Alo`; crossing rejects count toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects) |
 | **IOC** | Unmatched IOC expires (Hyperliquid calls it a rejection, not counted toward submit-rejects) |
@@ -46,6 +47,21 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Price grid** | Perps: at most `6 - szDecimals` decimals and ≤ 5 significant figures unless whole (e.g. BTC `szDecimals=5` quotes whole dollars). HIP-4 outcomes: strictly in `(0, 1)`, at most 5 decimals and ≤ 5 significant figures; never rounded |
 | **Size & notional limits** | Perps: min notional **10 USDC**, lots of `10^-szDecimals`. HIP-4 outcomes: min notional **1 USDC**, whole shares (`szDecimals=0`), `asset = 100_000_000 + encoding`. Off-grid or under-min fails fast (local check; 3 in a row stop strategy; simulation uses same rules) |
 | **Rate limits** | No local pacing; budget/congestion rejections (text-matched via `is_rate_limited`) map to `rate_limited` → strategy [rate-limit backoff](../../architecture/prod-strategy-architecture.md#rate-limits) |
+
+## Priority Fees
+
+An order can pay to be handled sooner ([Hyperliquid docs](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/priority-fees)). `SubmitOrderRequest::priority_fee_rate` is the rate, a fraction of the notional in units of 1e-8: `10_000` is 1 bp, `80_000` is 8 bps, and the most the venue takes is `100_000_000` (100%). `None` and `Some(0)` pay none. No builtin Actor sets it.
+
+| Aspect | Behavior |
+| --- | --- |
+| **IOC (`Ioc`)** | Pays on what it fills. Up to 8 bps, each bp makes the order faster; above 8 bps the rate only ranks orders that reach the same block proposer at about the same time |
+| **Post-only (`Alo`)** | Pays on what it rests, when it is placed, whether or not it fills. Buys a place ahead of orders that joined the same price level within the last 400 ms, not a faster arrival |
+| **Refused locally** (`InvalidOrder`) | `Gtc`; reduce-only `Alo`; any HIP-4 outcome order; a rate over 100%; a modify, as `batchModify` has nowhere to put the rate (its parent stays resting) |
+| **Batching** | An `order` action has one rate for all its orders, so orders at different rates go in different actions |
+| **Paid from** | The account's **undelegated staking balance**, in HYPE at the spot mark price. Not the perp or spot balance |
+| **Reported** | Not by the adapter: a fill's `fee` is the trading fee alone, so strategy PnL leaves priority fees out |
+
+Before trading, a host can read the account with two queries that need no key: `fetch_delegator_summary` (`undelegated` is what priority fees can spend) and `fetch_user_abstraction` (how the account pools its balances). Both fail on an answer they do not know.
 
 ## Fills and Fees
 

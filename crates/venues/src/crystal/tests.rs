@@ -52,6 +52,7 @@ pub(super) fn submit(side: Side) -> SubmitOrderRequest {
         post_only: true,
         reference_price: None,
         reduce_only: false,
+        priority_fee_rate: None,
     }
 }
 fn packed(kind: u8, price: u128, size: u128) -> [u8; 32] {

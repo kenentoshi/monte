@@ -48,6 +48,7 @@ fn cycle(post_only: bool) -> Vec<OrderRequest> {
             post_only,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         }));
     }
     requests.swap(1, 2);

@@ -1001,6 +1001,7 @@ mod tests {
             timestamp: 1_000,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         }
     }
 

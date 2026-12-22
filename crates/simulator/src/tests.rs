@@ -805,6 +805,7 @@ fn post_only_submit_rejects_instead_of_crossing_resting_liquidity() {
             post_only: true,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })
         .unwrap();
     simulator.advance_to(1);
@@ -1038,6 +1039,7 @@ fn post_only_submit_reports_crossing_simulated_only_liquidity() {
             post_only: true,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })
         .unwrap();
     simulator.advance_to(4);
@@ -1081,6 +1083,7 @@ fn ioc_submit_crosses_real_liquidity_and_expires_unfilled_remainder() {
             post_only: false,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })
         .unwrap();
     simulator.advance_to(1);
@@ -1477,6 +1480,7 @@ fn submit_request(
         post_only: false,
         reference_price: None,
         reduce_only: false,
+        priority_fee_rate: None,
     }
 }
 
@@ -2250,6 +2254,7 @@ fn cross_while_canceling(instrument: &str) -> Vec<(String, f64)> {
             post_only: true,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })
         .unwrap();
     simulator.advance_to(2 * MS);
@@ -2814,6 +2819,7 @@ fn clmm_ioc_degrosses_fee_and_resting_limit_fills_without_queue_ahead() {
             post_only: false,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })
         .unwrap();
     simulator.advance_to(2);
@@ -2849,6 +2855,7 @@ fn clmm_ioc_degrosses_fee_and_resting_limit_fills_without_queue_ahead() {
             post_only: true,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })
         .unwrap();
     simulator.advance_to(3);
@@ -2883,6 +2890,7 @@ fn clmm_ioc_degrosses_fee_and_resting_limit_fills_without_queue_ahead() {
             post_only: true,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })
         .unwrap();
     simulator.advance_to(4);
@@ -2943,6 +2951,7 @@ fn lighter_premium_defaults_apply_140ms_taker_speed_bump_and_fifo_blocking() {
             post_only: true,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })
         .unwrap();
     simulator.advance_to(49 * MS);
@@ -2970,6 +2979,7 @@ fn lighter_premium_defaults_apply_140ms_taker_speed_bump_and_fifo_blocking() {
             post_only: false,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })
         .unwrap();
 
@@ -3041,6 +3051,7 @@ fn lighter_standard_and_plus_add_300ms_cancel_and_fifo_delay_subsequent_post_onl
                 post_only: true,
                 reference_price: None,
                 reduce_only: false,
+                priority_fee_rate: None,
             })
             .unwrap();
         simulator.advance_to(50 * MS);
@@ -3077,6 +3088,7 @@ fn lighter_standard_and_plus_add_300ms_cancel_and_fifo_delay_subsequent_post_onl
                 post_only: true,
                 reference_price: None,
                 reduce_only: false,
+                priority_fee_rate: None,
             })
             .unwrap();
 
@@ -3165,6 +3177,7 @@ fn lighter_non_post_only_gtc_pays_taker_speed_bump_and_gone_cancel_does_not_bloc
                 post_only: true,
                 reference_price: None,
                 reduce_only: false,
+                priority_fee_rate: None,
             })
             .unwrap();
         simulator.advance_to(50 * MS);
@@ -3190,6 +3203,7 @@ fn lighter_non_post_only_gtc_pays_taker_speed_bump_and_gone_cancel_does_not_bloc
                 post_only: false,
                 reference_price: None,
                 reduce_only: false,
+                priority_fee_rate: None,
             })
             .unwrap();
         let expected_ts = (150 + expected_bump_ms) * MS;
@@ -3235,6 +3249,7 @@ fn non_lighter_venue_does_not_fifo_clamp_faster_cancel_behind_slower_submit() {
             post_only: true,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })
         .unwrap();
     simulator
@@ -3255,4 +3270,66 @@ fn non_lighter_venue_does_not_fifo_clamp_faster_cancel_behind_slower_submit() {
         [OrderEvent::CancelAccepted { internal_order_id, timestamp, .. }]
             if *internal_order_id == slow_submit && *timestamp == 60 * MS
     ));
+}
+
+/// The simulator models no priority fee, so on every venue it refuses an order
+/// that offers one, and a replace by one, which leaves the parent resting. A
+/// rate of zero is no fee.
+#[test]
+fn an_order_with_a_priority_fee_is_refused() {
+    for instrument in ["HYPERLIQUID.MONUSDCP", "KURU2.MONUSDC"] {
+        let mut simulator = resting_bid_on(instrument, 0);
+        let reason = monte_execution::RejectReason::InvalidOrder(
+            "the simulator models no priority_fee_rate".to_owned(),
+        );
+        let refused = |id: &str| OrderEvent::Rejected {
+            timestamp: 2 * MS,
+            internal_order_id: InternalOrderId::from(id),
+            reason: reason.clone(),
+            transaction_hash: None,
+        };
+        let order = |id: &str, priority_fee_rate| SubmitOrderRequest {
+            timestamp: 2 * MS,
+            price: 99.0,
+            priority_fee_rate,
+            ..submit_request(id, instrument, Side::Buy)
+        };
+        simulator.submit(order("paying", Some(1))).unwrap();
+        assert_eq!(simulator.poll(), [refused("paying")], "{instrument}");
+
+        let mut replace = replace_on(instrument, 2 * MS, "local-1", "local-2", 99.0);
+        replace.submit.priority_fee_rate = Some(1);
+        simulator.replace(replace.clone()).unwrap();
+        simulator.advance_to(2 * MS);
+        assert_eq!(
+            simulator.poll(),
+            [
+                OrderEvent::CancelRejected {
+                    timestamp: 2 * MS,
+                    internal_order_id: InternalOrderId::from("local-1"),
+                    reason: monte_execution::RejectReason::BatchRolledBack,
+                    transaction_hash: None,
+                },
+                refused("local-2"),
+            ],
+            "{instrument}"
+        );
+
+        // The parent still rests, so an ordinary replace takes its place.
+        replace.submit.priority_fee_rate = Some(0);
+        simulator.replace(replace).unwrap();
+        simulator.submit(order("free", Some(0))).unwrap();
+        simulator.advance_to(3 * MS);
+        let events = simulator.poll();
+        for id in ["local-2", "free"] {
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    OrderEvent::Accepted { internal_order_id, .. }
+                        if internal_order_id.as_str() == id
+                )),
+                "{instrument} {id}: {events:?}"
+            );
+        }
+    }
 }

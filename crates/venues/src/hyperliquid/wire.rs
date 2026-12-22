@@ -231,6 +231,24 @@ mod tests {
         }
     }
 
+    /// A priority fee's `grouping` at the edges of every width its rate can
+    /// take, as Python's `msgpack` packs it.
+    #[test]
+    fn a_priority_fee_packs_as_the_hyperliquid_sdk_packs_it() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/vectors/hyperliquid_priority_fees.json"
+        ))
+        .unwrap();
+        let groupings = vectors["groupings"].as_array().unwrap();
+        assert_eq!(groupings.len(), 11);
+        for vector in groupings {
+            let rate = vector["p"].as_u64().unwrap();
+            let grouping = Wire::Map(vec![("p", Wire::UInt(rate))]);
+            assert_eq!(hex::encode(grouping.msgpack()), vector["msgpack"], "{rate}");
+            assert_eq!(grouping.to_json(), format!(r#"{{"p":{rate}}}"#));
+        }
+    }
+
     #[test]
     fn json_keeps_the_keys_in_order() {
         let value = Wire::Map(vec![

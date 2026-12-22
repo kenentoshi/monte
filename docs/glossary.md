@@ -405,6 +405,9 @@ telemetry, and accepting control commands, but not trading.
   (`monte_core::venue_capabilities`) says which.
   - Replaces: `ModifyOrderRequest`, `PendingModify`, `ModifyAccepted`, and
     `ModifyRejected`.
+- **Priority fee**: what an order pays its venue to be handled sooner, on top of
+  the trading fee, as a rate on its notional (`priority_fee_rate`, in units of
+  1e-8). Not the priority fee of an EVM transaction, which is gas.
 - **Send times**: when the venue client starts sending a request, after
   signing (`send_start_ts`), and when that send returns (`send_done_ts`): the
   reply over REST or RPC, the write on a websocket. **Answer observed**: when

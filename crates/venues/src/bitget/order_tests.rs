@@ -698,6 +698,7 @@ fn request(id: &str) -> SubmitOrderRequest {
         post_only: true,
         reference_price: None,
         reduce_only: false,
+        priority_fee_rate: None,
     }
 }
 
@@ -736,18 +737,23 @@ fn a_reduce_only_order_is_sent_as_one_and_ahead_of_openings() {
     );
 }
 
-/// A request stored before the field existed reads as an ordinary order.
+/// A request stored before the fields existed reads as an ordinary order.
 #[test]
-fn a_stored_request_without_reduce_only_is_an_ordinary_order() {
-    let reducing = SubmitOrderRequest {
+fn a_stored_request_without_reduce_only_or_a_priority_fee_is_an_ordinary_order() {
+    let asking = SubmitOrderRequest {
         reduce_only: true,
+        priority_fee_rate: Some(10_000),
         ..request("o")
     };
-    let mut stored = serde_json::to_value(&reducing).unwrap();
+    let mut stored = serde_json::to_value(&asking).unwrap();
     assert_eq!(stored["reduce_only"], json!(true));
-    stored.as_object_mut().unwrap().remove("reduce_only");
+    assert_eq!(stored["priority_fee_rate"], json!(10_000));
+    for field in ["reduce_only", "priority_fee_rate"] {
+        stored.as_object_mut().unwrap().remove(field);
+    }
     let read: SubmitOrderRequest = serde_json::from_value(stored).unwrap();
     assert!(!read.reduce_only);
+    assert_eq!(read.priority_fee_rate, None);
 }
 
 #[test]

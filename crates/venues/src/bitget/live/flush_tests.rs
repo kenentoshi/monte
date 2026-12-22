@@ -74,6 +74,7 @@ impl Session {
             post_only: true,
             reference_price: None,
             reduce_only,
+            priority_fee_rate: None,
         };
         self.handle_command(WorkerCommand::Submit(request));
     }

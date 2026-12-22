@@ -79,6 +79,12 @@ impl HyperliquidOrders {
                 "a Hyperliquid modify rests a limit order".to_owned(),
             ));
         }
+        // `batchModify` has no `grouping`, the field an `order` action pays in.
+        if let Some(rate) = request.submit.priority_fee() {
+            return Err(RejectReason::InvalidOrder(format!(
+                "a Hyperliquid modify cannot pay priority_fee_rate {rate}"
+            )));
+        }
         let wire = old.wire_cloid;
         let child = self.open_order(&request.submit, now)?;
         let group = self.groups.entry(wire).or_insert_with(|| ModifyGroup {

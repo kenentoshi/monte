@@ -79,18 +79,28 @@ impl Gateway for OrderBookExchangeSimulator {
     }
 }
 
+/// Why the simulator refuses `request`, whatever the venue: it keeps no
+/// position to hold a reduce-only order to, and models neither what a priority
+/// fee costs nor what it buys.
+fn refusal(request: &SubmitOrderRequest) -> Option<RejectReason> {
+    let reason = if request.reduce_only {
+        "the simulator keeps no position to hold a reduce_only order to"
+    } else if request.priority_fee().is_some() {
+        "the simulator models no priority_fee_rate"
+    } else {
+        return None;
+    };
+    Some(RejectReason::InvalidOrder(reason.to_owned()))
+}
+
 impl ExecutionVenue for OrderBookExchangeSimulator {
-    /// A reduce-only order is refused, whatever the venue: the simulator
-    /// keeps no position to hold it to.
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
         ensure_instrument(&self.instrument, &request.instrument)?;
-        if request.reduce_only {
+        if let Some(reason) = refusal(&request) {
             self.events.push_back(OrderEvent::Rejected {
                 timestamp: request.timestamp,
                 internal_order_id: request.internal_order_id,
-                reason: RejectReason::InvalidOrder(
-                    "the simulator keeps no position to hold a reduce_only order to".to_owned(),
-                ),
+                reason,
                 transaction_hash: None,
             });
             return Ok(());
@@ -130,6 +140,14 @@ impl ExecutionVenue for OrderBookExchangeSimulator {
             return Err(ExecutionError::new(
                 "simulator only replaces orders with GTC limit orders",
             ));
+        }
+        if let Some(reason) = refusal(&request.submit) {
+            self.events.extend(request.replacement().rejected(
+                request.submit.timestamp,
+                reason,
+                None,
+            ));
+            return Ok(());
         }
         self.replace_generic(
             request.submit.timestamp,

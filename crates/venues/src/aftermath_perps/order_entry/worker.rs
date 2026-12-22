@@ -962,6 +962,7 @@ mod tests {
             post_only: true,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         }
     }
 

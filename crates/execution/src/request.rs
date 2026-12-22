@@ -4,6 +4,7 @@ use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp, VenueOrderId,
 };
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OrderRequest {
@@ -78,6 +79,13 @@ pub struct SubmitOrderRequest {
     /// ([`Self::reduce_only_refusal`]); none may drop it.
     #[serde(default)]
     pub reduce_only: bool,
+    /// The priority fee the order offers its venue to be handled sooner, as a
+    /// fraction of its notional in units of 1e-8: `10_000` is 1 bp. `None` and
+    /// `Some(0)` alike offer none ([`Self::priority_fee`]). It is paid on top of
+    /// the trading fee. Every venue either sends it or refuses the order
+    /// ([`Self::priority_fee_refusal`]); none may drop it.
+    #[serde(default)]
+    pub priority_fee_rate: Option<u64>,
 }
 
 impl SubmitOrderRequest {
@@ -93,6 +101,33 @@ impl SubmitOrderRequest {
             "reduce_only unsupported on venue of {}",
             self.instrument
         )))
+    }
+
+    /// The priority fee rate the order offers, if any: a rate of zero is none.
+    pub fn priority_fee(&self) -> Option<NonZeroU64> {
+        self.priority_fee_rate.and_then(NonZeroU64::new)
+    }
+
+    /// Why this order may not go to its venue: it offers a priority fee, and
+    /// the venue's order entry sends none (`VenueCapabilities::priority_fee`).
+    /// Sent without it, the order would be slower than its sender counts on.
+    pub fn priority_fee_refusal(&self) -> Option<RejectReason> {
+        self.priority_fee()?;
+        if venue_capabilities_for_instrument(&self.instrument).priority_fee {
+            return None;
+        }
+        Some(RejectReason::InvalidOrder(format!(
+            "priority_fee_rate unsupported on venue of {}",
+            self.instrument
+        )))
+    }
+
+    /// Why this order may not go to its venue: the venue's order entry would
+    /// drop something it asks for ([`Self::reduce_only_refusal`],
+    /// [`Self::priority_fee_refusal`]).
+    pub fn refusal(&self) -> Option<RejectReason> {
+        self.reduce_only_refusal()
+            .or_else(|| self.priority_fee_refusal())
     }
 }
 

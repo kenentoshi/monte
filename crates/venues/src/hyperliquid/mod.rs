@@ -28,12 +28,14 @@
 //!
 //! Order entry lives in the submodules: `live` runs the session, `orders`
 //! holds the order state, `units` writes prices and sizes, and `signing` and
-//! `wire` sign actions as the exchange verifies them.
+//! `wire` sign actions as the exchange verifies them. `preflight` reads what
+//! a host may check of an account before it trades.
 
 mod live;
 #[cfg(test)]
 mod order_entry_tests;
 mod orders;
+mod preflight;
 mod signing;
 mod units;
 mod wire;
@@ -41,6 +43,10 @@ mod wire;
 pub use live::{
     DmsRefusalPolicy, HyperliquidListingGuards, HyperliquidLiveConfig,
     connect_hyperliquid_live_venue, connect_hyperliquid_live_venue_with_guards,
+};
+pub use preflight::{
+    HyperliquidDelegatorSummary, HyperliquidUserAbstraction, fetch_delegator_summary,
+    fetch_user_abstraction,
 };
 
 use serde::{Deserialize, Serialize};
