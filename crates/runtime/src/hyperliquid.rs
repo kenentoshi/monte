@@ -17,7 +17,8 @@ use crate::worker_venue::{WorkerLiveExecutionVenue, guard};
 use monte_config::{HyperliquidNetworkConfig, HyperliquidVenueConfig, VenueConfig};
 use monte_strategy::OrderSizeRules;
 use monte_venues::hyperliquid::{
-    HyperliquidLiveConfig, HyperliquidNetwork, connect_hyperliquid_live_venue,
+    HyperliquidLiveConfig, HyperliquidMarginMode, HyperliquidNetwork,
+    connect_hyperliquid_live_venue,
 };
 use monte_venues::strategy_key;
 use std::time::Duration;
@@ -102,7 +103,9 @@ pub fn build_hyperliquid_live_venue(
         mainnet: network == HyperliquidNetwork::Mainnet,
         private_key_hex,
         account: Some(account),
+        vault_address: None,
         leverage,
+        margin_mode: HyperliquidMarginMode::Cross,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     })

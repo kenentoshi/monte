@@ -1,4 +1,4 @@
-use super::DmsRefusalPolicy;
+use super::{DmsRefusalPolicy, HyperliquidMarginMode};
 use super::live::{
     HyperliquidListingGuards, HyperliquidLiveConfig, RecoveryLimits, order_units,
     schedule_cancel_action, spawn_live_venue_with, spawn_live_venue_with_guards,
@@ -18,7 +18,7 @@ use monte_execution::{
     ReplaceOrderRequest, SubmitOrderRequest,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
@@ -2671,6 +2671,8 @@ struct MockApi {
     replies: Arc<Mutex<HashMap<String, VecDeque<Value>>>>,
     route_counts: Arc<Mutex<HashMap<String, usize>>>,
     fill_starts: Arc<Mutex<Vec<u64>>>,
+    /// Each `/info` route asked about an account, with the `user` it named.
+    users: Arc<Mutex<BTreeSet<(String, String)>>>,
     held_route: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
     actions: std_mpsc::Receiver<Value>,
 }
@@ -2686,6 +2688,8 @@ impl MockApi {
         let shared_counts = route_counts.clone();
         let fill_starts = Arc::new(Mutex::new(Vec::new()));
         let shared_starts = fill_starts.clone();
+        let users = Arc::new(Mutex::new(BTreeSet::new()));
+        let shared_users = users.clone();
         let held_route = Arc::new((Mutex::new(None::<String>), std::sync::Condvar::new()));
         let shared_held = held_route.clone();
         let (actions_tx, actions) = std_mpsc::channel();
@@ -2724,6 +2728,12 @@ impl MockApi {
                         None => kind.to_owned(),
                     }
                 };
+                if let Some(user) = body["user"].as_str() {
+                    shared_users
+                        .lock()
+                        .unwrap()
+                        .insert((route.clone(), user.to_owned()));
+                }
                 if route == "userFillsByTime" {
                     shared_starts
                         .lock()
@@ -2773,6 +2783,7 @@ impl MockApi {
             replies,
             route_counts,
             fill_starts,
+            users,
             held_route,
             actions,
         };
@@ -2885,7 +2896,9 @@ fn live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
         mainnet: true,
         private_key_hex: KEY.to_owned(),
         account: None,
+        vault_address: None,
         leverage: Some(5),
+        margin_mode: HyperliquidMarginMode::Cross,
         skip_dead_man_arm: false,
         dms_refusal_policy: Some(DmsRefusalPolicy::Strict),
     }
@@ -2940,7 +2953,16 @@ fn trading_with_a_partial_fill(
     api: &MockApi,
     settle: Duration,
 ) -> (crate::worker::WorkerVenue, Cloid) {
-    let mut venue = spawn(live_config(socket, api), settle).unwrap();
+    trading_under(live_config(socket, api), socket, settle)
+}
+
+/// [`trading_with_a_partial_fill`] under `config`.
+fn trading_under(
+    config: HyperliquidLiveConfig,
+    socket: &MockSocket,
+    settle: Duration,
+) -> (crate::worker::WorkerVenue, Cloid) {
+    let mut venue = spawn(config, settle).unwrap();
     venue
         .submit(submit("o1", Side::Buy, 60_000.0, 0.003))
         .unwrap();
@@ -3624,7 +3646,9 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
         mainnet: false,
         private_key_hex: key.clone(),
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
+        vault_address: None,
         leverage: Some(2),
+        margin_mode: HyperliquidMarginMode::Cross,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     };
@@ -3670,7 +3694,9 @@ fn hyperliquid_testnet_takes_our_modifies() {
         mainnet: false,
         private_key_hex: key.clone(),
         account: std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").ok(),
+        vault_address: None,
         leverage: Some(2),
+        margin_mode: HyperliquidMarginMode::Cross,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     };
@@ -3791,7 +3817,9 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
         mainnet,
         private_key_hex: key,
         account,
+        vault_address: None,
         leverage: None,
+        margin_mode: HyperliquidMarginMode::Cross,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     };
@@ -4752,7 +4780,9 @@ fn hip4_live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig
         mainnet: true,
         private_key_hex: KEY.to_owned(),
         account: None,
+        vault_address: None,
         leverage: None,
+        margin_mode: HyperliquidMarginMode::Cross,
         skip_dead_man_arm: false,
         dms_refusal_policy: Some(DmsRefusalPolicy::Strict),
     }
@@ -5701,7 +5731,10 @@ fn shutdown_checks_the_account_even_without_local_orders() {
 
 // Builder-deployed (HIP-3) dexes.
 
-use super::{BuilderDexRefusal, PerpDexEntry, PerpMeta, SpotMeta, check_builder_dex_perp};
+use super::{
+    BuilderDexRefusal, PerpDexEntry, PerpMeta, SpotMeta, check_builder_dex_perp,
+    check_builder_dex_perp_for_margin,
+};
 use std::collections::BTreeMap;
 
 /// `perpDexs` as the venue lists it: the main dex first, as `null`.
@@ -5737,6 +5770,8 @@ fn xyz_meta() -> Value {
          "growthMode": "enabled"},
         {"szDecimals": 2, "name": "xyz:MSTR", "maxLeverage": 10},
         {"szDecimals": 2, "name": "xyz:SLOW", "maxLeverage": 10, "growthMode": "disabled"},
+        {"szDecimals": 2, "name": "xyz:GONE", "maxLeverage": 10, "onlyIsolated": true,
+         "isDelisted": true, "growthMode": "enabled"},
     ], "collateralToken": 0})
 }
 
@@ -5779,14 +5814,28 @@ fn coin_config(coin: &str) -> HyperliquidLiveConfig {
         mainnet: true,
         private_key_hex: KEY.to_owned(),
         account: None,
+        vault_address: None,
         leverage: Some(3),
+        margin_mode: HyperliquidMarginMode::Cross,
         skip_dead_man_arm: false,
         dms_refusal_policy: None,
     }
 }
 
 fn listed(coin: &str, guards: HyperliquidListingGuards) -> Result<super::live::ListedPerp, String> {
-    order_units(&coin_config(coin), guards, &builder_spot(), &builder_perps(), &perp_dexes())
+    listed_under(coin, guards, HyperliquidMarginMode::Cross)
+}
+
+fn listed_under(
+    coin: &str,
+    guards: HyperliquidListingGuards,
+    margin_mode: HyperliquidMarginMode,
+) -> Result<super::live::ListedPerp, String> {
+    let config = HyperliquidLiveConfig {
+        margin_mode,
+        ..coin_config(coin)
+    };
+    order_units(&config, guards, &builder_spot(), &builder_perps(), &perp_dexes())
 }
 
 /// Invariant 1: a builder-dex perp signs `100_000 + k * 10_000 + index`, `k`
@@ -6113,4 +6162,385 @@ fn a_modify_carries_the_new_orders_reduce_only_flag() {
             assert_eq!(entry["order"]["r"], reduce_only, "{flags:?} {new}");
         }
     }
+}
+
+// Isolated margin, and subaccounts and vaults (`vault_address`).
+
+/// Isolated margin opens the builder-dex perps that take no cross margin,
+/// and no other: what refuses a perp for another reason still does.
+#[test]
+fn isolated_margin_admits_the_perps_that_take_no_cross_margin() {
+    use HyperliquidMarginMode::{Cross, Isolated};
+    let off = HyperliquidListingGuards::default();
+    let growth = HyperliquidListingGuards { require_growth_mode: true };
+    // `onlyIsolated`, `strictIsolated`, `noCross`.
+    for (coin, asset) in [("xyz:SOXL", 110_007), ("xyz:OLD", 110_008), ("xyz:NCR", 110_009)] {
+        for guards in [off, growth] {
+            let error = listed_under(coin, guards, Cross).unwrap_err();
+            assert!(error.contains("margin_mode is cross"), "{coin}: {error}");
+            let listed = listed_under(coin, guards, Isolated).unwrap();
+            assert_eq!(listed.units, OrderUnits::new(asset, coin, 2));
+        }
+    }
+    // A perp that takes either, on a builder dex or the main one.
+    for coin in ["xyz:ANT", "io:NVDA", "BTC", "BB"] {
+        assert_eq!(
+            listed_under(coin, growth, Isolated).unwrap().units,
+            listed_under(coin, growth, Cross).unwrap().units,
+        );
+    }
+    let coin = |name: &str| name.to_owned();
+    for (name, guards, refusal) in [
+        ("xyz:BB", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:BB") }),
+        ("xyz:SKHY", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:SKHY") }),
+        ("io:ANTH", off, BuilderDexRefusal::NotOneToOne { coin: coin("io:ANTH") }),
+        ("xyz:MSTR", growth, BuilderDexRefusal::GrowthModeOff { coin: coin("xyz:MSTR"), growth_mode: None }),
+        (
+            "xyz:SLOW",
+            growth,
+            BuilderDexRefusal::GrowthModeOff { coin: coin("xyz:SLOW"), growth_mode: Some(coin("disabled")) },
+        ),
+        ("abc:TSLA", off, BuilderDexRefusal::UnknownDex { dex: coin("abc") }),
+    ] {
+        let error = listed_under(name, guards, Isolated).unwrap_err();
+        assert_eq!(error, refusal.to_string(), "{name}");
+    }
+    let error = listed_under("xyz:GONE", off, Isolated).unwrap_err();
+    assert!(error.contains("is delisted"), "{error}");
+    let config = HyperliquidLiveConfig {
+        leverage: Some(4),
+        margin_mode: Isolated,
+        ..coin_config("xyz:OLD")
+    };
+    let error = order_units(&config, off, &builder_spot(), &builder_perps(), &perp_dexes())
+        .unwrap_err();
+    assert!(error.contains("3x maximum"), "{error}");
+
+    // The check without a margin mode is the one for cross.
+    for asset in &builder_perps()["xyz"].universe {
+        for require_growth_mode in [false, true] {
+            assert_eq!(
+                check_builder_dex_perp(asset, require_growth_mode),
+                check_builder_dex_perp_for_margin(asset, require_growth_mode, Cross),
+            );
+        }
+        assert_eq!(asset.supports_margin_mode(Cross), asset.cross_margin());
+        assert!(asset.supports_margin_mode(Isolated));
+    }
+}
+
+/// Startup sets isolated margin with the leverage, before any order, on a
+/// perp that takes no other and on one that does.
+#[test]
+fn an_isolated_session_sets_isolated_leverage() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply("perpDexs", json!([null, {"name": "xyz"}, {"name": "io"}]));
+    api.reply("meta@xyz", xyz_meta());
+    api.reply("allMids@xyz", json!({"xyz:SOXL": "45.67"}));
+    api.reply("openOrders@xyz", json!([]));
+    api.reply("clearinghouseState@xyz", json!({"assetPositions": []}));
+    let mut config = live_config(&socket, &api);
+    config.coin = "xyz:SOXL".to_owned();
+    config.instrument = InstrumentId::from("HYPERLIQUID.XYZ.SOXLUSDCP");
+    config.tick_size = 0.01;
+    let error = spawn(config.clone(), Duration::from_secs(1)).err().unwrap();
+    assert!(error.message().contains("onlyIsolated"), "{}", error.message());
+    assert_eq!(api.route_count("exchange:updateLeverage"), 0);
+
+    config.margin_mode = HyperliquidMarginMode::Isolated;
+    let mut venue = spawn(config, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        api.expect_action("updateLeverage")["action"],
+        json!({"type": "updateLeverage", "asset": 110_007, "isCross": false, "leverage": 5})
+    );
+    let mut request = submit("o1", Side::Buy, 45.5, 1.0);
+    request.instrument = InstrumentId::from("HYPERLIQUID.XYZ.SOXLUSDCP");
+    venue.submit(request).unwrap();
+    assert_eq!(action(&socket.expect("order"))["orders"][0]["a"], 110_007);
+    drop(venue);
+
+    let socket = MockSocket::start();
+    let mut config = live_config(&socket, &api);
+    config.margin_mode = HyperliquidMarginMode::Isolated;
+    let _venue = spawn(config, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        api.expect_action("updateLeverage")["action"],
+        json!({"type": "updateLeverage", "asset": 1, "isCross": false, "leverage": 5})
+    );
+}
+
+/// A HIP-4 outcome is fully collateralized: isolated margin is a config
+/// error, refused before anything is signed.
+#[test]
+fn a_hip4_outcome_refuses_isolated_margin() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply("outcomeMeta", hip4_outcome_meta());
+    let mut config = hip4_live_config(&socket, &api);
+    config.margin_mode = HyperliquidMarginMode::Isolated;
+    let error = spawn(config, Duration::from_secs(1)).err().unwrap();
+    assert!(error.message().contains("takes no isolated margin"), "{}", error.message());
+    assert!(api.actions.try_recv().is_err());
+}
+
+/// The account `KEY` is an API wallet of, and a subaccount of that account.
+const MASTER: &str = "0x00000000000000000000000000000000000000aa";
+const SUBACCOUNT: &str = "0xabcdef0123456789abcdef0123456789abcdef01";
+
+/// Trade the subaccount, named in mixed case as wallets show an address.
+fn subaccount_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
+    HyperliquidLiveConfig {
+        account: Some(MASTER.to_owned()),
+        vault_address: Some("0xABCDEF0123456789abcdef0123456789ABCDEF01".to_owned()),
+        ..live_config(socket, api)
+    }
+}
+
+/// `value` with the keys of each map back in the order they were signed in,
+/// which parsing the request lost.
+fn in_signed_order(value: &Value) -> super::wire::Wire {
+    use super::wire::Wire;
+    const KEYS: [&str; 23] = [
+        "type", "asset", "isCross", "leverage", "time", "orders", "cancels", "modifies",
+        "grouping", "oid", "order", "a", "b", "p", "s", "r", "t", "o", "c", "cloid", "limit",
+        "tif", "f",
+    ];
+    match value {
+        Value::Null => Wire::Nil,
+        Value::Bool(value) => Wire::Bool(*value),
+        Value::Number(value) => Wire::UInt(value.as_u64().unwrap()),
+        Value::String(value) => Wire::str(value.as_str()),
+        Value::Array(items) => Wire::Array(items.iter().map(in_signed_order).collect()),
+        Value::Object(map) => {
+            let entries: Vec<_> = KEYS
+                .iter()
+                .filter_map(|key| map.get(*key).map(|value| (*key, in_signed_order(value))))
+                .collect();
+            assert_eq!(entries.len(), map.len(), "a key this does not order: {value}");
+            Wire::Map(entries)
+        }
+    }
+}
+
+/// Check a request as the exchange does: hash what it carries, its
+/// `vaultAddress` included, and recover the address that signed it, which
+/// must be `KEY`'s. The address must be the subaccount's.
+fn assert_signed_for_the_subaccount(request: &Value) {
+    use crate::evm::abi::keccak_signature;
+    use crate::evm::eip712::{Eip712Domain, struct_hash, typed_data_digest};
+    use crate::evm::hex::{address_hex, parse_address, parse_hash32};
+    use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
+    use secp256k1::{Message, SECP256K1};
+    use sha3::{Digest, Keccak256};
+
+    assert_eq!(request["vaultAddress"], SUBACCOUNT, "{request}");
+    let vault = parse_address(request["vaultAddress"].as_str().unwrap()).unwrap();
+    let connection_id = super::signing::action_hash(
+        &in_signed_order(&request["action"]),
+        request["nonce"].as_u64().unwrap(),
+        Some(&vault),
+        None,
+    );
+    let domain = Eip712Domain {
+        name: "Exchange".to_owned(),
+        version: "1".to_owned(),
+        chain_id: 1337,
+        verifying_contract: [0; 20],
+    };
+    let agent = struct_hash(
+        "Agent(string source,bytes32 connectionId)",
+        &[keccak_signature("a"), connection_id],
+    );
+    let digest = typed_data_digest(&domain.separator(), &agent);
+    let signature = &request["signature"];
+    let word = |field: &str| parse_hash32(signature[field].as_str().unwrap()).unwrap();
+    let recovery_id = RecoveryId::try_from(signature["v"].as_i64().unwrap() as i32 - 27).unwrap();
+    let signature =
+        RecoverableSignature::from_compact(&[word("r"), word("s")].concat(), recovery_id).unwrap();
+    let key = SECP256K1
+        .recover_ecdsa(Message::from_digest(digest), &signature)
+        .unwrap();
+    let hash = Keccak256::digest(&key.serialize_uncompressed()[1..]);
+    let signer: [u8; 20] = hash[12..].try_into().unwrap();
+    assert_eq!(address_hex(&signer), ACCOUNT, "{request}");
+}
+
+/// A session for a subaccount: every action, over REST and the socket alike,
+/// is signed for it by the master's API wallet, and every subscription and
+/// account read names it, also when a lost connection is recovered.
+#[test]
+fn a_subaccount_session_signs_for_it_and_reads_only_it() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let rests = json!([{"coin": "BTC", "side": "B", "limitPx": "59000.0", "sz": "0.01",
+                        "oid": 9, "timestamp": 1, "origSz": "0.01"}]);
+    api.replies("openOrders", vec![rests, json!([])]);
+    let (mut venue, o1) =
+        trading_under(subaccount_config(&socket, &api), &socket, Duration::from_secs(5));
+
+    // Lose the connection with the rest of `o1` open; it is cancelled.
+    let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.reply("userFillsByTime", json!([fill_json(77, 1, "B", "0.001", false)]));
+    api.reply(
+        "clearinghouseState",
+        json!({"assetPositions": [{"type": "oneWay", "position": {"coin": "BTC", "szi": "0.001"}}]}),
+    );
+    socket.close();
+    for kind in ["orderUpdates", "userFills"] {
+        assert_eq!(socket.expect(kind)["subscription"]["user"], SUBACCOUNT);
+    }
+    assert_signed_for_the_subaccount(&socket.expect("cancelByCloid")["request"]["payload"]);
+    wait_for(&mut venue, |events| {
+        events.iter().any(|event| matches!(event, OrderEvent::Expired { .. }))
+    });
+    // Startup armed the dead-man switch, and recovery arms it again.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while api.route_count("exchange:scheduleCancel") < 2 {
+        assert!(Instant::now() < deadline, "recovery did not re-arm the dead-man switch");
+        thread::sleep(Duration::from_millis(2));
+    }
+    drop(venue);
+
+    let actions: Vec<Value> = api.actions.try_iter().collect();
+    let kinds: BTreeSet<&str> = actions
+        .iter()
+        .map(|request| request["action"]["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, BTreeSet::from(["cancel", "scheduleCancel", "updateLeverage"]));
+    actions.iter().for_each(assert_signed_for_the_subaccount);
+
+    let users = api.users.lock().unwrap().clone();
+    let read_for = |user: &str| -> BTreeSet<String> {
+        users
+            .iter()
+            .filter(|(_, named)| named == user)
+            .map(|(route, _)| route.clone())
+            .collect()
+    };
+    assert_eq!(read_for(SUBACCOUNT).len(), users.len(), "{users:?}");
+    for route in [
+        "openOrders",
+        "clearinghouseState",
+        "userRateLimit",
+        "orderStatus",
+        "userFillsByTime",
+    ] {
+        assert!(read_for(SUBACCOUNT).contains(route), "{route} was not read");
+    }
+}
+
+/// Each kind of socket post is signed for the subaccount, and the heartbeat's
+/// `scheduleCancel` is too.
+#[test]
+fn a_subaccounts_orders_modifies_cancels_and_heartbeats_are_signed_for_it() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn_live_venue_with_heartbeat(
+        subaccount_config(&socket, &api),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits::default(),
+        Duration::from_millis(200),
+    )
+    .unwrap();
+    for kind in ["orderUpdates", "userFills"] {
+        assert_eq!(socket.expect(kind)["subscription"]["user"], SUBACCOUNT);
+    }
+    // Startup's, then the first heartbeat's.
+    for _ in 0..2 {
+        assert_signed_for_the_subaccount(&api.expect_action("scheduleCancel"));
+    }
+    let accepted = |venue: &mut crate::worker::WorkerVenue, id: &str| {
+        wait_for(venue, |events| {
+            events.iter().any(|event| {
+                matches!(event, OrderEvent::Accepted { .. })
+                    && event.internal_order_id().as_str() == id
+            })
+        });
+    };
+    venue
+        .submit(submit("o1", Side::Buy, 60_000.0, 0.003))
+        .unwrap();
+    let order = socket.expect("order");
+    assert_signed_for_the_subaccount(&order["request"]["payload"]);
+    socket.send(reply(&order, json!([{"resting": {"oid": 77}}])));
+    accepted(&mut venue, "o1");
+    venue.replace(replace("o1", "o2", 60_001.0)).unwrap();
+    let modify = socket.expect("batchModify");
+    assert_signed_for_the_subaccount(&modify["request"]["payload"]);
+    socket.send(reply(&modify, json!([{"resting": {"oid": 78}}])));
+    accepted(&mut venue, "o2");
+    venue.cancel(cancel("o2", Side::Buy)).unwrap();
+    let cancel = socket.expect("cancelByCloid");
+    assert_signed_for_the_subaccount(&cancel["request"]["payload"]);
+}
+
+/// The liquidation that stops the venue is the subaccount's: a fill against
+/// the master account's is a fill like any other.
+#[test]
+fn a_subaccount_session_stops_on_its_own_liquidation() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, _) =
+        trading_under(subaccount_config(&socket, &api), &socket, Duration::from_secs(1));
+    let liquidation = |tid: u64, user: &str| {
+        let mut fill = fill_json(77, tid, "B", "0.001", false);
+        fill["liquidation"] = json!({"liquidatedUser": user, "markPx": "1", "method": "market"});
+        json!({"channel": "userFills", "data": {"user": SUBACCOUNT, "fills": [fill]}})
+    };
+    socket.send(liquidation(2, MASTER));
+    let filled = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(matches!(filled.as_slice(), [OrderEvent::Filled { .. }]), "{filled:?}");
+    assert!(venue.check_health().is_ok());
+    socket.send(liquidation(3, SUBACCOUNT));
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("liquidated the account"), "{error}");
+}
+
+/// A refused dead-man switch is remembered for the subaccount, not for the
+/// master account its key also signs for.
+#[test]
+fn a_subaccounts_dead_man_switch_refusal_is_its_own() {
+    let subaccount = format!("0x{:040x}", 0x5b);
+    let attempts = |account: &str, vault_address: Option<&str>| {
+        let socket = MockSocket::start();
+        let api = MockApi::start();
+        api.reply(
+            "exchange:scheduleCancel",
+            json!({"status": "err", "response": "Too many cumulative requests"}),
+        );
+        let mut config = warn_config(&socket, &api);
+        config.account = Some(account.to_owned());
+        config.vault_address = vault_address.map(str::to_owned);
+        drop(spawn(config, Duration::from_secs(1)).unwrap());
+        api.route_count("exchange:scheduleCancel")
+    };
+    let master = format!("0x{:040x}", 0x5a);
+    assert_eq!(attempts(&master, Some(&subaccount)), 1);
+    assert_eq!(attempts(&master, Some(&subaccount)), 0);
+    assert_eq!(attempts(&master, None), 1);
+}
+
+/// A `vault_address` that is no address stops startup before any request.
+#[test]
+fn a_bad_vault_address_is_refused_before_any_request() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    for vault_address in [
+        "",
+        "abcdef0123456789abcdef0123456789abcdef01",
+        "0xabcdef",
+        "0x0000000000000000000000000000000000000000",
+    ] {
+        let mut config = live_config(&socket, &api);
+        config.vault_address = Some(vault_address.to_owned());
+        let error = spawn(config, Duration::from_secs(1)).err().unwrap();
+        assert!(
+            error.message().contains("invalid Hyperliquid vault_address"),
+            "{vault_address:?}: {}",
+            error.message()
+        );
+    }
+    assert!(api.route_counts.lock().unwrap().is_empty());
 }
