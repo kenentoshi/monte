@@ -12,7 +12,7 @@ use std::{
     os::fd::AsRawFd,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -37,15 +37,26 @@ const DROP_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
 /// What the socket will not take at once waits in a backlog bounded in
 /// bytes; an envelope that would overflow it, or that comes while NATS is
 /// disconnected, is dropped. A connection thread connects and reconnects,
-/// answers the server's pings, and retries the backlog while nothing is
-/// being published.
+/// answers the server's pings, sends the instrument lists, and retries the
+/// backlog while nothing is being published. It takes `connection` only to
+/// write bytes it already holds, and not at all when it has none: a
+/// publisher waits for the lock on the thread that reads the venue.
 pub(super) struct NatsPublisher {
     connection: Mutex<Connection>,
     /// Whether `connection` holds a backlog, readable without the lock so
     /// the connection thread checks it cheaply. Changed only under the lock.
     backlogged: AtomicBool,
+    /// Whether a publisher's write failed and closed the socket, readable
+    /// without the lock. Changed only under the lock.
+    disconnected: AtomicBool,
+    /// How many markets `connection` lists, readable without the lock. They
+    /// only grow, so a new count means the lists encoded last are out of date.
+    listed_markets: AtomicUsize,
     pub(super) dropped_messages: AtomicU64,
     connection_thread: OnceLock<thread::Thread>,
+    /// Runs on the connection thread as it starts encoding the lists.
+    #[cfg(test)]
+    before_encoding_lists: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl NatsPublisher {
@@ -68,8 +79,12 @@ impl NatsPublisher {
         let publisher = Arc::new(Self {
             connection: Mutex::new(connection),
             backlogged: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
+            listed_markets: AtomicUsize::new(0),
             dropped_messages: AtomicU64::new(0),
             connection_thread: OnceLock::new(),
+            #[cfg(test)]
+            before_encoding_lists: Mutex::new(None),
         });
         let weak = Arc::downgrade(&publisher);
         match thread::Builder::new()
@@ -93,12 +108,16 @@ impl NatsPublisher {
     /// way `market` joins the instrument list.
     pub(super) fn publish(&self, subject: &str, market: &Arc<ListedMarket>, body: &EnvelopeBody) {
         let mut connection = self.lock();
-        connection.note_market(subject, market);
+        if connection.note_market(subject, market) {
+            self.listed_markets
+                .store(connection.markets.len(), Ordering::Relaxed);
+        }
         let sent = match connection.publish(subject, body) {
             Ok(sent) => sent,
             Err(error) => {
                 eprintln!("live market-data NATS publish failed: {error}");
                 connection.disconnect();
+                self.disconnected.store(true, Ordering::Relaxed);
                 self.wake_connection_thread();
                 false
             }
@@ -163,11 +182,8 @@ struct Connection {
     /// Scratch for building a frame, kept to reuse its allocation.
     frame: Vec<u8>,
     /// Every market published since the publisher started, by subject: what
-    /// its instrument lists name. See [`crate::instrument_list`].
+    /// its instrument lists name. See [`InstrumentLists`].
     markets: BTreeMap<String, Arc<ListedMarket>>,
-    /// The lists' frames, encoded when `markets` last changed; None until
-    /// they are encoded again.
-    lists: Option<Vec<u8>>,
 }
 
 impl Connection {
@@ -178,33 +194,17 @@ impl Connection {
             backlog_limit,
             frame: Vec::new(),
             markets: BTreeMap::new(),
-            lists: None,
         }
     }
 
-    /// Add a market to the lists. The common case, a market already listed,
-    /// is one lookup.
-    fn note_market(&mut self, subject: &str, market: &Arc<ListedMarket>) {
-        if !self.markets.contains_key(subject) {
-            self.markets.insert(subject.to_owned(), market.clone());
-            self.lists = None;
+    /// Add a market to the lists; true if it is new to them. The common
+    /// case, a market already listed, is one lookup.
+    fn note_market(&mut self, subject: &str, market: &Arc<ListedMarket>) -> bool {
+        if self.markets.contains_key(subject) {
+            return false;
         }
-    }
-
-    /// Send the instrument lists, one per venue, encoding them again only
-    /// after a market joined. Dropped like an envelope when the backlog is
-    /// full: the next interval sends them again.
-    fn publish_lists(&mut self) -> std::io::Result<()> {
-        if self.markets.is_empty() {
-            return Ok(());
-        }
-        let lists = match self.lists.take() {
-            Some(lists) => lists,
-            None => encode_lists(self.markets.values()),
-        };
-        let result = self.write(&lists, self.backlog_limit).map(|_| ());
-        self.lists = Some(lists);
-        result
+        self.markets.insert(subject.to_owned(), market.clone());
+        true
     }
 
     /// Write the envelope's frame, stamped now. False if it was dropped:
@@ -254,6 +254,33 @@ impl Connection {
     fn disconnect(&mut self) {
         self.socket = None;
         self.backlog.clear();
+    }
+}
+
+/// The instrument lists as the connection thread sends them: see
+/// [`crate::instrument_list`].
+#[derive(Default)]
+struct InstrumentLists {
+    /// How many markets `frames` names.
+    markets: usize,
+    /// One `PUB` per venue; empty until a market is published.
+    frames: Vec<u8>,
+}
+
+impl InstrumentLists {
+    /// Encode the lists again if a market joined since. A publisher waits
+    /// only while the markets are copied out, never on the encoding.
+    fn refresh(&mut self, publisher: &NatsPublisher) {
+        if publisher.listed_markets.load(Ordering::Relaxed) == self.markets {
+            return;
+        }
+        let markets: Vec<Arc<ListedMarket>> = publisher.lock().markets.values().cloned().collect();
+        #[cfg(test)]
+        if let Some(hook) = publisher.before_encoding_lists.lock().unwrap().take() {
+            hook();
+        }
+        self.frames = encode_lists(&markets);
+        self.markets = markets.len();
     }
 }
 
@@ -366,6 +393,7 @@ fn connection_loop(
     // envelope; it is logged once and then on powers of two, not per envelope,
     // and the connection, which the server keeps, goes on carrying the rest.
     let mut denials = crate::live_consume::PermissionDenials::default();
+    let mut lists = InstrumentLists::default();
     loop {
         let Some(mut connected) = reader.take() else {
             match connect_nats(&addr, &client_name) {
@@ -376,6 +404,7 @@ fn connection_loop(
                     let mut connection = inner.lock();
                     connection.backlog.clear();
                     connection.socket = Some(socket);
+                    inner.disconnected.store(false, Ordering::Relaxed);
                     reconnect_delay = Duration::from_millis(250);
                     reader = Some(connected);
                 }
@@ -420,38 +449,54 @@ fn connection_loop(
                     "live market-data NATS publish",
                 );
             }
-            let mut connection = inner.lock();
-            if connection.socket.is_none() {
+            if inner.disconnected.load(Ordering::Relaxed) {
                 // A publisher's write failed.
                 break;
             }
-            if result.is_ok() && inner.backlogged.load(Ordering::Relaxed) {
+            let mut due_lists: &[u8] = &[];
+            if result.is_ok() && listed_at.elapsed() >= INSTRUMENT_LIST_INTERVAL {
+                listed_at = Instant::now();
+                lists.refresh(&inner);
+                due_lists = &lists.frames;
+            }
+            let backlogged = inner.backlogged.load(Ordering::Relaxed);
+            if result.is_ok() && !backlogged && replies.is_empty() && due_lists.is_empty() {
+                continue;
+            }
+            let mut connection = inner.lock();
+            if connection.socket.is_none() {
+                // A publisher's write failed since.
+                break;
+            }
+            if result.is_ok() && backlogged {
                 result = connection.flush();
             }
             if result.is_ok() && !replies.is_empty() {
                 result = connection.write(&replies, usize::MAX).map(|_| ());
             }
-            if result.is_ok() && listed_at.elapsed() >= INSTRUMENT_LIST_INTERVAL {
-                listed_at = Instant::now();
-                result = connection.publish_lists();
+            // Dropped like an envelope when the backlog is full: the next
+            // interval sends them again.
+            if result.is_ok() && !due_lists.is_empty() {
+                let limit = connection.backlog_limit;
+                result = connection.write(due_lists, limit).map(|_| ());
             }
-            match result {
-                Ok(()) => inner
-                    .backlogged
-                    .store(!connection.backlog.is_empty(), Ordering::Relaxed),
-                Err(error) => {
-                    eprintln!("live market-data NATS connection failed: {error}");
-                    connection.disconnect();
-                    inner.backlogged.store(false, Ordering::Relaxed);
-                    break;
-                }
+            if result.is_err() {
+                connection.disconnect();
+            }
+            inner
+                .backlogged
+                .store(!connection.backlog.is_empty(), Ordering::Relaxed);
+            drop(connection);
+            if let Err(error) = result {
+                eprintln!("live market-data NATS connection failed: {error}");
+                break;
             }
         }
     }
 }
 
 /// The frames of the instrument lists for `markets`: one `PUB` per venue.
-fn encode_lists<'a>(markets: impl Iterator<Item = &'a Arc<ListedMarket>>) -> Vec<u8> {
+fn encode_lists(markets: &[Arc<ListedMarket>]) -> Vec<u8> {
     let mut by_list: BTreeMap<String, Vec<ListedMarket>> = BTreeMap::new();
     for market in markets {
         if let Some(subject) = instrument_list_subject(&market.subject) {
@@ -834,5 +879,162 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// Encoding the instrument lists, whose length grows with the markets,
+    /// never holds up an envelope: they go out while it runs, and the lists
+    /// follow it. A market that joins meanwhile is in the next lists.
+    #[test]
+    fn envelopes_go_out_while_the_lists_are_encoded() {
+        use std::sync::mpsc;
+        let (publisher, _listener, mut reader, _writer) = connected(1 << 20);
+        let inner = publisher.inner.clone().unwrap();
+        let (encoding, encoding_began) = mpsc::channel();
+        let (finish_encoding, may_finish) = mpsc::channel::<()>();
+        *inner.before_encoding_lists.lock().unwrap() = Some(Box::new(move || {
+            encoding.send(()).unwrap();
+            let _ = may_finish.recv_timeout(Duration::from_secs(10));
+        }));
+        publish(&publisher, 0, 0);
+        encoding_began
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the lists are encoded");
+        let (published, all_published) = mpsc::channel();
+        thread::spawn(move || {
+            for sequence in 1..=100 {
+                publish(&publisher, sequence, 0);
+            }
+            let joined = LiveEnvelopeMeta::new("okx", "ETHUSDT", 0, "session-1", 1, 2);
+            publisher.publish_envelope(joined, Vec::new());
+            let _ = published.send(publisher);
+        });
+        let _publisher = all_published
+            .recv_timeout(Duration::from_secs(2))
+            .expect("publishing waited on the encoding");
+        for sequence in 0..=100 {
+            let (subject, envelope) = read_frame(&mut reader);
+            assert_eq!(subject, "md.okx.btcusdt.default");
+            assert_eq!(envelope["publisher_sequence"], json!(sequence));
+        }
+        let (subject, _) = read_frame(&mut reader);
+        assert_eq!(subject, "md.okx.ethusdt.default");
+        finish_encoding.send(()).unwrap();
+        for listed in 1..=2 {
+            let (subject, list) = read_frame(&mut reader);
+            assert_eq!(subject, "md.okx.instruments");
+            assert_eq!(list["instruments"].as_array().unwrap().len(), listed);
+        }
+    }
+
+    /// With nothing to send, the connection thread leaves the lock alone. A
+    /// thread waiting for it would hold a handle to the publisher throughout.
+    #[test]
+    fn an_idle_connection_thread_never_takes_the_lock() {
+        let (publisher, _listener, _reader, _writer) = connected(1 << 20);
+        let inner = publisher.inner.as_ref().unwrap();
+        let locked = inner.lock();
+        thread::sleep(4 * ANSWER_SERVER_INTERVAL);
+        let handles = (0..100).map(|_| {
+            thread::sleep(Duration::from_millis(1));
+            Arc::strong_count(inner)
+        });
+        assert_eq!(handles.min(), Some(1), "waiting for the lock");
+        drop(locked);
+    }
+
+    /// Several markets publishing at once, through the lists and the answers
+    /// to the server's pings: every envelope arrives, whole and in its
+    /// market's order.
+    #[test]
+    fn publishing_through_the_maintenance_loses_and_reorders_nothing() {
+        const MARKETS: usize = 4;
+        const ENVELOPES: i64 = 3_000;
+        let (publisher, _listener, mut reader, mut writer) = connected(64 << 20);
+        let threads: Vec<_> = (0..MARKETS)
+            .map(|market| {
+                let publisher = publisher.clone();
+                thread::spawn(move || {
+                    for sequence in 0..ENVELOPES {
+                        publisher.publish_envelope(
+                            LiveEnvelopeMeta::new("okx", format!("M{market}"), sequence, "s", 1, 2),
+                            vec![LiveMarketDataUpdate::Status {
+                                message: "x".repeat(200),
+                            }],
+                        );
+                        if sequence % 100 == 0 {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut next = BTreeMap::new();
+        let (mut lists, mut pongs, mut line) = (0, 0, String::new());
+        let mut pinged_at = Instant::now();
+        while next.values().sum::<i64>() < MARKETS as i64 * ENVELOPES || lists == 0 || pongs == 0 {
+            if pinged_at.elapsed() > ANSWER_SERVER_INTERVAL {
+                pinged_at = Instant::now();
+                writer.write_all(b"PING\r\n").unwrap();
+            }
+            line.clear();
+            reader.read_line(&mut line).expect("a frame in time");
+            if line == "PONG\r\n" {
+                pongs += 1;
+                continue;
+            }
+            let length = line.strip_prefix("PUB ").expect("a whole frame");
+            let length: usize = length
+                .trim_end()
+                .rsplit(' ')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut payload = vec![0; length + 2];
+            reader.read_exact(&mut payload).unwrap();
+            assert_eq!(&payload[length..], b"\r\n");
+            let envelope: JsonValue = serde_json::from_slice(&payload[..length]).unwrap();
+            let Some(sequence) = envelope["publisher_sequence"].as_i64() else {
+                lists += 1;
+                continue;
+            };
+            let expected = next.entry(envelope["instrument"].to_string()).or_insert(0);
+            assert_eq!(sequence, *expected, "{}", envelope["instrument"]);
+            *expected += 1;
+        }
+        threads
+            .into_iter()
+            .for_each(|thread| thread.join().unwrap());
+        let inner = publisher.inner.as_ref().unwrap();
+        assert_eq!(inner.dropped_messages.load(Ordering::Relaxed), 0);
+    }
+
+    /// A write that fails on a connection the server still holds open
+    /// reconnects, and the new connection is sent the lists again though no
+    /// market joined since.
+    #[test]
+    fn a_failed_write_reconnects_and_sends_the_lists_again() {
+        let (publisher, listener, mut reader, _writer) = connected(1 << 20);
+        let list = |reader: &mut BufReader<TcpStream>| {
+            let started = Instant::now();
+            loop {
+                assert!(started.elapsed() < Duration::from_secs(5), "no list");
+                let (subject, payload) = read_frame(reader);
+                if subject.ends_with(".instruments") {
+                    return payload["instruments"].clone();
+                }
+            }
+        };
+        publish(&publisher, 0, 0);
+        let listed = list(&mut reader);
+        let inner = publisher.inner.as_ref().unwrap();
+        let socket = inner.lock().socket.as_ref().unwrap().try_clone().unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        publish(&publisher, 1, 0);
+        assert_eq!(inner.dropped_messages.load(Ordering::Relaxed), 1);
+        let (mut reader, _writer) = accept(&listener);
+        assert_eq!(list(&mut reader), listed);
+        publish(&publisher, 2, 0);
+        assert_eq!(read_envelope(&mut reader)["publisher_sequence"], json!(2));
     }
 }

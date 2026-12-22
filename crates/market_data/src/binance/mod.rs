@@ -70,6 +70,9 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 6
 /// connection can keep answering our pings after its streams stop, and
 /// [`SILENCE_LIMIT`] counts those pongs, so it never fires on one.
 const DATA_SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 120 });
+/// Most turns of the run loop the venue's frames take while a minute image is
+/// due, so a socket that never runs dry delays an image but cannot stop it.
+const MAX_FRAME_TURNS_BEFORE_IMAGE: u32 = 32;
 
 pub(crate) mod book_sync;
 mod config;
@@ -232,13 +235,18 @@ impl CategoryApp {
     }
 
     async fn run(mut self) -> Result<()> {
-        let result = self.run_loop().await;
+        let result = self.run_loop(false).await;
         let flush_result = self.flush_live();
         let close_result = self.close_writers();
         result.and(flush_result).and(close_result)
     }
 
-    async fn run_loop(&mut self) -> Result<()> {
+    /// Read the venue and publish until shutdown or an error. `images_due`
+    /// looks for due minute images from the first turn rather than the first
+    /// image tick. One market's image is written a turn, after the frames that
+    /// are ready, so an image holds up live updates only as long as it takes
+    /// itself, not as long as every market's.
+    async fn run_loop(&mut self, mut images_due: bool) -> Result<()> {
         let mut shutdown = ShutdownSignal::new()?;
         let mut request = self
             .ws_url
@@ -273,8 +281,20 @@ impl CategoryApp {
         // Editing the recorded instruments file adds its new markets.
         let mut config_refresh =
             spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
+        // Turns the venue's frames took since the last image, while one is due.
+        let mut frame_turns = 0;
         loop {
+            let mut pong = None;
             tokio::select! {
+                biased;
+                _ = shutdown.recv() => break,
+                _ = async {
+                    if let Some(stop_at) = stop_at {
+                        sleep_until(stop_at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => break,
                 _ = rotate_tick.tick() => {
                     if last_message.elapsed() > SILENCE_LIMIT {
                         bail!(
@@ -295,7 +315,7 @@ impl CategoryApp {
                 _ = book_tick.tick() => {
                     self.retry_due_snapshots(Instant::now());
                     if periodic_images_enabled() {
-                        self.write_due_images(now_timestamp_ns()?)?;
+                        images_due = true;
                     }
                     if self.usdm_fast_depth {
                         self.report_fast_depth_gaps(now_timestamp_ns()?);
@@ -311,20 +331,17 @@ impl CategoryApp {
                         config_refresh = None;
                     }
                 }
-                _ = shutdown.recv() => break,
-                _ = async {
-                    if let Some(stop_at) = stop_at {
-                        sleep_until(stop_at).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => break,
                 _ = heartbeat.tick() => {
                     ws.send(Message::Ping(Vec::new().into()))
                         .await
                         .with_context(|| format!("failed to send Binance {} ping", self.category.as_str()))?;
                 }
-                message = ws.next() => {
+                message = ws.next(),
+                    if !images_due || frame_turns < MAX_FRAME_TURNS_BEFORE_IMAGE =>
+                {
+                    if images_due {
+                        frame_turns += 1;
+                    }
                     // Take every frame that is ready before publishing, so the
                     // frames of one socket read go out as one envelope per market.
                     let mut ready = ReadyFrames::new();
@@ -354,9 +371,9 @@ impl CategoryApp {
                                     self.handle_text(text, received_timestamp_ns)?;
                                 }
                             }
-                            Message::Ping(payload) => {
-                                ws.send(Message::Pong(payload)).await.context("failed to send Binance pong")?;
-                            }
+                            // Answered below, once the frames read with it
+                            // are published.
+                            Message::Ping(payload) => pong = Some(Message::Pong(payload)),
                             Message::Close(frame) => bail!(
                                 "Binance {} websocket closed by the venue: {frame:?}",
                                 self.category.as_str()
@@ -369,11 +386,34 @@ impl CategoryApp {
                         frame = (next.message, next.received_ns);
                     }
                 }
+                // Last, so an image waits for every frame that is ready.
+                // Yielding first lets the runtime poll the sockets, without
+                // which frames that arrived during the last image go unseen.
+                _ = tokio::task::yield_now(), if images_due => {
+                    frame_turns = 0;
+                    images_due = self.write_next_due_image(now_timestamp_ns()?)?;
+                }
             }
-            // Publish what the frames, timers and snapshots just handled gathered.
-            self.flush_live()?;
+            self.finish_turn(&mut ws, pong).await?;
+        }
+        if images_due {
+            self.write_due_images(now_timestamp_ns()?)?;
         }
 
+        Ok(())
+    }
+
+    /// Publish what the frames, timers and snapshots just handled gathered,
+    /// then answer a ping: sending waits on the socket, which no decoded
+    /// update may wait on.
+    async fn finish_turn<S>(&mut self, ws: &mut S, pong: Option<Message>) -> Result<()>
+    where
+        S: Sink<Message, Error = WsError> + Unpin,
+    {
+        self.flush_live()?;
+        if let Some(pong) = pong {
+            ws.send(pong).await.context("failed to send Binance pong")?;
+        }
         Ok(())
     }
 

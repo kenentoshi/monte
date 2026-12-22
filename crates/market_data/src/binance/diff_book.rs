@@ -421,6 +421,12 @@ impl CategoryApp {
 
     /// Write the book image of each diff-depth market whose minute image is due.
     pub(super) fn write_due_images(&mut self, now_ns: i64) -> Result<()> {
+        while self.write_next_due_image(now_ns)? {}
+        Ok(())
+    }
+
+    /// Write one diff-depth market's image, if any is due. False once none is.
+    pub(super) fn write_next_due_image(&mut self, now_ns: i64) -> Result<bool> {
         let category = self.category;
         for (symbol, diff_book) in &mut self.diff_books {
             let Some(market) = self.markets.get_mut(symbol) else {
@@ -450,8 +456,9 @@ impl CategoryApp {
                 ),
                 last_received_ns,
             )?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -501,6 +508,15 @@ mod fast_depth_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl CategoryApp {
+        /// Make every synced market's minute image due.
+        pub(in crate::binance) fn make_images_due(&mut self) {
+            for diff_book in self.diff_books.values_mut() {
+                diff_book.next_image_ns = diff_book.next_image_ns.map(|_| 0);
+            }
+        }
+    }
 
     #[test]
     fn diff_levels_become_bid_then_ask_changes() {
