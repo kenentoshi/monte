@@ -2,11 +2,14 @@
 //! nonces every signature depends on.
 //!
 //! An action is signed as Hyperliquid's SDK signs it: hash the action's
-//! MessagePack bytes, the action nonce (big-endian u64), a vault flag (0, as
-//! we trade the account itself), and an optional `expiresAfter`; then sign an
+//! MessagePack bytes, the action nonce (big-endian u64), a vault flag (0 to
+//! trade the account itself, or 1 and the 20-byte address of the subaccount
+//! or vault the action is for), and an optional `expiresAfter`; then sign an
 //! EIP-712 "phantom agent" `Agent(string source,bytes32 connectionId)` over
 //! that hash, `source` `a` on mainnet and `b` on testnet, in the `Exchange`
-//! domain on chain 1337.
+//! domain on chain 1337. The request names the same address in
+//! `vaultAddress`, so [`HyperliquidSigner`] holds it and [`SignedAction`]
+//! carries it: what is signed and what is sent cannot disagree.
 //!
 //! Two different nonces must never repeat:
 //!
@@ -30,7 +33,7 @@
 use super::wire::Wire;
 use crate::evm::abi::{Word, keccak_signature};
 use crate::evm::eip712::{Eip712Domain, struct_hash_with_type_hash, typed_data_digest};
-use crate::evm::hex::{address_hex, push_hex_prefixed};
+use crate::evm::hex::{address_hex, parse_contract_address, push_hex_prefixed};
 use crate::evm::signer::EvmLocalSigner;
 use sha3::{Digest, Keccak256};
 use std::collections::{HashMap, VecDeque};
@@ -39,6 +42,13 @@ const AGENT_TYPE: &str = "Agent(string source,bytes32 connectionId)";
 /// How many recent signatures [`SignatureGuard`] remembers: more than a day
 /// of the address request budget a market maker spends.
 const GUARDED_SIGNATURES: usize = 200_000;
+
+/// The address of a subaccount or vault, as configured: `0x` and 40 hex
+/// digits of either case, and not the zero address.
+pub(crate) fn parse_vault_address(text: &str) -> Result<[u8; 20], String> {
+    parse_contract_address(text)
+        .map_err(|error| format!("invalid Hyperliquid vault_address {text:?}: {error}"))
+}
 
 /// An ECDSA signature as Hyperliquid takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +86,9 @@ pub(crate) struct SignedAction {
     pub action: Wire,
     pub nonce: u64,
     pub signature: Signature,
+    /// The subaccount or vault the action is for; `None` for the account
+    /// itself.
+    pub vault_address: Option<[u8; 20]>,
 }
 
 impl SignedAction {
@@ -86,7 +99,11 @@ impl SignedAction {
             ("action", self.action.clone()),
             ("nonce", Wire::UInt(self.nonce)),
             ("signature", self.signature.wire()),
-            ("vaultAddress", Wire::Nil),
+            (
+                "vaultAddress",
+                self.vault_address
+                    .map_or(Wire::Nil, |vault| Wire::Str(address_hex(&vault))),
+            ),
             ("expiresAfter", Wire::Nil),
         ])
     }
@@ -100,7 +117,16 @@ impl SignedAction {
         self.action.write_json(out);
         let _ = write!(out, r#","nonce":{},"signature":"#, self.nonce);
         self.signature.write_json(out);
-        out.push_str(r#","vaultAddress":null,"expiresAfter":null}"#);
+        out.push_str(r#","vaultAddress":"#);
+        match &self.vault_address {
+            Some(vault) => {
+                out.push('"');
+                push_hex_prefixed(out, vault);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(r#","expiresAfter":null}"#);
     }
 }
 
@@ -108,6 +134,9 @@ impl SignedAction {
 /// API wallet the account approved.
 pub(crate) struct HyperliquidSigner {
     key: EvmLocalSigner,
+    /// The subaccount or vault every action is for; `None` for the account
+    /// itself.
+    vault_address: Option<[u8; 20]>,
     domain_separator: Word,
     agent_type_hash: Word,
     source_hash: Word,
@@ -129,6 +158,7 @@ impl HyperliquidSigner {
         let source = if mainnet { "a" } else { "b" };
         Ok(Self {
             key,
+            vault_address: None,
             domain_separator: domain.separator(),
             agent_type_hash: keccak_signature(AGENT_TYPE),
             source_hash: keccak_signature(source),
@@ -136,6 +166,13 @@ impl HyperliquidSigner {
             nonces: NonceClock::default(),
             guard: SignatureGuard::new(GUARDED_SIGNATURES),
         })
+    }
+
+    /// Sign every action for the subaccount or vault at `vault_address`, or
+    /// for the account itself when `None`.
+    pub(crate) fn with_vault(mut self, vault_address: Option<[u8; 20]>) -> Self {
+        self.vault_address = vault_address;
+        self
     }
 
     /// The signer's address, lowercase.
@@ -151,6 +188,7 @@ impl HyperliquidSigner {
             action,
             nonce,
             signature,
+            vault_address: self.vault_address,
         })
     }
 
@@ -160,8 +198,13 @@ impl HyperliquidSigner {
         nonce: u64,
         expires_after: Option<u64>,
     ) -> Result<Signature, String> {
-        let connection_id =
-            action_hash_into(action, nonce, expires_after, &mut self.msgpack_buf);
+        let connection_id = action_hash_into(
+            action,
+            nonce,
+            self.vault_address.as_ref(),
+            expires_after,
+            &mut self.msgpack_buf,
+        );
         let agent =
             struct_hash_with_type_hash(&self.agent_type_hash, &[self.source_hash, connection_id]);
         let digest = typed_data_digest(&self.domain_separator, &agent);
@@ -178,25 +221,37 @@ impl HyperliquidSigner {
     }
 }
 
-/// `keccak256(msgpack(action) ‖ nonce ‖ vault flag ‖ [0 ‖ expiresAfter])`,
-/// the `connectionId` the phantom agent signs. We never trade as a vault, so
-/// the vault flag is always 0.
+/// `keccak256(msgpack(action) ‖ nonce ‖ vault ‖ [0 ‖ expiresAfter])`, the
+/// `connectionId` the phantom agent signs. `vault` is the flag 0 for the
+/// account itself, or the flag 1 and the address of the subaccount or vault.
 #[cfg(test)]
-pub(crate) fn action_hash(action: &Wire, nonce: u64, expires_after: Option<u64>) -> Word {
+pub(crate) fn action_hash(
+    action: &Wire,
+    nonce: u64,
+    vault_address: Option<&[u8; 20]>,
+    expires_after: Option<u64>,
+) -> Word {
     let mut data = Vec::with_capacity(256);
-    action_hash_into(action, nonce, expires_after, &mut data)
+    action_hash_into(action, nonce, vault_address, expires_after, &mut data)
 }
 
 fn action_hash_into(
     action: &Wire,
     nonce: u64,
+    vault_address: Option<&[u8; 20]>,
     expires_after: Option<u64>,
     data: &mut Vec<u8>,
 ) -> Word {
     data.clear();
     action.write_msgpack(data);
     data.extend(nonce.to_be_bytes());
-    data.push(0);
+    match vault_address {
+        Some(vault) => {
+            data.push(1);
+            data.extend_from_slice(vault);
+        }
+        None => data.push(0),
+    }
     if let Some(expires_after) = expires_after {
         data.push(0);
         data.extend(expires_after.to_be_bytes());
@@ -359,6 +414,22 @@ mod tests {
         ])
     }
 
+    fn isolated_leverage_action() -> Wire {
+        Wire::Map(vec![
+            ("type", Wire::str("updateLeverage")),
+            ("asset", Wire::UInt(0)),
+            ("isCross", Wire::Bool(false)),
+            ("leverage", Wire::UInt(5)),
+        ])
+    }
+
+    fn schedule_cancel_action() -> Wire {
+        Wire::Map(vec![
+            ("type", Wire::str("scheduleCancel")),
+            ("time", Wire::UInt(NONCE + 30_000)),
+        ])
+    }
+
     /// The SDK prints `r` and `s` as integers in hex, without leading zeros.
     fn word(text: &str) -> Word {
         let bytes = BigUint::parse_bytes(text.trim_start_matches("0x").as_bytes(), 16)
@@ -396,7 +467,7 @@ mod tests {
             "83a474797065a56f72646572a66f72646572739287a16100a162c3a170a53630313233a173a5302e303031a172c2a17481a56c696d697481a3746966a3416c6fa163d9223078303030303030303030303030303030313030303030303030303030303030303287a16100a162c2a170a736303132342e35a173a4302e3235a172c2a17481a56c696d697481a3746966a3477463a163d92230783030303030303030303030303030303130303030303030303030303066666666a867726f7570696e67a26e61"
         );
         assert_eq!(
-            hex::encode(action_hash(&order, NONCE, None)),
+            hex::encode(action_hash(&order, NONCE, None, None)),
             "fc406b3b6176f51ca3cad09def97621cba28c63261d8f1355c035c724e9ce48f"
         );
         assert_signs(
@@ -459,7 +530,7 @@ mod tests {
             28,
         );
         assert_eq!(
-            hex::encode(action_hash(&leverage, NONCE, Some(NONCE + 5000))),
+            hex::encode(action_hash(&leverage, NONCE, None, Some(NONCE + 5000))),
             "a1a753a14fabfe9868b5e7e802d4bc369a700872d70a0a74939d105902a1ca1b"
         );
         assert_signs(
@@ -486,6 +557,184 @@ mod tests {
             "83a474797065ad63616e63656c4279436c6f6964a763616e63656c739182a5617373657400a5636c6f6964d92230783030303030303030303030303030303130303030303030303030303030303032a166c3"
         );
         assert!(fast_by_cloid.to_json().ends_with(r#","f":true}"#));
+    }
+
+    /// The subaccount the vectors below are signed for.
+    const VAULT: &str = "0xabcdef0123456789abcdef0123456789abcdef01";
+
+    fn vault_signer(mainnet: bool) -> HyperliquidSigner {
+        signer(mainnet).with_vault(Some(parse_vault_address(VAULT).unwrap()))
+    }
+
+    /// One action signed for [`VAULT`]: each `(r, s, v)`, the hashes they are
+    /// over, and the whole mainnet request body.
+    struct VaultVector {
+        action: Wire,
+        hash: &'static str,
+        mainnet: (&'static str, &'static str, u8),
+        testnet: (&'static str, &'static str, u8),
+        /// With `expiresAfter` set, which is hashed after the address.
+        expiring_hash: &'static str,
+        expiring: (&'static str, &'static str, u8),
+        body: &'static str,
+    }
+
+    /// The values come from a separate Python implementation of the SDK's
+    /// `action_hash` and `sign_l1_action` over `msgpack` and eth_account, and
+    /// Hyperliquid's own Python SDK (0.24.1) gives the same ones.
+    #[test]
+    fn signs_for_a_vault_as_the_hyperliquid_sdk_does() {
+        let vectors = [
+            VaultVector {
+                action: order_action(),
+                hash: "c114371870ebadd5b00fefc0dc137353d218782b27b8b26e625ee2763b3ea5a0",
+                mainnet: (
+                    "0xc1020d890fed6754160fd1c9c14ea813753c71349dfbf989ae541847d681c128",
+                    "0x06e0705dcf3a8d708157418d3ed2a57c6240ebe0d290556c3dae8190a6683959",
+                    27,
+                ),
+                testnet: (
+                    "0x4dba6d6f1fc48ee89fb74e1eb3b9dbf40ec40d8d45f70690dc7df79768f769e0",
+                    "0x60cd02ac7d77401004434270339dfa9460518ab4b8e593266a002c935df94fbd",
+                    27,
+                ),
+                expiring_hash: "5184a2d874bf3ceb88021d95bfd85bf65d4b9c2b56db24c8187921584b4d7994",
+                expiring: (
+                    "0x0043dd9264d57f0541b6a0058e577407b81b77eef3f1f7c7abfd2fd12fa77877",
+                    "0x7ec59e0ed355d8eade3721cd5b4e1492bb94b8d7b2de2803378eb5178f0b3b0a",
+                    28,
+                ),
+                body: r#"{"action":{"type":"order","orders":[{"a":0,"b":true,"p":"60123","s":"0.001","r":false,"t":{"limit":{"tif":"Alo"}},"c":"0x00000000000000010000000000000002"},{"a":0,"b":false,"p":"60124.5","s":"0.25","r":false,"t":{"limit":{"tif":"Gtc"}},"c":"0x0000000000000001000000000000ffff"}],"grouping":"na"},"nonce":1790000000123,"signature":{"r":"0xc1020d890fed6754160fd1c9c14ea813753c71349dfbf989ae541847d681c128","s":"0x06e0705dcf3a8d708157418d3ed2a57c6240ebe0d290556c3dae8190a6683959","v":27},"vaultAddress":"0xabcdef0123456789abcdef0123456789abcdef01","expiresAfter":null}"#,
+            },
+            VaultVector {
+                action: isolated_leverage_action(),
+                hash: "6599859e70f6949b54074afd613c91b42608dfb3815dade498affb29270d1cd3",
+                mainnet: (
+                    "0x429fddae4ac2d0c1e9b80cff081dcbc0f0b4c484a9a941a69d8cb845f4472d36",
+                    "0x00501a14b453b372142d3c7fe00401dc6512514f77ff5ce2034c61f640c92548",
+                    27,
+                ),
+                testnet: (
+                    "0x4a04bd827e500fa3e1e7976ba3c3866cc33ac0a68e5dab9686326340e19374ab",
+                    "0x6522115fa85ab59d1868f6e598d1c4bc64035e1d757226de05e027f28f56171d",
+                    28,
+                ),
+                expiring_hash: "1e3f518f048a66eda0f73e1cd5ec32ac1ae99e5b1b8e026d28a538bde51f23dc",
+                expiring: (
+                    "0xfaf264f5559af7b8dea9bde5955ff7a6a43e1c2e648ec9fe8f2e8a3678e229c2",
+                    "0x0285fb62a78234cca76fa1ca5c8a85b9baadd5e2fa265e48703fa156b6c17b5a",
+                    27,
+                ),
+                body: r#"{"action":{"type":"updateLeverage","asset":0,"isCross":false,"leverage":5},"nonce":1790000000123,"signature":{"r":"0x429fddae4ac2d0c1e9b80cff081dcbc0f0b4c484a9a941a69d8cb845f4472d36","s":"0x00501a14b453b372142d3c7fe00401dc6512514f77ff5ce2034c61f640c92548","v":27},"vaultAddress":"0xabcdef0123456789abcdef0123456789abcdef01","expiresAfter":null}"#,
+            },
+            VaultVector {
+                action: schedule_cancel_action(),
+                hash: "242b23cac0d7928634a017a62dee6aa252508c85453773f5d7303fe071ac03e7",
+                mainnet: (
+                    "0xd642b429fe581649dd0ae28cfdbae0cb4f14939e707aa0836c687c75aed4c51a",
+                    "0x572f28002e0539af16a427a65acb2bbae6c9b1b693974f0b36bc8987f0e2a03c",
+                    28,
+                ),
+                testnet: (
+                    "0xd98651fda94268b5de3a8a66e10876d4c0579fe5e8248408b45f4bbc43abb668",
+                    "0x13e3b4f5889dc4101206cf06f8f3d2c144d1126cbb2686c51a01b01113f071ad",
+                    27,
+                ),
+                expiring_hash: "0a2c418fd69d42b5666ec8efa56c53e98da1be82e72a02220390f1f61cb7a1f8",
+                expiring: (
+                    "0xb55ca8671bf65fa798d60562652e819589677a28054898bef5f5b8a5fe98b731",
+                    "0x46ed3fea6741cf9b68c10dd0a3773caf7bec83a730bcebcf230e12a5486ce9d9",
+                    27,
+                ),
+                body: r#"{"action":{"type":"scheduleCancel","time":1790000030123},"nonce":1790000000123,"signature":{"r":"0xd642b429fe581649dd0ae28cfdbae0cb4f14939e707aa0836c687c75aed4c51a","s":"0x572f28002e0539af16a427a65acb2bbae6c9b1b693974f0b36bc8987f0e2a03c","v":28},"vaultAddress":"0xabcdef0123456789abcdef0123456789abcdef01","expiresAfter":null}"#,
+            },
+        ];
+        let vault = parse_vault_address(VAULT).unwrap();
+        for vector in vectors {
+            let action = &vector.action;
+            let expires = Some(NONCE + 5000);
+            for (hash, expires) in [(vector.hash, None), (vector.expiring_hash, expires)] {
+                assert_eq!(
+                    hex::encode(action_hash(action, NONCE, Some(&vault), expires)),
+                    hash,
+                    "{action:?}"
+                );
+            }
+            for (mainnet, expires, (r, s, v)) in [
+                (true, None, vector.mainnet),
+                (false, None, vector.testnet),
+                (true, expires, vector.expiring),
+            ] {
+                let signature = vault_signer(mainnet)
+                    .sign_with_nonce(action, NONCE, expires)
+                    .unwrap();
+                let (r, s) = (word(r), word(s));
+                assert_eq!(signature, Signature { r, s, v }, "{action:?} {mainnet}");
+            }
+            let signed = vault_signer(true).sign(action.clone(), NONCE).unwrap();
+            let mut body = String::new();
+            signed.write_payload_json(&mut body);
+            assert_eq!(body, vector.body);
+            assert_eq!(signed.payload().to_json(), vector.body);
+        }
+    }
+
+    /// Without a vault the request is the one always sent; with one, the
+    /// same action and nonce differ in the address and the signature alone.
+    #[test]
+    fn a_vault_changes_only_the_address_and_the_signature() {
+        let body = |mut signer: HyperliquidSigner| {
+            let signed = signer.sign(isolated_leverage_action(), NONCE).unwrap();
+            let mut body = String::new();
+            signed.write_payload_json(&mut body);
+            assert_eq!(body, signed.payload().to_json());
+            body
+        };
+        let own = body(signer(true));
+        assert_eq!(
+            own,
+            r#"{"action":{"type":"updateLeverage","asset":0,"isCross":false,"leverage":5},"nonce":1790000000123,"signature":{"r":"0x9bfea1a4f7e12bbe2177ac4a1620c62426bfdb4f4e3022627e0f14f439467f7b","s":"0x014b68da8d439dfa6f3fb8abc731372f042f74546ac66c2d8afe9e6d840584f9","v":27},"vaultAddress":null,"expiresAfter":null}"#
+        );
+        assert_eq!(own, body(signer(true).with_vault(None)));
+        let parse = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap();
+        let (mut own, mut vault) = (parse(&own), parse(&body(vault_signer(true))));
+        assert_eq!(vault["vaultAddress"], VAULT);
+        assert_ne!(own["signature"], vault["signature"]);
+        for body in [&mut own, &mut vault] {
+            body["vaultAddress"].take();
+            body["signature"].take();
+        }
+        assert_eq!(own, vault);
+    }
+
+    #[test]
+    fn a_vault_address_is_a_nonzero_20_byte_hex_address() {
+        for text in [
+            VAULT,
+            "0xABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01",
+        ] {
+            assert_eq!(address_hex(&parse_vault_address(text).unwrap()), VAULT);
+        }
+        for text in [
+            "",
+            "0x",
+            "abcdef0123456789abcdef0123456789abcdef01",
+            "0Xabcdef0123456789abcdef0123456789abcdef01",
+            "0xabcdef0123456789abcdef0123456789abcdef0",
+            "0xabcdef0123456789abcdef0123456789abcdef",
+            "0xabcdef0123456789abcdef0123456789abcdef0102",
+            "0xabcdef0123456789abcdef0123456789abcdef0g",
+            " 0xabcdef0123456789abcdef0123456789abcdef01",
+            "0xabcdef0123456789abcdef0123456789abcdef01 ",
+            "0x0000000000000000000000000000000000000000",
+        ] {
+            let error = parse_vault_address(text).unwrap_err();
+            assert!(
+                error.starts_with("invalid Hyperliquid vault_address"),
+                "{text:?}: {error}"
+            );
+        }
     }
 
     #[test]

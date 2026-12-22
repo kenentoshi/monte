@@ -1,6 +1,6 @@
 # Hyperliquid Order Entry
 
-Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome (prediction) markets (fully collateralized) using signed L1 actions over WebSocket, with no gas.
+Live trading on Hyperliquid main-dex perpetuals (cross margin by default) and HIP-4 outcome (prediction) markets (fully collateralized) using signed L1 actions over WebSocket, with no gas.
 
 | | |
 | --- | --- |
@@ -13,7 +13,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin) and HIP-4 outcome
 | **Native modify** | `batchModify` by cloid (same cloid, new oid, **pipelined**, crossing cancels parent) |
 | **Fills** | `userFills` WS stream |
 | **Fees** | Reported per fill (negative for maker rebate on perps; `fills_report_fees: true`; fee config keys refused) |
-| **Position & margin** | Perps: cross margin (`leverage` required via `updateLeverage`, position from `clearinghouseState`). HIP-4 outcomes: fully collateralized (`leverage` refused, `target_base_quantity` required, share balance from `spotClearinghouseState` under `+<encoding>`) |
+| **Position & margin** | Perps: cross margin, or isolated under [`margin_mode`](#subaccounts-and-isolated-margin) (`leverage` required via `updateLeverage`, position from `clearinghouseState`). HIP-4 outcomes: fully collateralized (`leverage` refused, `target_base_quantity` required, share balance from `spotClearinghouseState` under `+<encoding>`) |
 | **Startup** | Cancels own coin; resting orders on another coin stop startup |
 | **Shutdown** | Per-order `cancelByCloid` in one batch (`shutdown_grace_secs`: `10` s) |
 | **Dead-man switch** | `scheduleCancel` (30 s horizon, refreshed every 15 s) |
@@ -56,9 +56,9 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 ## Position and Margin
 
-- **Perps (cross margin):** `leverage` (whole number, e.g. `5` for 5x) is set via signed `updateLeverage` before session open; exceeding `maxLeverage` stops startup. Starting position is read from `clearinghouseState`.
+- **Perps:** `leverage` (whole number, e.g. `5` for 5x) and the margin mode (cross unless [`margin_mode`](#subaccounts-and-isolated-margin) is isolated) are set via one signed `updateLeverage` before session open; exceeding `maxLeverage` stops startup. Starting position is read from `clearinghouseState`.
 - **HIP-4 outcomes (fully collateralized):** `leverage` is refused and `updateLeverage` is skipped. Requires `target_base_quantity`; starting position is the `+<encoding>` share balance in `spotClearinghouseState` minus `target_base_quantity`.
-- **No subaccounts or vaults:** actions are signed for the account itself (`account_address`).
+- **Account traded:** `account_address`, or the subaccount or vault in [`vault_address`](#subaccounts-and-isolated-margin).
 
 ## Startup and Shutdown
 
@@ -66,7 +66,7 @@ Every startup reconciles the account before allowing new orders.
 
 1. Reads coin from `meta` (perps) or `outcomeMeta` (HIP-4 outcomes), checks instrument ID, USDC quote (outcomes), leverage (perps), and `tick_size` (for perps, checked against `allMids`; for outcomes, any tick in `(0, 1)` with ≤ 5 decimals is valid without requiring a mid).
 2. Lists `openOrders`, cancels orders on this coin by `oid`, and confirms they are gone. Orders on other coins stop startup.
-3. Sets cross-margin leverage for perps and logs the request budget.
+3. Sets the margin mode and leverage for perps and logs the request budget.
 4. Opens the WebSocket and subscribes to `orderUpdates` and `userFills`.
 5. Repeats the open-order check and cancellation to catch orders that became visible during setup.
 6. Reads the current position as the new session's starting position (`clearinghouseState` for perps, `spotClearinghouseState` under `+<encoding>` for outcomes). A failed position read stops startup.
@@ -200,6 +200,29 @@ HIP-4 outcome market (`encoding = 10 * outcome + side` with `side ∈ {0, 1}`; e
 | `shutdown_grace_secs` | No | `10` | Seconds to wait for shutdown cancels |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
 | `max_order_quote_notional` | No | *(none)* | Optional per-order quote notional cap; unknown fields and fee keys refused |
+
+### Subaccounts and isolated margin
+
+A host that builds `HyperliquidLiveConfig` itself can also set two fields the strategy config does not have. A strategy config trades `account_address` on cross margin.
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `vault_address` | `None` | Subaccount or vault to trade, as `0x` and 40 hex digits. A malformed or zero address stops startup before any request |
+| `margin_mode` | `Cross` | `Cross` (`cross`) or `Isolated` (`isolated`). `Isolated` is refused on HIP-4 outcomes, which are fully collateralized |
+
+**`vault_address`:**
+
+- A subaccount has no key of its own. The master account's key signs for it, or an API wallet the master approved. A vault's leader signs for the vault the same way.
+- Every action (`order`, `batchModify`, `cancelByCloid`, `cancel`, `updateLeverage`, `scheduleCancel`) names the address in `vaultAddress`, and the signature covers it.
+- Subscriptions, open orders, positions, order and fill history, the request budget, the dead-man switch and the liquidation check all use this address. `account` is then not traded.
+- Fund the subaccount itself. Hyperliquid counts its request budget apart from the master's.
+- Approve one API wallet per subaccount traded. Hyperliquid keeps action nonces per signer, so two sessions under one key can get each other's actions refused.
+
+**`margin_mode`:**
+
+- `Cross` refuses a builder-dex perp that takes no cross margin: one that is `onlyIsolated`, or whose `marginMode` is `noCross` or `strictIsolated`.
+- `Isolated` sends `"isCross": false` with the leverage, and admits those perps along with every perp that takes cross. The other builder-dex checks still apply: colliding tickers, contracts that are not one unit of their underlying, delisted perps, and growth mode when it is required.
+- Close the coin's position before changing its mode. Hyperliquid refuses the switch while one is open, and a refused `updateLeverage` stops startup.
 
 ### Account & funding
 

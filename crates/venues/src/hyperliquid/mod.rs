@@ -110,6 +110,35 @@ impl HyperliquidNetwork {
         }
     }
 }
+
+/// How a perp position is margined. Hyperliquid keeps it per account and coin;
+/// startup sets it along with the leverage. HIP-4 outcomes are fully
+/// collateralized and have neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HyperliquidMarginMode {
+    /// The position shares the account's balance on its dex.
+    #[default]
+    Cross,
+    /// The position has only its own margin: the one mode a perp that is
+    /// `onlyIsolated`, `noCross` or `strictIsolated` trades in.
+    Isolated,
+}
+
+impl HyperliquidMarginMode {
+    /// The `isCross` an `updateLeverage` action signs.
+    pub const fn is_cross(self) -> bool {
+        matches!(self, Self::Cross)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cross => "cross",
+            Self::Isolated => "isolated",
+        }
+    }
+}
+
 /// Asset ID offset for HIP-4 outcome contracts (`100_000_000 + 10 * outcome + side`).
 pub const OUTCOME_ASSET_ID_OFFSET: u32 = 100_000_000;
 
@@ -389,6 +418,15 @@ impl PerpAsset {
     pub fn cross_margin(&self) -> bool {
         !self.only_isolated && self.margin_mode.is_none()
     }
+
+    /// Whether a position may be held in `mode`: every perp takes isolated
+    /// margin, and [`cross_margin`](Self::cross_margin) says which take cross.
+    pub fn supports_margin_mode(&self, mode: HyperliquidMarginMode) -> bool {
+        match mode {
+            HyperliquidMarginMode::Cross => self.cross_margin(),
+            HyperliquidMarginMode::Isolated => true,
+        }
+    }
 }
 
 /// Builder-dex asset IDs: the perp at `index` in the `meta` of the dex at
@@ -480,9 +518,10 @@ pub enum BuilderDexRefusal {
     TickerCollision { coin: String },
     /// See [`BUILDER_DEX_NOT_ONE_TO_ONE`].
     NotOneToOne { coin: String },
-    /// `onlyIsolated`: order entry margins every position cross.
+    /// `onlyIsolated`, and the position would be margined cross.
     IsolatedOnly { coin: String },
-    /// A `marginMode` that allows no cross margin.
+    /// A `marginMode` that allows no cross margin, and the position would be
+    /// margined cross.
     NoCrossMargin { coin: String, margin_mode: String },
     /// Growth mode is required and the market is not in it.
     GrowthModeOff { coin: String, growth_mode: Option<String> },
@@ -506,12 +545,12 @@ impl fmt::Display for BuilderDexRefusal {
             ),
             Self::IsolatedOnly { coin } => write!(
                 f,
-                "{coin} is refused: it is onlyIsolated, and order entry margins every position cross"
+                "{coin} is refused: it is onlyIsolated, and margin_mode is cross"
             ),
             Self::NoCrossMargin { coin, margin_mode } => write!(
                 f,
-                "{coin} is refused: its marginMode {margin_mode} allows no cross margin, and order entry \
-                 margins every position cross"
+                "{coin} is refused: its marginMode {margin_mode} allows no cross margin, and \
+                 margin_mode is cross"
             ),
             Self::GrowthModeOff { coin, growth_mode } => write!(
                 f,
@@ -522,13 +561,22 @@ impl fmt::Display for BuilderDexRefusal {
     }
 }
 
-/// Refuse a builder-dex perp order entry cannot trade safely: a colliding
-/// ticker, a contract that is not one unit of its underlying, an asset that
-/// cannot be margined cross, and, under `require_growth_mode`, one not in
-/// growth mode. Main-dex perps are not checked.
+/// [`check_builder_dex_perp_for_margin`] for a position margined cross.
 pub fn check_builder_dex_perp(
     asset: &PerpAsset,
     require_growth_mode: bool,
+) -> Result<(), BuilderDexRefusal> {
+    check_builder_dex_perp_for_margin(asset, require_growth_mode, HyperliquidMarginMode::Cross)
+}
+
+/// Refuse a builder-dex perp order entry cannot trade safely: a colliding
+/// ticker, a contract that is not one unit of its underlying, an asset that
+/// cannot be margined in `margin_mode`, and, under `require_growth_mode`, one
+/// not in growth mode. Main-dex perps are not checked.
+pub fn check_builder_dex_perp_for_margin(
+    asset: &PerpAsset,
+    require_growth_mode: bool,
+    margin_mode: HyperliquidMarginMode,
 ) -> Result<(), BuilderDexRefusal> {
     let coin = asset.name.as_str();
     let ticker = coin.split_once(':').map_or(coin, |(_, ticker)| ticker);
@@ -541,13 +589,13 @@ pub fn check_builder_dex_perp(
     if BUILDER_DEX_NOT_ONE_TO_ONE.contains(&coin) {
         return Err(BuilderDexRefusal::NotOneToOne { coin: coin.to_owned() });
     }
-    if asset.only_isolated {
-        return Err(BuilderDexRefusal::IsolatedOnly { coin: coin.to_owned() });
-    }
-    if let Some(margin_mode) = &asset.margin_mode {
-        return Err(BuilderDexRefusal::NoCrossMargin {
-            coin: coin.to_owned(),
-            margin_mode: margin_mode.clone(),
+    if !asset.supports_margin_mode(margin_mode) {
+        return Err(match &asset.margin_mode {
+            Some(listed) if !asset.only_isolated => BuilderDexRefusal::NoCrossMargin {
+                coin: coin.to_owned(),
+                margin_mode: listed.clone(),
+            },
+            _ => BuilderDexRefusal::IsolatedOnly { coin: coin.to_owned() },
         });
     }
     if require_growth_mode && !asset.growth_mode_enabled() {
@@ -1035,6 +1083,20 @@ mod tests {
                 vec![format!("HYPERLIQUID.{symbol}")],
                 "{coin}"
             );
+        }
+    }
+
+    #[test]
+    fn margin_modes_default_to_cross_and_read_as_they_are_named() {
+        assert_eq!(HyperliquidMarginMode::default(), HyperliquidMarginMode::Cross);
+        for (mode, name, is_cross) in [
+            (HyperliquidMarginMode::Cross, "cross", true),
+            (HyperliquidMarginMode::Isolated, "isolated", false),
+        ] {
+            assert_eq!(mode.as_str(), name);
+            assert_eq!(mode.is_cross(), is_cross);
+            assert_eq!(serde_json::to_value(mode).unwrap(), name);
+            assert_eq!(serde_json::from_value::<HyperliquidMarginMode>(json!(name)).unwrap(), mode);
         }
     }
 

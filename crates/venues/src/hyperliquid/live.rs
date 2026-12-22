@@ -3,13 +3,15 @@
 //! Startup reads the market from `meta` (perps; for a builder-dex coin such
 //! as `xyz:ANT` also the dex's place in `perpDexs`, which numbers its assets)
 //! or `outcomeMeta` (HIP-4 outcomes), refuses a builder-dex perp it cannot
-//! trade safely (see [`super::check_builder_dex_perp`]), checks that the
-//! configured instrument and tick fit it, cancels the orders the account
-//! already rests on it (see [`crate::resting_at_startup`]), and sets
-//! cross-margin leverage for perps. After subscribing to `orderUpdates` and
-//! `userFills`, it sweeps again and reads the account's position
-//! (`clearinghouseState` for perps, `spotClearinghouseState` for HIP-4
-//! outcomes). From then
+//! trade safely (see [`super::check_builder_dex_perp_for_margin`]), checks
+//! that the configured instrument and tick fit it, cancels the orders the
+//! account already rests on it (see [`crate::resting_at_startup`]), and sets
+//! the margin mode and leverage for perps. After subscribing to
+//! `orderUpdates` and `userFills`, it sweeps again and reads the account's
+//! position (`clearinghouseState` for perps, `spotClearinghouseState` for
+//! HIP-4 outcomes). "The account" is the traded one throughout: the subaccount
+//! or vault when `vault_address` names one, which every action is then signed
+//! for (see [`super::signing`]). From then
 //! on, the worker sends the strategy's requests as signed `post`s on that
 //! socket, batched per flush (see [`super::orders`]), and turns replies,
 //! updates, and fills into order events. Nothing paces requests here: one over
@@ -34,14 +36,16 @@
 mod recovery;
 
 use super::orders::{CancelAction, HyperliquidOrders};
-use super::signing::HyperliquidSigner;
+use super::signing::{HyperliquidSigner, parse_vault_address};
 use super::units::OrderUnits;
 use super::wire::Wire;
 use super::{
-    MarketKind, PerpDex, PerpDexEntry, PerpMeta, SpotMeta, check_builder_dex_perp, coin_dex,
-    fetch_metas, for_coin_dex, outcome_asset_id, resolve,
+    HyperliquidMarginMode, MarketKind, PerpDex, PerpDexEntry, PerpMeta, SpotMeta,
+    check_builder_dex_perp_for_margin, coin_dex, fetch_metas, for_coin_dex, outcome_asset_id,
+    resolve,
 };
 use std::collections::BTreeMap;
+use crate::evm::hex::address_hex;
 pub(crate) use crate::live_session::RecoveryLimits;
 use crate::live_session::{
     SessionEnd, Socket, connect, disconnected, next_json, post_json, read_frame, send_text,
@@ -142,12 +146,22 @@ pub struct HyperliquidLiveConfig {
     pub mainnet: bool,
     pub private_key_hex: String,
     /// The account traded, when the key is an API wallet the account
-    /// approved; `None` when the key is the account's own.
+    /// approved; `None` when the key is the account's own. Not traded when
+    /// `vault_address` is set.
     pub account: Option<String>,
-    /// Cross-margin leverage for a perp, e.g. `Some(5)` for 5x. Startup sets it
-    /// on the account, so every order is margined at it. Must be `None` for
-    /// fully-collateralized HIP-4 outcomes.
+    /// The subaccount or vault to trade instead, `0x` and 40 hex digits. The
+    /// key is then its master account's (a vault's leader's), or an API wallet
+    /// that account approved: a subaccount has no key of its own. Every action
+    /// is signed for this address, and orders, fills and positions are read
+    /// from it.
+    pub vault_address: Option<String>,
+    /// Leverage for a perp, e.g. `Some(5)` for 5x. Startup sets it on the
+    /// traded account in `margin_mode`, so every order is margined at it. Must
+    /// be `None` for fully-collateralized HIP-4 outcomes.
     pub leverage: Option<u32>,
+    /// How the perp's position is margined. Must be `Cross`, the default, for
+    /// HIP-4 outcomes, which have no margin mode.
+    pub margin_mode: HyperliquidMarginMode,
     /// Skip the startup arm and run this session without the dead-man switch
     /// regardless of the refusal policy.
     pub skip_dead_man_arm: bool,
@@ -157,7 +171,7 @@ pub struct HyperliquidLiveConfig {
 }
 
 /// Optional startup checks on a builder-dex perp, beyond the ones always
-/// made (see [`super::check_builder_dex_perp`]). Kept apart from
+/// made (see [`super::check_builder_dex_perp_for_margin`]). Kept apart from
 /// [`HyperliquidLiveConfig`] so hosts that build that config keep compiling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HyperliquidListingGuards {
@@ -273,19 +287,29 @@ fn start(
     commands: mpsc::Receiver<WorkerCommand>,
     output: WorkerOutput,
 ) -> Result<Session, String> {
-    let account = config
-        .account
-        .clone()
-        .unwrap_or_else(|| signer.address_hex())
-        .to_ascii_lowercase();
-    let rest = Rest::new(&config.api_url, account.clone())?;
+    let vault_address = config
+        .vault_address
+        .as_deref()
+        .map(parse_vault_address)
+        .transpose()?;
+    let signer = signer.with_vault(vault_address);
+    // Everything read, subscribed to, and matched below is this account's.
+    let traded_account = match &vault_address {
+        Some(vault) => address_hex(vault),
+        None => config
+            .account
+            .clone()
+            .unwrap_or_else(|| signer.address_hex())
+            .to_ascii_lowercase(),
+    };
+    let rest = Rest::new(&config.api_url, traded_account.clone())?;
     let (units, mid) = runtime.block_on(rest.listing(&config, guards, signer.address_hex()))?;
     units.check_tick_size(config.tick_size, mid)?;
     let mut orders = HyperliquidOrders::new(
         config.instrument.clone(),
         units,
         signer,
-        &account,
+        &traded_account,
         now_timestamp_ns(),
     );
     let sweep = |orders: &mut HyperliquidOrders| {
@@ -303,7 +327,8 @@ fn start(
     let mut updates = Vec::new();
     let socket = runtime.block_on(async {
         if let Some(leverage) = config.leverage {
-            rest.set_leverage(&mut orders, leverage).await?;
+            rest.set_leverage(&mut orders, leverage, config.margin_mode)
+                .await?;
         }
         rest.log_request_budget().await;
         open_session(&config.websocket_url, &rest.account, |message| {
@@ -987,6 +1012,11 @@ impl Rest {
                         "Hyperliquid HIP-4 outcome {coin} is fully collateralized and takes no leverage"
                     ));
                 }
+                if config.margin_mode == HyperliquidMarginMode::Isolated {
+                    return Err(format!(
+                        "Hyperliquid HIP-4 outcome {coin} is fully collateralized and takes no isolated margin"
+                    ));
+                }
                 if definition.quote != "USDC" {
                     return Err(format!(
                         "Hyperliquid HIP-4 outcome {coin} quotes in {}, not USDC",
@@ -1019,31 +1049,43 @@ impl Rest {
             Some(mid)
         };
         eprintln!(
-            "Hyperliquid: trading {coin} (asset {}{}) for account {} with signer {signer}",
+            "Hyperliquid: trading {coin} (asset {}{}{}) for {} {} with signer {signer}",
             units.asset,
+            if units.kind() == MarketKind::Perp {
+                format!(", {}", config.margin_mode.as_str())
+            } else {
+                String::new()
+            },
             growth_mode.map_or(String::new(), |on| format!(", growth mode {}", if on { "on" } else { "off" })),
+            if config.vault_address.is_some() {
+                "vault/subaccount"
+            } else {
+                "account"
+            },
             self.account
         );
         Ok((units, mid))
     }
 
-    /// Set the coin's cross-margin leverage.
+    /// Set the coin's margin mode and leverage, which one action carries.
     async fn set_leverage(
         &self,
         orders: &mut HyperliquidOrders,
         leverage: u32,
+        margin_mode: HyperliquidMarginMode,
     ) -> Result<(), String> {
+        let mode = margin_mode.as_str();
         let action = Wire::Map(vec![
             ("type", Wire::str("updateLeverage")),
             ("asset", Wire::UInt(u64::from(orders.units().asset))),
-            ("isCross", Wire::Bool(true)),
+            ("isCross", Wire::Bool(margin_mode.is_cross())),
             ("leverage", Wire::UInt(u64::from(leverage))),
         ]);
         self.exchange(orders, action)
             .await
-            .map_err(|error| format!("cannot set {leverage}x leverage: {error}"))?;
+            .map_err(|error| format!("cannot set {leverage}x {mode} leverage: {error}"))?;
         eprintln!(
-            "Hyperliquid: {} leverage is {leverage}x cross",
+            "Hyperliquid: {} leverage is {leverage}x {mode}",
             orders.units().coin
         );
         Ok(())
@@ -1191,9 +1233,9 @@ pub(crate) struct ListedPerp {
 /// info API responses: the `spotMeta`, the `meta` of the coin's dex, and,
 /// for a builder-dex coin, `perpDexs`. The perp must be under its
 /// instrument ID, have leverage, be listed, and allow the leverage; a
-/// builder-dex perp must also pass [`check_builder_dex_perp`]. Its asset ID
-/// is its index in the main `meta`, or `100_000 + k * 10_000 + index` on the
-/// builder dex at position `k` in `perpDexs`.
+/// builder-dex perp must also pass [`check_builder_dex_perp_for_margin`]. Its
+/// asset ID is its index in the main `meta`, or `100_000 + k * 10_000 + index`
+/// on the builder dex at position `k` in `perpDexs`.
 pub(crate) fn order_units(
     config: &HyperliquidLiveConfig,
     guards: HyperliquidListingGuards,
@@ -1241,8 +1283,12 @@ pub(crate) fn order_units(
     let growth_mode = match dex {
         PerpDex::Main => None,
         PerpDex::Builder { .. } => {
-            check_builder_dex_perp(listing, guards.require_growth_mode)
-                .map_err(|refusal| refusal.to_string())?;
+            check_builder_dex_perp_for_margin(
+                listing,
+                guards.require_growth_mode,
+                config.margin_mode,
+            )
+            .map_err(|refusal| refusal.to_string())?;
             Some(listing.growth_mode_enabled())
         }
     };
