@@ -1154,6 +1154,61 @@ fn a_connection_error_during_recovery_starts_another() {
     live.fails("the fills add up to 0");
 }
 
+/// What one connection is sent, request by request, for two placements, a
+/// single cancel, a batch, a reduce-only order, and a shutdown.
+#[test]
+fn a_single_connection_carries_exactly_these_frames() {
+    let fake = Fake::start(|_| {});
+    let mut live = Live::start(&fake, |_, timing| timing.ping = ms(3_600_000)).unwrap();
+    for id in ["a", "b", "c"] {
+        live.place(id);
+    }
+    live.cancel(&["a"]);
+    live.cancel(&["b", "c"]);
+    let reduce = SubmitOrderRequest {
+        side: Side::Sell,
+        reduce_only: true,
+        ..submit_request("reduce", 1000.0)
+    };
+    live.venue.submit(reduce).unwrap();
+    live.wait("reduce accepted");
+    drop(live);
+    let state = fake.state();
+    let first = state.frames[2].2["args"][0]["clientOid"].as_str().unwrap();
+    let run = first.trim_end_matches('1');
+    let sent = state.frames[1..].iter().map(|(conn, _, frame)| {
+        assert_eq!(*conn, 1);
+        serde_json::from_str(&frame.to_string().replace(run, "")).unwrap()
+    });
+    let sent: Vec<Value> = sent.collect();
+    let place = |id: u32, side: &str, reduce_only: &str| {
+        json!({"op": "trade", "id": id.to_string(), "topic": "place-order",
+               "category": "usdt-futures", "args": [{
+                   "symbol": SYMBOL, "side": side, "orderType": "limit", "qty": "0.02",
+                   "price": "1000", "timeInForce": "post_only", "reduceOnly": reduce_only,
+                   "clientOid": if id > 3 { "4".to_owned() } else { id.to_string() }}]})
+    };
+    let cancel = |id: u32, topic: &str, orders: &[&str]| {
+        let args = orders
+            .iter()
+            .map(|id| json!({"symbol": SYMBOL, "clientOid": id}));
+        json!({"op": "trade", "id": id.to_string(), "topic": topic,
+               "category": "usdt-futures", "args": args.collect::<Vec<_>>()})
+    };
+    let topics = ["order", "fill"].map(|topic| json!({"instType": "UTA", "topic": topic}));
+    let want = [
+        json!({"op": "subscribe", "args": topics}),
+        place(1, "buy", "no"),
+        place(2, "buy", "no"),
+        place(3, "buy", "no"),
+        cancel(4, "cancel-order", &["1"]),
+        cancel(5, "batch-cancel", &["2", "3"]),
+        place(6, "sell", "yes"),
+        cancel(7, "cancel-order", &["4"]),
+    ];
+    assert_eq!(sent, want);
+}
+
 #[test]
 fn rotation_keeps_trading_and_retries_a_stalled_connection() {
     let fake = Fake::start(|state| state.mute.push((2, "login")));
