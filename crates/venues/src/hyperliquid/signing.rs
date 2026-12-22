@@ -679,6 +679,71 @@ mod tests {
         }
     }
 
+    /// Orders that pay a priority fee, whose `grouping` is a map, for the
+    /// account and for a subaccount, with and without `expiresAfter`. The
+    /// values are the SDK's (0.24.1), from
+    /// `tests/vectors/gen_hyperliquid_priority_fee_vectors.py`.
+    #[test]
+    fn signs_priority_fees_as_the_hyperliquid_sdk_does() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/vectors/hyperliquid_priority_fees.json"
+        ))
+        .unwrap();
+        let actions = vectors["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 6);
+        for vector in actions {
+            let name = vector["name"].as_str().unwrap();
+            let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+            let orders = vector["orders"].as_array().unwrap();
+            let orders = orders.iter().map(|order| {
+                Wire::Map(vec![
+                    ("a", Wire::UInt(order["a"].as_u64().unwrap())),
+                    ("b", Wire::Bool(order["b"].as_bool().unwrap())),
+                    ("p", Wire::Str(text(&order["p"]))),
+                    ("s", Wire::Str(text(&order["s"]))),
+                    ("r", Wire::Bool(order["r"].as_bool().unwrap())),
+                    (
+                        "t",
+                        Wire::Map(vec![(
+                            "limit",
+                            Wire::Map(vec![("tif", Wire::Str(text(&order["t"]["limit"]["tif"])))]),
+                        )]),
+                    ),
+                    ("c", Wire::Str(text(&order["c"]))),
+                ])
+            });
+            let grouping = match vector["priority_fee_rate"].as_u64() {
+                Some(rate) => Wire::Map(vec![("p", Wire::UInt(rate))]),
+                None => Wire::str("na"),
+            };
+            let action = Wire::Map(vec![
+                ("type", Wire::str("order")),
+                ("orders", Wire::Array(orders.collect())),
+                ("grouping", grouping),
+            ]);
+            let nonce = vector["nonce"].as_u64().unwrap();
+            let vault = vector["vault_address"]
+                .as_str()
+                .map(|vault| parse_vault_address(vault).unwrap());
+            let expires = vector["expires_after"].as_u64();
+            assert_eq!(hex::encode(action.msgpack()), vector["msgpack"], "{name}");
+            assert_eq!(
+                hex::encode(action_hash(&action, nonce, vault.as_ref(), expires)),
+                vector["action_hash"],
+                "{name}"
+            );
+            for (network, mainnet) in [("mainnet", true), ("testnet", false)] {
+                let signature = signer(mainnet)
+                    .with_vault(vault)
+                    .sign_with_nonce(&action, nonce, expires)
+                    .unwrap();
+                let signature: serde_json::Value =
+                    serde_json::from_str(&signature.wire().to_json()).unwrap();
+                assert_eq!(signature, vector[network], "{name} {network}");
+            }
+        }
+    }
+
     /// Without a vault the request is the one always sent; with one, the
     /// same action and nonce differ in the address and the signature alone.
     #[test]

@@ -79,6 +79,7 @@ fn submit_limit_creates_pending_order_and_venue_request() {
             post_only: true,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         })]
     );
 
@@ -189,6 +190,7 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
                 post_only: false,
                 reference_price: None,
                 reduce_only: false,
+                priority_fee_rate: None,
             },
         })]
     );
@@ -3150,3 +3152,79 @@ fn aggressive_fill_allows_price_improvement_and_fee_inclusive_ioc_but_rejects_wo
     assert_eq!(manager.live_order(&sell).unwrap().filled_quantity, 2.0);
 }
 
+
+/// A venue whose order entry sends no priority fee refuses an order that
+/// offers one, and so does one whose market takes none; offering zero is
+/// offering none.
+#[test]
+fn a_priority_fee_goes_only_to_a_market_that_takes_one() {
+    let order = |instrument: &str, priority_fee_rate| SubmitOrderRequest {
+        timestamp: 1,
+        internal_order_id: InternalOrderId::from("order"),
+        actor_id: ActorId::from("Quoter:q"),
+        instrument: InstrumentId::from(instrument),
+        side: Side::Buy,
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        price: 1.0,
+        quantity: 1.0,
+        post_only: false,
+        reference_price: None,
+        reduce_only: false,
+        priority_fee_rate,
+    };
+    let refusing = [
+        "AFPERPS.BTCUSDP",
+        "ATLAS.BTCUSDP",
+        "BASED.BTCUSDP",
+        "BINANCE.BTCUSDT",
+        "BINANCE.BTCUSDTP",
+        "BITGET.BTCUSDTP",
+        "BYBIT.BTCUSDTP",
+        "COINBASE.BTCUSD",
+        "CRYSTAL.MONUSDC",
+        "EXTENDED.BTCUSDP",
+        "HELLOTRADE.BTCUSDP",
+        "HYPERLIQUID.OUTCOME.71338_YES",
+        "KALSHI.KXBTC",
+        "KRAKEN.BTCUSD",
+        "KURU1.MONUSDC",
+        "KURU2.MONUSDC",
+        "LIGHTER.BTCUSDP",
+        "OKX.BTCUSDTP",
+        "POLYMARKET.YES",
+        "QFEX.SPYUSDP",
+        "TRAVIX.BTCUSDP",
+        "UNIV3.MONUSDC",
+        "UNIV4.MONUSDC",
+    ];
+    let taking = [
+        "HYPERLIQUID.BTCUSDCP",
+        "HYPERLIQUID.XYZ.TSLAUSDCP",
+        "HYPERLIQUID.HYPEUSDC",
+    ];
+    for instrument in refusing.into_iter().chain(taking) {
+        for none in [None, Some(0)] {
+            let order = order(instrument, none);
+            assert_eq!(order.priority_fee(), None);
+            assert_eq!(order.refusal(), None, "{instrument} {none:?}");
+        }
+        for rate in [1, 10_000, u64::MAX] {
+            let order = order(instrument, Some(rate));
+            assert_eq!(order.priority_fee().map(u64::from), Some(rate));
+            let refusal = refusing.contains(&instrument).then(|| {
+                RejectReason::InvalidOrder(format!(
+                    "priority_fee_rate unsupported on venue of {instrument}"
+                ))
+            });
+            assert_eq!(order.refusal(), refusal, "{instrument} {rate}");
+        }
+    }
+    // Either thing a venue would drop is enough to refuse the order.
+    let reducing = SubmitOrderRequest {
+        reduce_only: true,
+        ..order("OKX.BTCUSDTP", None)
+    };
+    assert_eq!(reducing.refusal(), reducing.reduce_only_refusal());
+    assert!(reducing.refusal().is_some());
+}

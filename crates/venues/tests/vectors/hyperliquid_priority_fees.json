@@ -1,0 +1,287 @@
+{
+  "sdk": "hyperliquid-python-sdk 0.24.1",
+  "groupings": [
+    {
+      "p": 1,
+      "msgpack": "81a17001"
+    },
+    {
+      "p": 127,
+      "msgpack": "81a1707f"
+    },
+    {
+      "p": 128,
+      "msgpack": "81a170cc80"
+    },
+    {
+      "p": 255,
+      "msgpack": "81a170ccff"
+    },
+    {
+      "p": 256,
+      "msgpack": "81a170cd0100"
+    },
+    {
+      "p": 10000,
+      "msgpack": "81a170cd2710"
+    },
+    {
+      "p": 12345,
+      "msgpack": "81a170cd3039"
+    },
+    {
+      "p": 65535,
+      "msgpack": "81a170cdffff"
+    },
+    {
+      "p": 65536,
+      "msgpack": "81a170ce00010000"
+    },
+    {
+      "p": 80000,
+      "msgpack": "81a170ce00013880"
+    },
+    {
+      "p": 100000000,
+      "msgpack": "81a170ce05f5e100"
+    }
+  ],
+  "actions": [
+    {
+      "name": "no priority fee",
+      "orders": [
+        {
+          "a": 0,
+          "b": true,
+          "p": "60000",
+          "s": "0.003",
+          "r": false,
+          "t": {
+            "limit": {
+              "tif": "Ioc"
+            }
+          },
+          "c": "0x18d75b8423f300000000000000000001"
+        }
+      ],
+      "priority_fee_rate": null,
+      "vault_address": null,
+      "expires_after": null,
+      "nonce": 1790000000000,
+      "msgpack": "83a474797065a56f72646572a66f72646572739187a16100a162c3a170a53630303030a173a5302e303033a172c2a17481a56c696d697481a3746966a3496f63a163d92230783138643735623834323366333030303030303030303030303030303030303031a867726f7570696e67a26e61",
+      "action_hash": "6a5c25e8a6230291b2da8c8ebf57e1632386ad16a4bb91b91c22c14b7b0ed48e",
+      "mainnet": {
+        "r": "0xc8a5c97c00cdc2bca528a60686fbdac357a9bc551d32197e994b1291435dea54",
+        "s": "0x17471bab05332831192cf98e5216c9c6ee3fc2d30759f9f1dcbf7d40a84c94b0",
+        "v": 27
+      },
+      "testnet": {
+        "r": "0xfcd3d707d5e96f2f373a4098fd30b98d05673b69b4854dfa63905fa20678da91",
+        "s": "0x4b7a081bea92e88be40d2d72e64f021525f16581e34b6bda892d6d4f6c10373f",
+        "v": 27
+      },
+      "mainnet_request": "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":0,\"b\":true,\"p\":\"60000\",\"s\":\"0.003\",\"r\":false,\"t\":{\"limit\":{\"tif\":\"Ioc\"}},\"c\":\"0x18d75b8423f300000000000000000001\"}],\"grouping\":\"na\"},\"nonce\":1790000000000,\"signature\":{\"r\":\"0xc8a5c97c00cdc2bca528a60686fbdac357a9bc551d32197e994b1291435dea54\",\"s\":\"0x17471bab05332831192cf98e5216c9c6ee3fc2d30759f9f1dcbf7d40a84c94b0\",\"v\":27},\"vaultAddress\":null,\"expiresAfter\":null}"
+    },
+    {
+      "name": "1 bp",
+      "orders": [
+        {
+          "a": 0,
+          "b": true,
+          "p": "60000",
+          "s": "0.003",
+          "r": false,
+          "t": {
+            "limit": {
+              "tif": "Ioc"
+            }
+          },
+          "c": "0x18d75b8423f300000000000000000001"
+        },
+        {
+          "a": 0,
+          "b": false,
+          "p": "59990",
+          "s": "0.25",
+          "r": true,
+          "t": {
+            "limit": {
+              "tif": "Ioc"
+            }
+          },
+          "c": "0x18d75b8423f300000000000000000002"
+        }
+      ],
+      "priority_fee_rate": 10000,
+      "vault_address": null,
+      "expires_after": null,
+      "nonce": 1790000000000,
+      "msgpack": "83a474797065a56f72646572a66f72646572739287a16100a162c3a170a53630303030a173a5302e303033a172c2a17481a56c696d697481a3746966a3496f63a163d9223078313864373562383432336633303030303030303030303030303030303030303187a16100a162c2a170a53539393930a173a4302e3235a172c3a17481a56c696d697481a3746966a3496f63a163d92230783138643735623834323366333030303030303030303030303030303030303032a867726f7570696e6781a170cd2710",
+      "action_hash": "d3bda16ef11860ddb76722d980d613dcad34b7311c23a9c5b163e93d7ea95a79",
+      "mainnet": {
+        "r": "0xb19c6dd0f7f7a347b9cdff31a4de0e26b6f4ee0392471b04f2ca4fe5492fa452",
+        "s": "0x0261f3a7380cbb48613cdcff66ada10bc4e5add3851bf049adabdfa62d948b75",
+        "v": 28
+      },
+      "testnet": {
+        "r": "0xbf803e925114e03e75252ac8c3b2fd78c0cbf76284446320c00df32880bb78db",
+        "s": "0x0500cc89a825637b5f1da037e249501090a7943d2cd36f65da76d213ee351ded",
+        "v": 27
+      },
+      "mainnet_request": "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":0,\"b\":true,\"p\":\"60000\",\"s\":\"0.003\",\"r\":false,\"t\":{\"limit\":{\"tif\":\"Ioc\"}},\"c\":\"0x18d75b8423f300000000000000000001\"},{\"a\":0,\"b\":false,\"p\":\"59990\",\"s\":\"0.25\",\"r\":true,\"t\":{\"limit\":{\"tif\":\"Ioc\"}},\"c\":\"0x18d75b8423f300000000000000000002\"}],\"grouping\":{\"p\":10000}},\"nonce\":1790000000000,\"signature\":{\"r\":\"0xb19c6dd0f7f7a347b9cdff31a4de0e26b6f4ee0392471b04f2ca4fe5492fa452\",\"s\":\"0x0261f3a7380cbb48613cdcff66ada10bc4e5add3851bf049adabdfa62d948b75\",\"v\":28},\"vaultAddress\":null,\"expiresAfter\":null}"
+    },
+    {
+      "name": "a post-only batch at no whole number of bps",
+      "orders": [
+        {
+          "a": 0,
+          "b": true,
+          "p": "60000",
+          "s": "0.003",
+          "r": false,
+          "t": {
+            "limit": {
+              "tif": "Alo"
+            }
+          },
+          "c": "0x18d75b8423f300000000000000000001"
+        },
+        {
+          "a": 0,
+          "b": false,
+          "p": "60001",
+          "s": "0.003",
+          "r": false,
+          "t": {
+            "limit": {
+              "tif": "Alo"
+            }
+          },
+          "c": "0x18d75b8423f300000000000000000002"
+        }
+      ],
+      "priority_fee_rate": 12345,
+      "vault_address": null,
+      "expires_after": null,
+      "nonce": 1790000000000,
+      "msgpack": "83a474797065a56f72646572a66f72646572739287a16100a162c3a170a53630303030a173a5302e303033a172c2a17481a56c696d697481a3746966a3416c6fa163d9223078313864373562383432336633303030303030303030303030303030303030303187a16100a162c2a170a53630303031a173a5302e303033a172c2a17481a56c696d697481a3746966a3416c6fa163d92230783138643735623834323366333030303030303030303030303030303030303032a867726f7570696e6781a170cd3039",
+      "action_hash": "f6dd21440c9023c00eeeaada8ccc6d3b89c3742c3687d9c56668ea1f3e273543",
+      "mainnet": {
+        "r": "0xec13517be26dcacc20c560e701002349ce70cd7e2339746c4287f6d4fc54c7c8",
+        "s": "0x4ce84efd54e4fdfe3d0ea6c198437f261b7588498d7cdfaa588d807a4c2d6e73",
+        "v": 28
+      },
+      "testnet": {
+        "r": "0xaeba5c833414c086c5b9415fdade9169b2cc795125c707752aaf5847816d43a7",
+        "s": "0x4b95d5489fc1549254ce948829b1b904e12e64c15db4cd4fb79d7c3f50e3beb2",
+        "v": 28
+      },
+      "mainnet_request": "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":0,\"b\":true,\"p\":\"60000\",\"s\":\"0.003\",\"r\":false,\"t\":{\"limit\":{\"tif\":\"Alo\"}},\"c\":\"0x18d75b8423f300000000000000000001\"},{\"a\":0,\"b\":false,\"p\":\"60001\",\"s\":\"0.003\",\"r\":false,\"t\":{\"limit\":{\"tif\":\"Alo\"}},\"c\":\"0x18d75b8423f300000000000000000002\"}],\"grouping\":{\"p\":12345}},\"nonce\":1790000000000,\"signature\":{\"r\":\"0xec13517be26dcacc20c560e701002349ce70cd7e2339746c4287f6d4fc54c7c8\",\"s\":\"0x4ce84efd54e4fdfe3d0ea6c198437f261b7588498d7cdfaa588d807a4c2d6e73\",\"v\":28},\"vaultAddress\":null,\"expiresAfter\":null}"
+    },
+    {
+      "name": "8 bps for a subaccount",
+      "orders": [
+        {
+          "a": 0,
+          "b": true,
+          "p": "60000",
+          "s": "0.003",
+          "r": false,
+          "t": {
+            "limit": {
+              "tif": "Ioc"
+            }
+          },
+          "c": "0x18d75b8423f300000000000000000001"
+        }
+      ],
+      "priority_fee_rate": 80000,
+      "vault_address": "0xabcdef0123456789abcdef0123456789abcdef01",
+      "expires_after": null,
+      "nonce": 1790000000000,
+      "msgpack": "83a474797065a56f72646572a66f72646572739187a16100a162c3a170a53630303030a173a5302e303033a172c2a17481a56c696d697481a3746966a3496f63a163d92230783138643735623834323366333030303030303030303030303030303030303031a867726f7570696e6781a170ce00013880",
+      "action_hash": "aa7d9524e217a04f3a71f7e573eda985611a21cebc080cd339e84657734b3a7d",
+      "mainnet": {
+        "r": "0x147de295c0183611f11526a2f6f317d28d21917ea0aa9e0814779915ff31818e",
+        "s": "0x51a63cb796dd4b261fc74ce69646a55dd480127193d3dee67d82293b25e513bd",
+        "v": 28
+      },
+      "testnet": {
+        "r": "0xfef969eadf6d23dad9c68f8ec445eaab76e74510b59fb55192c781ed415a7715",
+        "s": "0x72e8721efa67f488b423c710285cba9323ec91c8c28545719527353515b75394",
+        "v": 28
+      },
+      "mainnet_request": "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":0,\"b\":true,\"p\":\"60000\",\"s\":\"0.003\",\"r\":false,\"t\":{\"limit\":{\"tif\":\"Ioc\"}},\"c\":\"0x18d75b8423f300000000000000000001\"}],\"grouping\":{\"p\":80000}},\"nonce\":1790000000000,\"signature\":{\"r\":\"0x147de295c0183611f11526a2f6f317d28d21917ea0aa9e0814779915ff31818e\",\"s\":\"0x51a63cb796dd4b261fc74ce69646a55dd480127193d3dee67d82293b25e513bd\",\"v\":28},\"vaultAddress\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"expiresAfter\":null}"
+    },
+    {
+      "name": "8 bps for a subaccount, expiring",
+      "orders": [
+        {
+          "a": 0,
+          "b": true,
+          "p": "60000",
+          "s": "0.003",
+          "r": false,
+          "t": {
+            "limit": {
+              "tif": "Ioc"
+            }
+          },
+          "c": "0x18d75b8423f300000000000000000001"
+        }
+      ],
+      "priority_fee_rate": 80000,
+      "vault_address": "0xabcdef0123456789abcdef0123456789abcdef01",
+      "expires_after": 1790000005000,
+      "nonce": 1790000000000,
+      "msgpack": "83a474797065a56f72646572a66f72646572739187a16100a162c3a170a53630303030a173a5302e303033a172c2a17481a56c696d697481a3746966a3496f63a163d92230783138643735623834323366333030303030303030303030303030303030303031a867726f7570696e6781a170ce00013880",
+      "action_hash": "4eeb31eb4c749ee67af3f90f531e74a9445bcd644520ff91e70bb9fc9804e541",
+      "mainnet": {
+        "r": "0xb221759293910943a462d774ae250873a657dd64576e9e6b1623adb7382df066",
+        "s": "0x2ca20f372e422ea7578b7bff94b243969015e2f16203600c37113f8eb4664855",
+        "v": 28
+      },
+      "testnet": {
+        "r": "0x5e620a5dbc332de58937650717b0a1f4da35f2c11116db71d000254a3d229747",
+        "s": "0x1112e48c93d222f3e2e042ecce225f277ebfae373cf47074dc7e8a7819c1997b",
+        "v": 27
+      },
+      "mainnet_request": "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":0,\"b\":true,\"p\":\"60000\",\"s\":\"0.003\",\"r\":false,\"t\":{\"limit\":{\"tif\":\"Ioc\"}},\"c\":\"0x18d75b8423f300000000000000000001\"}],\"grouping\":{\"p\":80000}},\"nonce\":1790000000000,\"signature\":{\"r\":\"0xb221759293910943a462d774ae250873a657dd64576e9e6b1623adb7382df066\",\"s\":\"0x2ca20f372e422ea7578b7bff94b243969015e2f16203600c37113f8eb4664855\",\"v\":28},\"vaultAddress\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"expiresAfter\":1790000005000}"
+    },
+    {
+      "name": "the highest rate",
+      "orders": [
+        {
+          "a": 0,
+          "b": false,
+          "p": "60000",
+          "s": "0.003",
+          "r": false,
+          "t": {
+            "limit": {
+              "tif": "Ioc"
+            }
+          },
+          "c": "0x18d75b8423f300000000000000000001"
+        }
+      ],
+      "priority_fee_rate": 100000000,
+      "vault_address": null,
+      "expires_after": null,
+      "nonce": 1790000000000,
+      "msgpack": "83a474797065a56f72646572a66f72646572739187a16100a162c2a170a53630303030a173a5302e303033a172c2a17481a56c696d697481a3746966a3496f63a163d92230783138643735623834323366333030303030303030303030303030303030303031a867726f7570696e6781a170ce05f5e100",
+      "action_hash": "f9d5baba4549b2cc3f3224e961f8d54192ffa2c27511f750fc8195d1db64a309",
+      "mainnet": {
+        "r": "0x192533e27bf03b140a9b8c270c694c6892313e88b2ad9ede8a197bcd51bdd339",
+        "s": "0x04d92b429ecb04ae23fdd1b467871d03a3b035792a390efa01152ab2fbbccb1b",
+        "v": 28
+      },
+      "testnet": {
+        "r": "0x69c49b7f1f08195b4b9e17769a0ceeedda9b0050f766c22146a29f464e280ab7",
+        "s": "0x02183834c16120f5912ec976cec5c8af817585d11ae9caa2b89aea06a6d91f43",
+        "v": 28
+      },
+      "mainnet_request": "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":0,\"b\":false,\"p\":\"60000\",\"s\":\"0.003\",\"r\":false,\"t\":{\"limit\":{\"tif\":\"Ioc\"}},\"c\":\"0x18d75b8423f300000000000000000001\"}],\"grouping\":{\"p\":100000000}},\"nonce\":1790000000000,\"signature\":{\"r\":\"0x192533e27bf03b140a9b8c270c694c6892313e88b2ad9ede8a197bcd51bdd339\",\"s\":\"0x04d92b429ecb04ae23fdd1b467871d03a3b035792a390efa01152ab2fbbccb1b\",\"v\":28},\"vaultAddress\":null,\"expiresAfter\":null}"
+    }
+  ]
+}

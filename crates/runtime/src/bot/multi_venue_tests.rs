@@ -114,6 +114,7 @@ fn submit(instrument: &str, id: &str) -> OrderRequest {
         post_only: true,
         reference_price: None,
         reduce_only: false,
+        priority_fee_rate: None,
     })
 }
 

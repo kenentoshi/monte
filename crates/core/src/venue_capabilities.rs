@@ -97,6 +97,11 @@ pub struct VenueCapabilities {
     /// `SubmitOrderRequest::reduce_only_refusal`. Read it for an instrument
     /// ([`venue_capabilities_for_instrument`]): a venue's markets can differ.
     pub reduce_only: bool,
+    /// Whether the adapter sends an order's `priority_fee_rate`. An order that
+    /// asks to pay one on any other venue is refused before it is sent, never
+    /// sent without it; see `SubmitOrderRequest::priority_fee_refusal`. Read it
+    /// for an instrument, as `reduce_only`.
+    pub priority_fee: bool,
 }
 
 impl VenueCapabilities {
@@ -135,6 +140,7 @@ const NO_ADAPTER: VenueCapabilities = VenueCapabilities {
     fills_report_fees: true,
     cancel_all: false,
     reduce_only: false,
+    priority_fee: false,
 };
 
 /// The rules of `venue`, a venue ID as instrument IDs spell it (`KURU2`,
@@ -190,11 +196,14 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // `scheduleCancel` is a dead man's switch, not an immediate cancel.
         // Every order, a modify's new one included, carries its own
         // reduce-only flag (`r`; Exchange endpoint docs). Sent for perps only:
-        // a HIP-4 outcome holds shares, not a position.
+        // a HIP-4 outcome holds shares, not a position. An `order` action pays
+        // a priority fee in its `grouping`, on any asset but a HIP-4 outcome
+        // (Priority fees docs); which of its orders may is the adapter's rule.
         "HYPERLIQUID" => VenueCapabilities {
             rejected_modify_keeps_parent: false,
             modify_pipelining: ModifyPipelining::Unordered,
             reduce_only: true,
+            priority_fee: true,
             ..NO_ADAPTER
         },
         // Orders are named by client external ID (`id`), assigned before
@@ -217,6 +226,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             fills_report_fees: true,
             cancel_all: true,
             reduce_only: false,
+            priority_fee: false,
         },
         // Orders are named by client order ID (`clientOrderId`, 16 bytes),
         // assigned before sending; `cancelOrder` takes it as its target, so an
@@ -281,6 +291,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             fills_report_fees: true,
             cancel_all: false,
             reduce_only: false,
+            priority_fee: false,
         },
         // Established from Based API documentation (docs.based.trade/differences)
         // and the Based API server implementation (apps/api, rust/crates/based-api):
@@ -391,6 +402,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             fills_report_fees: true,
             cancel_all: false,
             reduce_only: false,
+            priority_fee: false,
         },
         // Established from Travix frontend API client and in-app API docs
         // (`beta.perp.travix.finance/api-management/api-list`, 2026-12):
@@ -448,6 +460,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             fills_report_fees: true,
             cancel_all: false,
             reduce_only: false,
+            priority_fee: false,
         },
         // Established from Kalshi Trade API V2 and Perps/Margin API docs
         // (`docs.kalshi.com`, 2026-12):
@@ -478,6 +491,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             fills_report_fees: true,
             cancel_all: false,
             reduce_only: false,
+            priority_fee: false,
         },
         _ => NO_ADAPTER,
     }
@@ -485,7 +499,8 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
 
 /// [`venue_capabilities`] for the venue of `instrument`. Hyperliquid and
 /// Binance also trade markets that hold no position to reduce (spot, HIP-4
-/// outcomes), so there `reduce_only` holds for perps alone.
+/// outcomes), so there `reduce_only` holds for perps alone. An outcome takes no
+/// priority fee either.
 pub fn venue_capabilities_for_instrument(instrument: &InstrumentId) -> VenueCapabilities {
     let (venue, symbol) = instrument
         .as_str()
@@ -495,6 +510,7 @@ pub fn venue_capabilities_for_instrument(instrument: &InstrumentId) -> VenueCapa
     if matches!(venue, "HYPERLIQUID" | "BINANCE") {
         capabilities.reduce_only &= is_perp_symbol(symbol);
     }
+    capabilities.priority_fee &= !symbol.starts_with("OUTCOME.");
     capabilities
 }
 
@@ -751,6 +767,8 @@ mod tests {
                     // The adapters that send reduce-only orders. Any other
                     // would send one as an ordinary order.
                     reduce_only: matches!(venue, "BITGET" | "HYPERLIQUID" | "BINANCE"),
+                    // As above: any other would drop the fee.
+                    priority_fee: venue == "HYPERLIQUID",
                 },
                 "{venue}"
             );
@@ -769,35 +787,38 @@ mod tests {
         );
     }
 
-    /// Only a perp holds a position an order can be held to reducing. The
-    /// rest of a venue's rules do not depend on the market.
+    /// Only a perp holds a position an order can be held to reducing, and a
+    /// HIP-4 outcome takes no priority fee. The rest of a venue's rules do not
+    /// depend on the market.
     #[test]
-    fn reduce_only_is_for_a_venues_perps() {
-        for (instrument, reduce_only) in [
-            ("HYPERLIQUID.BTCUSDCP", true),
-            ("HYPERLIQUID.XYZ.ANTUSDCP", true),
-            ("HYPERLIQUID.XYZ.TSLAUSDCP", true),
-            ("HYPERLIQUID.HYPEUSDC", false),
-            ("HYPERLIQUID.OUTCOME.71338_YES", false),
+    fn reduce_only_and_the_priority_fee_depend_on_the_market() {
+        for (instrument, reduce_only, priority_fee) in [
+            ("HYPERLIQUID.BTCUSDCP", true, true),
+            ("HYPERLIQUID.XYZ.ANTUSDCP", true, true),
+            ("HYPERLIQUID.XYZ.TSLAUSDCP", true, true),
+            ("HYPERLIQUID.HYPEUSDC", false, true),
+            ("HYPERLIQUID.OUTCOME.71338_YES", false, false),
             // A side label may end in `P`, as a perp's symbol does.
-            ("HYPERLIQUID.OUTCOME.71338_NOP", false),
-            ("HYPERLIQUID", false),
-            ("BINANCE.BTCUSDTP", true),
-            ("BINANCE.ANTUSDTP", true),
-            ("BINANCE.BTCUSDT", false),
+            ("HYPERLIQUID.OUTCOME.71338_NOP", false, false),
+            ("HYPERLIQUID", false, true),
+            ("BINANCE.BTCUSDTP", true, false),
+            ("BINANCE.ANTUSDTP", true, false),
+            ("BINANCE.BTCUSDT", false, false),
             // Quoted in GBP, not a perp.
-            ("BINANCE.BTCGBP", false),
-            ("BITGET.BTCUSDTP", true),
-            ("OKX.BTCUSDTP", false),
+            ("BINANCE.BTCGBP", false, false),
+            ("BITGET.BTCUSDTP", true, false),
+            ("OKX.BTCUSDTP", false, false),
         ] {
             let instrument = InstrumentId::from(instrument);
             let capabilities = venue_capabilities_for_instrument(&instrument);
             assert_eq!(capabilities.reduce_only, reduce_only, "{instrument}");
+            assert_eq!(capabilities.priority_fee, priority_fee, "{instrument}");
             let venue = instrument.as_str().split('.').next().unwrap();
             assert_eq!(
                 capabilities,
                 VenueCapabilities {
                     reduce_only,
+                    priority_fee,
                     ..venue_capabilities(venue)
                 },
                 "{instrument}"

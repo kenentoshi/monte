@@ -293,6 +293,8 @@ pub enum KuruRequestError {
     },
     /// The order must only reduce the position; Kuru has no such order.
     ReduceOnly(RejectReason),
+    /// The order offers a priority fee; Kuru's order entry sends none.
+    PriorityFee(RejectReason),
     MissingVenueOrderId {
         internal_order_id: InternalOrderId,
     },
@@ -320,7 +322,7 @@ impl fmt::Display for KuruRequestError {
                     "unsupported Kuru submit shape: order_type={order_type:?}, time_in_force={time_in_force:?}"
                 )
             }
-            Self::ReduceOnly(reason) => reason.fmt(f),
+            Self::ReduceOnly(reason) | Self::PriorityFee(reason) => reason.fmt(f),
             Self::MissingVenueOrderId { internal_order_id } => {
                 write!(
                     f,
@@ -2076,6 +2078,12 @@ fn ensure_not_reduce_only(request: &SubmitOrderRequest) -> Result<(), KuruReques
         .map_or(Ok(()), |reason| Err(KuruRequestError::ReduceOnly(reason)))
 }
 
+fn ensure_no_priority_fee(request: &SubmitOrderRequest) -> Result<(), KuruRequestError> {
+    request
+        .priority_fee_refusal()
+        .map_or(Ok(()), |reason| Err(KuruRequestError::PriorityFee(reason)))
+}
+
 pub fn to_kuru_limit_order(
     request: &SubmitOrderRequest,
     market: &KuruMarket,
@@ -2084,6 +2092,7 @@ pub fn to_kuru_limit_order(
     ensure_positive("price", request.price)?;
     ensure_positive("size", request.quantity)?;
     ensure_not_reduce_only(request)?;
+    ensure_no_priority_fee(request)?;
 
     if request.order_type != OrderType::Limit || request.time_in_force != TimeInForce::Gtc {
         return Err(KuruRequestError::UnsupportedSubmitShape {
@@ -2114,6 +2123,7 @@ pub fn to_kuru_ioc_order(
     ensure_positive("limit_price", request.price)?;
     ensure_positive("base_quantity", request.quantity)?;
     ensure_not_reduce_only(request)?;
+    ensure_no_priority_fee(request)?;
 
     if request.order_type != OrderType::Ioc || request.time_in_force != TimeInForce::Ioc {
         return Err(KuruRequestError::UnsupportedSubmitShape {
@@ -2191,7 +2201,9 @@ fn ensure_positive(field: &'static str, value: f64) -> Result<(), KuruRequestErr
 
 fn request_error(error: KuruRequestError) -> ExecutionError {
     match error {
-        KuruRequestError::ReduceOnly(reason) => ExecutionError::rejecting(reason),
+        KuruRequestError::ReduceOnly(reason) | KuruRequestError::PriorityFee(reason) => {
+            ExecutionError::rejecting(reason)
+        }
         error => ExecutionError::new(error.to_string()),
     }
 }
@@ -2523,6 +2535,7 @@ mod tests {
                 post_only: false,
                 reference_price: None,
                 reduce_only: false,
+                priority_fee_rate: None,
             };
 
             let kuru = to_kuru_ioc_order(&request, &market).unwrap();
@@ -2861,6 +2874,7 @@ mod tests {
             post_only: false,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         };
         let request = to_kuru_ioc_order(&request, &market).unwrap();
         let mut client = GuardedKuruExecutionClient::new(
@@ -2893,6 +2907,7 @@ mod tests {
             post_only: false,
             reference_price: Some(100.0),
             reduce_only: false,
+            priority_fee_rate: None,
         };
         let ioc_request = to_kuru_ioc_order(&ioc_request, &market).unwrap();
         let limit_request = SubmitOrderRequest {
@@ -2908,6 +2923,7 @@ mod tests {
             post_only: false,
             reference_price: Some(100.0),
             reduce_only: false,
+            priority_fee_rate: None,
         };
         let limit_request = to_kuru_limit_order(&limit_request, &market).unwrap();
         let mut client = GuardedKuruExecutionClient::new(
@@ -2983,6 +2999,7 @@ mod tests {
             post_only: false,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         }
     }
 
@@ -3013,6 +3030,47 @@ mod tests {
                     "{error:?}"
                 );
             }
+            assert!(venue.client().calls.is_empty(), "{:?}", venue.client().calls);
+        }
+    }
+
+    /// Nor does Kuru's order entry send a priority fee: an order that offers
+    /// one is refused alone and in a batch, a packed one with its cancel
+    /// included, before its client sends anything.
+    #[test]
+    fn an_order_with_a_priority_fee_is_refused_before_the_client() {
+        let paying = |post_only, order_type| SubmitOrderRequest {
+            post_only,
+            order_type,
+            time_in_force: match order_type {
+                OrderType::Ioc => TimeInForce::Ioc,
+                OrderType::Limit => TimeInForce::Gtc,
+            },
+            priority_fee_rate: Some(1),
+            ..limit_submit(Side::Sell)
+        };
+        let mut packed = requote(Side::Sell, true);
+        packed[1] = OrderRequest::Submit(paying(true, OrderType::Limit));
+        let mut cycles = vec![packed];
+        for request in [
+            paying(false, OrderType::Limit),
+            paying(true, OrderType::Limit),
+            paying(false, OrderType::Ioc),
+        ] {
+            cycles.push(vec![OrderRequest::Submit(request)]);
+        }
+        for cycle in cycles {
+            let mut venue = KuruExecutionVenue::new(FakeKuruClient::default(), market());
+            let error = venue.send_batch(&cycle).unwrap_err();
+            assert!(error.sent_internal_order_ids.is_empty(), "{error:?}");
+            assert!(
+                matches!(
+                    error.error.reject_reason(),
+                    RejectReason::InvalidOrder(text)
+                        if text.starts_with("priority_fee_rate unsupported on venue")
+                ),
+                "{error:?}"
+            );
             assert!(venue.client().calls.is_empty(), "{:?}", venue.client().calls);
         }
     }

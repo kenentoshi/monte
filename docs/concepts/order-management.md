@@ -55,6 +55,14 @@ Binance) sends it as one. Every other market, and the simulator, which keeps no
 position, refuses it as `InvalidOrder` before anything is sent. No builtin Actor
 sends one.
 
+A request may offer a priority fee (`priority_fee_rate` in
+`SubmitOrderRequest`, in units of 1e-8 of the notional). A venue whose order
+entry sends one (`priority_fee` in `VenueCapabilities`: Hyperliquid, except HIP-4
+outcomes; see [Priority Fees](../venues/order-entry/hyperliquid.md#priority-fees))
+sends it. Every other market, and the simulator, which models neither its cost
+nor its effect, refuses the order as `InvalidOrder`. The order manager offers
+none; a host sets it on the request.
+
 ```text
 Actor --OrderIntent--> risk gates --> OrderManager --OrderRequest--> ExecutionVenue
 Actor <--ActorOrderEvent-- OrderManager <--OrderEvent-- ExecutionVenue

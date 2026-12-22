@@ -470,6 +470,7 @@ fn submit_request(id: &str, price: f64) -> SubmitOrderRequest {
         post_only: true,
         reference_price: None,
         reduce_only: false,
+        priority_fee_rate: None,
     }
 }
 

@@ -112,6 +112,7 @@ mod tests {
                 post_only,
                 reference_price: None,
                 reduce_only: false,
+                priority_fee_rate: None,
             })
         };
         let cancel = OrderRequest::Cancel(CancelOrderRequest {
@@ -150,6 +151,7 @@ mod tests {
             post_only,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         }
     }
 

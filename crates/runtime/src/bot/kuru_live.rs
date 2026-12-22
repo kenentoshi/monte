@@ -822,6 +822,7 @@ mod tests {
                 quantity: 1.0,
                 reference_price: None,
                 reduce_only: false,
+                priority_fee_rate: None,
             })
             .unwrap();
 

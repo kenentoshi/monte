@@ -469,6 +469,7 @@ fn submit_req(
         reference_price: None,
         timestamp: 1_000,
         reduce_only: false,
+        priority_fee_rate: None,
     }
 }
 

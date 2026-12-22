@@ -8,7 +8,7 @@ use super::orders::{
     ACCEPT_WAIT_NS, CancelAction, Cloid, HyperliquidOrders, MAX_BATCH_SIZE, MAX_POSTS_IN_FLIGHT,
     cloid_text,
 };
-use super::signing::HyperliquidSigner;
+use super::signing::{HyperliquidSigner, parse_vault_address};
 use super::units::OrderUnits;
 use crate::worker::VenueEvent;
 use monte_core::{ActorId, InstrumentId, OrderType, Side, TimeInForce, Timestamp};
@@ -63,6 +63,7 @@ fn submit(id: &str, side: Side, price: f64, quantity: f64) -> SubmitOrderRequest
         post_only: true,
         reference_price: None,
         reduce_only: false,
+        priority_fee_rate: None,
     }
 }
 
@@ -6543,4 +6544,388 @@ fn a_bad_vault_address_is_refused_before_any_request() {
         );
     }
     assert!(api.route_counts.lock().unwrap().is_empty());
+}
+
+// Order priority fees (`priority_fee_rate`).
+
+/// An order as sent `Alo`, `Gtc` or `Ioc`, offering `rate`.
+fn paying(id: &str, tif: &str, rate: Option<u64>) -> SubmitOrderRequest {
+    let ioc = tif == "Ioc";
+    SubmitOrderRequest {
+        order_type: if ioc { OrderType::Ioc } else { OrderType::Limit },
+        time_in_force: if ioc { TimeInForce::Ioc } else { TimeInForce::Gtc },
+        post_only: tif == "Alo",
+        priority_fee_rate: rate,
+        ..submit(id, Side::Buy, 60_000.0, 0.003)
+    }
+}
+
+/// Each post's time in force, grouping and cloids.
+fn placements(posts: &[Value]) -> Vec<(String, Value, Vec<String>)> {
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    posts
+        .iter()
+        .map(|post| {
+            let action = action(post);
+            assert_eq!(action["type"], "order");
+            let orders = action["orders"].as_array().unwrap();
+            let tif = &orders[0]["t"]["limit"]["tif"];
+            assert!(orders.iter().all(|order| order["t"]["limit"]["tif"] == *tif));
+            let cloids = orders.iter().map(|order| text(&order["c"])).collect();
+            (text(tif), action["grouping"].clone(), cloids)
+        })
+        .collect()
+}
+
+fn cloids(sequences: impl IntoIterator<Item = u64>) -> Vec<String> {
+    sequences.into_iter().map(|n| cloid_text(cloid(n))).collect()
+}
+
+/// The whole request the adapter posts for an order that pays a priority fee,
+/// signature included, is the one Hyperliquid's own SDK sends for it.
+#[test]
+fn a_priority_fee_order_is_posted_as_the_hyperliquid_sdk_posts_it() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../tests/vectors/hyperliquid_priority_fees.json"
+    ))
+    .unwrap();
+    let mut matched = 0;
+    for vector in vectors["actions"].as_array().unwrap() {
+        // The adapter never sends `expiresAfter`.
+        if !vector["expires_after"].is_null() {
+            continue;
+        }
+        let name = vector["name"].as_str().unwrap();
+        let vault = vector["vault_address"]
+            .as_str()
+            .map(|vault| parse_vault_address(vault).unwrap());
+        let mut orders = HyperliquidOrders::new(
+            instrument(),
+            OrderUnits::new(0, "BTC", 5),
+            HyperliquidSigner::new(KEY, true).unwrap().with_vault(vault),
+            ACCOUNT,
+            NOW,
+        );
+        for (n, order) in vector["orders"].as_array().unwrap().iter().enumerate() {
+            let number = |key: &str| order[key].as_str().unwrap().parse::<f64>().unwrap();
+            let request = SubmitOrderRequest {
+                side: if order["b"] == true { Side::Buy } else { Side::Sell },
+                price: number("p"),
+                quantity: number("s"),
+                reduce_only: order["r"].as_bool().unwrap(),
+                ..paying(
+                    &format!("o{n}"),
+                    order["t"]["limit"]["tif"].as_str().unwrap(),
+                    vector["priority_fee_rate"].as_u64(),
+                )
+            };
+            orders.submit(&request, NOW).unwrap();
+        }
+        let posts = orders.take_posts(NOW).unwrap();
+        assert_eq!(posts.len(), 1, "{name}");
+        assert_eq!(
+            posts[0].text,
+            format!(
+                r#"{{"method":"post","id":1,"request":{{"type":"action","payload":{}}}}}"#,
+                vector["mainnet_request"].as_str().unwrap()
+            ),
+            "{name}"
+        );
+        matched += 1;
+    }
+    assert_eq!(matched, 5);
+}
+
+/// An action has one grouping for all its orders, so orders queued together
+/// share one only at the same time in force and rate, and a rate of zero is
+/// none. Within a time in force the rate queued first goes first.
+#[test]
+fn orders_paying_different_priority_fees_go_in_different_actions() {
+    let mut orders = orders();
+    for (n, (tif, rate)) in [
+        ("Ioc", Some(80_000)),
+        ("Ioc", None),
+        ("Alo", Some(12_345)),
+        ("Ioc", Some(10_000)),
+        ("Gtc", None),
+        ("Ioc", Some(80_000)),
+        ("Alo", None),
+        ("Ioc", Some(0)),
+        ("Alo", Some(12_345)),
+        ("Gtc", Some(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        orders.submit(&paying(&format!("o{n}"), tif, rate), NOW).unwrap();
+    }
+    let posts = posts(&mut orders);
+    let want = [
+        ("Alo", json!({"p": 12_345}), cloids([3, 9])),
+        ("Alo", json!("na"), cloids([7])),
+        ("Gtc", json!("na"), cloids([5, 10])),
+        ("Ioc", json!({"p": 80_000}), cloids([1, 6])),
+        ("Ioc", json!("na"), cloids([2, 8])),
+        ("Ioc", json!({"p": 10_000}), cloids([4])),
+    ]
+    .map(|(tif, grouping, cloids)| (tif.to_owned(), grouping, cloids));
+    assert_eq!(placements(&posts), want);
+    assert!(!orders.has_queued());
+}
+
+/// Whatever rates are queued, and however few posts may be in flight, every
+/// order goes out exactly once, in actions of at most [`MAX_BATCH_SIZE`] that
+/// each pay one rate; what does not fit waits.
+#[test]
+fn priority_fees_keep_to_the_batch_and_in_flight_limits() {
+    for free in [1, 2, 3, MAX_POSTS_IN_FLIGHT] {
+        let mut orders = orders();
+        let mut fillers = Vec::new();
+        for n in 0..MAX_POSTS_IN_FLIGHT - free {
+            orders.submit(&paying(&format!("f{n}"), "Ioc", None), NOW).unwrap();
+            fillers.extend(posts(&mut orders));
+        }
+        let first = fillers.len() as u64 + 1;
+        let rates = [Some(1), Some(2), None];
+        let total = 3 * MAX_BATCH_SIZE + 30;
+        for n in 0..total {
+            let order = paying(&format!("o{n}"), "Ioc", rates[n % 3]);
+            orders.submit(&order, NOW).unwrap();
+        }
+        let mut seen = Vec::new();
+        let mut answered = 0;
+        while orders.has_queued() {
+            let sent = posts(&mut orders);
+            assert!((1..=free).contains(&sent.len()), "{free}: {}", sent.len());
+            for ((_, grouping, cloids), post) in placements(&sent).into_iter().zip(&sent) {
+                assert!(cloids.len() <= MAX_BATCH_SIZE);
+                for text in cloids {
+                    let n = (0..total as u64)
+                        .find(|n| cloid_text(cloid(first + n)) == text)
+                        .unwrap();
+                    let rate = rates[n as usize % 3];
+                    let want = rate.map_or(json!("na"), |rate| json!({"p": rate}));
+                    assert_eq!(grouping, want, "{free} {n}");
+                    seen.push(n);
+                }
+                // Answered, the post frees its place.
+                let count = action(post)["orders"].as_array().unwrap().len();
+                let missed = "Order could not immediately match against any resting orders.";
+                events(&mut orders, reply(post, json!(vec![json!({"error": missed}); count])));
+                answered += 1;
+            }
+        }
+        // Two actions a rate: 60 orders each.
+        assert_eq!(answered, 6, "{free}");
+        seen.sort_unstable();
+        assert_eq!(seen, (0..total as u64).collect::<Vec<_>>(), "{free}");
+    }
+}
+
+/// An order the venue would not take a priority fee on is refused before it
+/// is queued, and leaves nothing behind: its ID can still be used.
+#[test]
+fn an_order_that_may_not_pay_a_priority_fee_is_never_queued() {
+    let perp = orders;
+    let outcome = || {
+        HyperliquidOrders::new(
+            InstrumentId::from("HYPERLIQUID.OUTCOME.71338_YES"),
+            OrderUnits::new_outcome(100_713_380, "#713380"),
+            HyperliquidSigner::new(KEY, true).unwrap(),
+            ACCOUNT,
+            NOW,
+        )
+    };
+    let on_outcome = |tif: &str| SubmitOrderRequest {
+        instrument: InstrumentId::from("HYPERLIQUID.OUTCOME.71338_YES"),
+        price: 0.52,
+        quantity: 3.0,
+        ..paying("o1", tif, Some(1))
+    };
+    let reducing = SubmitOrderRequest {
+        reduce_only: true,
+        ..paying("o1", "Alo", Some(1))
+    };
+    for (mut orders, order, why) in [
+        (perp(), paying("o1", "Gtc", Some(1)), "must be an IOC or post-only"),
+        (perp(), reducing, "both post-only and reduce_only"),
+        (perp(), paying("o1", "Ioc", Some(100_000_001)), "over the maximum"),
+        (outcome(), on_outcome("Ioc"), "HIP-4 outcome"),
+        (outcome(), on_outcome("Alo"), "HIP-4 outcome"),
+    ] {
+        let refused = orders.submit(&order, NOW);
+        assert!(
+            matches!(&refused, Err(RejectReason::InvalidOrder(text)) if text.contains(why)),
+            "{why}: {refused:?}"
+        );
+        assert!(!orders.has_queued() && !orders.has_open_orders(), "{why}");
+        let free = SubmitOrderRequest {
+            priority_fee_rate: None,
+            ..order
+        };
+        orders.submit(&free, NOW).unwrap();
+        assert_eq!(placements(&posts(&mut orders))[0].1, "na", "{why}");
+    }
+}
+
+/// `batchModify` has nowhere to pay a priority fee: a modify that offers one
+/// is refused and leaves its parent as it was. The parent may have paid one
+/// itself, and its modify then pays none.
+#[test]
+fn a_modify_pays_no_priority_fee() {
+    let mut orders = orders();
+    orders.submit(&paying("o1", "Alo", Some(12_345)), NOW).unwrap();
+    let place = posts(&mut orders).remove(0);
+    assert_eq!(action(&place)["grouping"], json!({"p": 12_345}));
+    events(&mut orders, reply(&place, json!([{"resting": {"oid": 77}}])));
+
+    let mut modify = replace("o1", "o2", 60_001.0);
+    modify.submit.priority_fee_rate = Some(1);
+    let refused = orders.replace(&modify, NOW);
+    assert!(
+        matches!(&refused, Err(RejectReason::InvalidOrder(text))
+            if text.contains("modify cannot pay priority_fee_rate 1")),
+        "{refused:?}"
+    );
+    assert!(!orders.has_queued());
+
+    // The parent can still be modified, by the child just refused.
+    modify.submit.priority_fee_rate = Some(0);
+    orders.replace(&modify, NOW).unwrap();
+    let post = posts(&mut orders).remove(0);
+    assert_eq!(action(&post)["type"], "batchModify");
+    assert!(action(&post)["grouping"].is_null());
+    assert_eq!(action(&post)["modifies"][0]["order"]["p"], "60001");
+}
+
+/// A node writes the priority fee an IOC paid as `priorityGas` in its own
+/// fills file. Should a fill here ever carry it, it reads as any other: the
+/// fee stays the trading fee, on the socket and in recovery alike.
+#[test]
+fn a_fill_with_priority_gas_reads_as_any_other() {
+    let filled = |priority_gas: Option<Value>, raw: bool| {
+        let mut orders = orders();
+        orders.submit(&paying("o1", "Ioc", Some(80_000)), NOW).unwrap();
+        let place = posts(&mut orders).remove(0);
+        events(
+            &mut orders,
+            reply(&place, json!([{"filled": {"totalSz": "0.003", "avgPx": "60000", "oid": 77}}])),
+        );
+        let mut fill = fill_json(77, 1, "B", "0.003", true);
+        if let Some(gas) = priority_gas {
+            fill["priorityGas"] = gas;
+        }
+        let message = json!({"channel": "userFills", "data": {"user": ACCOUNT, "fills": [fill]}});
+        let events = if raw {
+            orders.on_text(&message.to_string(), NOW).unwrap()
+        } else {
+            venue_events(&mut orders, message)
+        };
+        assert_eq!(orders.position(), 300);
+        events.into_iter().map(|event| event.event).collect::<Vec<_>>()
+    };
+    for raw in [false, true] {
+        let plain = filled(None, raw);
+        assert!(
+            matches!(plain.as_slice(), [OrderEvent::Filled { fee_quote, .. }] if *fee_quote == -0.0012),
+            "{plain:?}"
+        );
+        for gas in [json!("0.00123"), json!(123_000), json!(null), json!({"token": "HYPE"})] {
+            assert_eq!(filled(Some(gas.clone()), raw), plain, "{gas}");
+        }
+    }
+}
+
+/// Through the live venue: an order on a perp carries its priority fee, and
+/// one on a HIP-4 outcome is refused before it reaches the worker.
+#[test]
+fn the_live_venue_sends_a_priority_fee_on_a_perp_and_none_on_an_outcome() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(1)).unwrap();
+    venue.submit(paying("fast", "Ioc", Some(80_000))).unwrap();
+    let post = socket.expect("order");
+    assert_eq!(action(&post)["grouping"], json!({"p": 80_000}));
+    drop(venue);
+
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    api.reply("outcomeMeta", hip4_outcome_meta());
+    api.reply(
+        "spotClearinghouseState",
+        json!({"balances": [{"coin": "USDC", "total": "1000"}, {"coin": "+713380", "total": "10"}]}),
+    );
+    let config = hip4_live_config(&socket, &api);
+    let instrument = config.instrument.clone();
+    let mut venue = spawn(config, Duration::from_secs(1)).unwrap();
+    for (id, rate) in [("fast", Some(80_000)), ("plain", None)] {
+        venue
+            .submit(SubmitOrderRequest {
+                instrument: instrument.clone(),
+                price: 0.52,
+                quantity: 3.0,
+                ..paying(id, "Ioc", rate)
+            })
+            .unwrap();
+    }
+    let post = socket.expect("order");
+    assert_eq!(action(&post)["grouping"], "na");
+    assert_eq!(action(&post)["orders"].as_array().unwrap().len(), 1);
+    let events = wait_for(&mut venue, |events| !events.is_empty());
+    assert!(
+        matches!(
+            events.as_slice(),
+            [OrderEvent::Rejected { internal_order_id, reason: RejectReason::InvalidOrder(text), .. }]
+                if internal_order_id.as_str() == "fast"
+                    && text.starts_with("priority_fee_rate unsupported on venue")
+        ),
+        "{events:?}"
+    );
+}
+
+/// The preflight queries ask the info API about the account named, and fail
+/// on an answer they do not know.
+#[tokio::test]
+async fn preflight_queries_read_the_account_they_name() {
+    use super::{
+        HyperliquidDelegatorSummary, HyperliquidUserAbstraction, fetch_delegator_summary,
+        fetch_user_abstraction,
+    };
+    let api = MockApi::start();
+    let info_url = format!("{}/info", api.url);
+    let http = reqwest::Client::new();
+    api.reply("userAbstraction", json!("unifiedAccount"));
+    api.reply(
+        "delegatorSummary",
+        json!({"delegated": "12.5", "undelegated": "3.25", "totalPendingWithdrawal": "0.0", "nPendingWithdrawals": 0}),
+    );
+    assert_eq!(
+        fetch_user_abstraction(&http, &info_url, ACCOUNT).await,
+        Ok(HyperliquidUserAbstraction::UnifiedAccount)
+    );
+    assert_eq!(
+        fetch_delegator_summary(&http, &info_url, ACCOUNT).await,
+        Ok(HyperliquidDelegatorSummary {
+            delegated: 12.5,
+            undelegated: 3.25,
+            total_pending_withdrawal: 0.0,
+            n_pending_withdrawals: 0,
+        })
+    );
+    let asked = |route: &str| (route.to_owned(), ACCOUNT.to_owned());
+    assert_eq!(
+        *api.users.lock().unwrap(),
+        BTreeSet::from([asked("userAbstraction"), asked("delegatorSummary")])
+    );
+
+    api.reply("userAbstraction", json!("somethingNew"));
+    api.reply("delegatorSummary", json!({"delegated": "12.5"}));
+    let error = fetch_user_abstraction(&http, &info_url, ACCOUNT).await.unwrap_err();
+    assert!(error.contains("bad Hyperliquid info response"), "{error}");
+    let error = fetch_delegator_summary(&http, &info_url, ACCOUNT).await.unwrap_err();
+    assert!(error.contains("bad Hyperliquid info response"), "{error}");
+    // No request goes out for what is no address.
+    let before = api.route_count("userAbstraction");
+    assert!(fetch_user_abstraction(&http, &info_url, "0x12").await.is_err());
+    assert_eq!(api.route_count("userAbstraction"), before);
 }

@@ -507,10 +507,12 @@ impl WorkerVenue {
         ExecutionError::new(format!("{} {message}", self.name))
     }
 
-    /// Queue `command`, which places `order`, unless the order must only
-    /// reduce the position and the venue's adapter sends no such orders: then
-    /// answer it here, before the adapter sees it. Every worker venue passes
-    /// this check, so an adapter that does not read the flag never gets one.
+    /// Queue `command`, which places an order, unless the venue's adapter
+    /// would drop something the order asks for (`refusal`, from
+    /// [`SubmitOrderRequest::refusal`]): then answer it here, before the
+    /// adapter sees it. Every worker venue passes this check, so an adapter
+    /// that reads neither `reduce_only` nor `priority_fee_rate` never gets an
+    /// order that sets it.
     fn enqueue_order(
         &mut self,
         refusal: Option<RejectReason>,
@@ -529,17 +531,11 @@ impl WorkerVenue {
 
 impl ExecutionVenue for WorkerVenue {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
-        self.enqueue_order(
-            request.reduce_only_refusal(),
-            WorkerCommand::Submit(request),
-        )
+        self.enqueue_order(request.refusal(), WorkerCommand::Submit(request))
     }
 
     fn replace(&mut self, request: ReplaceOrderRequest) -> Result<(), ExecutionError> {
-        self.enqueue_order(
-            request.submit.reduce_only_refusal(),
-            WorkerCommand::Replace(request),
-        )
+        self.enqueue_order(request.submit.refusal(), WorkerCommand::Replace(request))
     }
 
     fn cancel(&mut self, request: CancelOrderRequest) -> Result<(), ExecutionError> {
@@ -663,6 +659,7 @@ mod tests {
             post_only: true,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         }
     }
 
@@ -764,6 +761,101 @@ mod tests {
             }
             assert_eq!(venue.check_health(), Err(error));
         }
+    }
+
+    /// An order that offers a priority fee, and a replace by one, is refused
+    /// before the worker of a venue that sends none, and timed; the others, a
+    /// rate of zero among them, go on.
+    #[test]
+    fn a_priority_fee_reaches_only_a_venue_that_sends_it() {
+        let (commands, command_rx) = mpsc::sync_channel::<WorkerCommand>(COMMAND_CAPACITY);
+        let (seen_tx, seen) = mpsc::channel();
+        let mut venue = WorkerVenue::spawn("Test", "test-venue", commands, move |_output| {
+            while let Ok(command) = command_rx.recv() {
+                let _ = seen_tx.send(command.internal_order_ids()[0].as_str().to_owned());
+            }
+        })
+        .unwrap();
+        let order = |id: &str, instrument: &str, rate| SubmitOrderRequest {
+            instrument: InstrumentId::from(instrument),
+            priority_fee_rate: rate,
+            ..submit(id)
+        };
+        let refusing = [
+            "BINANCE.BTCUSDTP",
+            "BITGET.BTCUSDTP",
+            "BYBIT.BTCUSDTP",
+            "COINBASE.BTCUSD",
+            "CRYSTAL.MONUSDC",
+            "HELLOTRADE.BTCUSDP",
+            "HYPERLIQUID.OUTCOME.71338_YES",
+            "KRAKEN.BTCUSD",
+            "LIGHTER.BTCUSDP",
+            "OKX.BTCUSDTP",
+        ];
+        for instrument in refusing {
+            venue
+                .submit(order(instrument, instrument, Some(1)))
+                .unwrap();
+            venue
+                .submit(order(&format!("{instrument} at zero"), instrument, Some(0)))
+                .unwrap();
+        }
+        venue
+            .replace(ReplaceOrderRequest {
+                cancel: CancelOrderRequest {
+                    timestamp: 1,
+                    internal_order_id: InternalOrderId::from("parent"),
+                    venue_order_id: None,
+                    actor_id: ActorId::from("test"),
+                    instrument: InstrumentId::from("OKX.BTCUSDTP"),
+                    side: Side::Buy,
+                },
+                submit: order("child", "OKX.BTCUSDTP", Some(1)),
+            })
+            .unwrap();
+        venue
+            .submit(order("paying", "HYPERLIQUID.BTCUSDCP", Some(80_000)))
+            .unwrap();
+
+        let mut parents = Vec::new();
+        let refused: Vec<String> = venue
+            .poll()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrderEvent::Rejected {
+                    internal_order_id,
+                    reason: RejectReason::InvalidOrder(text),
+                    ..
+                } => {
+                    assert!(
+                        text.starts_with("priority_fee_rate unsupported on venue"),
+                        "{text}"
+                    );
+                    Some(internal_order_id.as_str().to_owned())
+                }
+                OrderEvent::CancelRejected {
+                    internal_order_id, ..
+                } => {
+                    parents.push(internal_order_id.as_str().to_owned());
+                    None
+                }
+                event => panic!("{event:?}"),
+            })
+            .collect();
+        let mut want = refusing.map(str::to_owned).to_vec();
+        want.push("child".to_owned());
+        assert_eq!(refused, want);
+        assert_eq!(parents, ["parent"]);
+        let timings = wait_for_timings(&mut venue, want.len());
+        assert_eq!(
+            timings,
+            want.into_iter().map(|id| (id, false)).collect::<Vec<_>>()
+        );
+        drop(venue);
+        let mut sent: Vec<String> = refusing.map(|id| format!("{id} at zero")).to_vec();
+        sent.push("paying".to_owned());
+        assert_eq!(seen.iter().collect::<Vec<_>>(), sent);
     }
 
     /// A reduce-only order, and a replace by one, is refused before the

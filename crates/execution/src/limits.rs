@@ -336,6 +336,7 @@ mod tests {
             post_only: false,
             reference_price: Some(100.0),
             reduce_only: false,
+            priority_fee_rate: None,
         };
 
         let err = venue.submit(low_sell.clone()).unwrap_err();

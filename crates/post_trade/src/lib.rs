@@ -608,6 +608,7 @@ mod tests {
             post_only: false,
             reference_price: None,
             reduce_only: false,
+            priority_fee_rate: None,
         });
         let context = context();
 
@@ -708,6 +709,7 @@ mod tests {
                 post_only: true,
                 reference_price: None,
                 reduce_only: false,
+                priority_fee_rate: None,
             },
         });
 

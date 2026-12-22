@@ -829,6 +829,7 @@ fn submit(id: &str, instrument: &str, side: Side, price: f64, qty: f64, post_onl
         post_only,
         reference_price: None,
         reduce_only: false,
+        priority_fee_rate: None,
     }
 }
 

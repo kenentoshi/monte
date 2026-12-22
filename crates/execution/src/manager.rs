@@ -685,6 +685,7 @@ impl OrderManager {
             post_only: draft.post_only,
             reference_price: None,
             reduce_only: draft.reduce_only,
+            priority_fee_rate: None,
         }
     }
 

@@ -1798,7 +1798,7 @@ impl ShadowExecutionVenue {
 
 impl ExecutionVenue for ShadowExecutionVenue {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
-        if let Some(reason) = request.reduce_only_refusal() {
+        if let Some(reason) = request.refusal() {
             self.events.push_back(OrderEvent::Rejected {
                 timestamp: request.timestamp,
                 internal_order_id: request.internal_order_id,
@@ -3428,6 +3428,44 @@ mod tests {
         );
     }
 
+    /// Shadow trading refuses the priority fee its venue's order entry would,
+    /// so a strategy does not first meet the refusal live.
+    #[test]
+    fn shadow_venue_refuses_a_priority_fee_as_the_live_venue_does() {
+        let mut venue = ShadowExecutionVenue::default();
+        for (instrument, rate, accepted) in [
+            ("OKX.BTCUSDTP", 1, false),
+            ("OKX.BTCUSDTP", 0, true),
+            ("HYPERLIQUID.OUTCOME.71338_YES", 1, false),
+            ("HYPERLIQUID.BTCUSDCP", 1, true),
+        ] {
+            venue
+                .submit(SubmitOrderRequest {
+                    timestamp: 10,
+                    internal_order_id: "client-1".into(),
+                    actor_id: "Aggressor:a".into(),
+                    instrument: instrument.into(),
+                    side: monte_core::Side::Buy,
+                    order_type: monte_core::OrderType::Limit,
+                    time_in_force: monte_core::TimeInForce::Gtc,
+                    price: 1.0,
+                    quantity: 2.0,
+                    post_only: true,
+                    reference_price: None,
+                    reduce_only: false,
+                    priority_fee_rate: Some(rate),
+                })
+                .unwrap();
+            let events = venue.poll();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(
+                matches!(events[0], OrderEvent::Accepted { .. }),
+                accepted,
+                "{instrument} {rate}: {events:?}"
+            );
+        }
+    }
+
     #[test]
     fn shadow_venue_accepts_submits_and_cancels_without_venue_ids() {
         let mut venue = ShadowExecutionVenue::default();
@@ -3445,6 +3483,7 @@ mod tests {
                 post_only: false,
                 reference_price: None,
                 reduce_only: false,
+                priority_fee_rate: None,
             })
             .unwrap();
 

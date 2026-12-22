@@ -10,7 +10,8 @@
 //! Requests queue until the session flushes them, then go out as few actions
 //! as possible: one `cancelByCloid` for every queued cancel, and one `order`
 //! per time in force (post-only orders apart, as the venue prioritizes
-//! batches of only them). Each action takes one action nonce and one
+//! batches of only them) and priority fee rate (the action has one, for all
+//! its orders). Each action takes one action nonce and one
 //! signature however many orders it carries. It does not spare the address
 //! request budget: the venue counts each order in a batch.
 //!
@@ -42,6 +43,7 @@
 //! every price and quantity. Post replies associate those keys with venue
 //! oids, and terminal updates identify which order survived a race.
 
+mod grouping;
 mod modify;
 mod replies;
 mod settle;
@@ -51,6 +53,7 @@ use super::signing::HyperliquidSigner;
 use super::units::OrderUnits;
 use super::wire::Wire;
 use crate::worker::{Stamp, VenueEvent};
+use grouping::Grouping;
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::VenueTime;
 use monte_execution::{
@@ -151,6 +154,8 @@ struct Order {
     tif: &'static str,
     /// Sent as `r`: the venue lets the order only reduce the position.
     reduce_only: bool,
+    /// The grouping of the action that may place it, with its priority fee.
+    grouping: Grouping,
     price: String,
     /// In lots.
     quantity: u64,
@@ -367,6 +372,7 @@ impl HyperliquidOrders {
                 ));
             }
         };
+        let grouping = Grouping::of(request, self.units.kind(), tif)?;
         let price = self
             .units
             .price(request.price)
@@ -388,6 +394,7 @@ impl HyperliquidOrders {
                 side: request.side,
                 tif,
                 reduce_only: request.reduce_only,
+                grouping,
                 price,
                 quantity,
                 submitted_ms: now / 1_000_000,
@@ -550,27 +557,41 @@ impl HyperliquidOrders {
             self.queued_cancels.extend(ready);
         }
         self.modify_posts(now, &mut posts)?;
+        let orders = &self.orders;
+        self.queued_places
+            .retain(|cloid| orders.contains_key(cloid));
         for tif in ["Alo", "Gtc", "Ioc"] {
-            if self.in_flight.len() >= MAX_POSTS_IN_FLIGHT {
-                break;
+            // An action has one grouping, so one priority fee rate for all its
+            // orders: each rate goes apart, the first queued first.
+            while self.in_flight.len() < MAX_POSTS_IN_FLIGHT {
+                let mut queued = self.queued_places.iter().map(|cloid| &self.orders[cloid]);
+                let Some(grouping) = queued
+                    .find(|order| order.tif == tif)
+                    .map(|order| order.grouping)
+                else {
+                    break;
+                };
+                let (mut batch, rest): (Vec<Cloid>, Vec<Cloid>) =
+                    std::mem::take(&mut self.queued_places)
+                        .into_iter()
+                        .partition(|cloid| {
+                            let order = &self.orders[cloid];
+                            order.tif == tif && order.grouping == grouping
+                        });
+                while !batch.is_empty() && self.in_flight.len() < MAX_POSTS_IN_FLIGHT {
+                    let take = batch.len().min(MAX_BATCH_SIZE);
+                    let chunk: Vec<Cloid> = batch.drain(..take).collect();
+                    let orders = chunk.iter().map(|cloid| self.order_wire(*cloid)).collect();
+                    let action = Wire::Map(vec![
+                        ("type", Wire::StaticStr("order")),
+                        ("orders", Wire::Array(orders)),
+                        ("grouping", grouping.wire()),
+                    ]);
+                    posts.push(self.post(action, Some(Batch::Place(chunk)), now)?);
+                }
+                batch.extend(rest);
+                self.queued_places = batch;
             }
-            let (mut batch, rest): (Vec<Cloid>, Vec<Cloid>) = std::mem::take(&mut self.queued_places)
-                .into_iter()
-                .filter(|cloid| self.orders.contains_key(cloid))
-                .partition(|cloid| self.orders[cloid].tif == tif);
-            while !batch.is_empty() && self.in_flight.len() < MAX_POSTS_IN_FLIGHT {
-                let take = batch.len().min(MAX_BATCH_SIZE);
-                let chunk: Vec<Cloid> = batch.drain(..take).collect();
-                let orders = chunk.iter().map(|cloid| self.order_wire(*cloid)).collect();
-                let action = Wire::Map(vec![
-                    ("type", Wire::StaticStr("order")),
-                    ("orders", Wire::Array(orders)),
-                    ("grouping", Wire::StaticStr("na")),
-                ]);
-                posts.push(self.post(action, Some(Batch::Place(chunk)), now)?);
-            }
-            batch.extend(rest);
-            self.queued_places = batch;
         }
         Ok(posts)
     }
