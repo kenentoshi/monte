@@ -10,7 +10,7 @@
 //! it.
 
 use super::rest::{CATEGORY, name, with_backoff};
-use super::{DEAD_MAN_SWITCH_SECS, Rotation, Session, VENUE, lease_term, open_session};
+use super::{DEAD_MAN_SWITCH_SECS, Session, Transport, VENUE, lease_term, open_session};
 use crate::bitget::dcp_lease::ArmedTerm;
 use crate::live_session::{
     SessionEnd, drain_commands_during_recovery, fatal, position_confirmed,
@@ -21,44 +21,33 @@ use monte_execution::{ExecutionError, FatalKind};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 /// How long a shutdown gives its websocket cancels before sweeping.
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+pub(super) const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// Recovery could not reach Bitget, or not in time: what the account holds is
 /// unknown, but nothing says it differs from what the fills add up to.
-fn give_up(message: String) -> SessionEnd {
+pub(super) fn give_up(message: String) -> SessionEnd {
     fatal(ExecutionError::fatal(
         FatalKind::Transport,
         format!("{VENUE} {message}"),
     ))
 }
 
-impl Session {
+impl<T: Transport> Session<T> {
     pub(super) async fn recover(&mut self, reason: String) -> Result<(), SessionEnd> {
         eprintln!("{VENUE} connection lost ({reason}); recovering");
         // What the new connection reports while this runs asks for another.
         self.orders.needs_recovery = None;
-        self.rotation = Rotation::Waiting(Instant::now());
+        T::drop_connections(self, &reason);
         self.reads = FuturesUnordered::new();
         self.finish_refresh().await;
         self.orders.clear_on_disconnect(self.now());
         self.report(Ok(()))?;
         self.untimed.drain(&self.output);
 
-        let (config, limit) = (self.config.clone(), self.timing.handshake);
-        let opened = retry_until_or_shutdown(
-            Instant::now() + self.limits.reconnect,
-            "Bitget reconnect",
-            &mut self.commands,
-            &self.output,
-            VENUE,
-            async || open_session(config.clone(), limit).await,
-        );
-        let opened = opened.await.ok_or(SessionEnd::Shutdown)?;
-        let (live, backlog) =
-            opened.map_err(|error| give_up(format!("reconnect failed: {error}")))?;
-        self.live = live;
+        let backlog = T::reopen(self).await?;
         self.on_texts(backlog)?;
         self.reject_ready_commands()?;
 
@@ -119,23 +108,6 @@ impl Session {
         Ok(())
     }
 
-    /// Wait between recovery reads, still reading the websocket.
-    async fn wait_poll(&mut self) -> Result<(), SessionEnd> {
-        let wake = sleep(self.limits.poll);
-        tokio::pin!(wake);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut wake => return Ok(()),
-                command = self.commands.recv() => {
-                    let command = command.ok_or(SessionEnd::Shutdown)?;
-                    reject_command_during_recovery(command, &self.output, VENUE);
-                }
-                text = self.live.next() => self.on_live(text)?,
-            }
-        }
-    }
-
     /// Cancel every order resting on the contract over REST and confirm Bitget
     /// lists none; `Err` if some remain at `deadline`.
     pub(super) async fn sweep(&self, deadline: Instant) -> Result<(), String> {
@@ -191,7 +163,7 @@ impl Session {
                 let left = self.orders.open_orders().count();
                 return Err(give_up(format!("recovery left {left} orders unsettled")));
             }
-            self.wait_poll().await?;
+            T::wait_poll(self).await?;
         }
     }
 
@@ -206,17 +178,53 @@ impl Session {
             if position_confirmed(VENUE, read, expected, late, text).map_err(fatal)? {
                 return Ok(());
             }
-            self.wait_poll().await?;
+            T::wait_poll(self).await?;
+        }
+    }
+}
+
+impl Session {
+    pub(super) async fn reopen_one(&mut self) -> Result<Vec<Utf8Bytes>, SessionEnd> {
+        let (config, limit) = (self.config.clone(), self.timing.handshake);
+        let opened = retry_until_or_shutdown(
+            Instant::now() + self.limits.reconnect,
+            "Bitget reconnect",
+            &mut self.commands,
+            &self.output,
+            VENUE,
+            async || open_session(config.clone(), limit).await,
+        );
+        let opened = opened.await.ok_or(SessionEnd::Shutdown)?;
+        let (live, backlog) =
+            opened.map_err(|error| give_up(format!("reconnect failed: {error}")))?;
+        self.transport.live = live;
+        Ok(backlog)
+    }
+
+    /// Wait between recovery reads, still reading the websocket.
+    pub(super) async fn wait_poll_on_one(&mut self) -> Result<(), SessionEnd> {
+        let wake = sleep(self.limits.poll);
+        tokio::pin!(wake);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut wake => return Ok(()),
+                command = self.commands.recv() => {
+                    let command = command.ok_or(SessionEnd::Shutdown)?;
+                    reject_command_during_recovery(command, &self.output, VENUE);
+                }
+                text = self.transport.live.next() => self.on_live(text)?,
+            }
         }
     }
 
-    pub(super) async fn cancel_at_shutdown(&mut self) {
+    pub(super) async fn cancel_all_on_one(&mut self) {
         let _ = timeout(SHUTDOWN_WAIT, async {
             for frame in self.orders.cancel_all_frames(self.now()) {
                 self.send(frame).await?;
             }
             while self.orders.has_open_orders() {
-                let text = self.live.next().await;
+                let text = self.transport.live.next().await;
                 self.on_live(text)?;
             }
             Ok::<_, SessionEnd>(())

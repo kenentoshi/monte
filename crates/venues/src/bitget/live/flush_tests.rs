@@ -44,7 +44,7 @@ impl Venue {
 
 impl Session {
     fn writes(&self) -> usize {
-        match self.live.socket.get_ref() {
+        match self.transport.live.socket.get_ref() {
             MaybeTlsStream::Plain(tcp) => tcp.calls.writes,
             _ => unreachable!("a test's socket is plain"),
         }
@@ -52,7 +52,7 @@ impl Session {
 
     /// Make every later write on the socket fail.
     fn break_writes(&self) {
-        let MaybeTlsStream::Plain(tcp) = self.live.socket.get_ref() else {
+        let MaybeTlsStream::Plain(tcp) = self.transport.live.socket.get_ref() else {
             unreachable!("a test's socket is plain");
         };
         let fd = tcp.get_ref().as_raw_fd();
@@ -112,6 +112,7 @@ where
         dead_man_switch: false,
         batch_cancel_per_sec: 1_000,
         orders_per_second: None,
+        private_ws_mode: BitgetPrivateWsMode::Single,
         dcp_lease: None,
         order_snapshot: None,
     };
@@ -121,13 +122,14 @@ where
     };
     let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
     let start = move |runtime: &tokio::runtime::Runtime, output| {
-        let (_, mut session) = start(runtime, config, limits, TIMING, received, output)?;
+        let started = start(runtime, config, limits, TIMING, received, output);
+        let (_, mut session): (_, Session) = started?;
         runtime.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
             let accept = async { accept_async(listener.accept().await.unwrap().0).await };
             let (socket, venue) = tokio::join!(connect(&url), accept);
-            session.live.socket = socket?;
+            session.transport.live.socket = socket?;
             test(&mut session, Venue(venue.unwrap())).await;
             Ok(((), async {}))
         })
@@ -282,7 +284,12 @@ fn a_frame_the_socket_refuses_ends_the_batch() {
     with_session(async |session, _venue| {
         session.submit("first", false);
         session.submit("second", false);
-        let close = session.live.socket.send(Message::Close(None)).await;
+        let close = session
+            .transport
+            .live
+            .socket
+            .send(Message::Close(None))
+            .await;
         close.unwrap();
         let end = session.flush().await.unwrap_err();
         assert!(matches!(end, SessionEnd::Disconnected(_)), "{end:?}");

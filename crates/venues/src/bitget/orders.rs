@@ -34,10 +34,12 @@ macro_rules! bail_account {
 /// `Err` is fatal.
 type Checked<T = ()> = Result<T, ExecutionError>;
 
+mod lanes;
 mod updates;
 
+pub(crate) use lanes::{MAX_PRIMARY_PLACE_IN_FLIGHT, SubmitRoute, TradeLane};
 pub use updates::is_order_not_found_code;
-pub(crate) use updates::{CodeKind, OrderRead, code_kind, scalar};
+pub(crate) use updates::{CodeKind, LaneConnError, OrderRead, code_kind, scalar};
 
 use super::order_snapshot::{OrderSnapshot, TrackedOrder};
 use super::units::OrderUnits;
@@ -116,6 +118,10 @@ struct Cancel {
     retries: usize,
     /// Send the next one on its own: its batch was refused.
     single: bool,
+    /// Sent again after its connection was lost or went silent, which may
+    /// have taken the first: "does not exist" then says nothing of a fill.
+    /// Kept until the order ends.
+    recovery_retry: bool,
 }
 
 /// When the watchdog reads an order back over REST.
@@ -207,6 +213,19 @@ pub(super) enum InFlight {
     BatchCancel(Vec<String>),
 }
 
+/// A request frame written and not answered yet.
+pub(super) struct InFlightEntry {
+    pub(super) kind: InFlight,
+    /// The connection it was written on.
+    lane: TradeLane,
+    /// A placement that is not reduce-only.
+    is_primary_place: bool,
+    sent_mono_ms: u64,
+    /// Its connection was found silent, and checked, while this waited: it is
+    /// no reason to check again.
+    probed: bool,
+}
+
 /// A websocket frame ready to write, and the strategy requests whose timing it
 /// carries. The pacer counted the orders it names before it was built.
 pub(crate) struct Frame {
@@ -230,7 +249,7 @@ pub(crate) struct BitgetOrders {
     pub(super) by_internal: HashMap<InternalOrderId, String>,
     queued_submits: VecDeque<String>,
     queued_cancels: VecDeque<String>,
-    pub(super) in_flight: HashMap<String, InFlight>,
+    pub(super) in_flight: HashMap<String, InFlightEntry>,
     pub(super) seen_exec_ids: HashSet<String>,
     /// The signed position in size steps the fills add up to.
     pub(crate) position_steps: i128,
@@ -238,6 +257,8 @@ pub(crate) struct BitgetOrders {
     pub(crate) needs_recovery: Option<String>,
     ended: VecDeque<(u64, String)>,
     events: Vec<VenueEvent>,
+    /// How many cancels Bitget refused for having overtaken their placement.
+    pub(crate) early_cancel_overtakes: u64,
 }
 
 impl BitgetOrders {
@@ -260,6 +281,7 @@ impl BitgetOrders {
             needs_recovery: None,
             ended: VecDeque::new(),
             events: Vec::new(),
+            early_cancel_overtakes: 0,
         }
     }
 
@@ -467,16 +489,18 @@ impl BitgetOrders {
         }
     }
 
+    /// Whether `order` is on the side that brings the position to zero.
+    fn is_toward_zero(&self, order: &Order) -> bool {
+        match order.side {
+            Side::Buy => self.position_steps < 0,
+            Side::Sell => self.position_steps > 0,
+        }
+    }
+
     /// The oldest queued placement that reduces the position: one sent as
     /// `reduceOnly`, or one on the side that brings the position to zero.
     fn next_reducing(&self) -> Option<usize> {
-        let reduces = |order: &Order| {
-            order.reduce_only
-                || match order.side {
-                    Side::Buy => self.position_steps < 0,
-                    Side::Sell => self.position_steps > 0,
-                }
-        };
+        let reduces = |order: &Order| order.reduce_only || self.is_toward_zero(order);
         let mut queued = self.queued_submits.iter();
         queued.position(|cloid| self.orders.get(cloid).is_some_and(reduces))
     }
@@ -495,8 +519,8 @@ impl BitgetOrders {
     }
 
     /// The frame that sends `request`, its `args` one order each.
-    fn frame(&mut self, request: InFlight, args: &str, ids: Vec<InternalOrderId>) -> Frame {
-        let topic = match &request {
+    fn frame(&mut self, request: InFlightEntry, args: &str, ids: Vec<InternalOrderId>) -> Frame {
+        let topic = match &request.kind {
             InFlight::Place(_) => "place-order",
             InFlight::Cancel(_) => "cancel-order",
             InFlight::BatchCancel(_) => "batch-cancel",
@@ -513,6 +537,16 @@ impl BitgetOrders {
     /// Up to `max` ready cancels as one frame: `cancel-order` when `max` is
     /// one, else `batch-cancel`.
     pub(crate) fn build_cancel(&mut self, max: usize, now: Now) -> Option<Frame> {
+        self.build_cancel_on(TradeLane::Primary, max, now)
+    }
+
+    /// [`Self::build_cancel`], to be written on `lane`.
+    pub(crate) fn build_cancel_on(
+        &mut self,
+        lane: TradeLane,
+        max: usize,
+        now: Now,
+    ) -> Option<Frame> {
         let (mut cloids, mut requests) = (Vec::new(), Vec::new());
         let mut args = String::with_capacity(64 * max.min(MAX_BATCH_CANCEL));
         while cloids.len() < max.min(MAX_BATCH_CANCEL) {
@@ -536,10 +570,17 @@ impl BitgetOrders {
             );
             cloids.push(cloid);
         }
-        let request = match max {
+        let kind = match max {
             1 => InFlight::Cancel(cloids.pop()?),
             _ if cloids.is_empty() => return None,
             _ => InFlight::BatchCancel(cloids),
+        };
+        let request = InFlightEntry {
+            kind,
+            lane,
+            is_primary_place: false,
+            sent_mono_ms: now.mono_ms,
+            probed: false,
         };
         Some(self.frame(request, &args, requests))
     }
@@ -548,13 +589,25 @@ impl BitgetOrders {
     /// the position first, then (if `allow_opening`) the oldest.
     pub(crate) fn build_submit(&mut self, allow_opening: bool, now: Now) -> Option<Frame> {
         let at = self.next_reducing().or(allow_opening.then_some(0))?;
+        self.build_submit_at(at, TradeLane::Primary, now)
+    }
+
+    /// The queued placement at `at` as a frame to be written on `lane`.
+    fn build_submit_at(&mut self, at: usize, lane: TradeLane, now: Now) -> Option<Frame> {
         let cloid = self.queued_submits.remove(at)?;
         let order = self.orders.get_mut(&cloid)?;
         order.placing = true;
         order.sent_at_ms = Some(now.mono_ms);
         let ids = vec![order.internal_order_id.clone()];
         let args = std::mem::take(&mut order.placement);
-        Some(self.frame(InFlight::Place(cloid), &args, ids))
+        let request = InFlightEntry {
+            is_primary_place: !order.reduce_only,
+            kind: InFlight::Place(cloid),
+            lane,
+            sent_mono_ms: now.mono_ms,
+            probed: false,
+        };
+        Some(self.frame(request, &args, ids))
     }
 
     /// `batch-cancel` frames naming every open order, for a shutdown.
@@ -672,7 +725,7 @@ impl BitgetOrders {
 
     /// Stop waiting for answers about `cloid`: one that still comes is ignored.
     fn forget_requests(&mut self, cloid: &str, placement: bool, cancels: bool) {
-        self.in_flight.retain(|_, request| match request {
+        self.in_flight.retain(|_, request| match &mut request.kind {
             InFlight::Place(of) => !placement || of != cloid,
             InFlight::Cancel(of) => !cancels || of != cloid,
             InFlight::BatchCancel(of) => {

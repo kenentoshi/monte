@@ -34,6 +34,11 @@ pub struct BitgetVenueConfig {
     /// 30% of it kept for cancels and position-reducing placements. Set it to
     /// the account's real Bitget limit, not lower as a throttle.
     pub orders_per_second: Option<u32>,
+    /// `single` (the default) trades over one private websocket;
+    /// `split_three_lane` over three: one for the `order` and `fill` pushes,
+    /// one for placements that are not reduce-only, and one for cancels and
+    /// reduce-only placements.
+    pub private_ws_mode: BitgetPrivateWsModeConfig,
     /// Replaces `https://api.bitget.com`, e.g. with a dedicated host.
     pub rest_url: Option<String>,
     /// Replaces `wss://ws.bitget.com/v3/ws/private`.
@@ -56,6 +61,15 @@ pub enum BitgetDeadManSwitchConfig {
     #[default]
     Required,
     Off,
+}
+
+/// See [`BitgetVenueConfig::private_ws_mode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BitgetPrivateWsModeConfig {
+    #[default]
+    Single,
+    SplitThreeLane,
 }
 
 impl BitgetVenueConfig {
@@ -173,6 +187,7 @@ mod tests {
         let (venue, errors) = bitget(json!({}));
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(venue.dead_man_switch, BitgetDeadManSwitchConfig::Required);
+        assert_eq!(venue.private_ws_mode, BitgetPrivateWsModeConfig::Single);
         assert!(!venue.set_leverage_at_startup && venue.orders_per_second.is_none());
         assert_eq!(venue.api_key_env(), "BITGET_API_KEY");
         let config = VenueConfig::Bitget(venue);
@@ -182,16 +197,22 @@ mod tests {
 
         let (venue, errors) = bitget(json!({
             "set_leverage_at_startup": true, "dead_man_switch": "off", "batch_cancel_per_sec": 2,
-            "orders_per_second": 600, "rest_url": "http://127.0.0.1:8080",
+            "orders_per_second": 600, "private_ws_mode": "split_three_lane", "rest_url": "http://127.0.0.1:8080",
             "websocket_url": "wss://example.invalid/v3/ws/private", "api_key_env": "BG_KEY",
             "api_secret_env": "BG_SECRET", "api_passphrase_env": "BG_PASS",
             "shutdown_grace_secs": 10, "max_order_quantity": 1.5, "max_order_quote_notional": 5000
         }));
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(venue.dead_man_switch, BitgetDeadManSwitchConfig::Off);
+        let split = BitgetPrivateWsModeConfig::SplitThreeLane;
+        assert_eq!(venue.private_ws_mode, split);
         assert_eq!(venue.api_passphrase_env(), "BG_PASS");
-        let unknown = r#"{"type": "Bitget", "colour": 1}"#;
-        assert!(serde_json::from_str::<VenueConfig>(unknown).is_err());
+        for unknown in [
+            r#"{"type": "Bitget", "colour": 1}"#,
+            r#"{"type": "Bitget", "private_ws_mode": "split"}"#,
+        ] {
+            assert!(serde_json::from_str::<VenueConfig>(unknown).is_err());
+        }
     }
 
     #[test]

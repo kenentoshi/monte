@@ -36,7 +36,7 @@ pub use dcp_lease::{DEFAULT_DCP_LEASE_STALE_MS, DcpLease};
 pub use live::pacer::{BitgetPacer, PacerConfig, PacerDecision};
 pub(crate) use live::rest::BitgetRest;
 pub use live::{
-    BitgetLiveConfig, DEFAULT_BATCH_CANCEL_PER_SEC, connect_bitget_live_venue,
+    BitgetLiveConfig, BitgetPrivateWsMode, DEFAULT_BATCH_CANCEL_PER_SEC, connect_bitget_live_venue,
     fetch_bitget_account_uid,
 };
 pub use order_snapshot::{OrderSnapshot, OrderSnapshotHandle, TrackedOrder};

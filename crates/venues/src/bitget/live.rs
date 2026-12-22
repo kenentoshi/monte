@@ -16,6 +16,9 @@
 //! and subscribed while the first keeps trading; both are read until the session
 //! is quiet, then orders move to the new one and the old one is closed.
 //!
+//! All of this is over one connection unless
+//! [`BitgetPrivateWsMode::SplitThreeLane`] asks for three ([`split`]).
+//!
 //! With a [`DcpLease`], the dead-man switch is armed and refreshed only while
 //! the engine keeps the lease valid, and once a lapsed lease is renewed,
 //! opening placements wait until the switch is armed again.
@@ -32,9 +35,11 @@ mod flush_tests;
 pub(super) mod pacer;
 mod recovery;
 pub(crate) mod rest;
+pub(super) mod split;
 
 use self::pacer::{BitgetPacer, PacerConfig, PacerDecision};
 use self::rest::{BitgetRest, CATEGORY, RestingBitgetOrders};
+use self::split::{LANE_TIMING, LaneTiming, SplitTransport};
 use super::dcp_lease::{ArmedTerm, DcpLease};
 use super::order_snapshot::OrderSnapshotHandle;
 use super::orders::{BitgetOrders, Frame, MAX_IN_FLIGHT, Now, OrderRead, scalar};
@@ -49,7 +54,7 @@ use crate::resting_at_startup::cancel_resting_at_startup;
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
-use futures_util::future::{Fuse, FusedFuture};
+use futures_util::future::{Either, Fuse, FusedFuture};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use monte_core::endpoint_url::{EndpointTransport, check_endpoint_url};
@@ -95,6 +100,8 @@ pub(super) struct Timing {
     pub(super) watchdog: Duration,
     pub(super) rotate_after: Duration,
     pub(super) rotation_retry: Duration,
+    /// Those only a session with three connections has.
+    pub(super) lanes: LaneTiming,
 }
 
 pub(super) const TIMING: Timing = Timing {
@@ -105,7 +112,19 @@ pub(super) const TIMING: Timing = Timing {
     watchdog: Duration::from_secs(1),
     rotate_after: Duration::from_secs(23 * 3600),
     rotation_retry: Duration::from_secs(30),
+    lanes: LANE_TIMING,
 };
+
+/// Over which private websockets a session trades.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BitgetPrivateWsMode {
+    /// One for everything.
+    #[default]
+    Single,
+    /// One for the `order` and `fill` pushes, one for placements that are not
+    /// reduce-only, and one for cancels and reduce-only placements.
+    SplitThreeLane,
+}
 
 /// Everything the worker needs to trade one Bitget USDT-settled perpetual; the
 /// settings are those of `BitgetVenueConfig`.
@@ -121,6 +140,7 @@ pub struct BitgetLiveConfig {
     pub dead_man_switch: bool,
     pub batch_cancel_per_sec: u32,
     pub orders_per_second: Option<u32>,
+    pub private_ws_mode: BitgetPrivateWsMode,
     /// The engine's lease on the dead-man switch. Without one the switch is
     /// refreshed as long as the worker runs, and disarmed once its closing
     /// sweep leaves nothing resting.
@@ -155,8 +175,18 @@ pub(super) fn spawn_live_venue_with(
     let (commands, received) = mpsc::channel(COMMAND_CAPACITY);
     let start = move |runtime: &_, output| {
         pin_order_entry_thread()?;
-        let started = start(runtime, config, limits, timing, received, output);
-        started.map(|(definition, session)| (definition, session.run()))
+        Ok(match config.private_ws_mode {
+            BitgetPrivateWsMode::Single => {
+                let started = start(runtime, config, limits, timing, received, output);
+                let (definition, session): (_, Session) = started?;
+                (definition, Either::Left(session.run()))
+            }
+            BitgetPrivateWsMode::SplitThreeLane => {
+                let started = start(runtime, config, limits, timing, received, output);
+                let (definition, session): (_, Session<SplitTransport>) = started?;
+                (definition, Either::Right(Box::pin(session.run())))
+            }
+        })
     };
     spawn_session_with(VENUE, "bitget-oe", commands, STARTUP_TIMEOUT, start)
 }
@@ -218,14 +248,14 @@ async fn check_account(
     Ok(definition)
 }
 
-fn start(
+fn start<T: Transport>(
     runtime: &tokio::runtime::Runtime,
     config: BitgetLiveConfig,
     limits: RecoveryLimits,
     timing: Timing,
     commands: mpsc::Receiver<WorkerCommand>,
     output: WorkerOutput,
-) -> Result<(MarketDefinition, Session), String> {
+) -> Result<(MarketDefinition, Session<T>), String> {
     check_endpoint_url(&config.network.ws_url, EndpointTransport::WebSocket)?;
     if !config.dead_man_switch {
         eprintln!("{VENUE}: WARNING: dead-man switch is off; a dead process leaves its orders");
@@ -238,9 +268,9 @@ fn start(
     let units = OrderUnits::from_definition(&definition)?;
     let instrument = config.instrument.clone();
     let mut orders = BitgetOrders::new(instrument, units, now_timestamp_ns());
-    let ((live, backlog), term) = runtime.block_on(async {
+    let ((transport, backlog), term) = runtime.block_on(async {
         orders.position_steps = rest.position_steps(&orders.units).await?;
-        let opened = open_session(config.clone(), timing.handshake).await?;
+        let opened = T::open(&config, timing).await?;
         // Startup can outlast the lease: the switch is then armed, and
         // openings let go, once the engine's loop runs and renews it.
         let term = lease_term(config.dcp_lease.as_deref());
@@ -262,8 +292,7 @@ fn start(
         limits,
         timing,
         orders,
-        live,
-        rotation: Rotation::Waiting(Instant::now()),
+        transport,
         reads: FuturesUnordered::new(),
         dcp_refresh: Fuse::terminated(),
         commands,
@@ -375,14 +404,88 @@ impl Rotation {
     }
 }
 
-struct Session {
+/// The private websockets a session trades over, and everything about it that
+/// depends on how many they are.
+trait Transport: Sized {
+    /// Open them for a new session; the pushes that came before they were
+    /// ready are returned.
+    async fn open(
+        config: &BitgetLiveConfig,
+        timing: Timing,
+    ) -> Result<(Self, Vec<Utf8Bytes>), String>;
+
+    /// Trade until the session ends or must recover.
+    async fn trade(session: &mut Session<Self>) -> Result<Infallible, SessionEnd>;
+
+    /// Recovery starts, for `reason`: have done with the connections.
+    fn drop_connections(session: &mut Session<Self>, reason: &str);
+
+    /// Open them again for a session that recovers, as [`Self::open`] does.
+    async fn reopen(session: &mut Session<Self>) -> Result<Vec<Utf8Bytes>, SessionEnd>;
+
+    /// Wait between recovery reads, still reading the connections.
+    async fn wait_poll(session: &mut Session<Self>) -> Result<(), SessionEnd>;
+
+    /// Cancel every open order and wait a while for the answers.
+    async fn cancel_at_shutdown(session: &mut Session<Self>);
+
+    async fn close(session: &mut Session<Self>);
+
+    /// What the session counted, for the log as it stops.
+    fn summary(_session: &Session<Self>) -> Option<String> {
+        None
+    }
+}
+
+/// One private websocket for everything.
+struct SingleTransport {
+    live: Conn,
+    rotation: Rotation,
+}
+
+impl Transport for SingleTransport {
+    async fn open(
+        config: &BitgetLiveConfig,
+        timing: Timing,
+    ) -> Result<(Self, Vec<Utf8Bytes>), String> {
+        let (live, backlog) = open_session(config.clone(), timing.handshake).await?;
+        let rotation = Rotation::Waiting(Instant::now());
+        Ok((Self { live, rotation }, backlog))
+    }
+
+    async fn trade(session: &mut Session<Self>) -> Result<Infallible, SessionEnd> {
+        session.trade_on_one().await
+    }
+
+    fn drop_connections(session: &mut Session<Self>, _reason: &str) {
+        session.transport.rotation = Rotation::Waiting(Instant::now());
+    }
+
+    async fn reopen(session: &mut Session<Self>) -> Result<Vec<Utf8Bytes>, SessionEnd> {
+        session.reopen_one().await
+    }
+
+    async fn wait_poll(session: &mut Session<Self>) -> Result<(), SessionEnd> {
+        session.wait_poll_on_one().await
+    }
+
+    async fn cancel_at_shutdown(session: &mut Session<Self>) {
+        session.cancel_all_on_one().await;
+    }
+
+    async fn close(session: &mut Session<Self>) {
+        let socket = &mut session.transport.live.socket;
+        let _ = tokio::time::timeout(WRITE_TIMEOUT, socket.close(None)).await;
+    }
+}
+
+struct Session<T = SingleTransport> {
     config: BitgetLiveConfig,
     rest: BitgetRest,
     limits: RecoveryLimits,
     timing: Timing,
     orders: BitgetOrders,
-    live: Conn,
-    rotation: Rotation,
+    transport: T,
     reads: FuturesUnordered<BoxFuture<(String, OrderRead)>>,
     dcp_refresh: Fuse<BoxFuture<Result<(), String>>>,
     /// In which lease term Bitget last confirmed the switch armed.
@@ -421,7 +524,7 @@ async fn lease_renewed(lease: Option<&DcpLease>) {
     }
 }
 
-impl Session {
+impl<T: Transport> Session<T> {
     fn now(&self) -> Now {
         let mono_ms = self.epoch.elapsed().as_millis() as u64;
         let wall = now_timestamp_ns();
@@ -437,6 +540,9 @@ impl Session {
             };
             lost = Some(reason);
         };
+        if let Some(summary) = T::summary(&self) {
+            eprintln!("{summary}");
+        }
         let (failed, untrusted) = if let SessionEnd::Fatal { error, .. } = end {
             eprintln!("{VENUE} venue stopping: {error}");
             let untrusted = error.fatal_kind().position_untrusted();
@@ -452,7 +558,7 @@ impl Session {
             self.untimed.drain(&self.output);
             (true, untrusted)
         } else {
-            self.cancel_at_shutdown().await;
+            T::cancel_at_shutdown(&mut self).await;
             self.leave_order_snapshot();
             (false, false)
         };
@@ -486,7 +592,7 @@ impl Session {
                 self.note_never_sent(new_order_ids(&command));
             }
         } else {
-            let _ = tokio::time::timeout(WRITE_TIMEOUT, self.live.socket.close(None)).await;
+            T::close(&mut self).await;
         }
     }
 
@@ -568,6 +674,69 @@ impl Session {
         if let Some(reason) = lost {
             self.recover(reason).await?;
         }
+        T::trade(self).await
+    }
+
+    fn report<R>(&mut self, result: Result<R, ExecutionError>) -> Result<R, SessionEnd> {
+        let events = self.orders.take_events();
+        if !events.is_empty() {
+            self.output.emit_all(events);
+        }
+        result.map_err(fatal)
+    }
+
+    fn on_text(&mut self, text: &str) -> Result<(), SessionEnd> {
+        let result = self.orders.on_text(text, self.now());
+        self.report(result)
+    }
+
+    fn on_texts(&mut self, texts: Vec<Utf8Bytes>) -> Result<(), SessionEnd> {
+        texts.iter().try_for_each(|text| self.on_text(text))
+    }
+
+    fn handle_command(&mut self, command: WorkerCommand) {
+        self.untimed.take(&command);
+        let now = self.now();
+        match command {
+            WorkerCommand::Submit(request) => self.orders.submit(request, now),
+            WorkerCommand::Cancel(request) => self.orders.cancel(&request.internal_order_id, now),
+            WorkerCommand::CancelAll(requests) => {
+                for request in &requests {
+                    self.orders.cancel(&request.internal_order_id, now);
+                }
+            }
+            // `ModifySupport::Unsupported`: the parent keeps resting.
+            WorkerCommand::Replace(_) => {
+                let reason = "Bitget adapter does not modify orders".to_owned();
+                let events = command.rejected(now.wall, RejectReason::InvalidOrder(reason));
+                self.output.emit_all(events);
+            }
+        }
+        let _ = self.report(Ok(()));
+    }
+
+    fn start_reads(&mut self) {
+        let free = MAX_CONCURRENT_READS - self.reads.len();
+        for client_oid in self.orders.take_due_reads(self.now(), free) {
+            let rest = self.rest.clone();
+            let read = async move {
+                let read = rest.read_order(&client_oid).await;
+                (client_oid, read)
+            };
+            self.reads.push(Box::pin(read));
+        }
+    }
+
+    /// Wait for a refresh under way, so that it cannot run after what follows.
+    async fn finish_refresh(&mut self) {
+        if !self.dcp_refresh.is_terminated() {
+            let _ = (&mut self.dcp_refresh).await;
+        }
+    }
+}
+
+impl Session {
+    async fn trade_on_one(&mut self) -> Result<Infallible, SessionEnd> {
         let timing = self.timing;
         let timers = [timing.ping, timing.dcp_refresh, timing.watchdog];
         let [mut ping, mut dcp, mut watchdog] = timers.map(|period| {
@@ -600,17 +769,17 @@ impl Session {
                 None
             };
             let rearm = self.rearm_at().filter(|at| *at > now);
-            let pong_by = self.live.pong_by;
+            let pong_by = self.transport.live.pong_by;
             tokio::select! {
                 biased;
-                text = self.live.next() => self.on_live(text)?,
+                text = self.transport.live.next() => self.on_live(text)?,
                 command = self.commands.recv() => {
                     self.handle_command(command.ok_or(SessionEnd::Shutdown)?);
                     while let Ok(more) = self.commands.try_recv() {
                         self.handle_command(more);
                     }
                 }
-                texts = self.rotation.next() => match texts {
+                texts = self.transport.rotation.next() => match texts {
                     Ok(texts) => self.on_texts(texts)?,
                     Err(reason) => self.lose_rotation(&reason),
                 },
@@ -626,8 +795,8 @@ impl Session {
                     if self.config.dcp_lease.is_some() => {}
                 () = sleep_until(rearm.unwrap_or(now)), if rearm.is_some() => {}
                 _ = ping.tick() => {
-                    self.live.ping(timing.pong_timeout).await.map_err(disconnected)?;
-                    if let Rotation::Ready(conn) = &mut self.rotation
+                    self.transport.live.ping(timing.pong_timeout).await.map_err(disconnected)?;
+                    if let Rotation::Ready(conn) = &mut self.transport.rotation
                         && let Err(reason) = conn.ping(timing.pong_timeout).await
                     {
                         self.lose_rotation(&reason);
@@ -648,23 +817,6 @@ impl Session {
         }
     }
 
-    fn report<T>(&mut self, result: Result<T, ExecutionError>) -> Result<T, SessionEnd> {
-        let events = self.orders.take_events();
-        if !events.is_empty() {
-            self.output.emit_all(events);
-        }
-        result.map_err(fatal)
-    }
-
-    fn on_text(&mut self, text: &str) -> Result<(), SessionEnd> {
-        let result = self.orders.on_text(text, self.now());
-        self.report(result)
-    }
-
-    fn on_texts(&mut self, texts: Vec<Utf8Bytes>) -> Result<(), SessionEnd> {
-        texts.iter().try_for_each(|text| self.on_text(text))
-    }
-
     fn on_live(&mut self, text: Result<Option<Utf8Bytes>, String>) -> Result<(), SessionEnd> {
         let text = text.map_err(disconnected)?;
         text.map_or(Ok(()), |text| self.on_text(&text))
@@ -673,57 +825,36 @@ impl Session {
     /// The new connection was lost before orders moved to it: try again later.
     fn lose_rotation(&mut self, reason: &str) {
         eprintln!("{VENUE} rotation connection lost ({reason}); retrying later");
-        self.rotation = Rotation::Waiting(Instant::now() + self.timing.rotation_retry);
+        self.transport.rotation = Rotation::Waiting(Instant::now() + self.timing.rotation_retry);
     }
 
     async fn rotate(&mut self) -> Result<(), SessionEnd> {
         let now = Instant::now();
         let timing = self.timing;
-        let age = now.saturating_duration_since(self.live.opened);
+        let age = now.saturating_duration_since(self.transport.live.opened);
         if age >= timing.rotate_after + MAX_ROTATION_DEFER {
             let why = format!("{VENUE} rotation deferred past {age:?}");
             return Err(disconnected(why));
         }
-        match &mut self.rotation {
+        match &mut self.transport.rotation {
             Rotation::Waiting(from) if age >= timing.rotate_after && now >= *from => {
                 let opening = open_session(self.config.clone(), timing.handshake);
-                self.rotation = Rotation::Connecting(Box::pin(opening));
+                self.transport.rotation = Rotation::Connecting(Box::pin(opening));
             }
             Rotation::Ready(conn) if conn.pong_by.is_some_and(|by| now >= by) => {
                 self.lose_rotation("missed its pong");
             }
             Rotation::Ready(conn) if self.orders.is_quiescent() && self.reads.is_empty() => {
                 // Subscribed since before, it hears all the old one would.
-                std::mem::swap(conn, &mut self.live);
+                std::mem::swap(conn, &mut self.transport.live);
                 let _ = tokio::time::timeout(WRITE_TIMEOUT, conn.socket.send(Message::Close(None)))
                     .await;
                 eprintln!("{VENUE} websocket rotated to a new connection");
-                self.rotation = Rotation::Waiting(now);
+                self.transport.rotation = Rotation::Waiting(now);
             }
             _ => {}
         }
         Ok(())
-    }
-
-    fn handle_command(&mut self, command: WorkerCommand) {
-        self.untimed.take(&command);
-        let now = self.now();
-        match command {
-            WorkerCommand::Submit(request) => self.orders.submit(request, now),
-            WorkerCommand::Cancel(request) => self.orders.cancel(&request.internal_order_id, now),
-            WorkerCommand::CancelAll(requests) => {
-                for request in &requests {
-                    self.orders.cancel(&request.internal_order_id, now);
-                }
-            }
-            // `ModifySupport::Unsupported`: the parent keeps resting.
-            WorkerCommand::Replace(_) => {
-                let reason = "Bitget adapter does not modify orders".to_owned();
-                let events = command.rejected(now.wall, RejectReason::InvalidOrder(reason));
-                self.output.emit_all(events);
-            }
-        }
-        let _ = self.report(Ok(()));
     }
 
     /// Write every queued request the pacing allows, in priority order; an
@@ -749,12 +880,12 @@ impl Session {
         let write = async {
             while let Some(frame) = next.take() {
                 taken.push((now_timestamp_ns(), frame.ids));
-                feed_text(&mut self.live.socket, frame.text).await?;
+                feed_text(&mut self.transport.live.socket, frame.text).await?;
                 if taken.len() < MAX_BATCHED_FRAMES {
                     next = self.next_frame();
                 }
             }
-            flush_socket(&mut self.live.socket).await
+            flush_socket(&mut self.transport.live.socket).await
         };
         let result = within(WRITE_TIMEOUT, "Bitget order write", write).await;
         let done = result.is_ok().then(now_timestamp_ns);
@@ -792,29 +923,10 @@ impl Session {
 
     async fn send(&mut self, frame: Frame) -> Result<(), SessionEnd> {
         let start = now_timestamp_ns();
-        let write = send_text(&mut self.live.socket, frame.text);
+        let write = send_text(&mut self.transport.live.socket, frame.text);
         let result = within(WRITE_TIMEOUT, "Bitget order write", write).await;
         let done = result.is_ok().then(now_timestamp_ns);
         self.untimed.sent(&self.output, &frame.ids, start, done);
         result.map_err(|error| disconnected(format!("{VENUE} send failed: {error}")))
-    }
-
-    fn start_reads(&mut self) {
-        let free = MAX_CONCURRENT_READS - self.reads.len();
-        for client_oid in self.orders.take_due_reads(self.now(), free) {
-            let rest = self.rest.clone();
-            let read = async move {
-                let read = rest.read_order(&client_oid).await;
-                (client_oid, read)
-            };
-            self.reads.push(Box::pin(read));
-        }
-    }
-
-    /// Wait for a refresh under way, so that it cannot run after what follows.
-    async fn finish_refresh(&mut self) {
-        if !self.dcp_refresh.is_terminated() {
-            let _ = (&mut self.dcp_refresh).await;
-        }
     }
 }

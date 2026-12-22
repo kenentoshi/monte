@@ -2,7 +2,8 @@
 
 use super::live::rest::BitgetRest;
 use super::live::{
-    BitgetLiveConfig as Config, TIMING, Timing, fetch_bitget_account_uid, spawn_live_venue_with,
+    BitgetLiveConfig as Config, BitgetPrivateWsMode, TIMING, Timing, fetch_bitget_account_uid,
+    spawn_live_venue_with,
 };
 use super::order_tests::{INSTRUMENT, SYMBOL, T, answer, brief, definition, fill, order, push};
 use super::orders::CodeKind;
@@ -27,6 +28,8 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 
+mod split;
+
 const FUTURES: &str = "USDT-FUTURES";
 const CANCEL_ALL: &str = "trade/cancel-symbol-order";
 const COUNTDOWN: &str = "trade/countdown-cancel-all";
@@ -44,11 +47,26 @@ pub(crate) struct State {
     scripted: Vec<(&'static str, u16, &'static str, Value)>,
     /// REST lists and `cancel-symbol-order` miss the orders.
     hidden: bool,
-    /// Websocket requests `(connection, name)` left unanswered; 0 is any.
+    /// Websocket requests `(connection, name)` left unanswered; 0 is any
+    /// connection, `*` any request.
     mute: Vec<(usize, &'static str)>,
+    /// Those kept back until [`Fake::resume`].
+    stalled: Vec<(usize, &'static str)>,
+    held: Vec<(usize, Value)>,
+    /// Answers `(connection, name, answer)` given instead of the next ones.
+    scripted_ws: Vec<(usize, &'static str, Value)>,
+    /// `order-info` reads answered in any second; more are refused with `429`.
+    order_infos_per_sec: Option<usize>,
+    order_infos_at: Vec<Instant>,
     calls: Vec<(String, Value)>,
     /// Websocket requests by connection, named by their topic or op.
     frames: Vec<(usize, String, Value)>,
+    frames_at: Vec<Instant>,
+    /// The connections that subscribed to the pushes. A request on another one
+    /// is answered there, and what it leads to is pushed on these.
+    subscribed: Vec<usize>,
+    /// Those the client closed.
+    closed: Vec<usize>,
     conns: Vec<UnboundedSender<Message>>,
     /// When each `countdown-cancel-all` came.
     countdowns_at: Vec<Instant>,
@@ -92,6 +110,9 @@ impl State {
         self.calls.push((route.to_owned(), body.clone()));
         if route == COUNTDOWN {
             self.countdowns_at.push(Instant::now());
+        }
+        if route == "trade/order-info" && self.is_order_info_refused() {
+            return (429, "429", Value::Null);
         }
         if let Some(at) = self.scripted.iter().position(|answer| answer.0 == route) {
             let (_, status, code, data) = self.scripted.remove(at);
@@ -154,16 +175,46 @@ impl State {
         (200, "00000", data)
     }
 
+    fn is_order_info_refused(&mut self) -> bool {
+        let Some(limit) = self.order_infos_per_sec else {
+            return false;
+        };
+        let now = Instant::now();
+        self.order_infos_at.retain(|at| *at + ms(1_000) > now);
+        self.order_infos_at.push(now);
+        self.order_infos_at.len() > limit
+    }
+
     fn websocket(&mut self, conn: usize, text: &str) -> Vec<Message> {
         let frame: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({"op": text}));
         let name = frame["topic"].as_str().or(frame["op"].as_str()).unwrap();
         self.frames.push((conn, name.to_owned(), frame.clone()));
+        self.frames_at.push(Instant::now());
         if name == "place-order" {
             let armed = self.called(COUNTDOWN);
             self.countdowns_at_place.push(armed);
         }
-        if self.mute.contains(&(conn, name)) || self.mute.contains(&(0, name)) {
+        let is_this =
+            |(to, what): (usize, &str)| (to == conn || to == 0) && (what == name || what == "*");
+        if self.mute.iter().any(|of| is_this(*of)) {
             return Vec::new();
+        }
+        let mut scripted = self.scripted_ws.iter();
+        if let Some(at) = scripted.position(|(to, what, _)| is_this((*to, *what))) {
+            let (_, _, answer) = self.scripted_ws.remove(at);
+            return vec![Message::text(answer.to_string())];
+        }
+        if self.stalled.iter().any(|of| is_this(*of)) {
+            self.held.push((conn, frame));
+            return Vec::new();
+        }
+        self.answers(conn, &frame)
+    }
+
+    fn answers(&mut self, conn: usize, frame: &Value) -> Vec<Message> {
+        let name = frame["topic"].as_str().or(frame["op"].as_str()).unwrap();
+        if name == "subscribe" {
+            self.subscribed.push(conn);
         }
         let args = frame["args"].as_array().into_iter().flatten();
         let answers = match name {
@@ -176,13 +227,13 @@ impl State {
                 let cloid = frame["args"][0]["clientOid"].as_str().unwrap();
                 let row = order(cloid, "live", "0", 0);
                 self.orders.push(row.clone());
-                vec![answer(&frame, "0"), push("order", row)]
+                vec![answer(frame, "0"), push("order", row)]
             }
             _ => {
                 let ids: Vec<_> = args.map(|arg| &arg["clientOid"]).collect();
                 let lines = self.cancel("clientOid", &ids);
                 let code = if lines.is_empty() { "25204" } else { "0" };
-                let mut answers = vec![answer(&frame, code)];
+                let mut answers = vec![answer(frame, code)];
                 for line in lines {
                     let cloid = line["clientOid"].as_str().unwrap();
                     answers.push(push("order", order(cloid, "cancelled", "0", 500)));
@@ -190,8 +241,19 @@ impl State {
                 answers
             }
         };
-        let text = |answer: &Value| Message::text(answer.to_string());
-        answers.iter().map(text).collect()
+        let mut own = Vec::new();
+        for answer in answers {
+            let is_push = answer["event"].is_null();
+            let text = Message::text(answer.to_string());
+            if is_push && !self.subscribed.contains(&conn) {
+                for subscribed in &self.subscribed {
+                    let _ = self.conns[subscribed - 1].send(text.clone());
+                }
+            } else {
+                own.push(text);
+            }
+        }
+        own
     }
 }
 
@@ -256,6 +318,17 @@ impl Fake {
     fn send(&self, conn: usize, frame: &Value) {
         let frame = Message::text(frame.to_string());
         self.state().conns[conn - 1].send(frame).unwrap();
+    }
+
+    /// Answer what was kept back, and keep nothing back from now on.
+    fn resume(&self) {
+        let mut state = self.state();
+        state.stalled.clear();
+        for (conn, frame) in std::mem::take(&mut state.held) {
+            for answer in state.answers(conn, &frame) {
+                let _ = state.conns[conn - 1].send(answer);
+            }
+        }
     }
 
     fn push(&self, conn: usize, topic: &str, row: Value) {
@@ -327,6 +400,10 @@ async fn serve_websocket(stream: TcpStream, state: Arc<Mutex<State>>) {
             Some(push) = pushes.recv() => vec![push],
             Some(Ok(frame)) = socket.next() => match frame {
                 Message::Text(text) => state.lock().unwrap().websocket(conn, &text),
+                Message::Close(_) => {
+                    state.lock().unwrap().closed.push(conn);
+                    Vec::new()
+                }
                 _ => Vec::new(),
             },
             else => return,
@@ -371,6 +448,7 @@ impl Live {
             dead_man_switch: true,
             batch_cancel_per_sec: 5,
             orders_per_second: None,
+            private_ws_mode: BitgetPrivateWsMode::Single,
             dcp_lease: None,
             order_snapshot: None,
         };
@@ -1152,6 +1230,61 @@ fn a_connection_error_during_recovery_starts_another() {
     fake.state().position = off;
     fake.close(3);
     live.fails("the fills add up to 0");
+}
+
+/// What one connection is sent, request by request, for two placements, a
+/// single cancel, a batch, a reduce-only order, and a shutdown.
+#[test]
+fn a_single_connection_carries_exactly_these_frames() {
+    let fake = Fake::start(|_| {});
+    let mut live = Live::start(&fake, |_, timing| timing.ping = ms(3_600_000)).unwrap();
+    for id in ["a", "b", "c"] {
+        live.place(id);
+    }
+    live.cancel(&["a"]);
+    live.cancel(&["b", "c"]);
+    let reduce = SubmitOrderRequest {
+        side: Side::Sell,
+        reduce_only: true,
+        ..submit_request("reduce", 1000.0)
+    };
+    live.venue.submit(reduce).unwrap();
+    live.wait("reduce accepted");
+    drop(live);
+    let state = fake.state();
+    let first = state.frames[2].2["args"][0]["clientOid"].as_str().unwrap();
+    let run = first.trim_end_matches('1');
+    let sent = state.frames[1..].iter().map(|(conn, _, frame)| {
+        assert_eq!(*conn, 1);
+        serde_json::from_str(&frame.to_string().replace(run, "")).unwrap()
+    });
+    let sent: Vec<Value> = sent.collect();
+    let place = |id: u32, side: &str, reduce_only: &str| {
+        json!({"op": "trade", "id": id.to_string(), "topic": "place-order",
+               "category": "usdt-futures", "args": [{
+                   "symbol": SYMBOL, "side": side, "orderType": "limit", "qty": "0.02",
+                   "price": "1000", "timeInForce": "post_only", "reduceOnly": reduce_only,
+                   "clientOid": if id > 3 { "4".to_owned() } else { id.to_string() }}]})
+    };
+    let cancel = |id: u32, topic: &str, orders: &[&str]| {
+        let args = orders
+            .iter()
+            .map(|id| json!({"symbol": SYMBOL, "clientOid": id}));
+        json!({"op": "trade", "id": id.to_string(), "topic": topic,
+               "category": "usdt-futures", "args": args.collect::<Vec<_>>()})
+    };
+    let topics = ["order", "fill"].map(|topic| json!({"instType": "UTA", "topic": topic}));
+    let want = [
+        json!({"op": "subscribe", "args": topics}),
+        place(1, "buy", "no"),
+        place(2, "buy", "no"),
+        place(3, "buy", "no"),
+        cancel(4, "cancel-order", &["1"]),
+        cancel(5, "batch-cancel", &["2", "3"]),
+        place(6, "sell", "yes"),
+        cancel(7, "cancel-order", &["4"]),
+    ];
+    assert_eq!(sent, want);
 }
 
 #[test]
