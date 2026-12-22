@@ -10,10 +10,13 @@
 //!   became known, so they replay in one packet after the snapshot. Their own
 //!   `E` and `T` are kept. Diffs the snapshot already holds are not archived.
 //! - each canonical diff that continues the book, as an `L2Update` record.
-//! - on USD-M Futures with `BINANCE_USDM_FAST_DEPTH=true`, contiguous
-//!   `@depth@0ms` fast diffs are arbitrated ahead of `@depth@100ms` by update
-//!   ID (`u`/`pu`); any `@depth@0ms` gap or stall falls back seamlessly to
-//!   `@depth@100ms` without clearing the book or requesting a REST snapshot.
+//! - on USD-M Futures with `BINANCE_USDM_FAST_DEPTH=true`, `@depth@0ms` fast
+//!   diffs that continue the consumer book by update ID (`u`/`pu`), as
+//!   `FastDepthTracker` (`fast_depth`) arbitrates them ahead of
+//!   `@depth@100ms`. A fast gap or stall falls back to `@depth@100ms` without
+//!   clearing the book or requesting a REST snapshot; the fast diffs past it
+//!   are held until a canonical diff reaches them, then go out after it,
+//!   stamped with its receive time.
 //! - after a lost canonical diff, an empty `Snapshot` record: the book is
 //!   unknown until the next REST snapshot, and a consumer sees no prices rather
 //!   than wrong ones.
@@ -24,6 +27,7 @@
 
 use super::book_sync::{BookSync, DepthDiff, DepthSequencing, DiffOutcome, SnapshotRejection};
 use super::depth_snapshot::{self, DepthSnapshot, FIRST_RETRY_DELAY, MAX_RETRY_DELAY};
+use super::fast_depth::{FastAdmit, FastDepthTracker};
 use super::{
     BinanceCategory, BinanceEvent, BinancePayload, BookStream, CategoryApp, VENUE, WsDepth,
     levels_from_ws,
@@ -39,33 +43,11 @@ use tokio::time::{Duration, Instant};
 /// `recorder_common::IMAGE_TICK` because retries share it.
 pub(super) const TICK: Duration = Duration::from_millis(100);
 
-/// Tracks USD-M `@depth@0ms` fast-path contiguity relative to canonical
-/// `@depth@100ms`. A `@depth@0ms` gap sets `broken = true` and drops further
-/// fast diffs until the very next canonical `@depth@100ms` frame re-anchors it.
-#[derive(Default)]
-struct FastDepthTracker {
-    fast_u: Option<i64>,
-    broken: bool,
-}
-
-impl FastDepthTracker {
-    fn on_canonical(&mut self, canonical_u: i64) {
-        if self.broken || self.fast_u.is_none_or(|f| canonical_u >= f) {
-            self.fast_u = Some(canonical_u);
-            self.broken = false;
-        }
-    }
-
-    fn reset(&mut self) {
-        self.fast_u = None;
-        self.broken = false;
-    }
-}
-
 /// One market's diff-depth state.
 pub(super) struct DiffBook {
     sync: BookSync<BinanceEvent>,
-    fast_depth: FastDepthTracker,
+    /// The USD-M `@depth@0ms` lane; unused elsewhere.
+    fast_depth: FastDepthTracker<BinanceEvent>,
     fetch_in_flight: bool,
     /// When to fetch again after a failed or unbridged snapshot.
     retry_at: Option<Instant>,
@@ -194,9 +176,10 @@ impl CategoryApp {
     }
 
     /// Arbitrate an unofficial USD-M `@depth@0ms` fast diff alongside canonical
-    /// `@depth@100ms`. Only strictly contiguous frames (`pu == expected_u`,
-    /// `u > expected_u`) are emitted; any gap or stall falls back seamlessly to
-    /// `@depth@100ms` without disturbing `BookSync` or requesting a REST snapshot.
+    /// `@depth@100ms` (`fast_depth`): publish it if it continues the consumer
+    /// book, hold it if it is past the canonical book but does not, and drop it
+    /// otherwise. Neither a gap nor a stall disturbs `BookSync` or requests a
+    /// REST snapshot.
     pub(super) fn handle_fast_depth_diff(
         &mut self,
         symbol: String,
@@ -212,28 +195,23 @@ impl CategoryApp {
         let Some(canonical_u) = diff_book.sync.last_update_id() else {
             return Ok(());
         };
-        if diff_book.fast_depth.broken {
-            return Ok(());
-        }
         let (Some(first_update_id), Some(final_update_id)) = (data.update_id, data.final_update_id)
         else {
             return Ok(());
         };
-        let expected_pu = diff_book.fast_depth.fast_u.unwrap_or(canonical_u);
-        if final_update_id <= expected_pu {
+        let previous_final_update_id = data.previous_final_update_id;
+        let (admit, report) = diff_book.fast_depth.admit(
+            canonical_u,
+            previous_final_update_id,
+            final_update_id,
+            received_timestamp_ns,
+        );
+        if let Some(report) = report {
+            eprintln!("{}", report.message(VENUE, self.category.as_str(), &symbol));
+        }
+        if admit == FastAdmit::Drop {
             return Ok(());
         }
-        if data.previous_final_update_id != Some(expected_pu) {
-            diff_book.fast_depth.broken = true;
-            eprintln!(
-                "{VENUE} {} {symbol} @depth@0ms gap (pu={:?}, expected={expected_pu}); \
-                 falling back to @depth@100ms until next canonical diff",
-                self.category.as_str(),
-                data.previous_final_update_id
-            );
-            return Ok(());
-        }
-        diff_book.fast_depth.fast_u = Some(final_update_id);
 
         let event_timestamp_ns = data
             .event_time_ms
@@ -257,11 +235,17 @@ impl CategoryApp {
             symbol,
             source_sequence: Some(final_update_id),
             first_update_id: Some(first_update_id),
-            previous_final_update_id: data.previous_final_update_id,
+            previous_final_update_id,
             st: data.st,
             fast_depth: true,
             payload: BinancePayload::L2Update { changes },
         };
+        if admit == FastAdmit::Hold {
+            diff_book
+                .fast_depth
+                .hold(previous_final_update_id, final_update_id, event);
+            return Ok(());
+        }
         diff_book.last_book_received_ns = Some(received_timestamp_ns);
         market.append_fast_l2_event(final_update_id, event)
     }
@@ -289,9 +273,16 @@ impl CategoryApp {
             value: event,
         }) {
             DiffOutcome::Apply(event) => {
-                diff_book.fast_depth.on_canonical(final_update_id);
-                diff_book.last_book_received_ns = Some(event.received_timestamp_ns);
+                diff_book.last_book_received_ns = Some(received_timestamp_ns);
                 market.append_event(event)?;
+                // Fast diffs the book now reaches arrived before this diff but
+                // are known to continue the book only now, so they go out with
+                // it, stamped with its receive time, as the diffs a snapshot
+                // bridges do: one envelope live, one packet in replay.
+                for (update_id, mut fast) in diff_book.fast_depth.on_canonical(final_update_id) {
+                    fast.received_timestamp_ns = received_timestamp_ns;
+                    market.append_fast_l2_event(update_id, fast)?;
+                }
                 false
             }
             DiffOutcome::Skip => false,
@@ -387,9 +378,8 @@ impl CategoryApp {
             event.received_timestamp_ns = accepted_ns;
             market.append_event(event)?;
         }
-        if let Some(last_u) = diff_book.sync.last_update_id() {
-            diff_book.fast_depth.on_canonical(last_u);
-        }
+        // A new book: the fast lane links to it afresh.
+        diff_book.fast_depth.reset();
         diff_book.last_book_received_ns = Some(accepted_ns);
         diff_book.next_image_ns = Some(next_image_ns(accepted_ns));
         eprintln!(
@@ -414,6 +404,17 @@ impl CategoryApp {
                 diff_book.fetch_in_flight = true;
                 diff_book.retry_at = None;
                 self.fetcher.spawn(symbol.clone());
+            }
+        }
+    }
+
+    /// Log each USD-M market's `@depth@0ms` gaps counted since its last
+    /// report, once the report interval has passed, so gaps that then stop
+    /// are still reported.
+    pub(super) fn report_fast_depth_gaps(&mut self, now_ns: i64) {
+        for (symbol, diff_book) in &mut self.diff_books {
+            if let Some(report) = diff_book.fast_depth.report_due(now_ns) {
+                eprintln!("{}", report.message(VENUE, self.category.as_str(), symbol));
             }
         }
     }
@@ -494,26 +495,12 @@ pub(super) fn level_changes(bids: Vec<Level>, asks: Vec<Level>) -> Vec<LevelChan
 }
 
 #[cfg(test)]
+#[path = "fast_depth_tests.rs"]
+mod fast_depth_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fast_depth_tracker_does_not_rewind_when_ahead_of_canonical() {
-        let mut tracker = FastDepthTracker::default();
-        tracker.on_canonical(100);
-        assert_eq!(tracker.fast_u, Some(100));
-        // @depth@0ms advances to 110.
-        tracker.fast_u = Some(110);
-        // Canonical @depth@100ms arrives at 105 (< 110): must NOT rewind fast_u.
-        tracker.on_canonical(105);
-        assert_eq!(tracker.fast_u, Some(110));
-        assert!(!tracker.broken);
-        // After a @depth@0ms gap, canonical @depth@100ms re-anchors even if <= old fast_u.
-        tracker.broken = true;
-        tracker.on_canonical(108);
-        assert_eq!(tracker.fast_u, Some(108));
-        assert!(!tracker.broken);
-    }
 
     #[test]
     fn diff_levels_become_bid_then_ask_changes() {

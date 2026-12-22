@@ -113,6 +113,12 @@ impl BinanceBookState {
         self.last_bbo.is_some()
     }
 
+    /// The book consumers hold: `raw_book` with every active overlay.
+    #[cfg(test)]
+    pub(crate) fn consumer_image(&self) -> (Vec<Level>, Vec<Level>) {
+        self.merged_image()
+    }
+
     /// Latest order-book `updateId` (`u`) reflected in the consumer book across
     /// canonical depth, fast depth, and BBO.
     pub(crate) fn latest_update_id(&self) -> Option<i64> {

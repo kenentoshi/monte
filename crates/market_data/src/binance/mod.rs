@@ -75,6 +75,7 @@ pub(crate) mod book_sync;
 mod config;
 pub(crate) mod depth_snapshot;
 mod diff_book;
+mod fast_depth;
 mod sbe;
 
 use config::{BinanceCategory, BookStream, Config, MarketConfig, market_streams};
@@ -295,6 +296,9 @@ impl CategoryApp {
                     self.retry_due_snapshots(Instant::now());
                     if periodic_images_enabled() {
                         self.write_due_images(now_timestamp_ns()?)?;
+                    }
+                    if self.usdm_fast_depth {
+                        self.report_fast_depth_gaps(now_timestamp_ns()?);
                     }
                 }
                 Some(result) = snapshot_results.recv() => {
