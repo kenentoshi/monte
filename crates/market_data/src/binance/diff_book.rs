@@ -495,6 +495,10 @@ pub(super) fn level_changes(bids: Vec<Level>, asks: Vec<Level>) -> Vec<LevelChan
 }
 
 #[cfg(test)]
+#[path = "fast_depth_tests.rs"]
+mod fast_depth_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
