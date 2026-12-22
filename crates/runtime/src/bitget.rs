@@ -3,11 +3,12 @@
 
 use crate::RuntimeBuildError;
 use crate::worker_venue::{LiveVenueHandles, WorkerLiveExecutionVenue, guard};
-use monte_config::{BitgetDeadManSwitchConfig, BitgetVenueConfig};
+use monte_config::{BitgetDeadManSwitchConfig, BitgetPrivateWsModeConfig, BitgetVenueConfig};
 use monte_strategy::OrderSizeRules;
 use monte_venues::bitget::{
-    BitgetCredentials, BitgetLiveConfig, BitgetNetwork, DEFAULT_BATCH_CANCEL_PER_SEC,
-    api_key_fingerprint, connect_bitget_live_venue, fetch_bitget_account_uid,
+    BitgetCredentials, BitgetLiveConfig, BitgetNetwork, BitgetPrivateWsMode,
+    DEFAULT_BATCH_CANCEL_PER_SEC, api_key_fingerprint, connect_bitget_live_venue,
+    fetch_bitget_account_uid,
 };
 use monte_venues::strategy_key::from_env_named;
 use std::time::Duration;
@@ -60,6 +61,10 @@ pub fn bitget_live_config(
         dead_man_switch: venue.dead_man_switch == BitgetDeadManSwitchConfig::Required,
         batch_cancel_per_sec: batch_cancels.unwrap_or(DEFAULT_BATCH_CANCEL_PER_SEC),
         orders_per_second: venue.orders_per_second,
+        private_ws_mode: match venue.private_ws_mode {
+            BitgetPrivateWsModeConfig::Single => BitgetPrivateWsMode::Single,
+            BitgetPrivateWsModeConfig::SplitThreeLane => BitgetPrivateWsMode::SplitThreeLane,
+        },
         dcp_lease: None,
         order_snapshot: None,
     })

@@ -193,7 +193,7 @@ impl Watch {
         self.due_ms.is_none() && !self.in_flight
     }
 
-    fn look_up(&mut self, now: Now, doubtful: bool) {
+    pub(super) fn look_up(&mut self, now: Now, doubtful: bool) {
         self.doubtful |= doubtful;
         self.due_ms = Some(now.mono_ms);
         self.since_ms.get_or_insert(now.mono_ms);
@@ -206,14 +206,37 @@ impl Watch {
     }
 }
 
+/// An error Bitget reports of a connection itself, not of a request on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LaneConnError {
+    pub(crate) code: String,
+    pub(crate) msg: String,
+}
+
 impl BitgetOrders {
     pub(crate) fn on_text(&mut self, text: &str, now: Now) -> Checked {
+        if let Some(LaneConnError { code, msg }) = self.on_lane_text(text, now)? {
+            // An error of the connection itself: reconnect and reconcile.
+            self.recover(format!("Bitget websocket error {code}: {msg}"));
+        }
+        Ok(())
+    }
+
+    /// [`Self::on_text`] for one of several connections: an error of the
+    /// connection itself is the caller's to act on, who knows which it was.
+    pub(crate) fn on_lane_text(&mut self, text: &str, now: Now) -> Checked<Option<LaneConnError>> {
         self.now = now;
         let frame: WsFrame<'_> = parse(text)?;
         let data = frame.data.map_or("null", RawValue::get);
         let topic = frame.arg.as_ref().map_or("", |arg| arg.topic.text());
         match (frame.event.text(), topic) {
-            ("trade" | "error", _) => self.on_answer(&frame)?,
+            ("error", _) if frame.id.text().is_empty() => {
+                return Ok(Some(LaneConnError {
+                    code: frame.code.text().to_owned(),
+                    msg: frame.msg.text().to_owned(),
+                }));
+            }
+            ("trade" | "error", _) => self.on_answer(&frame),
             ("", "order") => {
                 for row in parse::<Option<Vec<OrderRow<'_>>>>(data)?.unwrap_or_default() {
                     self.apply_order(&row, Origin::Push)?;
@@ -226,22 +249,19 @@ impl BitgetOrders {
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn on_answer(&mut self, frame: &WsFrame<'_>) -> Checked {
+    fn on_answer(&mut self, frame: &WsFrame<'_>) {
         let error = frame.event.text() == "error";
         let (id, code, msg) = (frame.id.text(), frame.code.text(), frame.msg.text());
-        if error && id.is_empty() {
-            // An error of the connection itself: reconnect and reconcile.
-            self.recover(format!("Bitget websocket error {code}: {msg}"));
-        }
         let at = Stamp::from_ms(frame.ts.ms(), self.now.wall);
         let lines = &frame.args;
         let line = |cloid: &str| lines.iter().find(|line| line.client_oid.text() == cloid);
         let refused = |code| !matches!(code, "" | "0" | "00000");
         let refusal = (error || refused(code)).then_some((code, msg));
-        match (self.in_flight.remove(id), refusal) {
+        let request = self.in_flight.remove(id).map(|request| request.kind);
+        match (request, refusal) {
             (None, _) => {}
             (Some(InFlight::Place(cloid)), refusal) => {
                 let line = line(&cloid).or(lines.first());
@@ -266,7 +286,6 @@ impl BitgetOrders {
                 }
             }
         }
-        Ok(())
     }
 
     fn on_place_answer(
@@ -357,10 +376,19 @@ impl BitgetOrders {
         };
         match code_kind(refusal.0) {
             // It overtook its placement: send it again after that.
-            CodeKind::NotFound if early && order.placing => cancel.state = CancelState::Deferred,
+            CodeKind::NotFound if early && order.placing => {
+                cancel.state = CancelState::Deferred;
+                self.early_cancel_overtakes += 1;
+            }
             CodeKind::NotFound if early && !cancel.early_retried => {
                 cancel.early_retried = true;
+                self.early_cancel_overtakes += 1;
                 self.requeue_cancel(cloid, false);
+            }
+            // The one sent before it may have been taken: what became of the
+            // order decides, not that it is gone.
+            CodeKind::NotFound if cancel.recovery_retry => {
+                order.watch.look_up(self.now, true);
             }
             CodeKind::NotFound if order.accepted => {
                 if order.om_pending_fill_ms.is_none() {

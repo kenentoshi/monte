@@ -7,7 +7,7 @@ Bitget USDT-settled linear perpetuals traded from a unified trading account (UTA
 | | |
 | --- | --- |
 | **Products & IDs** | USDT-settled linear perpetuals only (`BITGET.ETHUSDTP`, Bitget symbol `ETHUSDT`, category `USDT-FUTURES`); spot is refused |
-| **Transport** | Private WS v3 (`wss://ws.bitget.com/v3/ws/private`, `bitget-oe` worker) + signed REST v3 (`https://api.bitget.com`) |
+| **Transport** | Private WS v3 (`wss://ws.bitget.com/v3/ws/private`, `bitget-oe` worker), one connection or [three](#three-connections), + signed REST v3 (`https://api.bitget.com`) |
 | **Auth & gas** | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` (HMAC-SHA256 + Base64) · no gas |
 | **Order types** | `gtc`, `post_only`, `ioc` (market orders and `Ioc` + `post_only` refused locally; `post_only` not required) |
 | **Client order IDs** | Yes (`clientOid`, at most 29 ASCII characters; pre-ack cancels supported) |
@@ -99,6 +99,39 @@ The private REST signer (`bitget::signing`), the frame pacer (`BitgetPacer`, no 
 
 Every 23 h the private WS is replaced before Bitget's 24 h limit: the new connection logs in and subscribes while the old one keeps trading, both are read, and orders move once nothing is outstanding (at the latest after 23 h 30 min, through recovery).
 
+## Three Connections
+
+`private_ws_mode: "split_three_lane"` trades over three private websockets instead of one, all logged in with the same key. A cancel then waits behind no placement and no burst of pushes, and a connection that stops taking bytes holds up only its own requests:
+
+| Connection | Carries |
+| --- | --- |
+| **push** | The `order` and `fill` subscriptions; it sends nothing but pings |
+| **primary** | Placements that are not `reduce_only`, at most **40** of them awaiting answers: the other 24 of the 64 places are kept for urgent requests |
+| **urgent** | Cancels and `reduce_only` placements, never another placement |
+
+`reduce_only` alone decides, not the side that brings the position to zero, which any fill can change. That side still goes first among the primary connection's placements, and the `orders_per_second` cap and the dead-man switch count and hold back the same requests as over one connection.
+
+| Condition | Behavior |
+| --- | --- |
+| **Urgent connection lost** | Its unanswered cancels go again on the primary one in the same turn, as do new ones until it is replaced. A cancel sent again and refused as `25204` is no sign of a fill: the order is read back instead |
+| **Primary connection lost** | Placements that are not `reduce_only` are refused as `NotSent`, those queued included, until it is replaced; cancels and `reduce_only` orders go on |
+| **A placement on a lost connection** | Never sent again: it is read back, and if Bitget does not know it 5 s after it was sent, recovery runs |
+| **No answer for 1.5 s (urgent) or 3 s (primary)** | The connection is suspect and gets a ping. Urgent cancels go again on the primary one at once, and placements that are not `reduce_only` are refused while the primary one is suspect. A `"pong"` within 1 s clears it: Bitget is slow, and is waited for. Without one the connection is lost |
+| **Lost connection** | Replaced on its own: up to 3 s an attempt, for 15 s |
+| **Push connection lost, both trading connections down, one not replaced in 15 s, or more than 3 losses of one (4 of both) in a minute** | Recovery, as over one connection; all three are opened again |
+| **Login refused** (`30005`, `30011`, `30012`, `30013`, `30015`), or the same reported of a connection | Fatal (`Other`). `30014`, a timestamp expired on the way, and every other code cost the connection, which logs in again |
+
+Each connection is replaced before Bitget's 24 h limit, 10 min apart, once nothing is in flight on it. The old push connection is read for 2 s beside the new one.
+
+The worker logs each event in one line, and the totals every 10 min and as it stops:
+
+```text
+Bitget split_metric event=full_recovery total=<n> reason=<...>
+Bitget split_metric event=lane_reconnect lane=<primary|urgent> total=<n> reason=<...>
+Bitget split_metric event=suspect_probe lane=<primary|urgent> outcome=<entered|pong_ok|pong_timeout> total=<n>
+Bitget split_metrics_summary full_recoveries=<n> single_lane_reconnects=<n> suspect_probes=<n> early_cancel_overtakes=<n>
+```
+
 ## Configuration
 
 Example `runtime.json` for an ETH perpetual
@@ -119,6 +152,7 @@ Example `runtime.json` for an ETH perpetual
 | `dead_man_switch` | `"required"` | `"required"` or `"off"` |
 | `batch_cancel_per_sec` | `5` | `batch-cancel` frames a second at most; mainnet reported a `rateLimit.limit` of `30` on their answers |
 | `orders_per_second` | *(none)* | `2..=600`; set it to the account's real limit, never lower as a throttle |
+| `private_ws_mode` | `"single"` | `"single"`, or `"split_three_lane"` for [three connections](#three-connections) |
 | `rest_url`, `websocket_url` | mainnet | HTTPS and WSS (plain only to a loopback host), never with user info |
 | `api_key_env`, `api_secret_env`, `api_passphrase_env` | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` | Env vars in `--secrets-env`; the key needs trade permission |
 | `shutdown_grace_secs` | `10` | Seconds to wait for shutdown cancels |

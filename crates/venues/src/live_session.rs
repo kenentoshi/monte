@@ -338,7 +338,12 @@ const WEBSOCKET_READ_BUFFER_BYTES: usize = 16 * 1024;
 const WEBSOCKET_WRITE_BUFFER_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn connect(url: &str) -> Result<Socket, String> {
-    within(CONNECT_TIMEOUT, url, async {
+    connect_within(url, CONNECT_TIMEOUT).await
+}
+
+/// [`connect`], given up after `limit`.
+pub(crate) async fn connect_within(url: &str, limit: Duration) -> Result<Socket, String> {
+    within(limit, url, async {
         connect_request(url).await.map_err(|error| {
             // A refused upgrade says why in its body, e.g. that trading is
             // not available from this host's region.

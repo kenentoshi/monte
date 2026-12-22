@@ -13,6 +13,8 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+mod lanes;
+
 pub(super) const INSTRUMENT: &str = "BITGET.ETHUSDTP";
 pub(super) const SYMBOL: &str = "ETHUSDT";
 /// Bitget's time of the first push, in milliseconds.
