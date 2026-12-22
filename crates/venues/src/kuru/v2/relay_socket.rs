@@ -17,13 +17,12 @@
 //! renewed. Both happen only between intents, with nothing in flight.
 
 use super::relay::RelayError;
-use crate::live_session::Socket;
+use crate::live_session::{Socket, connect_request};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::time::{Instant, timeout};
-use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -294,13 +293,8 @@ async fn open_socket(url: &str, token: &str) -> Result<Live, RelayError> {
     let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| RelayError::ws_upgrade("Relay token is not a valid header".to_owned()))?;
     request.headers_mut().insert("Authorization", bearer);
-    let socket = match timeout(
-        REPLY_TIMEOUT,
-        connect_async_with_config(request, None, true),
-    )
-    .await
-    {
-        Ok(Ok((socket, _))) => socket,
+    let socket = match timeout(REPLY_TIMEOUT, connect_request(request)).await {
+        Ok(Ok(socket)) => socket,
         Ok(Err(tungstenite::Error::Http(response))) => {
             let status = response.status().as_u16();
             let body: String = response

@@ -12,9 +12,10 @@
 //! Each read also ACKs at once: see [`quick_ack`].
 
 use futures_util::{FutureExt, Stream, StreamExt};
+use monte_venues::tcp_dial::{dial, quick_ack};
 use std::{
     io,
-    os::fd::{AsRawFd, RawFd},
+    os::fd::AsRawFd,
     pin::Pin,
     sync::{
         Arc,
@@ -30,8 +31,7 @@ use tokio::{
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
     tungstenite::{
-        Error as WsError, Message, client::IntoClientRequest, error::UrlError,
-        protocol::WebSocketConfig,
+        Error as WsError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
     },
 };
 
@@ -125,34 +125,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ReadStamped<S> {
     }
 }
 
-/// ACK what has arrived now rather than on the kernel's delayed-ACK timer,
-/// and leave the socket ACKing the next data at once. A recorder sends the
-/// venue almost nothing, so without this every ACK waits: a venue that
-/// leaves Nagle on then holds each small message until the last one is
-/// ACKed, and in a benchmark runs of about 30 messages arrived together, up
-/// to a millisecond late. Linux clears the flag as it acts on it, so it is
-/// set again each time the socket has been read dry, before the recorder
-/// waits for more. Other platforms (macOS, for local builds) have no such
-/// option and keep the delayed ACK.
-#[cfg(target_os = "linux")]
-fn quick_ack(fd: RawFd) {
-    let one: libc::c_int = 1;
-    // SAFETY: setsockopt on a socket this stream owns, with an int value.
-    // A failure only leaves the kernel's delayed ACK in place.
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_QUICKACK,
-            (&one as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn quick_ack(_fd: RawFd) {}
-
 fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -230,33 +202,10 @@ impl Drop for BufferedOnly<'_> {
     }
 }
 
-/// Ask the kernel to busy-poll the NIC briefly before sleeping on the socket,
-/// matching `net.core.busy_poll=50` without dedicating a spinning core.
-#[cfg(target_os = "linux")]
-const BUSY_POLL_USECS: libc::c_int = 50;
-
-#[cfg(target_os = "linux")]
-fn set_busy_poll(fd: RawFd) {
-    let usecs: libc::c_int = BUSY_POLL_USECS;
-    // SAFETY: setsockopt on a socket this stream owns, with an int value.
-    // A failure (e.g. kernel without SO_BUSY_POLL) is non-fatal.
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_BUSY_POLL,
-            (&usecs as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn set_busy_poll(_fd: RawFd) {}
-
-/// Connect a recorder's websocket, with a [`WEBSOCKET_READ_BUFFER_BYTES`]
-/// read buffer, and return the clock its messages are stamped with. Every
-/// recorder connects through this.
+/// Connect a recorder's websocket to the nearest of the venue's addresses
+/// (see [`dial`]), with a [`WEBSOCKET_READ_BUFFER_BYTES`] read buffer, and
+/// return the clock its messages are stamped with. Every recorder connects
+/// through this.
 pub(crate) async fn connect_websocket<R>(
     request: R,
 ) -> Result<(RecorderWebSocket, ReceiveClock), WsError>
@@ -264,23 +213,7 @@ where
     R: IntoClientRequest + Unpin,
 {
     let request = request.into_client_request()?;
-    let uri = request.uri();
-    let host = uri
-        .host()
-        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
-        .ok_or(WsError::Url(UrlError::NoHostName))?;
-    let port = uri
-        .port_u16()
-        .or(match uri.scheme_str() {
-            Some("wss") => Some(443),
-            Some("ws") => Some(80),
-            _ => None,
-        })
-        .ok_or(WsError::Url(UrlError::UnsupportedUrlScheme))?;
-    let socket = TcpStream::connect((host, port)).await?;
-    // A recorder writes only subscribes and pongs; send them at once.
-    socket.set_nodelay(true)?;
-    set_busy_poll(socket.as_raw_fd());
+    let socket = dial(request.uri()).await?;
     let last_read_ns = Arc::new(AtomicI64::new(now_ns()));
     let buffered_only = Arc::new(AtomicBool::new(false));
     let stream = ReadStamped {
@@ -463,6 +396,27 @@ mod tests {
 
         ws.close(None).await.unwrap();
         server.await.unwrap();
+    }
+
+    /// The venue is asked for by the host of the URL, in the upgrade and in
+    /// the TLS handshake, not by the address dialed.
+    #[tokio::test]
+    async fn a_recorder_names_the_host_of_its_url() {
+        use tokio::io::AsyncReadExt;
+        for (scheme, named) in [("ws", "\r\nHost: localhost:"), ("wss", "localhost")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut start = Vec::with_capacity(16 * 1024);
+                tcp.read_buf(&mut start).await.unwrap();
+                String::from_utf8_lossy(&start).into_owned()
+            });
+            let connected = connect_websocket(format!("{scheme}://localhost:{port}/")).await;
+            assert!(connected.is_err(), "the server hung up on the handshake");
+            let start = server.await.unwrap();
+            assert!(start.contains(named), "{scheme}: {start:?}");
+        }
     }
 
     #[tokio::test]

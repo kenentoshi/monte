@@ -37,6 +37,7 @@ pub mod slipstream;
 pub mod strategy_key;
 pub mod sui;
 pub mod tardis;
+pub mod tcp_dial;
 pub mod travix;
 mod units;
 pub mod univ3;
