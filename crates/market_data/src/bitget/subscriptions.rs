@@ -148,6 +148,7 @@ impl Subscriptions {
         if let Some(waiting) = self.find(symbol, topic) {
             waiting.asked = now;
             waiting.requests += 1;
+            waiting.has_data = false;
             return;
         }
         self.unacked.push(Unacked {
@@ -253,5 +254,24 @@ mod tests {
         subscriptions.has_data("BTCUSDT", topic);
         assert!(subscriptions.overdue(start + ACK_TIMEOUT)[0].has_data);
         assert_eq!(subscriptions.overdue(start + ACK_TIMEOUT * 100), []);
+    }
+
+    /// Data from before a topic was asked for again says nothing about the new
+    /// request, which is asked again if it brings none.
+    #[test]
+    fn asking_again_forgets_the_data_sent_before() {
+        let start = Instant::now();
+        let topic = Topic::Book(BookChannel::Books50);
+        let mut subscriptions = Subscriptions::default();
+        subscriptions.asked("BTCUSDT", topic, start);
+        subscriptions.has_data("BTCUSDT", topic);
+        subscriptions.asked("BTCUSDT", topic, start);
+        for _ in 0..2 {
+            let overdue = subscriptions.overdue(start + ACK_TIMEOUT * 2);
+            assert_eq!(overdue.len(), 1);
+            assert_eq!((overdue[0].requests, overdue[0].has_data), (2, false));
+        }
+        subscriptions.has_data("BTCUSDT", topic);
+        assert!(subscriptions.overdue(start + ACK_TIMEOUT * 2)[0].has_data);
     }
 }

@@ -11,7 +11,7 @@ use serde_json::Value as JsonValue;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -391,6 +391,9 @@ pub(crate) struct PlayedVenue {
     pub(crate) url: String,
     /// Connections accepted so far.
     pub(crate) connections: Arc<AtomicUsize>,
+    /// While set, a new connection is left without a handshake, and dropped
+    /// once this is unset. Not counted in `connections`.
+    pub(crate) unreachable: Arc<AtomicBool>,
     opened: UnboundedReceiver<PlayedConnection>,
     waiting: Vec<PlayedConnection>,
 }
@@ -423,11 +426,23 @@ impl PlayedVenue {
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let connections = Arc::new(AtomicUsize::new(0));
         let accepted = connections.clone();
+        let unreachable = Arc::new(AtomicBool::new(false));
+        let down = unreachable.clone();
         let (open, opened) = unbounded_channel();
         let answer = Arc::new(answer);
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
+                if down.load(Ordering::SeqCst) {
+                    let down = down.clone();
+                    tokio::spawn(async move {
+                        while down.load(Ordering::SeqCst) {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        drop(stream);
+                    });
+                    continue;
+                }
                 accepted.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(play(stream, answer.clone(), open.clone()));
             }
@@ -435,6 +450,7 @@ impl PlayedVenue {
         Self {
             url,
             connections,
+            unreachable,
             opened,
             waiting: Vec::new(),
         }

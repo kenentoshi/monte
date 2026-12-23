@@ -84,6 +84,11 @@ Binance, Bitget, Bybit, Gate, Hyperliquid, and KuCoin recover a lost connection
 - **Separate connections:** Bitget's books and trades, and Bybit's fast and deep
   depths, reconnect independently. The rest of this list applies to what the
   lost connection fed.
+- **Live trades need a book:** when Bitget's book connection stays down for
+  15 s, trades are still archived but leave the live stream until each market's
+  book is back, so that consumers find the feed
+  [stale](../../architecture/feed-validity.md#silent-feeds) and cancel their
+  orders.
 - **No stale book:** each market gets an empty book record at the loss (on
   Bybit, only the lost depths leave the merged book); only
   the new connection's own snapshots (on Binance diff depth, a new REST

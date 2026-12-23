@@ -64,6 +64,12 @@ const GAPS_BEFORE_REBUILD: u32 = 3;
 /// market that never recovers does not use up the venue's request limit.
 const REBUILD_DELAY: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 1_000 });
 const MAX_REBUILD_DELAY: Duration = Duration::from_secs(60);
+/// How long after losing the book connection trades on their own connection
+/// still go out live. Any envelope keeps a feed from going silent, so without
+/// this a consumer would hold its resting orders, with no book, for as long as
+/// the outage lasts. Must stay under the 30 s of silence it cancels them after.
+const LIVE_TRADE_GATE_AFTER_BOOK_DOWN: Duration =
+    Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 /// Most turns of the run loop the venue's frames take while a minute image is
 /// due, so a socket that never runs dry delays an image but cannot stop it.
 const MAX_FRAME_TURNS_BEFORE_IMAGE: u32 = 32;
@@ -346,6 +352,13 @@ impl CategoryApp {
         self.resubscribe.retain(|due| !carries.has(due.topic));
         if carries.has_books() {
             self.last_received_ns = lost_at_ns;
+            if !carries.has_trades() {
+                let now = Instant::now();
+                for market in self.markets.values_mut() {
+                    // Lost again before its book was back, the outage goes on.
+                    market.book_lost_at.get_or_insert(now);
+                }
+            }
             self.forget_books(lost_at_ns)?;
         }
         Ok(())
@@ -813,18 +826,30 @@ impl CategoryApp {
             if let Some(gap) = market.trades.recorded(&trade.trade_id) {
                 gaps.push((trade.venue_symbol, gap));
             }
+            let payload = BitgetPayload::Trade {
+                side: trade.side,
+                price: trade.price,
+                size: trade.size,
+                trade_id: trade.trade_id,
+                extra: (),
+            };
+            if market.withholds_live_trades() {
+                market.archive(
+                    trade.timestamp_ns,
+                    trade.event_timestamp_ns,
+                    received_timestamp_ns,
+                    None,
+                    market.live.last_sequence(),
+                    payload,
+                );
+                continue;
+            }
             market.append_event(
                 trade.timestamp_ns,
                 trade.event_timestamp_ns,
                 received_timestamp_ns,
                 None,
-                BitgetPayload::Trade {
-                    side: trade.side,
-                    price: trade.price,
-                    size: trade.size,
-                    trade_id: trade.trade_id,
-                    extra: (),
-                },
+                payload,
             )?;
         }
         for (symbol, gap) in gaps {
@@ -908,6 +933,9 @@ fn rebuild_delay(rebuilds: u32) -> Duration {
 struct MarketRuntime {
     config: MarketConfig,
     book: MergedBook,
+    /// When the book connection was lost, until the book is seeded again. Only
+    /// set if trades have a connection of their own.
+    book_lost_at: Option<Instant>,
     consecutive_gaps: HashMap<BookChannel, u32>,
     trades: TradeTail,
     next_image_ns: Option<i64>,
@@ -966,6 +994,7 @@ impl MarketRuntime {
         Ok(Self {
             config,
             book: MergedBook::new(depth_specs),
+            book_lost_at: None,
             consecutive_gaps: HashMap::new(),
             trades: TradeTail::default(),
             next_image_ns: None,
@@ -973,6 +1002,12 @@ impl MarketRuntime {
             live,
             writer,
         })
+    }
+
+    /// Whether trades are archived only: see [`LIVE_TRADE_GATE_AFTER_BOOK_DOWN`].
+    fn withholds_live_trades(&self) -> bool {
+        self.book_lost_at
+            .is_some_and(|lost_at| lost_at.elapsed() >= LIVE_TRADE_GATE_AFTER_BOOK_DOWN)
     }
 
     fn emit_merged_update(
@@ -985,6 +1020,9 @@ impl MarketRuntime {
         source_sequence: Option<i64>,
     ) -> Result<()> {
         let started = self.book.is_started();
+        if started {
+            self.book_lost_at = None;
+        }
         let payload = match update {
             MergedUpdate::Snapshot { bids, asks } => {
                 if started {
@@ -1077,6 +1115,29 @@ impl MarketRuntime {
             source_sequence,
             updates,
         );
+        self.archive(
+            timestamp_ns,
+            event_timestamp_ns,
+            received_timestamp_ns,
+            source_sequence,
+            sequence_number,
+            payload,
+        );
+        Ok(())
+    }
+
+    /// Archive an event, numbered as the live envelope that carries it. One no
+    /// envelope carries takes the last number used: a number of its own would
+    /// read as a lost message.
+    fn archive(
+        &mut self,
+        timestamp_ns: i64,
+        event_timestamp_ns: Option<i64>,
+        received_timestamp_ns: i64,
+        source_sequence: Option<i64>,
+        sequence_number: i64,
+        payload: BitgetPayload,
+    ) {
         let category = self.config.category.as_str().to_string();
         let venue_symbol = self.config.venue_symbol.clone();
         let symbol = self.config.instrument_symbol.clone();
@@ -1105,6 +1166,5 @@ impl MarketRuntime {
                 ("payload".to_string(), payload_value),
             ])
         });
-        Ok(())
     }
 }

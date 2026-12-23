@@ -191,6 +191,13 @@ coming; the silent-feed tests replay both.
   the last venue book update applied to that book, so an off-chain envelope
   whose packet timestamp has not advanced past the last one seen in the
   current publisher session does not reset silence or feed age.
+- **Trades alone keep a feed from going silent,** though its book is gone.
+  Bitget's recorder reads trades on a connection of their own by default
+  (`BITGET_TRADE_CONNECTION=separate`), so 15 s after losing its book
+  connection it stops publishing trades for each market whose book is not back.
+  The feed is unseeded from the loss, and goes stale 30 s after the last
+  trade published: at most about 45 s after the loss. Trades are archived
+  throughout.
 - Recorders send no heartbeat on a market's subject. A `heartbeat` envelope
   names no instrument, so it could not keep a feed alive even if one were
   sent. Each recorder's instrument list, on `md.<venue>.instruments`, is
@@ -416,6 +423,10 @@ a known gap.
 - **A recorder that stops publishing, until its limit runs out.** A
   [silent feed](#silent-feeds) is caught only after 30 s (90 s on chain),
   and quotes rest at their last prices until then.
+- **A Bitget book connection that goes quiet without closing.** The recorder
+  counts it as lost only after 60 s of silence. Until then trades on their own
+  connection keep the feed valid on a book that no longer moves, and the 15 s
+  under [Silent feeds](#silent-feeds) start only after that.
 - **A missed message the sequence does not show.**
   - A recorder that restarts drops whatever arrived while it was down without
     skipping a sequence (the new session numbers from zero). Venues that

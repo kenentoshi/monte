@@ -223,6 +223,129 @@ fn bitget_trade_lane_survives_book_reset() {
     assert!(recorded.reports("bitget_trades_lost").is_empty());
 }
 
+/// The IDs of the trades published live for `instrument`, in order. Asserts
+/// that its envelopes are numbered without a gap.
+fn live_trade_ids(payloads: &Mutex<Vec<Vec<u8>>>, instrument: &str) -> Vec<String> {
+    let mut envelopes = published(payloads);
+    envelopes.retain(|envelope| envelope["instrument"] == instrument);
+    let numbers = envelopes
+        .iter()
+        .map(|envelope| envelope["publisher_sequence"].as_u64().unwrap());
+    assert!(numbers.eq(0..envelopes.len() as u64), "{envelopes:?}");
+    let updates = envelopes
+        .iter()
+        .flat_map(|envelope| envelope["updates"].as_array().unwrap());
+    updates
+        .filter_map(|update| update["trade_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// While the book connection stays down past the gate, trades are archived but
+/// no longer published, so a consumer's feed goes silent and it cancels its
+/// orders. Each market's go out again once its own book is seeded.
+#[test]
+fn bitget_book_outage_silences_live_trades_without_dropping_archive() {
+    let mut live_ids = Vec::new();
+    let recorded = record(
+        "bitget_book_outage",
+        &["BTCUSDT", "ETHUSDT"],
+        vec![BookChannel::Books50],
+        TradeConnection::Separate,
+        acknowledge,
+        async |venue, payloads| {
+            let btc = || live_updates(payloads, "BTCUSDTP");
+            let eth = || live_updates(payloads, "ETHUSDTP");
+            let trade_lane = venue.connection(has_trades).await;
+            let books = venue.connection(has_books).await;
+            books.send(frames(
+                ["BTCUSDT", "ETHUSDT"].map(|symbol| books50(symbol, "snapshot", (0, 100), 2)),
+            ));
+            trade_lane.send(trades("BTCUSDT", 1, 5));
+            until("trades before the outage", || btc() >= 6 && eth() >= 1).await;
+
+            venue.unreachable.store(true, Ordering::SeqCst);
+            books.reset();
+            until("the emptied books", || btc() >= 7 && eth() >= 2).await;
+            trade_lane.send(trades("BTCUSDT", 6, 5));
+            until("trades before the gate", || btc() >= 12).await;
+            // Even one without updates would keep the feed from going silent.
+            let envelopes = || {
+                let published = published(payloads).into_iter();
+                published
+                    .filter(|envelope| envelope["instrument"] == "BTCUSDTP")
+                    .count()
+            };
+            let before = envelopes();
+
+            tokio::time::sleep(LIVE_TRADE_GATE_AFTER_BOOK_DOWN).await;
+            trade_lane.send(trades("BTCUSDT", 11, 5));
+            venue.unreachable.store(false, Ordering::SeqCst);
+            let books = venue.connection(has_books).await;
+            // Connected again, but only one of the markets has its book.
+            books.send(frames([books50("ETHUSDT", "snapshot", (0, 200), 2)]));
+            until("ETHUSDT's book", || eth() >= 3).await;
+            // Read after them, so once it is out they have been handled.
+            trade_lane.send(trades("BTCUSDT", 16, 5));
+            trade_lane.send(trades("ETHUSDT", 1, 1));
+            until("ETHUSDT's trade", || eth() >= 4).await;
+            assert_eq!(btc(), 12, "no book, so no live trades");
+            assert_eq!(envelopes(), before);
+
+            books.send(frames([books50("BTCUSDT", "snapshot", (0, 200), 2)]));
+            until("BTCUSDT's book", || btc() >= 13).await;
+            trade_lane.send(trades("BTCUSDT", 21, 5));
+            until("trades after the outage", || btc() >= 18).await;
+            assert_eq!(venue.connections.load(Ordering::SeqCst), 3);
+            live_ids = live_trade_ids(payloads, "BTCUSDTP");
+        },
+    );
+    assert_eq!(live_ids, [ids(1..=10), ids(21..=25)].concat());
+    assert_eq!(recorded.trade_ids("BTCUSDT"), ids(1..=25));
+    assert_eq!(recorded.books("BTCUSDT"), ["Snapshot", "empty", "Snapshot"]);
+    let rows = recorded.rows["BTCUSDT"].iter();
+    let numbers = rows.map(|row| row["sequenceNumber"].as_i64().unwrap());
+    assert!(numbers.is_sorted(), "archived out of order");
+    assert!(recorded.reports("bitget_trades_lost").is_empty());
+}
+
+/// A book connection back before the gate holds back no live trade.
+#[test]
+fn bitget_brief_book_reconnect_keeps_live_trades_flowing() {
+    let mut live_ids = Vec::new();
+    let recorded = record(
+        "bitget_brief_book_reconnect",
+        &["BTCUSDT"],
+        vec![BookChannel::Books50],
+        TradeConnection::Separate,
+        acknowledge,
+        async |venue, payloads| {
+            let live = || live_updates(payloads, "BTCUSDTP");
+            let trade_lane = venue.connection(has_trades).await;
+            let books = venue.connection(has_books).await;
+            books.send(frames([books50("BTCUSDT", "snapshot", (0, 100), 2)]));
+            until("the book", || live() >= 1).await;
+            venue.unreachable.store(true, Ordering::SeqCst);
+            books.reset();
+            until("the emptied book", || live() >= 2).await;
+            trade_lane.send(trades("BTCUSDT", 1, 5));
+            until("trades while it is down", || live() >= 7).await;
+            venue.unreachable.store(false, Ordering::SeqCst);
+            let books = venue.connection(has_books).await;
+            trade_lane.send(trades("BTCUSDT", 6, 5));
+            until("trades before the new book", || live() >= 12).await;
+            books.send(frames([books50("BTCUSDT", "snapshot", (0, 200), 2)]));
+            until("the new book", || live() >= 13).await;
+            // The outage is over: its gate must not close later.
+            tokio::time::sleep(LIVE_TRADE_GATE_AFTER_BOOK_DOWN).await;
+            trade_lane.send(trades("BTCUSDT", 11, 5));
+            until("trades after the new book", || live() >= 18).await;
+            live_ids = live_trade_ids(payloads, "BTCUSDTP");
+        },
+    );
+    assert_eq!(live_ids, ids(1..=15));
+    assert_eq!(recorded.trade_ids("BTCUSDT"), ids(1..=15));
+}
+
 /// The trade connection is lost alone too, by a reset and by silence while
 /// books keep arriving: the book stays, and the trades each market may be
 /// missing are reported from the last recorded to the first one after.
