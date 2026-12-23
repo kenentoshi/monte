@@ -10,6 +10,7 @@ use crate::test_env::{
     with_recorder_env,
 };
 use serde_json::Value as JsonValue;
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
@@ -28,36 +29,36 @@ fn names(request: &JsonValue, topic: &str) -> bool {
     topics(request).iter().any(|(name, _)| name == topic)
 }
 
-fn has_trades(request: &JsonValue) -> bool {
+pub(super) fn has_trades(request: &JsonValue) -> bool {
     names(request, "publicTrade")
 }
 
-fn has_books(request: &JsonValue) -> bool {
+pub(super) fn has_books(request: &JsonValue) -> bool {
     names(request, "books50")
 }
 
 /// Bitget's answer to a request: an acknowledgement of each topic subscribed.
-fn acknowledge(request: &JsonValue) -> Vec<JsonValue> {
+pub(super) fn acknowledge(request: &JsonValue) -> Vec<JsonValue> {
     let args = request["args"].as_array().unwrap().iter();
     args.map(|arg| json!({"event": request["op"], "arg": arg}))
         .collect()
 }
 
 /// What a recorder left behind.
-struct Recorded {
-    /// Every line it reported, less the category they share.
+pub(super) struct Recorded {
+    /// Every line it reported.
     reports: Vec<JsonValue>,
     rows: HashMap<String, Vec<JsonValue>>,
 }
 
 impl Recorded {
-    fn reports(&self, event: &str) -> Vec<&JsonValue> {
+    pub(super) fn reports(&self, event: &str) -> Vec<&JsonValue> {
         let reports = self.reports.iter();
         reports.filter(|line| line["event"] == event).collect()
     }
 
     /// The IDs of the trades archived for `symbol`, in order.
-    fn trade_ids(&self, symbol: &str) -> Vec<&str> {
+    pub(super) fn trade_ids(&self, symbol: &str) -> Vec<&str> {
         let rows = self.rows[symbol].iter();
         rows.filter_map(|row| row["payload"]["tradeId"].as_str())
             .collect()
@@ -93,40 +94,54 @@ fn record(
         ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
         (RECONNECT_LIMIT_ENV, None),
     ];
-    let symbols: Vec<String> = symbols.iter().map(|&symbol| symbol.to_owned()).collect();
     let mut recorded = None;
     with_recorder_env::<JsonValue>(name, &[], &env, |root| {
-        let mut venue = runtime.block_on(PlayedVenue::open(answer));
-        // The `/sbe` endpoint takes both binary data frames and text ones.
-        let ws_url = format!("{}/sbe", venue.url);
-        let mut app = perp_app_of(root, &ws_url, &symbols, books, spread);
-        let failed = runtime.block_on(async {
-            tokio::select! {
-                ended = app.run_loop(false) => Some(ended),
-                () = script(&mut venue, &payloads) => None,
-            }
-        });
-        assert!(failed.is_none(), "the recorder ended: {failed:?}");
-        app.flush_live().unwrap();
-        app.close_writers().unwrap();
-        let rows = symbols.iter().map(|symbol| {
-            let dir = root.join("bitget/perp/events").join(symbol);
-            (symbol.clone(), archived_rows(&dir))
-        });
-        recorded = Some(Recorded {
-            rows: rows.collect(),
-            reports: std::mem::take(&mut app.reports),
-        });
+        let venue = runtime.block_on(PlayedVenue::open(answer));
+        let app = |url: &str| {
+            let symbols: Vec<String> = symbols.iter().map(|&symbol| symbol.to_owned()).collect();
+            perp_app_of(root, url, &symbols, books, spread)
+        };
+        let script = async |venue: &mut PlayedVenue| script(venue, &payloads).await;
+        recorded = Some(run_recorder(&runtime, root, venue, app, script));
     });
     recorded.unwrap()
 }
 
+/// Run the recorder `app` makes for `venue`'s URL, archiving under `root`,
+/// until `script` has played the venue, then stop it as a shutdown does.
+pub(super) fn run_recorder(
+    runtime: &tokio::runtime::Runtime,
+    root: &Path,
+    mut venue: PlayedVenue,
+    app: impl FnOnce(&str) -> CategoryApp,
+    script: impl AsyncFnOnce(&mut PlayedVenue),
+) -> Recorded {
+    // The `/sbe` endpoint takes both binary data frames and text ones.
+    let mut app = app(&format!("{}/sbe", venue.url));
+    let failed = runtime.block_on(async {
+        tokio::select! {
+            ended = app.run_loop(false) => Some(ended),
+            () = script(&mut venue) => None,
+        }
+    });
+    assert!(failed.is_none(), "the recorder ended: {failed:?}");
+    app.stop().unwrap();
+    let rows = app.markets.keys().map(|symbol| {
+        let dir = root.join("bitget/perp/events").join(symbol);
+        (symbol.clone(), archived_rows(&dir))
+    });
+    Recorded {
+        rows: rows.collect(),
+        reports: std::mem::take(&mut app.reports),
+    }
+}
+
 /// `count` contiguous trades of `symbol` from `first`, one frame each.
-fn trades(symbol: &str, first: usize, count: usize) -> Vec<Message> {
+pub(super) fn trades(symbol: &str, first: usize, count: usize) -> Vec<Message> {
     frames((first..first + count).map(|id| trade(symbol, id)))
 }
 
-fn ids(range: std::ops::RangeInclusive<usize>) -> Vec<String> {
+pub(super) fn ids(range: std::ops::RangeInclusive<usize>) -> Vec<String> {
     range.map(|id| id.to_string()).collect()
 }
 
@@ -225,7 +240,7 @@ fn bitget_trade_lane_survives_book_reset() {
 
 /// The IDs of the trades published live for `instrument`, in order. Asserts
 /// that its envelopes are numbered without a gap.
-fn live_trade_ids(payloads: &Mutex<Vec<Vec<u8>>>, instrument: &str) -> Vec<String> {
+pub(super) fn live_trade_ids(payloads: &Mutex<Vec<Vec<u8>>>, instrument: &str) -> Vec<String> {
     let mut envelopes = published(payloads);
     envelopes.retain(|envelope| envelope["instrument"] == instrument);
     let numbers = envelopes
@@ -306,6 +321,134 @@ fn bitget_book_outage_silences_live_trades_without_dropping_archive() {
     let numbers = rows.map(|row| row["sequenceNumber"].as_i64().unwrap());
     assert!(numbers.is_sorted(), "archived out of order");
     assert!(recorded.reports("bitget_trades_lost").is_empty());
+    assert_pause(&recorded, "11");
+}
+
+/// Assert that live trades paused and resumed once, for BTCUSDT alone, and
+/// that both are reported with the receive time of the row archived then: that
+/// of the trade `first_withheld`, and that of the book that ended it.
+fn assert_pause(recorded: &Recorded, first_withheld: &str) {
+    let rows = &recorded.rows["BTCUSDT"];
+    let withheld = rows
+        .iter()
+        .position(|row| row["payload"]["tradeId"] == first_withheld)
+        .unwrap();
+    let book = rows[withheld..]
+        .iter()
+        .find(|row| row["eventType"] == "Snapshot")
+        .unwrap();
+    for (event, at, row) in [
+        ("bitget_live_trades_paused", "paused_at_ns", &rows[withheld]),
+        ("bitget_live_trades_resumed", "resumed_at_ns", book),
+    ] {
+        let line = json!({
+            "event": event,
+            "category": "perp",
+            "symbol": "BTCUSDT",
+            at: row["receivedTimestampNs"],
+        });
+        assert_eq!(recorded.reports(event), [&line]);
+    }
+}
+
+/// An outage is as long as it lasts, however often the book connection comes
+/// back without a book: losing it again does not put the gate off.
+#[test]
+fn bitget_book_lost_again_before_its_book_keeps_the_gate() {
+    let mut live_ids = Vec::new();
+    let recorded = record(
+        "bitget_book_lost_again",
+        &["BTCUSDT"],
+        vec![BookChannel::Books50],
+        TradeConnection::Separate,
+        acknowledge,
+        async |venue, payloads| {
+            let live = || live_updates(payloads, "BTCUSDTP");
+            let trade_lane = venue.connection(has_trades).await;
+            let books = venue.connection(has_books).await;
+            books.send(frames([books50("BTCUSDT", "snapshot", (0, 100), 2)]));
+            until("the book", || live() >= 1).await;
+            books.reset();
+            until("the emptied book", || live() >= 2).await;
+            let lost_at = Instant::now();
+            let books = venue.connection(has_books).await;
+            tokio::time::sleep_until(lost_at + LIVE_TRADE_GATE_AFTER_BOOK_DOWN * 6 / 10).await;
+            books.reset();
+            let books = venue.connection(has_books).await;
+            tokio::time::sleep_until(lost_at + LIVE_TRADE_GATE_AFTER_BOOK_DOWN * 21 / 20).await;
+            trade_lane.send(trades("BTCUSDT", 1, 1));
+            // Long enough for it to go out, and short of a gate counted from
+            // the second loss.
+            tokio::time::sleep(LIVE_TRADE_GATE_AFTER_BOOK_DOWN / 10).await;
+            books.send(frames([books50("BTCUSDT", "snapshot", (0, 200), 2)]));
+            until("the new book", || live() >= 3).await;
+            trade_lane.send(trades("BTCUSDT", 2, 1));
+            until("a trade after the outage", || live() >= 4).await;
+            live_ids = live_trade_ids(payloads, "BTCUSDTP");
+        },
+    );
+    assert_eq!(recorded.reports("bitget_connection_lost").len(), 2);
+    assert_eq!(live_ids, ["2"]);
+    assert_eq!(recorded.trade_ids("BTCUSDT"), ids(1..=2));
+    assert_pause(&recorded, "1");
+}
+
+/// A market whose book keeps breaking waits up to a minute for its rebuild,
+/// with its connection up: its live trades stop at the same gate, whichever
+/// connection they come on, and no other market's do.
+#[test]
+fn bitget_seq_gap_rebuild_wait_silences_live_trades() {
+    for spread in [TradeConnection::Shared, TradeConnection::Separate] {
+        let mut live_ids = Vec::new();
+        let recorded = record(
+            "bitget_seq_gap_gate",
+            &["BTCUSDT", "ETHUSDT"],
+            vec![BookChannel::Books50],
+            spread,
+            acknowledge,
+            async |venue, payloads| {
+                let btc = || live_updates(payloads, "BTCUSDTP");
+                let eth = || live_updates(payloads, "ETHUSDTP");
+                let mut books = venue.connection(has_books).await;
+                let separate = match spread {
+                    TradeConnection::Separate => Some(venue.connection(has_trades).await),
+                    TradeConnection::Shared => None,
+                };
+                books.send(frames([books50("ETHUSDT", "snapshot", (0, 1), 1)]));
+                for gap in 1..=GAPS_BEFORE_REBUILD as usize {
+                    let seq = 100 * gap as i64;
+                    books.send(frames([
+                        books50("BTCUSDT", "snapshot", (0, seq), 3),
+                        books50("BTCUSDT", "update", (seq + 2, seq + 3), 4),
+                    ]));
+                    for op in ["unsubscribe", "subscribe"] {
+                        assert_eq!(books.request().await["op"], op, "gap {gap}");
+                    }
+                    until("the emptied book", || btc() >= 2 * gap).await;
+                }
+                let emptied = btc();
+                // Each new book ends the wait: only the last one counts.
+                let lost_at = Instant::now();
+                let trade_lane = separate.as_ref().unwrap_or(&books);
+                trade_lane.send(trades("BTCUSDT", 1, 5));
+                until("trades before the gate", || btc() >= emptied + 5).await;
+                tokio::time::sleep_until(lost_at + LIVE_TRADE_GATE_AFTER_BOOK_DOWN).await;
+                trade_lane.send(trades("BTCUSDT", 6, 5));
+                trade_lane.send(trades("ETHUSDT", 1, 1));
+                until("ETHUSDT's trade", || eth() >= 2).await;
+                assert_eq!(btc(), emptied + 5, "no book, so no live trades");
+                books.send(frames([books50("BTCUSDT", "snapshot", (0, 900), 3)]));
+                until("the rebuilt book", || btc() >= emptied + 6).await;
+                trade_lane.send(trades("BTCUSDT", 11, 5));
+                until("trades after the rebuild", || btc() >= emptied + 11).await;
+                live_ids = live_trade_ids(payloads, "BTCUSDTP");
+            },
+        );
+        assert_eq!(live_ids, [ids(1..=5), ids(11..=15)].concat(), "{spread:?}");
+        assert_eq!(recorded.trade_ids("BTCUSDT"), ids(1..=15), "{spread:?}");
+        assert!(recorded.reports("bitget_connection_lost").is_empty());
+        assert_pause(&recorded, "6");
+    }
 }
 
 /// A book connection back before the gate holds back no live trade.
@@ -344,6 +487,8 @@ fn bitget_brief_book_reconnect_keeps_live_trades_flowing() {
     );
     assert_eq!(live_ids, ids(1..=15));
     assert_eq!(recorded.trade_ids("BTCUSDT"), ids(1..=15));
+    assert!(recorded.reports("bitget_live_trades_paused").is_empty());
+    assert!(recorded.reports("bitget_live_trades_resumed").is_empty());
 }
 
 /// The trade connection is lost alone too, by a reset and by silence while

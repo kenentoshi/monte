@@ -36,8 +36,9 @@ Related docs:
 
 | Venues | Missed data |
 | --- | --- |
-| ATLAS, Based, Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
+| ATLAS, Based, Binance, Bybit, CDC, Coinbase, Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
 | Aftermath Perps, Crystal, KURU2, PENDLE, SLIPSTREAM, UNIV3, UNIV4 *(on-chain)* | Backfillable from chain RPC (blocks on EVM; checkpoints on Sui for Aftermath Perps); see [market data spec](../../reference/market-data-spec/README.md). |
+| Bitget | Books: as for the live-only venues. Trades: the recorder [backfills](../../venues/market-data/bitget.md#trade-backfill) those it missed by itself, into a dataset of their own that replay does not read. |
 | Databento | Backfillable from Databento's historical API. |
 | Pyth Pro | Backfillable from Pyth Pro's REST history (`price/range`). |
 
@@ -84,9 +85,9 @@ Binance, Bitget, Bybit, Gate, Hyperliquid, and KuCoin recover a lost connection
 - **Separate connections:** Bitget's books and trades, and Bybit's fast and deep
   depths, reconnect independently. The rest of this list applies to what the
   lost connection fed.
-- **Live trades need a book:** when Bitget's book connection stays down for
-  15 s, trades are still archived but leave the live stream until each market's
-  book is back, so that consumers find the feed
+- **Live trades need a book:** when a Bitget market has no book for 15 s, its
+  connection being down or its book rebuilt after sequence gaps, its trades are
+  still archived but leave the live stream until the book is back, so that consumers find the feed
   [stale](../../architecture/feed-validity.md#silent-feeds) and cancel their
   orders.
 - **No stale book:** each market gets an empty book record at the loss (on

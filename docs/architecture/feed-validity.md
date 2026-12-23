@@ -195,6 +195,8 @@ coming; the silent-feed tests replay both.
   Bitget's recorder reads trades on a connection of their own by default
   (`BITGET_TRADE_CONNECTION=separate`), so 15 s after losing its book
   connection it stops publishing trades for each market whose book is not back.
+  The same limit covers a market whose book keeps breaking on sequence gaps and
+  waits up to 60 s for its next rebuild, with either setting.
   The feed is unseeded from the loss, and goes stale 30 s after the last
   trade published: at most about 45 s after the loss. Trades are archived
   throughout.

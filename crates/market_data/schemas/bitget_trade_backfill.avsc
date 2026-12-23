@@ -1,0 +1,50 @@
+{
+  "type": "record",
+  "name": "BackfilledTrade",
+  "namespace": "com.bitget.marketdata.backfill.v1",
+  "doc": "A Bitget public trade the recorder missed, fetched later from the REST trade history. Kept apart from the recorded events: it was never received live, so it has no receive time.",
+  "fields": [
+    {
+      "name": "source",
+      "type": "string",
+      "doc": "Where the trade came from: rest_backfill."
+    },
+    {
+      "name": "backfilledAtNs",
+      "type": "long",
+      "doc": "When the recorder wrote the trade, in Unix epoch nanoseconds. Not a receive time: do not measure latency with it."
+    },
+    {
+      "name": "timestampNs",
+      "type": "long",
+      "doc": "Bitget exchange fill timestamp (ts, ms) in Unix epoch nanoseconds."
+    },
+    {
+      "name": "category",
+      "type": "string",
+      "doc": "Bitget market category: spot or perp."
+    },
+    {
+      "name": "venueSymbol",
+      "type": "string",
+      "doc": "Bitget native symbol, for example BTCUSDT."
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Normalized instrument symbol after the venue prefix, for example BTCUSDT or BTCUSDTP."
+    },
+    {
+      "name": "side",
+      "type": {
+        "type": "enum",
+        "name": "TradeSide",
+        "symbols": ["Reserved0", "Buy", "Sell"]
+      },
+      "doc": "Aggressor side."
+    },
+    { "name": "price", "type": "double" },
+    { "name": "size", "type": "double", "doc": "Size in base units." },
+    { "name": "tradeId", "type": "string", "doc": "The same ID the publicTrade channel carries." }
+  ]
+}
