@@ -7,8 +7,12 @@
 //!    since session start, deduplicating fills by trade ID.
 //! 4. Confirm the account's position (Perp) or base balance (Spot) matches the
 //!    expected value from startup + fills. Any unexplained discrepancy is fatal.
+//!
+//! A session whose dead-man switch ran out goes through the same steps, whether
+//! or not a socket was lost: Binance may have cancelled its orders. Only once
+//! they pass may the switch be armed again.
 
-use super::{Session, open_sockets};
+use super::{Session, gate_revoked, open_sockets};
 use crate::live_session::{
     Interrupt, balance_confirmed, drain_commands_during_recovery, position_confirmed,
     retry_until_or_shutdown, wait_poll_commands,
@@ -62,6 +66,11 @@ impl Session {
 
         let settle_deadline = Instant::now() + self.limits.settle;
 
+        // A switch that runs out only after this cancel-all is not settled by
+        // it: the session comes back here for that.
+        self.check_not_revoked()?;
+        let ran_out = self.gate.as_ref().is_some_and(|gate| gate.expired());
+
         // Cancel all open orders on the symbol so nothing rests unmanaged.
         let rest = &self.rest;
         retry_until_or_shutdown(
@@ -84,6 +93,7 @@ impl Session {
         // terminal and the account position/balance matches.
         loop {
             self.reject_queued_commands()?;
+            self.check_not_revoked()?;
             let now_ns = now_timestamp_ns();
 
             let open = self.orders.open_order_client_ids();
@@ -180,10 +190,13 @@ impl Session {
                         .map_err(Interrupt::Failed)?
                     }
                 };
-                if confirmed {
+                if confirmed && (!ran_out || self.book_is_empty(past_deadline).await?) {
                     // Refuse anything queued during the final position/balance read
                     // so stale pre-recovery orders never enter `trade()`.
                     self.reject_queued_commands()?;
+                    if ran_out && let Some(gate) = &self.gate {
+                        gate.reconciled();
+                    }
                     eprintln!("Binance: connection recovered");
                     return Ok(());
                 }
@@ -195,6 +208,27 @@ impl Session {
 
             wait_poll_commands(self.limits.poll, &mut self.commands, &self.output, "Binance")
                 .await?;
+        }
+    }
+
+    /// Whether Binance lists no open order on the market. Fails if it still
+    /// does, or does not say, past the deadline.
+    async fn book_is_empty(&self, past_deadline: bool) -> Result<bool, Interrupt> {
+        match self.rest.open_order_count().await {
+            Ok(0) => Ok(true),
+            open if past_deadline => Err(Interrupt::Failed(ExecutionError::new(format!(
+                "Binance recovery found the book not known to be empty: {open:?}"
+            )))),
+            _ => Ok(false),
+        }
+    }
+
+    /// Fail once another instance may own the market, whose orders a
+    /// cancel-all would take down.
+    fn check_not_revoked(&self) -> Result<(), Interrupt> {
+        match self.gate.as_ref().and_then(|gate| gate.revoked()) {
+            Some(because) => Err(Interrupt::Failed(gate_revoked(&because))),
+            None => Ok(()),
         }
     }
 

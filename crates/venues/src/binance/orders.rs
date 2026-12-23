@@ -27,6 +27,7 @@ mod settle;
 pub(crate) use settle::{RestOrderStatus, RestTrade};
 
 use super::Category;
+use super::fee_gate::{FeeWatch, FillFee};
 use super::signing::BinanceSigner;
 use super::units::OrderUnits;
 use crate::worker::{Stamp, VenueEvent};
@@ -36,7 +37,9 @@ use monte_execution::{
     ReplaceOrderRequest, SubmitOrderRequest,
 };
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CancelState {
@@ -127,6 +130,11 @@ pub(crate) struct BinanceOrders {
     pub(crate) base: String,
     pub(crate) quote: String,
     pub(crate) units: OrderUnits,
+    /// Leave the minimum notional of a USD-M reduce-only order to Binance,
+    /// which lets such an order close a position smaller than the minimum.
+    pub(crate) reduce_only_exempt: bool,
+    /// Checks what each fill paid, if the session has a live gate.
+    pub(crate) fees: Option<Rc<RefCell<FeeWatch>>>,
     pub(crate) signer: BinanceSigner,
     run_id: u64,
     next_cloid_seq: u64,
@@ -172,6 +180,8 @@ impl BinanceOrders {
             base,
             quote,
             units,
+            reduce_only_exempt: false,
+            fees: None,
             signer,
             run_id: run_id_seed,
             next_cloid_seq: 1,
@@ -253,10 +263,74 @@ impl BinanceOrders {
             .collect()
     }
 
+    fn cloid_prefix(&self) -> String {
+        format!("monte_{:016x}_", self.run_id)
+    }
+
     fn next_cloid(&mut self) -> String {
         let seq = self.next_cloid_seq;
         self.next_cloid_seq += 1;
-        format!("monte_{:016x}_{seq}", self.run_id)
+        format!("{}{seq}", self.cloid_prefix())
+    }
+
+    /// Whether a user data event shows an order on our market that this run
+    /// did not place.
+    pub(crate) fn shows_foreign_order(&self, msg: &Value) -> bool {
+        let order = &msg["o"];
+        msg["e"].as_str() == Some("ORDER_TRADE_UPDATE")
+            && order["s"].as_str() == Some(self.symbol.as_str())
+            && matches!(order["x"].as_str(), Some("NEW" | "AMENDMENT"))
+            && !order["c"]
+                .as_str()
+                .is_some_and(|cloid| cloid.starts_with(&self.cloid_prefix()))
+    }
+
+    /// Whether the order may still be on the book.
+    pub(crate) fn is_live(&self, id: &InternalOrderId) -> bool {
+        self.orders.get(id).is_some_and(|order| !order.terminal)
+    }
+
+    /// Live orders that nothing has asked Binance to cancel or replace.
+    pub(crate) fn uncancelled(&self) -> Vec<InternalOrderId> {
+        self.orders
+            .values()
+            .filter(|order| !order.terminal && order.cancel == CancelState::None)
+            .map(|order| order.internal_order_id.clone())
+            .collect()
+    }
+
+    /// Trade by the filters `exchangeInfo` gives now. A new step size changes
+    /// what a count of steps means, so it waits until no order is open, and is
+    /// refused if the position is not a whole number of new steps.
+    pub(crate) fn adopt_units(&mut self, units: OrderUnits) -> Result<(), String> {
+        let position = self.units.signed_qty_to_string(self.expected_position_steps);
+        let steps = units.signed_qty_from_str(&position)?;
+        if units.step_size() != self.units.step_size() {
+            if self.has_open_orders() {
+                return Err("the step size changed while orders are open".to_owned());
+            }
+            let (old, new) = (position.parse::<f64>(), units.signed_qty_to_string(steps).parse());
+            if old != new {
+                return Err(format!(
+                    "position {position} does not fit the new step size {}",
+                    units.step_size()
+                ));
+            }
+        }
+        self.expected_position_steps = steps;
+        self.units = units;
+        Ok(())
+    }
+
+    /// Enforce the minimum notional, unless the order may only reduce a USD-M
+    /// position and the exemption is on.
+    fn check_notional(&self, request: &SubmitOrderRequest) -> Result<(), RejectReason> {
+        let exempt =
+            self.category == Category::Perp && request.reduce_only && self.reduce_only_exempt;
+        if exempt {
+            return Ok(());
+        }
+        self.units.check_notional(request.price, request.quantity)
     }
 
     fn next_req_id(&mut self) -> String {
@@ -346,9 +420,7 @@ impl BinanceOrders {
         let price = request.price;
         let price_str = self.units.format_price(price).map_err(reject)?;
         let (qty_steps, qty_str) = self.units.format_quantity(request.quantity).map_err(reject)?;
-        self.units
-            .check_notional(price, request.quantity)
-            .map_err(reject)?;
+        self.check_notional(request).map_err(reject)?;
 
         let cloid = self.next_cloid();
         let mut params = BTreeMap::new();
@@ -422,14 +494,14 @@ impl BinanceOrders {
     /// order is unknown or already terminal.
     pub(crate) fn prepare_cancel(
         &mut self,
-        request: &CancelOrderRequest,
+        internal_order_id: &InternalOrderId,
         now_ns: Timestamp,
         timestamp_ms: u64,
     ) -> Result<OutboundWsRequest, Vec<VenueEvent>> {
-        let Some(order) = self.orders.get_mut(&request.internal_order_id) else {
+        let Some(order) = self.orders.get_mut(internal_order_id) else {
             return Err(vec![VenueEvent::local(OrderEvent::CancelRejected {
                 timestamp: now_ns,
-                internal_order_id: request.internal_order_id.clone(),
+                internal_order_id: internal_order_id.clone(),
                 reason: RejectReason::OrderNotLive("unknown order".to_owned()),
                 transaction_hash: None,
             })]);
@@ -437,7 +509,7 @@ impl BinanceOrders {
         if order.terminal {
             return Err(vec![VenueEvent::local(OrderEvent::CancelRejected {
                 timestamp: now_ns,
-                internal_order_id: request.internal_order_id.clone(),
+                internal_order_id: internal_order_id.clone(),
                 reason: RejectReason::OrderNotLive("order already ended".to_owned()),
                 transaction_hash: None,
             })]);
@@ -454,9 +526,9 @@ impl BinanceOrders {
             params,
             timestamp_ms,
             InflightRequest::Cancel {
-                internal_order_id: request.internal_order_id.clone(),
+                internal_order_id: internal_order_id.clone(),
             },
-            vec![request.internal_order_id.clone()],
+            vec![internal_order_id.clone()],
         ))
     }
 
@@ -521,9 +593,7 @@ impl BinanceOrders {
             .units
             .format_quantity(request.submit.quantity)
             .map_err(reject_pair)?;
-        self.units
-            .check_notional(price, request.submit.quantity)
-            .map_err(reject_pair)?;
+        self.check_notional(&request.submit).map_err(reject_pair)?;
 
         let parent_cloid = parent.client_order_id.clone();
         let parent_oid = parent.order_id;
@@ -766,6 +836,18 @@ impl BinanceOrders {
             fill.is_maker,
         );
 
+        if let Some(fees) = &self.fees {
+            fees.borrow_mut().record(FillFee {
+                trade_id: fill.trade_id,
+                commission: fill.commission,
+                asset: fill.commission_asset,
+                price: fill.price,
+                quantity: qty_f64,
+                is_maker: fill.is_maker,
+                time_ms: fill.stamp.timestamp() / 1_000_000,
+            });
+        }
+
         let cloid = self
             .orders
             .get(fill.internal_order_id)
@@ -806,6 +888,7 @@ impl BinanceOrders {
         if fill
             .commission_asset
             .is_some_and(|a| a.eq_ignore_ascii_case(&self.base))
+            && fill.commission.is_finite()
         {
             self.spot_base_balance_delta -= fill.commission;
         }
@@ -975,6 +1058,7 @@ pub(crate) struct FillInput<'a> {
     pub(crate) trade_id: u64,
     pub(crate) price: f64,
     pub(crate) qty_str: &'a str,
+    /// Not finite if Binance's text could not be read.
     pub(crate) commission: f64,
     pub(crate) commission_asset: Option<&'a str>,
     pub(crate) is_maker: bool,

@@ -13,8 +13,14 @@
 //! Order entry lives in the submodules: `live` runs the session on a worker
 //! thread, `orders` holds the pure order state machine, `units` enforces
 //! Binance price/lot/notional filters, and `signing` signs REST and WebSocket
-//! API requests (HMAC-SHA256 or Ed25519).
+//! API requests (HMAC-SHA256 or Ed25519). `line` picks the USD-M endpoints. The
+//! live gate of a USD-M session is made of `dms_lease` (the dead-man switch),
+//! `limiter` (the rate limits), and `fee_gate` (the commission rates).
 
+mod dms_lease;
+mod fee_gate;
+mod limiter;
+mod line;
 mod live;
 #[cfg(test)]
 mod order_entry_tests;
@@ -22,7 +28,10 @@ mod orders;
 pub(crate) mod signing;
 pub(crate) mod units;
 
-pub use live::{BinanceLiveConfig, connect_binance_live_venue};
+pub use dms_lease::{DEFAULT_DMS_COUNTDOWN, DEFAULT_DMS_REFRESH, DmsTiming};
+pub use fee_gate::{FEE_TOLERANCE_BPS, FeeRates};
+pub use line::{FuturesLine, UsdmEndpoints};
+pub use live::{BinanceLiveConfig, BinanceLiveGate, connect_binance_live_venue};
 
 use crate::market_rest::{get_json, validate_symbol};
 use serde::{Deserialize, Serialize};

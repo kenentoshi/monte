@@ -16,7 +16,7 @@ Live trading on Binance Spot and USD-M perpetuals over Binance's WebSocket API a
 | **Position & margin** | Spot: base balance − `target_base_quantity` · USD-M: One-way mode (`positionSide=BOTH`), `leverage` required |
 | **Startup** | Cancels own symbol; resting orders in another symbol stop startup |
 | **Shutdown** | Cancel-all per symbol (`shutdown_grace_secs`: `10` s) |
-| **Dead-man switch** | None |
+| **Dead-man switch** | USD-M with [`live_gate: "required"`](#live-gate): `countdownCancelAll` per symbol (30 s, renewed every 10 s) · none otherwise |
 | **Reconnect & recovery** | Planned 23 h rotation; disconnects cancel-all over REST, settle orders/trades, and verify balance/position |
 | **Market data** | [Binance Market Data](../market-data/binance.md) |
 
@@ -25,6 +25,8 @@ Live trading on Binance Spot and USD-M perpetuals over Binance's WebSocket API a
 - **Disable BNB fee discounts on strategy accounts:** fees must be denominated in base or quote. Any fill reporting commission in a third asset (such as `BNB`) logs a warning and falls back to the default fee schedule rather than booking zero.
 - **Spot buy commissions reduce actual base balance:** Binance deducts Spot buy fees from the received base asset rather than quote currency (e.g. buying 1 BTC nets slightly less than 1 BTC), while `monte` converts that fee to quote at the fill price so tracked inventory drifts slightly above venue balance over long sessions (recovery accounts for base commissions; restarting re-seeds from actual balance).
 - **USD-M must be in One-way mode:** One-way holds a single net signed position per symbol, whereas Hedge mode holds separate simultaneous long and short legs; Hedge mode aborts startup.
+- **The live gate is off by default:** without `live_gate: "required"`, nothing cancels resting orders if the process dies, and commissions are not checked.
+- **Portfolio-margin accounts (`/papi`) are not supported:** only the [live gate](#live-gate) checks for one, on mainnet.
 - **Futures-only API keys cannot lock the account UID:** only Spot's `/api/v3/account` returns `uid`, so a futures-only key (such as a USD-M testnet key) claims only the API key lock and logs a warning.
 :::
 
@@ -37,6 +39,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | | Spot | USD-M perpetuals |
 | --- | --- | --- |
 | **Order WS API** | `wss://ws-api.binance.com:443/ws-api/v3` | `wss://ws-fapi.binance.com/ws-fapi/v1` |
+| **Dedicated line** (`futures_line: "dedicated"`) | — | `https://fapi-mm.binance.com`, `wss://ws-fapi-mm.binance.com/ws-fapi/v1`, `wss://fstream-mm.binance.com/private/ws/<listenKey>`; mainnet accounts Binance approved only |
 | **User Data Stream** | Same WS API (`userDataStream.subscribe.signature`; Spot `listenKey` retired) | `wss://fstream.binance.com/private/ws/<listenKey>` (extended every 30 min) |
 | **GTC limit** | `type=LIMIT, timeInForce=GTC` | `type=LIMIT, timeInForce=GTC` |
 | **Post-only** | `type=LIMIT_MAKER` (no `timeInForce`) | `type=LIMIT, timeInForce=GTX` |
@@ -55,6 +58,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **USD-M modify** | In-place `order.modify` transfers `orderId` and `clientOrderId` to child. Because Binance expects the order's *total* original size (not just the open remainder), the adapter sends `quantity = cumulative_fills + requested_remaining` — i.e. what has already filled plus what you still want resting. A crossing `GTX` modify returns `status: CANCELED` (**parent cancelled**, child `PostOnlyWouldCross`). Total quantity ≤ already filled cancels the order (`InvalidSize`). No-op returns `-5027` (child takes over). `x: AMENDMENT` on User Data Stream (or fill/query proving the new total) hands over early if it beats the reply |
 | **USD-M reduce-only modify** | `order.modify` keeps the flag the order was placed with, so a modify to or from `reduce_only` is refused locally (`InvalidOrder`) and the parent stays resting. On a reduce-only order, `reduceOnly=true` is sent as Binance's check: it answers `-5047` if the order was not placed as one |
 | **Local filter checks** | Prices, quantities, and quote notionals checked against `PRICE_FILTER`, `LOT_SIZE`, and `NOTIONAL` / `MIN_NOTIONAL` from `exchangeInfo` before signing (`InvalidPrice`, `InvalidSize`, `BelowMinimumValue`) |
+| **Reduce-only below the minimum notional** | Refused like any other order. With `reduce_only_exempt: true`, a USD-M reduce-only order or modify skips the notional check and Binance decides; every other check stays. Not yet tried against Binance, so leave it off until it is |
 
 ## Fills and Fees
 
@@ -72,6 +76,45 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Leverage** | Refused | Required; set via `POST /fapi/v1/leverage` |
 | **Wallet telemetry (30 s)** | `[base, quote]` (`deposited`) | `[collateral, position]` (`totalWalletBalance` / `position`) |
 
+## Live gate
+
+With `live_gate: "required"` (USD-M only), a session opens orders only while everything below holds. An order that is not `reduce_only` is otherwise rejected locally; cancels and reduce-only orders go on.
+
+| Gate | At startup | While running |
+| --- | --- | --- |
+| **Market lock** | Locks the account's symbol in `MONTE_WALLET_LOCK_DIR` (default `/run/monte-wallets`); refuses to start if another instance holds it | A lock file that is gone or replaced, or an order of another instance, revokes the switch: the session cancels its own orders by ID and stops |
+| **Classic account** | On mainnet, refuses a portfolio-margin account | — |
+| **Commissions** | Refuses to start if `/fapi/v1/commissionRate` is above `maker_cost_bps` or `taker_cost_bps` by more than `fee_tolerance_bps` | Checks every fill. What fills paid above the configured costs adds up, cheaper fills do not make up for it, and once it passes the tolerance over the notional traded nothing more is opened until a restart. A commission in a third asset is priced at that asset's close in the minute of the fill |
+| **Dead-man switch** | Arms `POST /fapi/v1/countdownCancelAll` once the book is empty, before the first order | Renews it, as below |
+| **Market rules** | Reads `exchangeInfo` | Reads it again every minute. A changed filter or rate limit is taken over; until it is, or while it cannot be read, nothing is opened |
+| **Rate limits** | Takes `rateLimits` from `exchangeInfo` | Counts requests, corrected by the counts in Binance's answers |
+
+### Dead-man switch
+
+The switch cancels the symbol's resting orders when its countdown runs out. It does nothing for the position. A term counts from when its request was sent, so a late or reordered answer never lengthens it.
+
+| Time left (default countdown) | Behavior |
+| --- | --- |
+| **20 s or more** | Trades; a renewal goes out every `dead_man_switch_refresh_ms` |
+| **Under 20 s, renewal failed or overdue** | No new resting order that adds risk; an IOC still goes |
+| **Under 10 s** | Also cancels every order on the symbol over REST, and over the WS API if that fails |
+| **Ran out** | Does not assume Binance cancelled: runs a [recovery](#failures-and-recovery), and arms the switch again only once no order is open and orders, fills, and position agree |
+
+Closing keeps renewing the switch, and stops it (`countdownTime=0`) only once Binance lists no open order and no order's fate is unknown. If that cannot be shown within 10 s, the switch is left to run out.
+
+### Rate limits
+
+As a window fills up, orders are refused locally with `RejectReason::RateLimited`, the least important first:
+
+| Request | Share of the limit it may use |
+| --- | --- |
+| **Cancel** | Never refused locally |
+| **IOC** | 100% of the order limit |
+| **Resting reduce-only** | 95% of the order limit |
+| **Other resting order** | 80% of the order and of the weight limit |
+
+After HTTP `429` or `418`, only cancels and reduce-only orders go out until the time Binance names has passed (60 s after a `429` and 120 s after a `418` if it names none).
+
 ## Startup and Shutdown
 
 Startup, before any order:
@@ -82,20 +125,22 @@ Startup, before any order:
 4. Reads all open orders across the account (`GET /api/v3/openOrders` or `GET /fapi/v1/openOrders`). Refuses to start if any order rests in another symbol; cancels resting orders on the configured symbol and confirms none remain (`resting_at_startup`).
 5. Reads starting position / base balance and opens the WebSocket session(s).
 
+Under the [live gate](#live-gate), the market lock, account, and commissions are checked before step 2, and the dead-man switch is armed last.
+
 Shutdown:
 
 | Event | Behavior |
 | --- | --- |
 | **Graceful shutdown** | Sends cancel-all for the symbol and waits for every open order to end |
 | **Shutdown grace** | `shutdown_grace_secs` (default `10` s) |
-| **Dead-man switch** | None |
+| **Dead-man switch** | Under the [live gate](#dead-man-switch), stopped only once no order is open or in doubt |
 | **Fatal / drop sweep** | Final REST cancel-all for the symbol if orders remain open |
 
 ## Failures and Recovery
 
 | Condition | Severity | Behavior |
 | --- | --- | --- |
-| **Rate limits** (`-1003`, `-1015`, HTTP `429` / `418`) | Backoff | Mapped to `RejectReason::RateLimited`; triggers strategy rate-limit backoff |
+| **Rate limits** (`-1003`, `-1015`, HTTP `429` / `418`) | Backoff | Mapped to `RejectReason::RateLimited`; triggers strategy rate-limit backoff. Under the [live gate](#rate-limits), also stops new risk |
 | **Clock drift** | Prevented | Synced against `/api/v3/time` or `/fapi/v1/time` at startup, recovery, and rotation; signed REST calls send `recvWindow=5000` to avoid `-1021` |
 | **Planned 24 h rotation** | Seamless | At 23 h (once no WS API requests are in flight), opens fresh socket(s) before closing old ones so resting orders stay live; drains old socket(s) up to 5 s with deduplication |
 | **Disconnect or silence** (20 s pings; 60 s silence; keepalive failure; `listenKeyExpired`; `eventStreamTerminated`; `serverShutdown`) | Recoverable | Reconnects WS API + User Data Stream, cancels all open orders on the symbol over REST, queries tracked orders (`/api/v3/order` or `/fapi/v1/order`) and pages trades via `fromId` (`limit=1000`), and verifies position/balance |
@@ -156,6 +201,13 @@ USD-M perpetual example (`runtime.json`):
 | `api_secret_env` | No | `BINANCE_API_SECRET` | Env var holding HMAC secret or Ed25519 PEM |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
 | `max_order_quote_notional` | No | *(none)* | Optional per-order quote notional cap |
+| `futures_line` | No | `"public"` | USD-M only. `"dedicated"` trades over the market-maker endpoints (mainnet only) |
+| `reduce_only_exempt` | No | `false` | USD-M only. Send reduce-only orders below the minimum notional |
+| `live_gate` | No | `"off"` | USD-M only. `"required"` turns the [live gate](#live-gate) on; the fields below are refused without it |
+| `maker_cost_bps`, `taker_cost_bps` | With the live gate | — | Commissions the strategy was priced with, in basis points; a rebate is negative |
+| `fee_tolerance_bps` | No | `0.1` | How far commissions may exceed them |
+| `dead_man_switch_countdown_ms` | No | `30000` | At most `120000`, and at least `20000` above the refresh |
+| `dead_man_switch_refresh_ms` | No | `10000` | At least `1000` |
 
 ### Secrets (`secrets.env`)
 
@@ -170,6 +222,8 @@ USD-M perpetual example (`runtime.json`):
 | --- | --- |
 | Worker (`binance-oe`) | `crates/venues/src/binance/live.rs` (shares `live_session`, `WorkerVenue`) |
 | Order state machine | `crates/venues/src/binance/orders.rs` (`replies.rs`, `events.rs`, `settle.rs`) |
+| Live gate | `crates/venues/src/binance/live/gate.rs` (`dms_lease.rs`, `fee_gate.rs`, `limiter.rs`) |
+| Endpoints | `crates/venues/src/binance/line.rs` |
 | Signing | `crates/venues/src/binance/signing.rs` (RFC 2104 HMAC-SHA256 + `ed25519-dalek`) |
 | Filters & grid formatting | `crates/venues/src/binance/units.rs` (`recorded_size_rules` in `crates/market_data/src/replay/size_rules.rs`, schema v2) |
 | Runtime wiring | `crates/runtime/src/binance.rs`, `worker_venue.rs`, `venue_position.rs`, `wallet_lock.rs`, `wallet_telemetry.rs`, `crates/venues/src/wallet_balances/binance.rs` |

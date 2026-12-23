@@ -209,7 +209,7 @@ impl BinanceOrders {
                     .last_price
                     .parse()
                     .map_err(|e| ExecutionError::new(format!("Binance fill price: {e}")))?;
-                let commission: f64 = update.commission.parse().unwrap_or(0.0);
+                let commission: f64 = update.commission.parse().unwrap_or(f64::NAN);
                 events.extend(self.apply_fill(super::FillInput {
                     internal_order_id: &internal_order_id,
                     order_id: update.order_id,

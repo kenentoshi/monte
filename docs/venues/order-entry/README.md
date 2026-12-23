@@ -13,7 +13,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [Aftermath Perps](aftermath-perps.md) | Sui | Perpetual | Direct on-chain (Sui Move PTBs over gRPC v2) | Atomic PTB `cancel_orders` + `place_limit_order` | No (`try_cancel_orders` batch) | None (`order_ttl_ms` + kill switch) | [Yes](../market-data/aftermath-perps.md) |
 | [ATLAS](atlas.md) | Off-chain (Zero) | Perpetual | Signed tx over WS (`/seq/ws`) | No | No | None | [Yes](../market-data/atlas.md) |
 | [Based (Atlas)](based.md) | Off-chain (Zero) | Perpetual (spot wired) | Signed REST + `listenKey` WS | Perp only | Yes | `countdownCancelAll` (30 s / 15 s) | [Yes](../market-data/based.md) |
-| [Binance](binance.md) | CEX | Spot, perpetual | WS API + User Data Stream | Spot `cancelReplace`; USD-M `modify` | Yes (per symbol) | None | [Yes](../market-data/binance.md) |
+| [Binance](binance.md) | CEX | Spot, perpetual | WS API + User Data Stream | Spot `cancelReplace`; USD-M `modify` | Yes (per symbol) | USD-M, with `live_gate` (per symbol, 30 s) | [Yes](../market-data/binance.md) |
 | [Bitget](bitget.md) | CEX | Perpetual (USDT-settled, unified account) | Private WS v3 + REST | No | No (`batch-cancel` in chunks of 20) | `countdown-cancel-all` (30 s / 15 s, account-wide) | [Yes](../market-data/bitget.md) |
 | [Bybit](bybit.md) | CEX | Spot, perpetual | V5 Trade WS + Private WS | No | Yes (per symbol) | None | [Yes](../market-data/bybit.md) |
 | [Coinbase](coinbase.md) | CEX | Spot | REST (CDP JWT) + `user` WS | No | No (`batch_cancel`) | None | [Yes](../market-data/coinbase.md) |

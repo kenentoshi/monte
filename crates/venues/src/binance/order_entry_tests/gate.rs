@@ -1,0 +1,751 @@
+//! The live gate of a USD-M session, end to end: the dead-man switch, the
+//! commission check, the rate limits, and the market's rules. Every time of
+//! the switch is a tenth of the default: 3 s of countdown, renewed each
+//! second, no opening below 2 s, and our own cancel-all below 1 s.
+
+use super::*;
+use crate::binance::live::BinanceLiveGate;
+use crate::binance::{DmsTiming, FEE_TOLERANCE_BPS, FeeRates};
+use monte_execution::ExecutionError;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const PERP: &str = "BINANCE.BTCUSDTP";
+const COUNTDOWN: &str = "POST /fapi/v1/countdownCancelAll 3000";
+const STOP: &str = "POST /fapi/v1/countdownCancelAll 0";
+const CANCEL_ALL: &str = "DELETE /fapi/v1/allOpenOrders";
+const OPEN_ORDERS: &str = "GET /fapi/v1/openOrders";
+
+struct Gated {
+    fake: FakeBinance,
+    config: BinanceLiveConfig,
+    lock_dir: PathBuf,
+}
+
+impl Drop for Gated {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.lock_dir);
+    }
+}
+
+impl Gated {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let lock_dir = std::env::temp_dir().join(format!(
+            "monte-gate-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let fake = FakeBinance::start(Category::Perp);
+        let config = BinanceLiveConfig {
+            live_gate: Some(BinanceLiveGate {
+                fees: FeeRates::new(2.0, 4.0, FEE_TOLERANCE_BPS).unwrap(),
+                dms: DmsTiming::default().scaled_down(10),
+                lock_dir: lock_dir.clone(),
+                lock_account: "424242".into(),
+                account_probe_url: Some(fake.rest_url.clone()),
+                rules_refresh: Duration::from_millis(240),
+            }),
+            ..fake.config(Category::Perp)
+        };
+        Self {
+            fake,
+            config,
+            lock_dir,
+        }
+    }
+
+    fn start(&self) -> Result<WorkerVenue, ExecutionError> {
+        let limits = RecoveryLimits {
+            poll: Duration::from_millis(50),
+            ..RecoveryLimits::default()
+        };
+        spawn_live_venue_with(self.config.clone(), limits).map(|(venue, _)| venue)
+    }
+
+    fn refuses_to_start(&self) -> String {
+        self.start().err().expect("should refuse to start").message().to_owned()
+    }
+
+    fn set(&self, change: impl FnOnce(&mut FakeState)) {
+        change(&mut self.fake.state.lock().unwrap());
+    }
+
+    fn log(&self) -> Vec<(Instant, String)> {
+        self.fake.state.lock().unwrap().log.clone()
+    }
+
+    fn count(&self, entry: &str) -> usize {
+        self.log().iter().filter(|(_, e)| e == entry).count()
+    }
+
+    fn last(&self, entry: &str) -> Instant {
+        let log = self.log();
+        log.iter().rfind(|(_, e)| e == entry).unwrap().0
+    }
+
+    fn open_cloids(&self) -> Vec<String> {
+        let state = self.fake.state.lock().unwrap();
+        let cloids = state.open_orders.iter().map(|o| o.client_order_id.clone());
+        cloids.collect()
+    }
+
+    /// Fill `quantity` of the only open order, as maker at 80000.
+    fn fill(&self, quantity: &str, commission: &str, asset: &str) {
+        let cloid = self.open_cloids()[0].clone();
+        let mut state = self.fake.state.lock().unwrap();
+        state.next_tid += 1;
+        let trade = state.next_tid;
+        let order = state.all_orders[&cloid].clone();
+        drop(state);
+        self.fake.push_event(json!({
+            "e": "ORDER_TRADE_UPDATE", "E": 1_700_000_005_000u64,
+            "o": {"s": "BTCUSDT", "c": cloid, "i": order.order_id, "x": "TRADE",
+                  "X": "PARTIALLY_FILLED", "l": quantity, "L": "80000", "z": quantity,
+                  "n": commission, "N": asset, "m": true, "t": trade,
+                  "T": 1_700_000_005_000u64}
+        }));
+    }
+}
+
+fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn opening(id: &str) -> SubmitOrderRequest {
+    submit(id, PERP, Side::Buy, 80000.0, 0.010, true)
+}
+
+fn hedge(id: &str) -> SubmitOrderRequest {
+    SubmitOrderRequest {
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        ..submit(id, PERP, Side::Buy, 80000.0, 0.010, false)
+    }
+}
+
+fn reducing(id: &str) -> SubmitOrderRequest {
+    SubmitOrderRequest {
+        reduce_only: true,
+        ..submit(id, PERP, Side::Sell, 80000.0, 0.010, true)
+    }
+}
+
+/// What became of `request`: `None` if it was accepted, or why it was not.
+fn outcome(venue: &mut WorkerVenue, request: SubmitOrderRequest) -> Option<RejectReason> {
+    let id = request.internal_order_id.clone();
+    venue.submit(request).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for event in venue.poll() {
+            match event {
+                OrderEvent::Accepted {
+                    internal_order_id, ..
+                } if internal_order_id == id => return None,
+                OrderEvent::Rejected {
+                    internal_order_id,
+                    reason,
+                    ..
+                } if internal_order_id == id => return Some(reason),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("no answer for {id:?}");
+}
+
+fn accepted(venue: &mut WorkerVenue, request: SubmitOrderRequest) {
+    let id = request.internal_order_id.clone();
+    assert_eq!(outcome(venue, request), None, "{id:?}");
+}
+
+/// Assert that `request` was held back here, for a reason that says `why`.
+fn held_back(gated: &Gated, venue: &mut WorkerVenue, request: SubmitOrderRequest, why: &str) {
+    let placed = gated.count("order.place");
+    match outcome(venue, request) {
+        Some(RejectReason::NotSent(text) | RejectReason::RateLimited(text)) => {
+            assert!(text.contains(why), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(gated.count("order.place"), placed, "it was sent");
+}
+
+fn fatal_error(venue: &mut WorkerVenue) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Err(error) = venue.check_health() {
+            return error.message().to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the session did not stop");
+}
+
+// --- Startup refusals (T-45, T-56) ---
+
+/// Commissions above the configured ones, or unknown, refuse startup before
+/// anything about the account is changed.
+#[test]
+fn startup_refuses_commissions_above_the_configured_or_unknown() {
+    for (maker, taker, starts) in [
+        ("0.0002", "0.0004", true),
+        ("-0.0001", "0.0003", true),
+        ("0.00021", "0.00041", true), // At the tolerance of 0.1 bps.
+        ("0.00022", "0.0004", false),
+        ("0.0002", "0.00042", false),
+    ] {
+        let gated = Gated::new();
+        gated.set(|s| s.commission = (maker.into(), taker.into()));
+        if starts {
+            drop(gated.start().unwrap());
+            continue;
+        }
+        let refused = gated.refuses_to_start();
+        assert!(refused.contains("above the configured"), "{refused}");
+        assert_eq!(changes(&gated), Vec::<String>::new());
+    }
+
+    let gated = Gated::new();
+    gated.set(|s| s.commission_refused = true);
+    let refused = gated.refuses_to_start();
+    assert!(refused.contains("commissionRate"), "{refused}");
+    assert_eq!(changes(&gated), Vec::<String>::new());
+}
+
+/// Everything sent that is not a read.
+fn changes(gated: &Gated) -> Vec<String> {
+    let log = gated.log().into_iter().map(|(_, entry)| entry);
+    log.filter(|entry| !entry.starts_with("GET ")).collect()
+}
+
+#[test]
+fn startup_refuses_a_portfolio_margin_account_and_a_papi_endpoint() {
+    for retail in [false, true] {
+        let gated = Gated::new();
+        gated.set(|s| {
+            s.portfolio_margin = !retail;
+            s.portfolio_margin_retail = retail;
+        });
+        let refused = gated.refuses_to_start();
+        assert!(refused.contains("/papi"), "{refused}");
+        assert_eq!(changes(&gated), Vec::<String>::new());
+    }
+
+    // Refused with the gate off as well, before anything is sent.
+    for gate in [true, false] {
+        let mut gated = Gated::new();
+        gated.config.rest_url = format!("{}/papi/v1", gated.fake.rest_url);
+        if !gate {
+            gated.config.live_gate = None;
+        }
+        let refused = gated.refuses_to_start();
+        assert!(refused.contains("/papi"), "{refused}");
+        assert!(gated.log().is_empty(), "{:?}", gated.log());
+    }
+}
+
+#[test]
+fn a_second_instance_on_the_same_market_refuses_to_start() {
+    let gated = Gated::new();
+    let first = gated.start().unwrap();
+    let sent = gated.count("POST /fapi/v1/leverage");
+    let refused = gated.refuses_to_start();
+    assert!(refused.contains("another instance already trades"), "{refused}");
+    assert_eq!(gated.count("POST /fapi/v1/leverage"), sent);
+    drop(first);
+    drop(gated.start().unwrap());
+}
+
+// --- The dead-man switch (T-48) ---
+
+/// The switch is armed after the book is cleared, and a session that cannot
+/// arm it does not start.
+#[test]
+fn no_session_starts_without_the_switch_armed_on_a_cleared_book() {
+    let gated = Gated::new();
+    let resting = |s: &mut FakeState| {
+        s.open_orders.push(FakeOrder {
+            order_id: 7,
+            client_order_id: "old_1".into(),
+            symbol: "BTCUSDT".into(),
+            side: "BUY".into(),
+            price: "50000".into(),
+            qty: "0.010".into(),
+            executed_qty: "0".into(),
+            status: "NEW".into(),
+            post_only: true,
+        });
+        s.countdown_refused = Some("503 Service Unavailable");
+    };
+    gated.set(resting);
+    let refused = gated.refuses_to_start();
+    assert!(refused.contains("cannot arm the dead-man switch"), "{refused}");
+    assert_eq!(gated.count("order.place"), 0);
+
+    gated.set(|s| {
+        resting(s);
+        s.countdown_refused = None;
+        s.log.clear();
+    });
+    let mut venue = gated.start().unwrap();
+    accepted(&mut venue, opening("p1"));
+    let log: Vec<String> = gated.log().into_iter().map(|(_, entry)| entry).collect();
+    let at = |entry: &str| log.iter().position(|e| e == entry).unwrap();
+    let armed = at(COUNTDOWN);
+    assert!(at(CANCEL_ALL) < armed && armed < at("order.place"), "{log:?}");
+    let checked = log[at(CANCEL_ALL)..armed].iter().any(|e| e == OPEN_ORDERS);
+    assert!(checked, "the book was not read after the cancel-all: {log:?}");
+}
+
+/// The whole of a lease that is not renewed: opening stops, then our own
+/// cancel-all, both on time; the term runs out; and the switch is armed again
+/// only once orders, fills, and position were read.
+#[test]
+fn a_lease_not_renewed_stops_opening_then_sweeps_then_reconciles() {
+    let gated = Gated::new();
+    let mut venue = gated.start().unwrap();
+    accepted(&mut venue, opening("p1"));
+    gated.set(|s| s.countdown_refused = Some("503 Service Unavailable"));
+    let armed = gated.last(COUNTDOWN);
+    let swept = gated.count(CANCEL_ALL);
+
+    wait_until("the renewal is overdue", Duration::from_secs(3), || {
+        armed.elapsed() > Duration::from_millis(1_250)
+    });
+    held_back(&gated, &mut venue, opening("p2"), "renewal is overdue");
+    accepted(&mut venue, hedge("h1"));
+    accepted(&mut venue, reducing("r1"));
+    assert_eq!(gated.count(CANCEL_ALL), swept, "swept too early");
+
+    wait_until("the orders are swept", Duration::from_secs(3), || {
+        gated.count(CANCEL_ALL) > swept
+    });
+    let at = armed.elapsed();
+    let (from, to) = (Duration::from_millis(1_990), Duration::from_millis(2_900));
+    assert!(at > from && at < to, "swept {at:?} after the switch was armed");
+    wait_until("the book is empty", Duration::from_secs(1), || gated.open_cloids().is_empty());
+
+    // It ran out: nothing is sent, and the switch is not armed, until the
+    // session has read where it stands.
+    let expired = armed + Duration::from_secs(3);
+    let reads = [OPEN_ORDERS, "GET /fapi/v1/userTrades", "GET /fapi/v2/account"];
+    gated.set(|s| s.countdown_refused = None);
+    let renewals = gated.count(COUNTDOWN);
+    if Instant::now() < expired - Duration::from_millis(200) {
+        // A renewal that still makes it keeps the lease; make it miss again.
+        gated.set(|s| s.countdown_refused = Some("503 Service Unavailable"));
+        wait_until("the switch ran out", Duration::from_secs(3), || Instant::now() > expired);
+        gated.set(|s| s.countdown_refused = None);
+    }
+    wait_until("the switch is armed again", Duration::from_secs(5), || {
+        gated.count(COUNTDOWN) > renewals && gated.last(COUNTDOWN) > expired
+    });
+    let log = gated.log();
+    let rearmed = log
+        .iter()
+        .position(|(at, entry)| *at > expired && entry == COUNTDOWN)
+        .unwrap();
+    for read in reads {
+        let seen = log[..rearmed].iter().any(|(at, e)| *at > expired && e == read);
+        assert!(seen, "armed again without {read}");
+    }
+    wait_until("orders go out again", Duration::from_secs(3), || {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = format!("again{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        outcome(&mut venue, opening(&id)).is_none()
+    });
+}
+
+/// With REST refusing the cancel-all, the orders go over the WebSocket API.
+#[test]
+fn a_sweep_rest_refuses_goes_over_the_websocket() {
+    let gated = Gated::new();
+    let mut venue = gated.start().unwrap();
+    accepted(&mut venue, opening("p1"));
+    gated.set(|s| {
+        s.countdown_refused = Some("503 Service Unavailable");
+        s.cancel_all_refused = true;
+    });
+    wait_until("the order is cancelled", Duration::from_secs(4), || {
+        gated.open_cloids().is_empty()
+    });
+    assert!(gated.count("order.cancel") >= 1);
+    gated.set(|s| s.cancel_all_refused = false);
+}
+
+/// Another instance on the market ends the session for good: our own orders
+/// are cancelled one by one, and the switch is left to its new owner.
+#[test]
+fn a_lost_lock_or_a_foreign_order_revokes_the_lease() {
+    for foreign_order in [false, true] {
+        let gated = Gated::new();
+        let mut venue = gated.start().unwrap();
+        accepted(&mut venue, opening("p1"));
+        let swept = gated.count(CANCEL_ALL);
+        if foreign_order {
+            gated.fake.push_event(json!({
+                "e": "ORDER_TRADE_UPDATE", "E": 1_700_000_005_000u64,
+                "o": {"s": "BTCUSDT", "c": "someone-else", "i": 99, "x": "NEW", "X": "NEW",
+                      "l": "0", "L": "0", "z": "0", "m": false, "t": 0,
+                      "T": 1_700_000_005_000u64}
+            }));
+        } else {
+            std::fs::remove_dir_all(&gated.lock_dir).unwrap();
+        }
+        let error = fatal_error(&mut venue);
+        assert!(error.contains("revoked"), "{error}");
+        wait_until("our order is cancelled", Duration::from_secs(3), || {
+            gated.open_cloids().is_empty()
+        });
+        let renewed = gated.count(COUNTDOWN);
+        std::thread::sleep(Duration::from_millis(1_300));
+        assert_eq!(gated.count(COUNTDOWN), renewed, "renewed another's switch");
+        drop(venue);
+        assert_eq!(gated.count(STOP), 0, "stopped another's switch");
+        assert_eq!(gated.count(CANCEL_ALL), swept, "cancelled another's orders");
+        assert_eq!(gated.count("DELETE /fapi/v1/order"), 1);
+    }
+}
+
+/// While orders stay on the book the close keeps renewing and does not stop
+/// the switch. If they never go, the switch is left to take them.
+#[test]
+fn closing_stops_the_switch_only_once_the_book_is_empty() {
+    for goes in [true, false] {
+        let gated = Gated::new();
+        let mut venue = gated.start().unwrap();
+        accepted(&mut venue, opening("p1"));
+        gated.set(|s| s.cancel_all_ignored = true);
+        let armed = gated.last(COUNTDOWN);
+        wait_until("a renewal is due soon", Duration::from_secs(2), || {
+            armed.elapsed() > Duration::from_millis(600)
+        });
+        let state = Arc::clone(&gated.fake.state);
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            if goes {
+                state.lock().unwrap().cancel_all_ignored = false;
+            }
+        });
+        let closing = Instant::now();
+        drop(venue);
+        let_go.join().unwrap();
+        let log = gated.log();
+        let renewed = log.iter().any(|(at, e)| *at > closing && e == COUNTDOWN);
+        assert!(renewed, "not renewed while closing");
+        if goes {
+            assert_eq!(log.last().unwrap().1, STOP, "{log:?}");
+            let stopped = log.last().unwrap().0;
+            assert!(stopped - closing > Duration::from_millis(590));
+            assert_eq!(log[log.len() - 2].1, OPEN_ORDERS);
+        } else {
+            assert_eq!(gated.count(STOP), 0, "stopped with an order open");
+        }
+    }
+}
+
+/// An order Binance never answered may still arrive. It counts as unknown
+/// until that is no longer possible, and is cancelled if it does.
+#[test]
+fn closing_waits_out_an_order_whose_fate_is_unknown() {
+    for arrives in [true, false] {
+        let gated = Gated::new();
+        let mut venue = gated.start().unwrap();
+        gated.set(|s| s.next_place_lost = true);
+        venue.submit(opening("p1")).unwrap();
+        wait_until("the order is sent", Duration::from_secs(2), || {
+            gated.fake.state.lock().unwrap().lost_place.is_some()
+        });
+        let sent = Instant::now();
+        let state = Arc::clone(&gated.fake.state);
+        let arrival = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            if arrives {
+                let mut s = state.lock().unwrap();
+                let params = s.lost_place.take().unwrap();
+                let order = FakeOrder {
+                    order_id: 77,
+                    client_order_id: params["newClientOrderId"].as_str().unwrap().into(),
+                    symbol: "BTCUSDT".into(),
+                    side: "BUY".into(),
+                    price: "80000".into(),
+                    qty: "0.01".into(),
+                    executed_qty: "0".into(),
+                    status: "NEW".into(),
+                    post_only: true,
+                };
+                s.all_orders.insert(order.client_order_id.clone(), order.clone());
+                s.open_orders.push(order);
+            }
+        });
+        drop(venue);
+        arrival.join().unwrap();
+        assert!(gated.open_cloids().is_empty());
+        assert_eq!(gated.count(STOP), 1);
+        let waited = gated.last(STOP) - sent;
+        // 600 ms is when an order can no longer arrive.
+        let least = Duration::from_millis(if arrives { 250 } else { 590 });
+        assert!(waited >= least, "stopped after {waited:?}");
+    }
+}
+
+// --- Commissions and rules while trading (T-45) ---
+
+#[test]
+fn fills_that_cost_more_than_configured_stop_opening_but_not_reducing() {
+    let gated = Gated::new();
+    let mut venue = gated.start().unwrap();
+    accepted(&mut venue, opening("p1"));
+
+    // 80 USDT at the configured 2 bps.
+    gated.fill("0.001", "0.016", "USDT");
+    let filled = wait_for_events(&mut venue, 1);
+    assert!(matches!(filled[..], [OrderEvent::Filled { .. }]), "{filled:?}");
+    accepted(&mut venue, opening("p2"));
+
+    // At 5 bps.
+    gated.set(|s| s.open_orders.truncate(1));
+    gated.fill("0.002", "0.040", "USDT");
+    wait_for_events(&mut venue, 1);
+    held_back(&gated, &mut venue, opening("p3"), "commission check");
+    held_back(&gated, &mut venue, hedge("h1"), "commission check");
+    accepted(&mut venue, reducing("r1"));
+    venue.cancel(cancel("p1", PERP, Side::Buy)).unwrap();
+    wait_until("the cancel is sent", Duration::from_secs(2), || {
+        gated.count("order.cancel") == 1
+    });
+}
+
+/// A commission in BNB counts at BNB's price when it was paid.
+#[test]
+fn a_commission_in_a_third_asset_is_priced_before_it_is_judged() {
+    for (close, dear) in [(Some("800"), false), (Some("2000"), true), (None, true)] {
+        let gated = Gated::new();
+        gated.set(|s| s.bnb_close = close.map(str::to_owned));
+        let mut venue = gated.start().unwrap();
+        accepted(&mut venue, opening("p1"));
+        // 0.016 USDT, 2 bps of 80 USDT, with BNB at 800.
+        gated.fill("0.001", "0.00002", "BNB");
+        wait_for_events(&mut venue, 1);
+        wait_until("the price is read", Duration::from_secs(3), || {
+            gated.count("GET /fapi/v1/klines") >= 1
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        if dear {
+            held_back(&gated, &mut venue, opening("p2"), "commission check");
+            accepted(&mut venue, reducing("r1"));
+        } else {
+            accepted(&mut venue, opening("p2"));
+        }
+    }
+}
+
+/// Orders are checked against the rules as they are now, and nothing is
+/// opened while they cannot be read.
+#[test]
+fn changed_rules_are_taken_over_and_unreadable_ones_stop_opening() {
+    let gated = Gated::new();
+    let mut venue = gated.start().unwrap();
+    accepted(&mut venue, opening("p1")); // 800 USDT.
+
+    gated.set(|s| s.perp_min_notional = "1000".into());
+    std::thread::sleep(Duration::from_millis(600));
+    match outcome(&mut venue, opening("p2")) {
+        Some(RejectReason::BelowMinimumValue(_)) => {}
+        other => panic!("{other:?}"),
+    }
+    gated.set(|s| s.perp_min_notional = "100".into());
+    std::thread::sleep(Duration::from_millis(600));
+    accepted(&mut venue, opening("p3"));
+
+    gated.set(|s| s.exchange_info_refused = true);
+    std::thread::sleep(Duration::from_millis(600));
+    held_back(&gated, &mut venue, opening("p4"), "market rules");
+    held_back(&gated, &mut venue, hedge("h1"), "market rules");
+    accepted(&mut venue, reducing("r1"));
+    gated.set(|s| s.exchange_info_refused = false);
+    std::thread::sleep(Duration::from_millis(600));
+    accepted(&mut venue, opening("p5"));
+}
+
+// --- Rate limits ---
+
+/// A 429 or 418, over REST or the WebSocket API, stops new risk at once.
+/// Reducing and cancelling go on, and a replace that is held back still
+/// cancels the old order.
+#[test]
+fn a_rate_limit_refusal_stops_new_risk_only() {
+    for refusal in [
+        Some("429 Too Many Requests\r\nRetry-After: 30"),
+        Some("418 I'm a teapot\r\nRetry-After: 30"),
+        None,
+    ] {
+        let gated = Gated::new();
+        let mut venue = gated.start().unwrap();
+        accepted(&mut venue, opening("p1"));
+        accepted(&mut venue, opening("p2"));
+        if let Some(status) = refusal {
+            // The next renewal is refused, and the one after goes through.
+            let renewals = gated.count(COUNTDOWN);
+            gated.set(|s| s.countdown_refused = Some(status));
+            wait_until("a renewal is refused", Duration::from_secs(3), || {
+                gated.count(COUNTDOWN) > renewals
+            });
+            gated.set(|s| s.countdown_refused = None);
+            wait_until("a renewal goes through", Duration::from_secs(3), || {
+                gated.count(COUNTDOWN) > renewals + 1
+            });
+        } else {
+            let refused = (-1003, "Too many requests.".to_owned());
+            gated.set(|s| s.next_place_error = Some(refused));
+            assert!(outcome(&mut venue, opening("p3")).is_some());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+
+        held_back(&gated, &mut venue, opening("p4"), "rate-limited");
+        held_back(&gated, &mut venue, hedge("h1"), "rate-limited");
+        accepted(&mut venue, reducing("r1"));
+        venue
+            .replace(ReplaceOrderRequest {
+                cancel: cancel("p1", PERP, Side::Buy),
+                submit: opening("p5"),
+            })
+            .unwrap();
+        venue.cancel(cancel("p2", PERP, Side::Buy)).unwrap();
+        let events = wait_for_events(&mut venue, 3);
+        let ended = |id: &str| {
+            events.iter().any(|e| {
+                matches!(e, OrderEvent::CancelAccepted { internal_order_id, .. }
+                    if internal_order_id.as_str() == id)
+            })
+        };
+        assert!(ended("p1") && ended("p2"), "{events:?}");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                OrderEvent::Rejected { internal_order_id, reason: RejectReason::RateLimited(_), .. }
+                    if internal_order_id.as_str() == "p5"
+            )),
+            "{events:?}"
+        );
+        assert_eq!(gated.count("order.modify"), 0);
+        assert_eq!(gated.count("order.cancel"), 2);
+    }
+}
+
+// --- Reduce-only below the minimum notional (T-56) ---
+
+/// An order worth 20 USDT where Binance asks for 100, new and as a modify:
+/// only a reduce-only perp order with the exemption on goes out.
+#[test]
+fn only_an_exempt_reduce_only_perp_order_may_be_below_the_minimum_notional() {
+    let below = |events: Vec<VenueEvent>| {
+        matches!(
+            events.last(),
+            Some(VenueEvent {
+                event: OrderEvent::Rejected {
+                    reason: RejectReason::BelowMinimumValue(_),
+                    ..
+                },
+                ..
+            })
+        )
+    };
+    for (category, reduce_only, exempt, goes) in [
+        (Category::Perp, true, None, false), // The default.
+        (Category::Perp, true, Some(false), false),
+        (Category::Perp, true, Some(true), true),
+        (Category::Perp, false, Some(true), false),
+        (Category::Perp, false, Some(false), false),
+        (Category::Spot, false, Some(true), false),
+        (Category::Spot, false, Some(false), false),
+    ] {
+        let case = format!("{category:?} reduce_only={reduce_only} exempt={exempt:?}");
+        let (mut orders, instrument) = order_state(category);
+        if let Some(exempt) = exempt {
+            orders.reduce_only_exempt = exempt;
+        }
+        let order = |id: &str, price, quantity| SubmitOrderRequest {
+            reduce_only,
+            ..submit(id, instrument, Side::Sell, price, quantity, true)
+        };
+        match orders.prepare_submit(&order("small", 20_000.0, 0.001), 1, 1_700_000_000_000) {
+            Ok(_) => assert!(goes, "{case}"),
+            Err(events) => assert!(!goes && below(events), "{case}"),
+        }
+
+        let sent = orders
+            .prepare_submit(&order("old", 20_000.0, 0.010), 2, 1_700_000_000_001)
+            .unwrap();
+        let sent: Value = serde_json::from_str(&sent.payload).unwrap();
+        let result = json!({"orderId": 500, "origQty": "0.010", "executedQty": "0",
+                            "status": "NEW", "updateTime": 1_700_000_000_001u64});
+        orders
+            .on_ws_reply(&json!({"id": sent["id"], "status": 200, "result": result}), 3)
+            .unwrap();
+        let replace = ReplaceOrderRequest {
+            cancel: cancel("old", instrument, Side::Sell),
+            submit: order("new", 20_001.0, 0.001),
+        };
+        match orders.prepare_replace(&replace, 4, 1_700_000_000_002) {
+            Ok(_) => assert!(goes, "modify: {case}"),
+            Err(events) => assert!(!goes && below(events), "modify: {case}"),
+        }
+    }
+}
+
+/// The exemption reaches the session from its config.
+#[test]
+fn the_exemption_comes_from_the_config() {
+    for exempt in [false, true] {
+        let fake = FakeBinance::start(Category::Perp);
+        let config = BinanceLiveConfig {
+            reduce_only_exempt: exempt,
+            ..fake.config(Category::Perp)
+        };
+        let (mut venue, _) = spawn_live_venue_with(config, RecoveryLimits::default()).unwrap();
+        let small = SubmitOrderRequest {
+            reduce_only: true,
+            ..submit("r1", PERP, Side::Sell, 20_000.0, 0.001, true)
+        };
+        assert_eq!(outcome(&mut venue, small).is_none(), exempt);
+    }
+}
+
+/// Without the gate a session sends exactly what it always did.
+#[test]
+fn a_session_without_the_gate_sends_nothing_new() {
+    let fake = FakeBinance::start(Category::Perp);
+    let (mut venue, _) =
+        spawn_live_venue_with(fake.config(Category::Perp), RecoveryLimits::default()).unwrap();
+    accepted(&mut venue, opening("p1"));
+    drop(venue);
+    let mut sent: Vec<String> = Vec::new();
+    for (_, entry) in fake.state.lock().unwrap().log.iter() {
+        if !sent.contains(entry) {
+            sent.push(entry.clone());
+        }
+    }
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            CANCEL_ALL,
+            "GET /fapi/v1/exchangeInfo",
+            OPEN_ORDERS,
+            "GET /fapi/v1/positionSide/dual",
+            "GET /fapi/v1/time",
+            "GET /fapi/v2/account",
+            "POST /fapi/v1/leverage",
+            "POST /fapi/v1/listenKey",
+            "order.place",
+        ]
+    );
+}

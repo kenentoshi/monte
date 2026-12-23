@@ -2324,6 +2324,98 @@ fn validates_binance_venue() {
     );
 }
 
+/// A gated USD-M venue, with `extra` fields.
+fn gated_binance_venue(extra: &str) -> String {
+    format!(
+        "{BINANCE_PERP_VENUE},\n    \"live_gate\": \"required\",\n    \
+         \"maker_cost_bps\": -0.5,\n    \"taker_cost_bps\": 4{extra}"
+    )
+}
+
+#[test]
+fn binance_live_fields_default_to_off() {
+    let parse = |venue: &str| {
+        let config = RuntimeConfig::from_json(&binance_runtime_json("BINANCE.BTCUSDTP", venue));
+        config.unwrap().venues[0].as_binance().unwrap().clone()
+    };
+    let plain = parse(BINANCE_PERP_VENUE);
+    assert_eq!(plain.futures_line(), BinanceFuturesLineConfig::Public);
+    assert_eq!(plain.reduce_only_exempt, None);
+    assert!(!plain.requires_live_gate());
+
+    let gated = parse(&gated_binance_venue(
+        ",\n    \"futures_line\": \"dedicated\",\n    \"reduce_only_exempt\": true",
+    ));
+    assert_eq!(gated.futures_line(), BinanceFuturesLineConfig::Dedicated);
+    assert_eq!(gated.reduce_only_exempt, Some(true));
+    assert!(gated.requires_live_gate());
+    assert_eq!(gated.maker_cost_bps, Some(-0.5));
+    assert_eq!(gated.dead_man_switch_countdown_ms(), 30_000);
+    assert_eq!(gated.dead_man_switch_refresh_ms(), 10_000);
+}
+
+#[test]
+fn validates_binance_live_fields() {
+    let perp = |extra: &str| ("BINANCE.BTCUSDTP", format!("{BINANCE_PERP_VENUE}{extra}"));
+    let spot = |extra: &str| ("BINANCE.BTCUSDT", format!("{BINANCE_SPOT_VENUE}{extra}"));
+    let gated = |extra: &str| ("BINANCE.BTCUSDTP", gated_binance_venue(extra));
+    for ((instrument, venue), expected) in [
+        (
+            perp(r#", "live_gate": "required", "taker_cost_bps": 4"#),
+            "venue.maker_cost_bps: required with venue.live_gate",
+        ),
+        (
+            perp(r#", "live_gate": "required", "maker_cost_bps": 2"#),
+            "venue.taker_cost_bps: required with venue.live_gate",
+        ),
+        (
+            perp(r#", "maker_cost_bps": 2"#),
+            "venue.maker_cost_bps: only used with venue.live_gate",
+        ),
+        (
+            perp(r#", "live_gate": "off", "dead_man_switch_refresh_ms": 5000"#),
+            "venue.dead_man_switch_refresh_ms: only used with venue.live_gate",
+        ),
+        (
+            perp(r#", "futures_line": "dedicated", "network": "testnet""#),
+            "venue.futures_line: the dedicated line exists on mainnet only",
+        ),
+        (
+            spot(r#", "futures_line": "public""#),
+            "venue.futures_line: only used for Binance perp, not spot",
+        ),
+        (
+            spot(r#", "reduce_only_exempt": false"#),
+            "venue.reduce_only_exempt: only used for Binance perp, not spot",
+        ),
+        (
+            spot(r#", "live_gate": "off""#),
+            "venue.live_gate: only used for Binance perp, not spot",
+        ),
+        (
+            gated(r#", "fee_tolerance_bps": -0.1"#),
+            "venue.fee_tolerance_bps: must not be negative",
+        ),
+        (
+            gated(r#", "dead_man_switch_countdown_ms": 29999"#),
+            "venue.dead_man_switch_countdown_ms: must exceed venue.dead_man_switch_refresh_ms",
+        ),
+        (
+            gated(r#", "dead_man_switch_countdown_ms": 120001"#),
+            "venue.dead_man_switch_countdown_ms: must be at most 120000",
+        ),
+        (
+            gated(r#", "dead_man_switch_refresh_ms": 999"#),
+            "venue.dead_man_switch_refresh_ms: must be at least 1000",
+        ),
+    ] {
+        assert_validation_message_contains(
+            RuntimeConfig::from_json(&binance_runtime_json(instrument, &venue)),
+            expected,
+        );
+    }
+}
+
 /// Fees are configurable only where fills do not report them: elsewhere a
 /// fee setting would change nothing, and whoever set it would think it did.
 #[test]

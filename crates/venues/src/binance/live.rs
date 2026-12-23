@@ -10,11 +10,19 @@
 //!   `DELETE /fapi/v1/allOpenOrders`, and a dedicated listenKey User Data Stream
 //!   (`wss://fstream.binance.com/private/ws/<listenKey>`, kept alive every 30 min)
 //!   delivers `ORDER_TRADE_UPDATE` and `ACCOUNT_UPDATE`.
+//!
+//! A USD-M session with a [`BinanceLiveGate`] also holds Binance's dead-man
+//! switch, keeps count of the rate limits, and checks commissions and market
+//! rules (see [`gate`]).
 
+mod gate;
 mod recovery;
 mod rest;
 
+pub use self::gate::BinanceLiveGate;
+use self::gate::Gate;
 use self::rest::Rest;
+use super::line::check_endpoints;
 use super::orders::{BinanceOrders, CancelAllAction, OutboundWsRequest};
 use super::signing::BinanceSigner;
 use super::units::OrderUnits;
@@ -28,11 +36,12 @@ use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
-use monte_core::InstrumentId;
-use monte_execution::{ExecutionError, RejectReason};
+use monte_core::{InstrumentId, InternalOrderId};
+use monte_execution::{ExecutionError, FatalKind, OrderEvent, RejectReason, ReplaceOrderRequest};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval};
@@ -72,6 +81,12 @@ pub struct BinanceLiveConfig {
     pub usdm_user_stream_url: Option<String>,
     pub api_key: String,
     pub api_secret: String,
+    /// USD-M perpetual only: send a reduce-only order below the minimum
+    /// notional instead of refusing it here.
+    pub reduce_only_exempt: bool,
+    /// USD-M perpetual only: refuse to trade without the dead-man switch, the
+    /// rate limits, and the commission rates in order.
+    pub live_gate: Option<BinanceLiveGate>,
 }
 
 /// Check the market and account, cancel any resting orders on the symbol, open
@@ -117,12 +132,32 @@ fn start(
     commands: mpsc::Receiver<WorkerCommand>,
     output: WorkerOutput,
 ) -> Result<(MarketDefinition, Session), String> {
+    check_endpoints(
+        config.category,
+        &config.rest_url,
+        &config.ws_api_url,
+        config.usdm_user_stream_url.as_deref(),
+    )?;
+    let claimed = gate::claim(&config)?;
     let signer_orders = BinanceSigner::new(config.api_key.clone(), config.api_secret.clone())?;
     let signer_rest = BinanceSigner::new(config.api_key, config.api_secret)?;
-    let rest = Rest::new(&config.rest_url, config.category, config.symbol.clone(), signer_rest)?;
+    let rest = Rc::new(Rest::new(
+        &config.rest_url,
+        config.category,
+        config.symbol.clone(),
+        signer_rest,
+        claimed.as_ref().map(|(_, limiter)| Rc::clone(limiter)),
+    )?);
 
     runtime.block_on(rest.sync_server_time())?;
-    let definition = runtime.block_on(rest.fetch_definition())?;
+    let (definition, gate) = match (&config.live_gate, claimed) {
+        (Some(gate), Some((lock, limiter))) => {
+            let rules = runtime.block_on(gate::preflight(&rest, gate))?;
+            let gate = Gate::new(gate, Rc::clone(&rest), lock, limiter, &rules);
+            (rules.definition, Some(Rc::new(gate)))
+        }
+        _ => (runtime.block_on(rest.fetch_definition())?, None),
+    };
     if definition.instrument != config.instrument.as_str() {
         return Err(format!(
             "configured instrument {} does not match Binance {} {} ({})",
@@ -164,6 +199,8 @@ fn start(
         signer_orders,
         now_timestamp_ns(),
     );
+    orders.reduce_only_exempt = config.reduce_only_exempt;
+    orders.fees = gate.as_ref().map(|gate| gate.fees());
 
     let session_start_ms = rest.adjusted_now_ms();
     let (ws_api, user_stream) = runtime.block_on(async {
@@ -186,6 +223,11 @@ fn start(
         )
         .await
     })?;
+    // Last, with the book known to be empty, so that nothing is ever opened
+    // before the switch is confirmed.
+    if let Some(gate) = &gate {
+        runtime.block_on(gate.arm())?;
+    }
 
     let now = Instant::now();
     Ok((
@@ -195,6 +237,8 @@ fn start(
             ws_api_url: config.ws_api_url,
             usdm_user_stream_url: config.usdm_user_stream_url,
             rest,
+            gate,
+            tick_size: config.tick_size,
             limits,
             rotate_after,
             orders,
@@ -303,7 +347,9 @@ struct Session {
     category: Category,
     ws_api_url: String,
     usdm_user_stream_url: Option<String>,
-    rest: Rest,
+    rest: Rc<Rest>,
+    gate: Option<Rc<Gate>>,
+    tick_size: f64,
     limits: RecoveryLimits,
     rotate_after: Duration,
     orders: BinanceOrders,
@@ -318,7 +364,18 @@ struct Session {
 }
 
 impl Session {
-    async fn run(mut self) {
+    async fn run(self) {
+        match self.gate.clone() {
+            // The switch is renewed whatever the session waits for.
+            Some(gate) => tokio::select! {
+                () = self.drive() => {}
+                () = gate.keep() => {}
+            },
+            None => self.drive().await,
+        }
+    }
+
+    async fn drive(mut self) {
         let mut end = self.trade().await;
         while let SessionEnd::Disconnected(reason) = end {
             match self.recover(reason).await {
@@ -336,20 +393,27 @@ impl Session {
         }
         match end {
             SessionEnd::Shutdown => {
-                if let Err(error) = self.rest.cancel_all_open_orders().await {
-                    eprintln!("Binance shutdown cancel_all_open_orders failed: {error}");
-                }
+                self.take_down_orders("shutdown").await;
                 self.untimed.drain(&self.output);
             }
             SessionEnd::Fatal { error, .. } => {
                 self.output.stop(error);
-                if let Err(cancel_error) = self.rest.cancel_all_open_orders().await {
-                    eprintln!("Binance fatal cancel_all_open_orders failed: {cancel_error}");
-                }
+                self.take_down_orders("fatal").await;
                 self.untimed.drain(&self.output);
                 self.drain_after_fatal().await;
             }
             SessionEnd::Disconnected(_) => unreachable!(),
+        }
+    }
+
+    /// Cancel every order as the session ends.
+    async fn take_down_orders(&self, why: &str) {
+        if let Some(gate) = &self.gate {
+            let open = self.orders.open_order_client_ids();
+            gate.close(open.into_iter().map(|(_, cloid, _)| cloid).collect())
+                .await;
+        } else if let Err(error) = self.rest.cancel_all_open_orders().await {
+            eprintln!("Binance {why} cancel_all_open_orders failed: {error}");
         }
     }
 
@@ -364,6 +428,7 @@ impl Session {
         let mut keepalive_failures: u8 = 0;
         let rotation = tokio::time::sleep(self.rotate_after);
         tokio::pin!(rotation);
+        let mut gate_check = interval(self.gate.as_ref().map_or(HEARTBEAT_INTERVAL, |g| g.tick()));
 
         loop {
             tokio::select! {
@@ -402,6 +467,11 @@ impl Session {
                             self.last_user_stream_frame = Instant::now();
                         }
                         Err(reason) => return disconnected(reason),
+                    }
+                }
+                _ = gate_check.tick(), if self.gate.is_some() => {
+                    if let Some(end) = self.check_gate().await {
+                        return end;
                     }
                 }
                 _ = heartbeat.tick() => {
@@ -476,6 +546,36 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// See to what the gate found since the last look: end the session if the
+    /// market is another instance's or the dead-man switch ran out, take over
+    /// new market rules, and cancel over this socket what REST could not.
+    async fn check_gate(&mut self) -> Option<SessionEnd> {
+        let gate = self.gate.clone()?;
+        if let Some(because) = gate.revoked() {
+            return Some(fatal(gate_revoked(&because)));
+        }
+        if gate.expired() {
+            return Some(disconnected("the dead-man switch ran out".to_owned()));
+        }
+        self.adopt_rules(&gate);
+        if gate.needs_ws_sweep() {
+            for internal_order_id in self.orders.uncancelled() {
+                if let Some(end) = self.cancel(&internal_order_id).await {
+                    return Some(end);
+                }
+            }
+        }
+        None
+    }
+
+    fn adopt_rules(&mut self, gate: &Gate) {
+        gate.take_over_rules(|rules| {
+            let units = OrderUnits::from_definition(&rules.definition)?;
+            units.check_tick_size(self.tick_size)?;
+            self.orders.adopt_units(units)
+        });
     }
 
     /// Open fresh WebSocket connection(s) before dropping the existing ones so
@@ -594,29 +694,40 @@ impl Session {
         let now_ns = now_timestamp_ns();
         let timestamp_ms = self.rest.adjusted_now_ms();
         self.untimed.take(&command);
+        if let Some(gate) = self.gate.clone() {
+            self.adopt_rules(&gate);
+            let refused = match &command {
+                WorkerCommand::Submit(req) => gate.admit(req).err(),
+                WorkerCommand::Replace(req) => gate.admit(&req.submit).err(),
+                WorkerCommand::Cancel(_) | WorkerCommand::CancelAll(_) => None,
+            };
+            match (refused, &command) {
+                (Some(reason), WorkerCommand::Replace(req)) => {
+                    return self.cancel_instead(req, reason).await;
+                }
+                (Some(reason), _) => {
+                    self.untimed.drain(&self.output);
+                    self.output.emit_all(command.rejected(now_ns, reason));
+                    return None;
+                }
+                (None, _) => {}
+            }
+        }
 
         match &command {
             WorkerCommand::Submit(req) => match self.orders.prepare_submit(req, now_ns, timestamp_ms)
             {
-                Ok(ws_req) => self.send_ws_request(ws_req).await,
+                Ok(ws_req) => self.send_order(ws_req).await,
                 Err(events) => {
                     self.untimed.drain(&self.output);
                     self.output.emit_all(events);
                     None
                 }
             },
-            WorkerCommand::Cancel(req) => match self.orders.prepare_cancel(req, now_ns, timestamp_ms)
-            {
-                Ok(ws_req) => self.send_ws_request(ws_req).await,
-                Err(events) => {
-                    self.untimed.drain(&self.output);
-                    self.output.emit_all(events);
-                    None
-                }
-            },
+            WorkerCommand::Cancel(req) => self.cancel(&req.internal_order_id).await,
             WorkerCommand::Replace(req) => {
                 match self.orders.prepare_replace(req, now_ns, timestamp_ms) {
-                    Ok(ws_req) => self.send_ws_request(ws_req).await,
+                    Ok(ws_req) => self.send_order(ws_req).await,
                     Err(events) => {
                         self.untimed.drain(&self.output);
                         self.output.emit_all(events);
@@ -656,6 +767,59 @@ impl Session {
         }
     }
 
+    async fn cancel(&mut self, id: &InternalOrderId) -> Option<SessionEnd> {
+        let timestamp_ms = self.rest.adjusted_now_ms();
+        match self
+            .orders
+            .prepare_cancel(id, now_timestamp_ns(), timestamp_ms)
+        {
+            Ok(ws_req) => {
+                if let Some(gate) = &self.gate {
+                    gate.cancel_sent();
+                }
+                self.send_ws_request(ws_req).await
+            }
+            Err(events) => {
+                self.untimed.drain(&self.output);
+                self.output.emit_all(events);
+                None
+            }
+        }
+    }
+
+    /// The gate held back the new order of a replace. The old one was to go
+    /// anyway, and a cancel is never held back, so cancel it.
+    async fn cancel_instead(
+        &mut self,
+        req: &ReplaceOrderRequest,
+        reason: RejectReason,
+    ) -> Option<SessionEnd> {
+        let parent = &req.cancel.internal_order_id;
+        let reason = if self.orders.is_live(parent) {
+            reason
+        } else {
+            RejectReason::ReplacedOrderGone
+        };
+        self.untimed.drain(&self.output);
+        self.output.emit(OrderEvent::Rejected {
+            timestamp: now_timestamp_ns(),
+            internal_order_id: req.submit.internal_order_id.clone(),
+            reason,
+            transaction_hash: None,
+        });
+        if self.orders.uncancelled().contains(parent) {
+            return self.cancel(parent).await;
+        }
+        None
+    }
+
+    async fn send_order(&mut self, req: OutboundWsRequest) -> Option<SessionEnd> {
+        if let Some(gate) = &self.gate {
+            gate.order_sent();
+        }
+        self.send_ws_request(req).await
+    }
+
     async fn send_ws_request(&mut self, req: OutboundWsRequest) -> Option<SessionEnd> {
         let started = now_timestamp_ns();
         match send_text(&mut self.ws_api, req.payload).await {
@@ -686,6 +850,9 @@ impl Session {
         };
         let now_ns = now_timestamp_ns();
         if msg.get("id").is_some() {
+            if let Some(gate) = &self.gate {
+                gate.observe_ws_reply(&msg);
+            }
             match self.orders.on_ws_reply(&msg, now_ns) {
                 Ok(events) => {
                     if !events.is_empty() {
@@ -700,6 +867,9 @@ impl Session {
             // Re-send any early cancel that was deferred waiting for placement ack.
             let deferred = self.orders.drain_deferred_cancels(self.rest.adjusted_now_ms());
             for req in deferred {
+                if let Some(gate) = &self.gate {
+                    gate.cancel_sent();
+                }
                 if let Err(error) = send_text(&mut self.ws_api, req.payload).await {
                     return Some(disconnected(format!(
                         "Binance deferred cancel send failed: {error}"
@@ -747,6 +917,12 @@ impl Session {
         if msg["e"].as_str() == Some("listenKeyExpired") {
             return Some(disconnected("Binance listenKeyExpired".to_owned()));
         }
+        if let Some(gate) = &self.gate
+            && self.orders.shows_foreign_order(&msg)
+        {
+            gate.revoke("Binance shows an order another instance placed on this market");
+            return gate.revoked().map(|because| fatal(gate_revoked(&because)));
+        }
         let now_ns = now_timestamp_ns();
         match self.orders.on_perp_stream_event(&msg, now_ns) {
             Ok(events) => {
@@ -771,6 +947,13 @@ impl Session {
             self.output.emit_all(events);
         }
     }
+}
+
+fn gate_revoked(because: &str) -> ExecutionError {
+    ExecutionError::fatal(
+        FatalKind::ForeignOrder,
+        format!("Binance dead-man switch revoked: {because}"),
+    )
 }
 
 async fn next_optional_frame(
