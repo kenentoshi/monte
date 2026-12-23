@@ -1,11 +1,18 @@
 use anyhow::{Context, Result, anyhow};
 use apache_avro::types::Value;
 use std::{
-    sync::{Arc, OnceLock, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 const BACKGROUND_WRITER_QUEUE_CAPACITY: usize = 65_536;
+/// Least time between two warnings that one writer is behind.
+const BACKLOG_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 type WriterReply<T> = std::result::Result<T, String>;
 
@@ -23,6 +30,10 @@ pub(crate) trait BackgroundAvroWriterBackend: Send + 'static {
 /// and rotation are queued, and the writer runs them in order. A failure is
 /// kept in `failure`, and the next append or rotation returns it. Only
 /// `close` and drop, at the end of a run, wait for the writer.
+///
+/// The one exception is a full queue, which holds up the queueing thread until
+/// the writer takes a command: a row waits rather than being dropped.
+/// [`Backlog`] warns before it comes to that, and when it does.
 pub(crate) struct BackgroundAvroWriter {
     sender: mpsc::SyncSender<WriterCommand>,
     handle: Option<thread::JoinHandle<()>>,
@@ -31,6 +42,103 @@ pub(crate) struct BackgroundAvroWriter {
     /// Rows held back until [`Self::release`]: queued after the live stream
     /// publishes them, so waking the writer never comes first.
     held: Vec<WriterCommand>,
+    backlog: Backlog,
+}
+
+/// How far behind its queue the writer is, and what that has cost so far.
+struct Backlog {
+    /// Which writer it is, such as a market.
+    subject: String,
+    capacity: usize,
+    /// Commands queued and not yet taken by the writer thread.
+    queued: Arc<AtomicUsize>,
+    max_queued: usize,
+    /// Commands queued with the queue at [`Self::high_water`] or above.
+    high_water_sends: u64,
+    /// Commands that found the queue full, and how long they waited in all.
+    blocked_sends: u64,
+    blocked_for: Duration,
+    /// Whether a warning is out that no `cleared` has followed.
+    warned: bool,
+    last_report: Option<Instant>,
+    reports: u64,
+}
+
+impl Backlog {
+    fn new(subject: String, capacity: usize) -> Self {
+        Self {
+            subject,
+            capacity,
+            queued: Arc::new(AtomicUsize::new(0)),
+            max_queued: 0,
+            high_water_sends: 0,
+            blocked_sends: 0,
+            blocked_for: Duration::ZERO,
+            warned: false,
+            last_report: None,
+            reports: 0,
+        }
+    }
+
+    fn high_water(&self) -> usize {
+        self.capacity - self.capacity / 4
+    }
+
+    /// Queue `command`, waiting only if the queue is full. False once the
+    /// writer thread is gone.
+    fn send(&mut self, sender: &mpsc::SyncSender<WriterCommand>, command: WriterCommand) -> bool {
+        let queued = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
+        self.max_queued = self.max_queued.max(queued.min(self.capacity));
+        if queued >= self.high_water() {
+            self.high_water_sends += 1;
+        }
+        match sender.try_send(command) {
+            Ok(()) => {
+                if queued >= self.high_water() {
+                    self.warn("high_water", queued);
+                } else if self.warned && queued <= self.capacity / 4 {
+                    self.warned = false;
+                    self.report("cleared", queued);
+                }
+                true
+            }
+            Err(mpsc::TrySendError::Full(command)) => {
+                self.blocked_sends += 1;
+                self.warn("blocked", queued);
+                let started = Instant::now();
+                let sent = sender.send(command).is_ok();
+                self.blocked_for += started.elapsed();
+                sent
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// Report `state`, unless a report went out too recently.
+    fn warn(&mut self, state: &str, queued: usize) {
+        let recent = |at: Instant| at.elapsed() < BACKLOG_REPORT_INTERVAL;
+        if !self.last_report.is_some_and(recent) {
+            self.warned = true;
+            self.last_report = Some(Instant::now());
+            self.report(state, queued);
+        }
+    }
+
+    fn report(&mut self, state: &str, queued: usize) {
+        self.reports += 1;
+        let line = serde_json::json!({
+            "event": "avro_writer_backpressure",
+            "state": state,
+            "writer": self.subject,
+            "queued": queued.min(self.capacity),
+            "capacity": self.capacity,
+            "max_queued": self.max_queued,
+            "high_water_sends": self.high_water_sends,
+            "blocked_sends": self.blocked_sends,
+            "blocked_ms": self.blocked_for.as_millis() as u64,
+        });
+        eprintln!("{line}");
+    }
 }
 
 /// A row the writer thread builds itself, so the thread that queues it does
@@ -63,16 +171,28 @@ impl BackgroundAvroWriter {
         thread_name: impl Into<String>,
         writer: W,
     ) -> Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel(BACKGROUND_WRITER_QUEUE_CAPACITY);
+        Self::spawn_with_capacity(label, thread_name, writer, BACKGROUND_WRITER_QUEUE_CAPACITY)
+    }
+
+    fn spawn_with_capacity<W: BackgroundAvroWriterBackend>(
+        label: &'static str,
+        thread_name: impl Into<String>,
+        writer: W,
+        capacity: usize,
+    ) -> Result<Self> {
+        let thread_name = thread_name.into();
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let backlog = Backlog::new(thread_name.clone(), capacity);
+        let queued = Arc::clone(&backlog.queued);
         let failure = Arc::new(OnceLock::new());
         let reported = Arc::clone(&failure);
         let handle = thread::Builder::new()
-            .name(thread_name.into())
+            .name(thread_name)
             .spawn(move || {
                 // Compression waits; the thread feeding it publishes.
                 crate::feed_thread::leave_feed_cpu();
                 crate::thread_priority::lower_current_thread_priority(label);
-                background_writer_loop(writer, receiver, &reported)
+                background_writer_loop(writer, receiver, &queued, &reported)
             })
             .with_context(|| format!("failed to spawn {label}"))?;
         Ok(Self {
@@ -81,7 +201,25 @@ impl BackgroundAvroWriter {
             label,
             failure,
             held: Vec::new(),
+            backlog,
         })
+    }
+
+    /// Name what it writes in backlog warnings, in place of its thread.
+    pub(crate) fn describe(mut self, subject: String) -> Self {
+        self.backlog.subject = subject;
+        self
+    }
+
+    fn queue(&mut self, command: WriterCommand, what: &str) -> Result<()> {
+        if self.backlog.send(&self.sender, command) {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "failed to queue {what} for {}: its thread ended",
+                self.label
+            ))
+        }
     }
 
     /// The writer's failure, if it has had one.
@@ -95,12 +233,11 @@ impl BackgroundAvroWriter {
     #[cfg(test)]
     pub(crate) fn append(&mut self, timestamp_ns: i64, value: Value) -> Result<()> {
         self.check()?;
-        self.sender
-            .send(WriterCommand::Append {
-                timestamp_ns,
-                value,
-            })
-            .with_context(|| format!("failed to queue append for {}", self.label))
+        let command = WriterCommand::Append {
+            timestamp_ns,
+            value,
+        };
+        self.queue(command, "append")
     }
 
     /// Hold a row for [`Self::release`].
@@ -136,9 +273,9 @@ impl BackgroundAvroWriter {
         }
         self.check()?;
         for command in self.held.drain(..) {
-            self.sender
-                .send(command)
-                .with_context(|| format!("failed to queue append for {}", self.label))?;
+            if !self.backlog.send(&self.sender, command) {
+                return Err(anyhow!("failed to queue append for {}", self.label));
+            }
         }
         Ok(())
     }
@@ -154,19 +291,15 @@ impl BackgroundAvroWriter {
         // A held row belongs before any rotation queued after it.
         self.release()?;
         self.check()?;
-        self.sender
-            .send(WriterCommand::CloseExpired { now_ns })
-            .with_context(|| format!("failed to queue rotation for {}", self.label))
+        self.queue(WriterCommand::CloseExpired { now_ns }, "rotation")
     }
 
     fn request<T>(
-        &self,
+        &mut self,
         build_command: impl FnOnce(mpsc::Sender<WriterReply<T>>) -> WriterCommand,
     ) -> Result<T> {
         let (reply, response) = mpsc::channel();
-        self.sender
-            .send(build_command(reply))
-            .with_context(|| format!("failed to send command to {}", self.label))?;
+        self.queue(build_command(reply), "a command")?;
         response
             .recv()
             .with_context(|| format!("{} dropped command response", self.label))?
@@ -178,7 +311,10 @@ impl Drop for BackgroundAvroWriter {
     fn drop(&mut self) {
         let _ = self.release();
         let (reply, response) = mpsc::channel();
-        if self.sender.send(WriterCommand::Shutdown { reply }).is_ok() {
+        if self
+            .queue(WriterCommand::Shutdown { reply }, "shutdown")
+            .is_ok()
+        {
             let _ = response.recv();
         }
         if let Some(handle) = self.handle.take() {
@@ -190,10 +326,12 @@ impl Drop for BackgroundAvroWriter {
 fn background_writer_loop<W: BackgroundAvroWriterBackend>(
     mut writer: W,
     receiver: mpsc::Receiver<WriterCommand>,
+    queued: &AtomicUsize,
     failure: &OnceLock<String>,
 ) {
     let mut error: Option<String> = None;
     for command in receiver {
+        queued.fetch_sub(1, Ordering::Relaxed);
         match command {
             WriterCommand::Append {
                 timestamp_ns,
@@ -263,8 +401,7 @@ fn run_writer_command<W: BackgroundAvroWriterBackend, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::sync::Mutex;
 
     /// A backend that takes `rotate_for` to rotate and fails rotation from
     /// `fail_from_rotation` on, recording what it was asked to do.
@@ -370,5 +507,90 @@ mod tests {
         assert!(format!("{error:#}").contains("disk full"), "{error:#}");
         assert!(writer.close_expired(3).is_err());
         assert!(writer.close().is_err());
+    }
+
+    /// A backend whose appends wait until `stalled` has no sender.
+    struct Gated {
+        stalled: mpsc::Receiver<()>,
+        rows: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl BackgroundAvroWriterBackend for Gated {
+        fn append(&mut self, timestamp_ns: i64, _value: Value) -> Result<()> {
+            let _ = self.stalled.recv();
+            self.rows.lock().unwrap().push(timestamp_ns);
+            Ok(())
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn close_expired(&mut self, _now_ns: i64) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A writer that falls behind is reported once its queue is nearly full
+    /// and counted from then on, holds up the queueing thread once it is full,
+    /// and loses no row.
+    #[test]
+    fn slow_writer_reports_backpressure() {
+        let (disk_stalled, stalled) = mpsc::channel::<()>();
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let backend = Gated {
+            stalled,
+            rows: Arc::clone(&rows),
+        };
+        let mut writer =
+            BackgroundAvroWriter::spawn_with_capacity("test-writer", "test-writer", backend, 8)
+                .unwrap()
+                .describe("BTCUSDT".to_owned());
+        // Dropped before the writer, whose thread a failed assertion would
+        // otherwise join while it is stuck.
+        let disk_stalled = disk_stalled;
+        let queued = Arc::clone(&writer.backlog.queued);
+        let wait_until_taken = || {
+            while queued.load(Ordering::Relaxed) > 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        writer.append(0, Value::Null).unwrap();
+        // The writer thread takes the first row, and is stuck on it.
+        wait_until_taken();
+        for row in 1..=5 {
+            writer.append(row, Value::Null).unwrap();
+        }
+        assert_eq!(writer.backlog.reports, 0, "5 of 8 queued is no backlog");
+        for row in 6..=8 {
+            writer.append(row, Value::Null).unwrap();
+        }
+        assert_eq!(writer.backlog.high_water_sends, 3);
+        assert_eq!(writer.backlog.reports, 1, "one warning, not one a row");
+        assert_eq!(writer.backlog.blocked_sends, 0);
+
+        // The queue is full: the next row waits for the disk.
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                drop(disk_stalled);
+            });
+            writer.append(9, Value::Null).unwrap();
+        });
+        assert_eq!(writer.backlog.blocked_sends, 1);
+        assert!(writer.backlog.blocked_for >= Duration::from_millis(50));
+        assert_eq!(writer.backlog.max_queued, 8);
+        assert_eq!(writer.backlog.reports, 1, "limited to one in an interval");
+
+        // Catching up is reported; and once the interval has passed, so is a
+        // new backlog.
+        wait_until_taken();
+        writer.close().unwrap();
+        assert_eq!(writer.backlog.reports, 2, "cleared");
+        writer.append(10, Value::Null).unwrap();
+        assert_eq!(writer.backlog.reports, 2);
+        writer.backlog.last_report = Instant::now().checked_sub(BACKLOG_REPORT_INTERVAL);
+        writer.backlog.warn("high_water", 6);
+        assert_eq!(writer.backlog.reports, 3);
+        writer.close().unwrap();
+        assert_eq!(*rows.lock().unwrap(), (0..=10).collect::<Vec<_>>());
     }
 }

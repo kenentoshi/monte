@@ -70,7 +70,7 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
 
 - **OBU sequence gaps:** on `O > prev_C + 1` in `increment@10ms`, the recorder invalidates the `increment@10ms` depth in the `MergedBook` (keeping any synced `depth: "1"` BBO live, or emitting an empty `Snapshot` marker if no depth remains synced) and sends `UNSUBSCRIBE` + `SUBSCRIBE` on `obu` `increment@10ms` to trigger a fresh `snapshot`. Three consecutive gaps on one market exit the recorder with an error.
 - **Seeding:** `SourceExchange::feed_waits_for_a_snapshot` is `true` because KuCoin writes a full venue snapshot on subscribe and a minute book image from its first recording.
-- **Heartbeats, connection loss, & silence:** the recorder sends application-level pings (`{"id": "...", "type": "ping"}`) every 18 s (matching KuCoin's `welcome` `pingInterval: 18000`). Any WebSocket error, EOF, `Close` frame, or 60 s of silence exits the recorder with an error so systemd restarts it and any recording gap shows in the segment filenames.
+- **Heartbeats, connection loss, & silence:** the recorder sends application-level pings (`{"id": "...", "type": "ping"}`) every 18 s (matching KuCoin's `welcome` `pingInterval: 18000`). Any WebSocket error, EOF, `Close` frame, or 60 s of silence loses the connection, and the recorder [reconnects in process](../../operations/recorder-setup/README.md#reconnects): it unseeds every book with an empty `Snapshot`, resubscribes every market, and re-seeds from the new snapshots, writing on into the open segments.
 - **Disconnects & backfill:** KuCoin is live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 

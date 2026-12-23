@@ -2,9 +2,11 @@
 //! websockets.
 
 use super::*;
+use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::test_env::{
-    pinging_socket, run_until_done, scripted_socket, segment_definition, segment_files, serve_json,
-    silent_socket, with_recorder_env,
+    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, one_segment_books, pinging_socket,
+    reconnecting_socket, replay_recent, run_until_done, scripted_socket, segment_definition,
+    segment_files, serve_json, silent_socket, whole_books, with_recorder_env,
 };
 use std::sync::atomic::Ordering;
 
@@ -366,6 +368,125 @@ fn a_silent_connection_ends_the_recorder() {
             );
         },
     );
+}
+
+/// Record diff-depth `BTCUSDT` on `category` from `sockets` with `vars` too,
+/// `check` the root, and return how the recorder ended.
+fn record_from(
+    runtime: &tokio::runtime::Runtime,
+    (category, sockets): (&str, (&str, &str)),
+    vars: &[(&str, Option<&str>)],
+    check: impl FnOnce(&std::path::Path),
+) -> anyhow::Result<()> {
+    let (markets, mut ended) = ([(category, "BTCUSDT")], None);
+    let vars = [&[("BINANCE_BOOK_STREAM", Some("diff"))][..], vars].concat();
+    with_binance_vars(
+        runtime,
+        "binance_reconnect",
+        &markets,
+        sockets,
+        Some(category),
+        None,
+        &vars,
+        |root| {
+            ended = Some(run_until_done(runtime, run_from_env));
+            check(root);
+        },
+    );
+    ended.unwrap()
+}
+
+/// A closed, then a dropped connection are recovered into the one open segment, each loss
+/// unseeding the book: the new diffs, even one continuing the old book, wait for a new REST
+/// snapshot. Then the recorder gives up on a venue that is down. Pings, acknowledgements and
+/// trade frames with no trades do not make a USD-M or Spot SBE connection healthy.
+#[test]
+fn lost_connections_reconnect_in_process() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // The REST snapshots the connections' diffs wait for, in turn.
+    let snapshots = [
+        json!({"lastUpdateId": 101, "E": now_ms, "T": now_ms,
+               "bids": [["100.0", "5.0"], ["99.0", "4.0"]], "asks": [["101.0", "6.0"]]}),
+        json!({"lastUpdateId": 104, "E": now_ms + 50, "T": now_ms + 50,
+               "bids": [["150.0", "1.0"]], "asks": [["151.0", "1.0"]]}),
+    ];
+    let fetched = std::sync::Arc::new(tokio::sync::Notify::new());
+    let fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_url = runtime.block_on(serve_json({
+        let (fetched, fetches) = (fetched.clone(), fetches.clone());
+        move |target, _| {
+            if !target.contains("/depth?") {
+                return exchange_info(target);
+            }
+            fetched.notify_one();
+            let index = fetches.fetch_add(1, Ordering::SeqCst).min(1);
+            (200, snapshots[index].clone())
+        }
+    }));
+    let diff = |first: i64, last: i64, previous: i64, bid: &str| {
+        json!({"stream": "btcusdt@depth@100ms", "data": {
+            "e": "depthUpdate", "E": now_ms + last, "T": now_ms + last, "s": "BTCUSDT",
+            "U": first, "u": last, "pu": previous, "b": [[bid, "2.0"]], "a": []
+        }})
+    };
+    // The second connection's diff names the first's last `u` as its `pu`.
+    let first = frames([diff(100, 102, 99, "100.0")]);
+    let second = frames([diff(103, 105, 102, "150.0")]);
+    let scripts = vec![(first, Hangup::Away), (second, Hangup::Drop)];
+    let usdm = runtime.block_on(reconnecting_socket(0, Pace::Hold(fetched), scripts));
+    let vars = [
+        ("BINANCE_USDM_REST_URL", Some(rest_url.as_str())),
+        ("BINANCE_BOOK_TICKER", Some("false")),
+        ("BINANCE_USDM_FAST_DEPTH", Some("0")),
+        (RECONNECT_LIMIT_ENV, Some("3")),
+    ];
+    let sockets = ("perp", ("ws://unused", usdm.url.as_str()));
+    let result = record_from(&runtime, sockets, &vars, |root| {
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "a snapshot each");
+        let rows = one_segment_books(&root.join("market_data/binance/usdm/events/BTCUSDT"));
+        let first = ["Snapshot [100.0, 99.0]", "L2Update []", "Snapshot []"];
+        let second = ["Snapshot [150.0]", "L2Update []", "Snapshot []"];
+        assert_eq!(rows, [first, second].concat());
+        // Replayed, the second connection's book starts afresh too.
+        let replayed = replay_recent(&root.join("market_data"), "BINANCE.BTCUSDTP").unwrap();
+        let (first, second) = ((vec![100.0, 99.0], vec![101.0]), (vec![150.0], vec![151.0]));
+        let none = (vec![], vec![]);
+        assert_eq!(whole_books(&replayed), [first, none.clone(), second, none]);
+    });
+    assert_gave_up(result, &usdm, 3, "failed to connect");
+
+    let ping = || Message::Ping(Vec::new().into());
+    let limit = (RECONNECT_LIMIT_ENV, Some("1"));
+    let usdm = [
+        limit,
+        ("BINANCE_BOOK_TICKER", Some("false")),
+        ("BINANCE_USDM_FAST_DEPTH", Some("0")),
+    ];
+    let idle = (0, Hangup::Away, "closed by the venue");
+    assert_idle_unhealthy(&runtime, idle, vec![vec![], vec![ping()]], |url| {
+        record_from(&runtime, ("perp", ("ws://unused", url)), &usdm, |_| {})
+    });
+
+    let shutdown = Message::Text(r#"{"e":"serverShutdown","E":1700000000000}"#.into());
+    let ack = Message::Text(r#"{"result":null,"id":1}"#.into());
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let no_trades = sbe::test_encode::encode_trades(now_us, now_us, -2, -2, &[], "BTCUSDT");
+    let controls = vec![
+        vec![shutdown.clone()],
+        vec![ping(), ack, shutdown.clone()],
+        vec![Message::Binary(no_trades.into()), shutdown],
+    ];
+    let idle = (0, Hangup::Drop, "serverShutdown");
+    assert_idle_unhealthy(&runtime, idle, controls, |url| {
+        let sbe = [
+            limit,
+            ("BINANCE_SBE_API_KEY", Some("test-key")),
+            ("BINANCE_SPOT_SBE_WS_URL", Some(url)),
+        ];
+        let unused = ("ws://unused", "ws://unused");
+        record_from(&runtime, ("spot", unused), &sbe, |_| {})
+    });
 }
 
 /// A connection that keeps pinging but sends no data, without closing, ends

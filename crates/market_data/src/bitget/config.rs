@@ -1,5 +1,6 @@
 //! Configuration and startup resolution for the Bitget market-data recorder.
 
+use super::subscriptions::TradeConnection;
 use crate::merged_book::DepthSpec;
 use crate::recorded_instruments::load_recorded;
 use crate::recorder_common::{
@@ -107,6 +108,7 @@ pub(crate) struct Config {
     pub(crate) spot_ws_url: String,
     pub(crate) perp_ws_url: String,
     pub(crate) book_channels: Vec<BookChannel>,
+    pub(crate) trade_connection: TradeConnection,
     pub(crate) run_seconds: Option<Duration>,
     pub(crate) segment_duration: Option<Duration>,
     pub(crate) initial_lookback: Duration,
@@ -141,6 +143,10 @@ impl Config {
         let book_channels = match env_var_any(&["BITGET_BOOK_CHANNELS", "BITGET_BOOK_CHANNEL"]) {
             Some(raw) => parse_book_channels(&raw)?,
             None => DEFAULT_BOOK_CHANNELS.to_vec(),
+        };
+        let trade_connection = match env_var_any(&["BITGET_TRADE_CONNECTION"]) {
+            Some(raw) => TradeConnection::parse(&raw)?,
+            None => TradeConnection::Separate,
         };
         let run_seconds = run_seconds_env()?;
         let segment_duration = parse_segment_duration_env()?;
@@ -198,6 +204,7 @@ impl Config {
             spot_ws_url,
             perp_ws_url,
             book_channels,
+            trade_connection,
             run_seconds,
             segment_duration,
             initial_lookback,

@@ -68,7 +68,7 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
 - **Seeding:**
   - **Replay** seeds from the newest archived book image within 15 minutes before start, then replays events after it. Recordings before 2026-10-29 seed from a snapshot only within 15 minutes of a subscribe, and otherwise build the book from level updates (`LEVEL_UPDATES_TO_SEED`).
   - **Live** marks a feed valid after `LEVEL_UPDATES_TO_SEED` level updates (as on Coinbase or OKX, since pre-2026-10-29 recordings have no image to wait for). The next minute image replaces the book, so it is complete within 60 s. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
-- **Disconnects & backfill:** Bybit is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The recorder exits when either connection ends, systemd restarts it, and the restart resubscribes for new venue snapshots.
+- **Disconnects & backfill:** Bybit is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The fast and deep connections [reconnect in process](../../operations/recorder-setup/README.md#reconnects) independently: losing one drops only the depths it fed from the merged book, which the other connection's depths keep supplying, and new venue snapshots bring them back. Trades share the fast connection, so those printed while it is down are not recorded.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 
 ### Recording history

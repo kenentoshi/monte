@@ -76,7 +76,7 @@ Live-only incremental OBU level-book and trade feed for Gate spot and USDT-settl
 
 - **OBU sequence gaps:** on `U > prev_u + 1`, the recorder invalidates the market's local book, stops archiving incrementals for that market, and sends `unsubscribe` + `subscribe` on `<prefix>.obu` to trigger a fresh `full: true` venue snapshot. Three consecutive gaps on one market exit the recorder with an error.
 - **Seeding:** `SourceExchange::feed_waits_for_a_snapshot` is `true` because Gate writes a full venue snapshot on subscribe and a minute book image from its first recording.
-- **Connection loss & silence:** any WebSocket error, EOF, `Close` frame, or 60 s of silence exits the recorder with an error so systemd restarts it and any recording gap shows in the segment filenames.
+- **Connection loss & silence:** any WebSocket error, EOF, `Close` frame, or 60 s of silence loses the connection, and the recorder [reconnects in process](../../operations/recorder-setup/README.md#reconnects): it unseeds every book with an empty `Snapshot`, resubscribes every market, and re-seeds from the new full `obu` snapshots, writing on into the open segments.
 - **Disconnects & backfill:** Gate is live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 

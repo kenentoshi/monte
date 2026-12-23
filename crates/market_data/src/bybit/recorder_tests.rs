@@ -2,10 +2,13 @@
 //! websockets.
 
 use super::*;
+use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::test_env::{
-    run_until_done, scripted_socket, segment_definition, segment_files, serve_json, silent_socket,
-    with_recorder_env,
+    PlayedConnection, PlayedVenue, archived_rows, capturing_nats, frames, live_updates,
+    replay_recent, run_until_done, scripted_socket, segment_definition, segment_files, serve_json,
+    silent_socket, until, with_recorder_env,
 };
+use futures_util::StreamExt;
 use std::sync::atomic::Ordering;
 
 /// The documented `instruments-info` shapes, trimmed: `BTCUSDT` on spot and
@@ -267,7 +270,7 @@ fn reloading_config_does_not_reclaim_the_archive() {
 /// own level batch inside it.
 #[test]
 fn live_packets_are_the_packets_replay_builds() {
-    use crate::test_env::{batched_socket, capturing_nats};
+    use crate::test_env::batched_socket;
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let now_ms = chrono::Utc::now().timestamp_millis();
     let book = |kind: &str, update_id: i64, bids: JsonValue, asks: JsonValue| {
@@ -395,7 +398,7 @@ fn live_packets_are_the_packets_replay_builds() {
 }
 
 /// A connection that stops sending frames (including pongs to our pings),
-/// without closing, ends the recorder within `SILENCE_LIMIT`.
+/// without closing, ends the recorder within the silence limit.
 #[test]
 fn a_silent_connection_ends_the_recorder() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -834,6 +837,169 @@ fn sbe_fast_lane_merges_with_json_deep_lane_and_records_trades() {
     );
 }
 
+/// Whether `request` subscribes something of `depth`.
+fn subscribes(request: &JsonValue, depth: u16) -> bool {
+    let prefix = format!("orderbook.{depth}.");
+    let topics = request["args"].as_array().unwrap();
+    topics
+        .iter()
+        .any(|topic| topic.as_str().unwrap().starts_with(&prefix))
+}
+
+/// A `DOGEUSDT` book message with `bids` and one far ask.
+fn doge_book(
+    depth: u16,
+    kind: &str,
+    (update_id, seq): (i64, i64),
+    bids: &[(&str, &str)],
+) -> Vec<Message> {
+    let ms = chrono::Utc::now().timestamp_millis();
+    frames([json!({
+        "topic": format!("orderbook.{depth}.DOGEUSDT"), "type": kind, "ts": ms, "cts": ms,
+        "data": {"s": "DOGEUSDT", "b": bids, "a": [["0.3", "1"]], "u": update_id, "seq": seq}
+    })])
+}
+
+/// Each lane reset by the venue in turn, under the default reconnect limit:
+/// only its own depths leave the book, the other lane keeps recording on the
+/// connection it had, spot keeps recording on its own, and the lane's
+/// snapshot on a new connection brings its depths back.
+#[test]
+fn bybit_one_lane_reset_keeps_other_lane() {
+    // Bids after each step, as `price:size`.
+    let after_fast_loss = [
+        "0.2:5 0.1999:6 0.199:20",
+        "0.2:4 0.1999:6 0.199:20",
+        "0.2:4 0.1999:6 0.199:21",
+        "0.2:8 0.1999:6 0.199:21",
+    ];
+    let after_deep_loss = [
+        "0.2:5 0.1999:6 0.199:20",
+        "0.2:5",
+        "0.2:9",
+        "0.2:9 0.1999:6 0.199:30",
+    ];
+    // One level fills depth 1, so the deep lane supplies the bids below it.
+    let deep = |last| [("0.2000", "4"), ("0.1999", "6"), ("0.1990", last)];
+    for (lost, states) in [(1, after_fast_loss), (200, after_deep_loss)] {
+        let kept = if lost == 1 { 200 } else { 1 };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut linear, mut spot) = runtime.block_on(async {
+            let ok = |_: &JsonValue| vec![json!({"op": "subscribe", "success": true})];
+            (PlayedVenue::open(ok).await, PlayedVenue::open(ok).await)
+        });
+        let (nats_url, payloads) = capturing_nats();
+        let (spot_url, linear_url) = (spot.url.clone(), linear.url.clone());
+        with_bybit_vars(
+            &runtime,
+            "bybit_one_lane_reset",
+            &[("linear", "DOGEUSDT"), ("spot", "BTCUSDT")],
+            (&spot_url, &linear_url),
+            None,
+            &[
+                ("BYBIT_ORDERBOOK_DEPTHS", Some("1,200")),
+                ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+                (RECONNECT_LIMIT_ENV, None),
+            ],
+            |root| {
+                let config = runtime.block_on(Config::from_env()).unwrap();
+                let schema = include_str!("../../schemas/bybit_market_event.avsc");
+                let schema = Box::leak(Box::new(Schema::parse_str(schema).unwrap()));
+                let mut apps = CategoryApp::from_config(config, schema).unwrap();
+                let published = |instrument: &str| live_updates(&payloads, instrument);
+                let script = async {
+                    let mut doge = 0;
+                    // Send `messages`, and wait for them to be recorded.
+                    let mut step = async |lane: &PlayedConnection, messages| {
+                        lane.send(messages);
+                        doge = published("DOGEUSDTP") + 1;
+                        until("DOGEUSDT's update", || published("DOGEUSDTP") >= doge).await;
+                    };
+                    let spot_trade = |id: usize| {
+                        let mut trade = linear_trade(id);
+                        trade["topic"] = json!("publicTrade.BTCUSDT");
+                        trade["data"][0]["s"] = json!("BTCUSDT");
+                        frames([trade])
+                    };
+                    let spot_fast = spot.connection(|first| subscribes(first, 1)).await;
+                    let lost_lane = linear.connection(|first| subscribes(first, lost)).await;
+                    let kept_lane = linear.connection(|first| subscribes(first, kept)).await;
+                    let (fast_lane, deep_lane) = if lost == 1 {
+                        (&lost_lane, &kept_lane)
+                    } else {
+                        (&kept_lane, &lost_lane)
+                    };
+                    step(
+                        fast_lane,
+                        doge_book(1, "snapshot", (1, 2), &[("0.2000", "5")]),
+                    )
+                    .await;
+                    let snapshot = deep("20");
+                    step(deep_lane, doge_book(200, "snapshot", (1, 1), &snapshot)).await;
+
+                    let subscribed = lost_lane.first.clone();
+                    let before = published("DOGEUSDTP");
+                    lost_lane.reset();
+                    until("the lost depths to go", || published("DOGEUSDTP") > before).await;
+                    spot_fast.send(spot_trade(1));
+                    until("spot's trade", || published("BTCUSDT") == 1).await;
+                    let update = if kept == 200 {
+                        doge_book(200, "delta", (2, 3), &[("0.1990", "21")])
+                    } else {
+                        doge_book(1, "snapshot", (2, 3), &[("0.2000", "9")])
+                    };
+                    step(&kept_lane, update).await;
+
+                    let restored = linear.connection(|first| subscribes(first, lost)).await;
+                    assert_eq!(restored.first, subscribed, "all it carried, again");
+                    let snapshot = if lost == 1 {
+                        doge_book(1, "snapshot", (1, 4), &[("0.2000", "8")])
+                    } else {
+                        doge_book(200, "snapshot", (1, 2), &deep("30"))
+                    };
+                    step(&restored, snapshot).await;
+                    spot_fast.send(spot_trade(2));
+                    until("spot's trade", || published("BTCUSDT") == 2).await;
+                };
+                let failed = runtime.block_on(async {
+                    let recording = try_join_all(apps.iter_mut().map(|app| app.run_loop(false)));
+                    tokio::select! {
+                        ended = recording => Some(ended.map(|_| ())),
+                        () = script => None,
+                    }
+                });
+                assert!(failed.is_none(), "the recorder ended: {failed:?}");
+                for app in &mut apps {
+                    app.flush_live().unwrap();
+                    app.close_writers().unwrap();
+                }
+                // Two lanes each, and the lost lane's second connection.
+                assert_eq!(linear.connections.load(Ordering::SeqCst), 3);
+                assert_eq!(spot.connections.load(Ordering::SeqCst), 2);
+
+                let market_data = root.join("market_data");
+                let packets = replay_recent(&market_data, "BYBIT.DOGEUSDTP").unwrap();
+                let mut books: Vec<String> = (1..=packets.len())
+                    .map(|count| {
+                        let (bids, _) = final_replayed_book(&packets[..count]);
+                        let levels = bids
+                            .iter()
+                            .rev()
+                            .map(|(price, size)| format!("{}:{size}", f64::from_bits(*price)));
+                        levels.collect::<Vec<_>>().join(" ")
+                    })
+                    .collect();
+                books.dedup();
+                // The first book is the fast lane's alone.
+                assert_eq!(books.remove(0), "0.2:5");
+                assert_eq!(books, states, "depth {lost}'s connection lost");
+                let spot_rows = archived_rows(&market_data.join("bybit/spot/events/BTCUSDT"));
+                assert_eq!(spot_rows.len(), 2, "both spot trades");
+            },
+        );
+    }
+}
+
 /// Silence on the deep lane ends the recorder even while the fast lane stays active.
 #[test]
 fn a_silent_deep_lane_ends_the_recorder() {
@@ -935,9 +1101,17 @@ fn refresh_config_subscribes_new_markets_on_both_lanes_and_guards_sbe_url_change
             let mut fast_sink = Box::pin(make_sink(fast_sent.clone()));
             let mut deep_sink = Box::pin(make_sink(deep_sent.clone()));
 
-            runtime
-                .block_on(app.refresh_config(&mut fast_sink, Some(&mut deep_sink), added_cfg))
-                .unwrap();
+            let mut hot_add = |app: &mut CategoryApp, config: Config| {
+                let added = app.add_new_markets(&config).unwrap();
+                runtime.block_on(async {
+                    let fast = WsLane::Fast(FastProtocol::Sbe);
+                    app.subscribe(&mut fast_sink, fast, &added).await.unwrap();
+                    app.subscribe(&mut deep_sink, WsLane::Deep, &added)
+                        .await
+                        .unwrap();
+                });
+            };
+            hot_add(&mut app, added_cfg);
             assert!(app.markets.contains_key("DOGEUSDT"));
             assert_eq!(
                 *fast_sent.lock().unwrap(),
@@ -965,9 +1139,7 @@ fn refresh_config_subscribes_new_markets_on_both_lanes_and_guards_sbe_url_change
 
             fast_sent.lock().unwrap().clear();
             deep_sent.lock().unwrap().clear();
-            runtime
-                .block_on(app.refresh_config(&mut fast_sink, Some(&mut deep_sink), changed_sbe_cfg))
-                .unwrap();
+            hot_add(&mut app, changed_sbe_cfg);
             assert!(!app.markets.contains_key("ETHUSDT"));
             assert!(fast_sent.lock().unwrap().is_empty());
             assert!(deep_sent.lock().unwrap().is_empty());

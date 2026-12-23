@@ -1,9 +1,10 @@
 //! Bitget v3 public market-data recorder for Spot and USDT-settled perpetual
 //! futures.
 //!
-//! Each category (`spot` or `perp`) runs on its own WebSocket connection to
-//! Bitget's public SBE endpoint (`wss://ws.bitget.com/v3/ws/public/sbe`),
-//! subscribing by default to `books1` (real-time BBO snapshot, SBE template
+//! Each category (`spot` or `perp`) has one WebSocket connection for books and
+//! one for trades (or one for both, see [`TradeConnection`]) to Bitget's public
+//! SBE endpoint (`wss://ws.bitget.com/v3/ws/public/sbe`), each reconnected on
+//! its own, subscribing by default to `books1` (real-time BBO snapshot, SBE template
 //! `1002`), `books50` (20 ms 50-level-per-side snapshot + `seq`/`pseq`
 //! incremental diffs, SBE template `1001`), and `publicTrade` (SBE template
 //! `1003`). Text JSON frames (`wss://ws.bitget.com/v3/ws/public`) remain
@@ -16,10 +17,14 @@
 //! minute book image so replay can seed close to any start time.
 
 mod config;
+#[cfg(test)]
+mod lane_tests;
 mod parse;
 mod sbe;
+mod subscriptions;
 #[cfg(test)]
 mod tests;
+mod trade_gap;
 
 use crate::background_avro_writer::BackgroundAvroWriter;
 use crate::config_refresh::{recv_refresh, spawn_config_watcher};
@@ -34,27 +39,31 @@ use crate::recorder_common::{
     IMAGE_TICK, ShutdownSignal, next_image_ns, now_timestamp_ns, optional_long_value,
     periodic_images_enabled,
 };
-use crate::recorder_websocket::{ReadyFrames, connect_websocket};
+use crate::recorder_lanes::{Lane, LaneEvent, limit_write, next_event, stopped, unless_stopped};
+use crate::recorder_websocket::{Handled, skip_interval};
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, bail};
 use apache_avro::{Codec, Schema, types::Value};
 use config::{BookChannel, Config, MarketConfig};
 use dotenvy::dotenv;
-use futures_util::{Sink, SinkExt, StreamExt, future::try_join_all};
+use futures_util::{Sink, SinkExt, future::try_join_all};
 use monte_venues::bitget::{self, Category};
 use parse::{BitgetPayload, BookUpdate, ParsedMessage, ParsedTrade, parse_message};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use tokio::time::{Duration, Instant, interval, sleep_until};
+use subscriptions::{Carries, Subscriptions, Topic, TradeConnection};
+use tokio::time::{Duration, Instant, interval};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use trade_gap::TradeTail;
 
-/// Exit if no WebSocket frame arrives within 3x the 20 s ping cadence so the
-/// service manager restarts a silently half-open connection.
-const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
-/// Consecutive book sequence gaps on one market before exiting with an error
-/// rather than resubscribing forever.
-const MAX_CONSECUTIVE_GAPS: u32 = 3;
+/// Consecutive sequence gaps on one market's channel from which resubscribing
+/// that channel has not helped: the whole market is emptied and resubscribed.
+const GAPS_BEFORE_REBUILD: u32 = 3;
+/// The wait before the second rebuild in a row, doubling up to a minute, so a
+/// market that never recovers does not use up the venue's request limit.
+const REBUILD_DELAY: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 1_000 });
+const MAX_REBUILD_DELAY: Duration = Duration::from_secs(60);
 /// Most turns of the run loop the venue's frames take while a minute image is
 /// due, so a socket that never runs dry delays an image but cannot stop it.
 const MAX_FRAME_TURNS_BEFORE_IMAGE: u32 = 32;
@@ -80,16 +89,30 @@ struct CategoryApp {
     category: Category,
     ws_url: String,
     book_channels: Vec<BookChannel>,
+    trade_connection: TradeConnection,
     data_dir: PathBuf,
     avro_codec: Codec,
     segment_duration: Option<Duration>,
     run_seconds: Option<Duration>,
     schema: &'static Schema,
     markets: HashMap<String, MarketRuntime>,
-    resubscribe: Vec<(String, BookChannel)>,
+    resubscribe: Vec<Resubscribe>,
+    subscriptions: Subscriptions,
+    /// When the last frame handled was received, on any connection.
+    last_received_ns: i64,
     min_event_timestamp_ns: i64,
     publisher: BestEffortNatsPublisher,
     publisher_session_id: String,
+    /// What [`Self::report`] printed.
+    #[cfg(test)]
+    reports: Vec<serde_json::Value>,
+}
+
+/// A topic to subscribe afresh at `due`.
+struct Resubscribe {
+    symbol: String,
+    topic: Topic,
+    due: Instant,
 }
 
 impl CategoryApp {
@@ -134,6 +157,7 @@ impl CategoryApp {
                 category,
                 ws_url: config.ws_url_for(category).to_string(),
                 book_channels: config.book_channels.clone(),
+                trade_connection: config.trade_connection,
                 data_dir: config.data_dir.clone(),
                 avro_codec: config.avro_codec.codec(),
                 segment_duration: config.segment_duration,
@@ -141,9 +165,13 @@ impl CategoryApp {
                 schema,
                 markets,
                 resubscribe: Vec::new(),
+                subscriptions: Subscriptions::default(),
+                last_received_ns: 0,
                 min_event_timestamp_ns,
                 publisher: publisher.clone(),
                 publisher_session_id: publisher_session_id.clone(),
+                #[cfg(test)]
+                reports: Vec::new(),
             });
         }
         if apps.is_empty() {
@@ -166,48 +194,34 @@ impl CategoryApp {
     /// itself, not as long as every market's.
     async fn run_loop(&mut self, mut images_due: bool) -> Result<()> {
         let mut shutdown = ShutdownSignal::new()?;
-        let (mut ws, receive_clock) = connect_websocket(&self.ws_url)
-            .await
-            .with_context(|| format!("failed to connect {}", self.ws_url))?;
-
-        let symbols: Vec<String> = self.markets.keys().cloned().collect();
-        self.subscribe(&mut ws, &symbols).await?;
-
         let stop_at = self.run_seconds.map(|duration| Instant::now() + duration);
-        let mut last_message = Instant::now();
-        let heartbeat_period = Duration::from_secs(20);
-        let mut heartbeat =
-            tokio::time::interval_at(Instant::now() + heartbeat_period, heartbeat_period);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut config_refresh =
+            spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
+        let connected = unless_stopped(&mut shutdown, stop_at, self.connect()).await;
+        let Some(mut lanes) = connected.transpose()? else {
+            return Ok(());
+        };
+        let mut heartbeat = skip_interval(Duration::from_secs(20));
         let mut image_tick = interval(IMAGE_TICK);
         image_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut rotate_tick = interval(Duration::from_secs(1));
         rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut config_refresh =
-            spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
         // Turns the venue's frames took since the last image, while one is due.
         let mut frame_turns = 0;
+        // The lane read first when several have a frame ready: each in turn.
+        let mut first_lane = 0;
 
         loop {
-            let mut pong = None;
             tokio::select! {
                 biased;
-                _ = shutdown.recv() => break,
-                _ = async {
-                    if let Some(stop_at) = stop_at {
-                        sleep_until(stop_at).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => break,
+                () = stopped(&mut shutdown, stop_at) => break,
                 _ = rotate_tick.tick() => {
-                    if last_message.elapsed() > SILENCE_LIMIT {
-                        bail!(
-                            "Bitget {} websocket silent for {:?}",
-                            self.category.as_str(),
-                            last_message.elapsed()
-                        );
+                    for lane in &mut lanes {
+                        if let Err(error) = lane.check_silence() {
+                            self.lose(lane, error)?;
+                        }
                     }
+                    self.check_acknowledgements();
                     self.close_expired_writers(now_timestamp_ns()?)?;
                 }
                 _ = image_tick.tick(), if periodic_images_enabled() => {
@@ -215,49 +229,28 @@ impl CategoryApp {
                 }
                 refresh = recv_refresh(&mut config_refresh) => {
                     if let Some(new_config) = refresh {
-                        self.refresh_config(&mut ws, new_config).await?;
+                        self.refresh_config(&mut lanes, new_config).await?;
                     } else {
                         config_refresh = None;
                     }
                 }
                 _ = heartbeat.tick() => {
-                    ws.send(Message::Text("ping".into()))
-                        .await
-                        .with_context(|| format!("failed to send Bitget {} ping", self.category.as_str()))?;
+                    for lane in &mut lanes {
+                        let Some(link) = lane.link() else { continue };
+                        let ping = Message::Text("ping".into());
+                        if let Err(error) = limit_write(self.send(&mut link.ws, ping, "ping")).await {
+                            self.lose(lane, error)?;
+                        }
+                    }
                 }
-                message = ws.next(),
+                (index, event) = next_event(&mut lanes, first_lane),
                     if !images_due || frame_turns < MAX_FRAME_TURNS_BEFORE_IMAGE =>
                 {
                     if images_due {
                         frame_turns += 1;
                     }
-                    let mut ready = ReadyFrames::new();
-                    let mut frame = (message, receive_clock.last_read_ns());
-                    loop {
-                        let (message, received_timestamp_ns) = frame;
-                        let Some(message) = message else {
-                            bail!("Bitget websocket closed for {}", self.category.as_str());
-                        };
-                        last_message = Instant::now();
-                        match message.context("Bitget websocket error")? {
-                            Message::Text(text) => self.handle_text(&text, received_timestamp_ns)?,
-                            Message::Binary(bytes) => {
-                                self.handle_binary(&bytes, received_timestamp_ns)?
-                            }
-                            // Answered below, once the frames read with it
-                            // are published.
-                            Message::Ping(payload) => pong = Some(Message::Pong(payload)),
-                            Message::Close(frame) => bail!(
-                                "Bitget {} websocket closed by the venue: {frame:?}",
-                                self.category.as_str()
-                            ),
-                            Message::Pong(_) | Message::Frame(_) => {}
-                        }
-                        let Some(next) = ready.next(&mut ws, &receive_clock) else {
-                            break;
-                        };
-                        frame = (next.message, next.received_ns);
-                    }
+                    first_lane = (index + 1) % lanes.len();
+                    self.handle_event(&mut lanes[index], event).await?;
                 }
                 // Last, so an image waits for every frame that is ready.
                 // Yielding first lets the runtime poll the sockets, without
@@ -267,7 +260,7 @@ impl CategoryApp {
                     images_due = self.write_next_due_image(now_timestamp_ns()?)?;
                 }
             }
-            self.finish_turn(&mut ws, pong).await?;
+            self.finish_turns(&mut lanes).await?;
         }
         if images_due {
             self.write_due_images(now_timestamp_ns()?)?;
@@ -276,93 +269,301 @@ impl CategoryApp {
         Ok(())
     }
 
+    /// Open every lane and subscribe what it carries.
+    async fn connect(&mut self) -> Result<Vec<Lane<Carries>>> {
+        let venue = format!("Bitget {}", self.category.as_str());
+        let opening = self.trade_connection.lanes().iter().map(|&carries| {
+            Lane::open(carries, venue.clone(), carries.name(), self.ws_url.clone())
+        });
+        let mut lanes = try_join_all(opening).await?;
+        for lane in &mut lanes {
+            self.subscribe_all(lane).await?;
+        }
+        Ok(lanes)
+    }
+
+    /// Subscribe every market recorded, hot-added ones included.
+    async fn subscribe_all(&mut self, lane: &mut Lane<Carries>) -> Result<()> {
+        let symbols: Vec<String> = self.markets.keys().cloned().collect();
+        let carries = lane.kind;
+        match lane.link() {
+            Some(link) => limit_write(self.subscribe(&mut link.ws, carries, &symbols)).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn handle_event(&mut self, lane: &mut Lane<Carries>, event: LaneEvent) -> Result<()> {
+        let handled = match event {
+            LaneEvent::Frame(first) => lane.drain(first, |message, read_ns| {
+                self.handle_message(message, read_ns)
+            }),
+            LaneEvent::Reconnected => self.resume(lane).await,
+            LaneEvent::GaveUp(error) => return Err(error),
+        };
+        match handled {
+            Ok(()) => Ok(()),
+            Err(error) => self.lose(lane, error),
+        }
+    }
+
+    /// Subscribe a lane that is connected again.
+    async fn resume(&mut self, lane: &mut Lane<Carries>) -> Result<()> {
+        self.subscribe_all(lane).await?;
+        let restored_at_ns = now_timestamp_ns()?;
+        if lane.kind.has_trades() {
+            for market in self.markets.values_mut() {
+                market.trades.restored(restored_at_ns);
+            }
+        }
+        self.report(json!({
+            "event": "bitget_connection_restored",
+            "category": self.category.as_str(),
+            "connection": lane.name(),
+            "restored_at_ns": restored_at_ns,
+        }));
+        Ok(())
+    }
+
+    /// Reconnect a lane `error` ended, emptying only what it fed, or return
+    /// the error to stop with.
+    fn lose(&mut self, lane: &mut Lane<Carries>, error: anyhow::Error) -> Result<()> {
+        let carries = lane.kind;
+        let reason = format!("{error:#}");
+        let lost_at_ns = now_timestamp_ns()?.max(self.last_received_ns);
+        let reconnecting = lane.lose(error);
+        self.report(json!({
+            "event": "bitget_connection_lost",
+            "category": self.category.as_str(),
+            "connection": lane.name(),
+            "lost_at_ns": lost_at_ns,
+            "reason": reason,
+        }));
+        if carries.has_trades() {
+            self.note_lost_trades(lost_at_ns, &reason);
+        }
+        reconnecting?;
+        self.subscriptions.forget(carries);
+        self.resubscribe.retain(|due| !carries.has(due.topic));
+        if carries.has_books() {
+            self.last_received_ns = lost_at_ns;
+            self.forget_books(lost_at_ns)?;
+        }
+        Ok(())
+    }
+
+    /// Report the last trade recorded in every market.
+    fn note_lost_trades(&mut self, lost_at_ns: i64, reason: &str) {
+        let mut lines = Vec::with_capacity(self.markets.len());
+        for (symbol, market) in &mut self.markets {
+            market.trades.lost(lost_at_ns, reason);
+            lines.push(json!({
+                "event": "bitget_trades_lost",
+                "category": self.category.as_str(),
+                "symbol": symbol,
+                "lost_at_ns": lost_at_ns,
+                "reason": reason,
+                "last_trade_id": market.trades.last_trade_id(),
+            }));
+        }
+        for line in lines {
+            self.report(line);
+        }
+    }
+
+    /// Forget the lost connection's books: an empty `Snapshot`, published at
+    /// once, for each market that had one, until the new connection seeds it.
+    fn forget_books(&mut self, now_ns: i64) -> Result<()> {
+        for market in self.markets.values_mut() {
+            market.consecutive_gaps.clear();
+            let cleared = market.book.invalidate_all();
+            market.emit_merged_update(cleared, false, now_ns, None, now_ns, None)?;
+        }
+        self.flush_live()
+    }
+
+    /// Print one line for whoever reads the log, or a program that does.
+    fn report(&mut self, line: serde_json::Value) {
+        eprintln!("{line}");
+        #[cfg(test)]
+        self.reports.push(line);
+    }
+
+    /// Report every subscription the venue has left unacknowledged too long,
+    /// and ask again for those that send nothing either.
+    fn check_acknowledgements(&mut self) {
+        for overdue in self.subscriptions.overdue(Instant::now()) {
+            self.report(json!({
+                "event": "bitget_unacked_topic",
+                "category": self.category.as_str(),
+                "symbol": overdue.symbol,
+                "topic": overdue.topic.as_str(),
+                "requests": overdue.requests,
+                "has_data": overdue.has_data,
+                "action": if overdue.has_data { "none" } else { "resubscribe" },
+            }));
+            if !overdue.has_data {
+                self.resubscribe_after(&overdue.symbol, overdue.topic, Duration::ZERO);
+            }
+        }
+    }
+
+    /// Publish what the turn gathered, then write what each lane is owed.
+    async fn finish_turns(&mut self, lanes: &mut [Lane<Carries>]) -> Result<()> {
+        self.flush_live()?;
+        for lane in lanes {
+            let carries = lane.kind;
+            let Some(link) = lane.link() else { continue };
+            let pong = link.pong.take();
+            if pong.is_none() && !self.has_resubscribe_due(carries) {
+                continue;
+            }
+            let written = limit_write(self.finish_turn(&mut link.ws, carries, pong)).await;
+            if let Err(error) = written {
+                self.lose(lane, error)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Publish what the turn gathered, then write to the venue: sending waits
     /// on the socket, which no decoded update may wait on.
-    async fn finish_turn<S>(&mut self, ws: &mut S, pong: Option<Message>) -> Result<()>
+    async fn finish_turn<S>(
+        &mut self,
+        ws: &mut S,
+        carries: Carries,
+        pong: Option<Message>,
+    ) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
         self.flush_live()?;
         if let Some(pong) = pong {
-            ws.send(pong).await.context("failed to send Bitget pong")?;
+            self.send(ws, pong, "pong").await?;
         }
-        self.resubscribe_lost_books(ws).await
+        self.resubscribe_due(ws, carries).await
     }
 
-    async fn subscribe<S>(&self, ws: &mut S, symbols: &[String]) -> Result<()>
+    async fn subscribe<S>(&mut self, ws: &mut S, carries: Carries, symbols: &[String]) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
-        let inst_type = self.category.ws_inst_type();
-        let mut args = Vec::with_capacity(symbols.len() * (self.book_channels.len() + 1));
-        for symbol in symbols {
-            for &channel in &self.book_channels {
-                args.push(json!({
-                    "instType": inst_type,
-                    "topic": channel.as_str(),
-                    "symbol": symbol,
-                }));
-            }
-            args.push(json!({
-                "instType": inst_type,
-                "topic": "publicTrade",
-                "symbol": symbol,
-            }));
-        }
+        let topics: Vec<(String, Topic)> = symbols
+            .iter()
+            .flat_map(|symbol| {
+                carries
+                    .topics(&self.book_channels)
+                    .map(|topic| (symbol.clone(), topic))
+            })
+            .collect();
         // Keep each subscribe frame well below Bitget's 4096-byte frame limit.
-        for chunk in args.chunks(20) {
-            self.send_ws(ws, json!({ "op": "subscribe", "args": chunk }))
-                .await?;
+        for chunk in topics.chunks(20) {
+            self.request(ws, "subscribe", chunk).await?;
         }
         Ok(())
     }
 
-    async fn resubscribe_lost_books<S>(&mut self, ws: &mut S) -> Result<()>
+    /// Queue `topic` to be subscribed afresh once `delay` has passed, unless
+    /// it is queued already.
+    fn resubscribe_after(&mut self, symbol: &str, topic: Topic, delay: Duration) {
+        let queued = |due: &Resubscribe| due.topic == topic && due.symbol == symbol;
+        if !self.resubscribe.iter().any(queued) {
+            self.resubscribe.push(Resubscribe {
+                symbol: symbol.to_owned(),
+                topic,
+                due: Instant::now() + delay,
+            });
+        }
+    }
+
+    fn has_resubscribe_due(&self, carries: Carries) -> bool {
+        !self.resubscribe.is_empty() && {
+            let now = Instant::now();
+            let mut queue = self.resubscribe.iter();
+            queue.any(|entry| entry.due <= now && carries.has(entry.topic))
+        }
+    }
+
+    /// Subscribe afresh what is due on this connection. A book is unsubscribed
+    /// first, so the venue sends a new snapshot; trades have none, and
+    /// unsubscribing could only lose some.
+    async fn resubscribe_due<S>(&mut self, ws: &mut S, carries: Carries) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
         if self.resubscribe.is_empty() {
             return Ok(());
         }
-        let entries = std::mem::take(&mut self.resubscribe);
-        let inst_type = self.category.ws_inst_type();
-        let args: Vec<serde_json::Value> = entries
-            .iter()
-            .map(|(symbol, channel)| {
-                json!({
-                    "instType": inst_type,
-                    "topic": channel.as_str(),
-                    "symbol": symbol,
-                })
-            })
+        let now = Instant::now();
+        let topics: Vec<(String, Topic)> = self
+            .resubscribe
+            .extract_if(.., |entry| entry.due <= now && carries.has(entry.topic))
+            .map(|entry| (entry.symbol, entry.topic))
             .collect();
-        for chunk in args.chunks(20) {
-            self.send_ws(ws, json!({ "op": "unsubscribe", "args": chunk }))
-                .await?;
-            self.send_ws(ws, json!({ "op": "subscribe", "args": chunk }))
-                .await?;
+        for chunk in topics.chunks(20) {
+            let books: Vec<_> = chunk
+                .iter()
+                .filter(|(_, topic)| *topic != Topic::Trades)
+                .cloned()
+                .collect();
+            if !books.is_empty() {
+                self.request(ws, "unsubscribe", &books).await?;
+            }
+            self.request(ws, "subscribe", chunk).await?;
         }
         Ok(())
     }
 
-    async fn send_ws<S>(&self, ws: &mut S, body: serde_json::Value) -> Result<()>
+    /// Send one request about `topics`, and expect an acknowledgement of each
+    /// it subscribes.
+    async fn request<S>(
+        &mut self,
+        ws: &mut S,
+        op: &'static str,
+        topics: &[(String, Topic)],
+    ) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
-        ws.send(Message::Text(body.to_string().into()))
-            .await
-            .with_context(|| format!("failed to send Bitget {} request", self.category.as_str()))
+        let inst_type = self.category.ws_inst_type();
+        let args: Vec<_> = topics
+            .iter()
+            .map(|(symbol, topic)| {
+                json!({"instType": inst_type, "topic": topic.as_str(), "symbol": symbol})
+            })
+            .collect();
+        let body = json!({ "op": op, "args": args }).to_string();
+        self.send(ws, Message::Text(body.into()), "request").await?;
+        if op == "subscribe" {
+            let now = Instant::now();
+            for (symbol, topic) in topics {
+                self.subscriptions.asked(symbol, *topic, now);
+            }
+        }
+        Ok(())
     }
 
-    async fn refresh_config<S>(&mut self, ws: &mut S, new_config: Config) -> Result<()>
+    async fn send<S>(&self, ws: &mut S, message: Message, what: &str) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
+        ws.send(message)
+            .await
+            .with_context(|| format!("failed to send Bitget {} {what}", self.category.as_str()))
+    }
+
+    /// Record the markets `new_config` adds. A lane that is down subscribes
+    /// them with the rest once it is connected again.
+    async fn refresh_config(
+        &mut self,
+        lanes: &mut [Lane<Carries>],
+        new_config: Config,
+    ) -> Result<()> {
         if new_config.ws_url_for(self.category) != self.ws_url
             || new_config.book_channels != self.book_channels
+            || new_config.trade_connection != self.trade_connection
         {
             eprintln!(
-                "Bitget websocket or book channels changed; restart required to apply settings"
+                "Bitget websocket, book channels or trade connection changed; restart required to apply settings"
             );
             return Ok(());
         }
@@ -397,7 +598,14 @@ impl CategoryApp {
             self.markets.insert(symbol.clone(), runtime);
             added_symbols.push(symbol);
         }
-        self.subscribe(ws, &added_symbols).await?;
+        for lane in lanes {
+            let carries = lane.kind;
+            let Some(link) = lane.link() else { continue };
+            let subscribed = self.subscribe(&mut link.ws, carries, &added_symbols);
+            if let Err(error) = limit_write(subscribed).await {
+                self.lose(lane, error)?;
+            }
+        }
         eprintln!(
             "hot-added Bitget {} markets: {}",
             self.category.as_str(),
@@ -406,12 +614,25 @@ impl CategoryApp {
         Ok(())
     }
 
-    fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
+    /// Handle a text or binary frame. Rows are archived in the order they were
+    /// received, so a frame one lane read before what another just recorded
+    /// takes the later time.
+    fn handle_message(&mut self, message: Message, read_ns: i64) -> Result<Handled> {
+        self.last_received_ns = self.last_received_ns.max(read_ns);
+        let received_ns = self.last_received_ns;
+        match message {
+            Message::Text(text) => self.handle_text(&text, received_ns),
+            Message::Binary(bytes) => self.handle_binary(&bytes, received_ns),
+            _ => Ok(Handled::Control),
+        }
+    }
+
+    fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<Handled> {
         let parsed = parse_message(text)?;
         self.handle_parsed(parsed, received_timestamp_ns)
     }
 
-    fn handle_binary(&mut self, bytes: &[u8], received_timestamp_ns: i64) -> Result<()> {
+    fn handle_binary(&mut self, bytes: &[u8], received_timestamp_ns: i64) -> Result<Handled> {
         if self.ws_url.contains("/sbe") {
             let parsed = sbe::parse_sbe_message(bytes)?;
             self.handle_parsed(parsed, received_timestamp_ns)
@@ -422,19 +643,40 @@ impl CategoryApp {
         }
     }
 
-    fn handle_parsed(&mut self, parsed: ParsedMessage, received_timestamp_ns: i64) -> Result<()> {
+    fn handle_parsed(&mut self, parsed: ParsedMessage, received_ns: i64) -> Result<Handled> {
         match parsed {
-            ParsedMessage::Control => Ok(()),
+            ParsedMessage::Control => Ok(Handled::Control),
+            ParsedMessage::Subscribed {
+                venue_symbol,
+                topic,
+            } => {
+                self.subscriptions.acked(&venue_symbol, topic);
+                Ok(Handled::Control)
+            }
             ParsedMessage::Error(err) => {
                 bail!("Bitget {} websocket error: {err}", self.category.as_str())
             }
             ParsedMessage::Books(books) => {
+                let handled = Handled::batch_of(&books);
                 for book in books {
-                    self.handle_book(book, received_timestamp_ns)?;
+                    // An update of an incremental channel may be the end of
+                    // the subscription before this one.
+                    if book.snapshot {
+                        let topic = Topic::Book(book.channel);
+                        self.subscriptions.has_data(&book.venue_symbol, topic);
+                    }
+                    self.handle_book(book, received_ns)?;
                 }
-                Ok(())
+                Ok(handled)
             }
-            ParsedMessage::Trades(trades) => self.handle_trades(trades, received_timestamp_ns),
+            ParsedMessage::Trades(trades) => {
+                let handled = Handled::batch_of(&trades);
+                if let Some(trade) = trades.first() {
+                    self.subscriptions
+                        .has_data(&trade.venue_symbol, Topic::Trades);
+                }
+                self.handle_trades(trades, received_ns).map(|()| handled)
+            }
         }
     }
 
@@ -493,42 +735,48 @@ impl CategoryApp {
                 let got_pseq = got_prev.unwrap_or(-1);
                 let gaps = market.consecutive_gaps.entry(update.channel).or_insert(0);
                 *gaps += 1;
-                if *gaps >= MAX_CONSECUTIVE_GAPS {
-                    bail!(
-                        "Bitget {} {} {} hit {} consecutive sequence gaps (expected pseq={expected_prev}, got pseq={got_pseq}, seq={})",
-                        self.category.as_str(),
-                        update.venue_symbol,
-                        update.channel.as_str(),
-                        *gaps,
-                        update.seq
-                    );
-                }
+                let gaps = *gaps;
+                let rebuild = gaps >= GAPS_BEFORE_REBUILD;
                 eprintln!(
-                    "Bitget {} {} {} sequence gap ({}/{}): expected pseq={expected_prev}, got pseq={got_pseq} (seq={}); resubscribing",
+                    "Bitget {} {} {} sequence gap ({gaps} in a row): expected pseq={expected_prev}, got pseq={got_pseq} (seq={}); {}",
                     self.category.as_str(),
                     update.venue_symbol,
                     update.channel.as_str(),
-                    *gaps,
-                    MAX_CONSECUTIVE_GAPS,
-                    update.seq
+                    update.seq,
+                    if rebuild {
+                        "rebuilding the market"
+                    } else {
+                        "resubscribing"
+                    },
                 );
-                let merged = market.book.invalidate_depth(depth)?;
+                let merged = if rebuild {
+                    market.book.invalidate_all()
+                } else {
+                    market.book.invalidate_depth(depth)?
+                };
                 if !market.book.is_started() {
                     market.next_image_ns = None;
                     market.last_book_received_ns = None;
                 }
-                let entry = (update.venue_symbol, update.channel);
-                if !self.resubscribe.contains(&entry) {
-                    self.resubscribe.push(entry);
-                }
-                return market.emit_merged_update(
+                market.emit_merged_update(
                     merged,
                     false,
                     update.timestamp_ns,
                     update.event_timestamp_ns,
                     received_timestamp_ns,
                     None,
-                );
+                )?;
+                if rebuild {
+                    let delay = rebuild_delay(gaps - GAPS_BEFORE_REBUILD);
+                    for channel in self.book_channels.clone() {
+                        let topic = Topic::Book(channel);
+                        self.resubscribe_after(&update.venue_symbol, topic, delay);
+                    }
+                } else {
+                    let topic = Topic::Book(update.channel);
+                    self.resubscribe_after(&update.venue_symbol, topic, Duration::ZERO);
+                }
+                return Ok(());
             }
             Some(PrevSequenceCheck::Apply) => {
                 market.consecutive_gaps.insert(update.channel, 0);
@@ -554,6 +802,7 @@ impl CategoryApp {
         trades: Vec<ParsedTrade>,
         received_timestamp_ns: i64,
     ) -> Result<()> {
+        let mut gaps = Vec::new();
         for trade in trades {
             if trade.timestamp_ns < self.min_event_timestamp_ns {
                 continue;
@@ -561,6 +810,9 @@ impl CategoryApp {
             let Some(market) = self.markets.get_mut(&trade.venue_symbol) else {
                 continue;
             };
+            if let Some(gap) = market.trades.recorded(&trade.trade_id) {
+                gaps.push((trade.venue_symbol, gap));
+            }
             market.append_event(
                 trade.timestamp_ns,
                 trade.event_timestamp_ns,
@@ -574,6 +826,14 @@ impl CategoryApp {
                     extra: (),
                 },
             )?;
+        }
+        for (symbol, gap) in gaps {
+            self.report(json!({
+                "event": "bitget_trades_resumed",
+                "category": self.category.as_str(),
+                "symbol": symbol,
+                "gap": gap,
+            }));
         }
         Ok(())
     }
@@ -637,10 +897,19 @@ impl CategoryApp {
     }
 }
 
+/// The wait before a market's rebuild, given how many it had just before.
+fn rebuild_delay(rebuilds: u32) -> Duration {
+    match rebuilds.checked_sub(1) {
+        Some(doublings) => (REBUILD_DELAY * (1 << doublings.min(6))).min(MAX_REBUILD_DELAY),
+        None => Duration::ZERO,
+    }
+}
+
 struct MarketRuntime {
     config: MarketConfig,
     book: MergedBook,
     consecutive_gaps: HashMap<BookChannel, u32>,
+    trades: TradeTail,
     next_image_ns: Option<i64>,
     last_book_received_ns: Option<i64>,
     live: LiveBatcher,
@@ -698,6 +967,7 @@ impl MarketRuntime {
             config,
             book: MergedBook::new(depth_specs),
             consecutive_gaps: HashMap::new(),
+            trades: TradeTail::default(),
             next_image_ns: None,
             last_book_received_ns: None,
             live,

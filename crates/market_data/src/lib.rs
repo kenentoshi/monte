@@ -63,6 +63,7 @@ pub mod qfex;
 mod quantity_scaling;
 pub mod recorded_instruments;
 pub mod recorder_common;
+mod recorder_lanes;
 mod recorder_websocket;
 pub mod replay;
 mod rotating_writer;

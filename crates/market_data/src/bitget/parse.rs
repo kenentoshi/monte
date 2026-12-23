@@ -2,6 +2,7 @@
 //! `books5` / `books50` / `books` and `publicTrade`).
 
 use super::config::BookChannel;
+use super::subscriptions::Topic;
 use crate::level_events::{Level, LevelChange, LevelPayload};
 use crate::recorder_common::{
     WsLevel, parse_buy_sell_side, parse_decimal_f64, raw_field, raw_str, timestamp_ms_to_ns,
@@ -15,8 +16,10 @@ pub(crate) type BitgetPayload = LevelPayload<()>;
 
 #[derive(Debug)]
 pub(crate) enum ParsedMessage {
-    /// Subscription acknowledgement, pong, or other control frame with no market data.
+    /// Pong, unsubscribe acknowledgement, or other control frame with no market data.
     Control,
+    /// Venue acknowledged a subscription to a topic the recorder knows.
+    Subscribed { venue_symbol: String, topic: Topic },
     /// Venue reported an error on a request (e.g. invalid symbol or topic).
     Error(String),
     /// One or more order-book snapshots (`action: "snapshot"`) or incremental diffs (`action: "update"`).
@@ -160,6 +163,20 @@ fn parse_levels(raw: &[WsLevel<'_>], field: &str) -> Result<Vec<Level>> {
     Ok(levels)
 }
 
+fn parse_subscribed(arg: Option<&WsArg<'_>>) -> ParsedMessage {
+    let topic = arg
+        .and_then(|arg| arg.topic)
+        .and_then(raw_str)
+        .and_then(|name| Topic::parse(&name));
+    match (arg.and_then(|arg| arg.symbol), topic) {
+        (Some(symbol), Some(topic)) => ParsedMessage::Subscribed {
+            venue_symbol: symbol.to_string(),
+            topic,
+        },
+        _ => ParsedMessage::Control,
+    }
+}
+
 pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
     let trimmed = text.trim();
     if trimmed == "pong" || trimmed == "ping" {
@@ -170,7 +187,7 @@ pub(crate) fn parse_message(text: &str) -> Result<ParsedMessage> {
 
     if let Some(event) = env.event.and_then(raw_str) {
         return match event.as_ref() {
-            "subscribe" | "unsubscribe" => Ok(ParsedMessage::Control),
+            "subscribe" => Ok(parse_subscribed(env.arg.as_ref())),
             "error" => {
                 let code = env
                     .code

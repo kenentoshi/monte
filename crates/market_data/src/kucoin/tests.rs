@@ -1,5 +1,6 @@
 use super::*;
 use crate::recorder_common::{AvroCodecChoice, now_timestamp_ns};
+use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::replay::HistoricalMarketDataReader;
 use crate::sequenced_obu::{CategoryApp, MarketConfig, ObuConfig};
 use apache_avro::{Reader, Schema, types::Value};
@@ -517,6 +518,8 @@ async fn resubscribes_on_sequence_gap_and_exits_after_three_consecutive_gaps() {
 
 #[tokio::test]
 async fn exits_with_error_on_websocket_close_frame() {
+    // With in-process reconnects off, a Close frame ends the recorder.
+    let _env = crate::test_env::env_guard(&[(RECONNECT_LIMIT_ENV, Some("0"))]);
     let root = temp_dir("ws-close");
     let data_dir = root.join("kucoin");
 
