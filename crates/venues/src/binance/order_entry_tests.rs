@@ -1,6 +1,9 @@
 //! End-to-end tests of Binance Spot and USD-M perpetual order entry against a
 //! local fake Binance server (HTTP REST + WebSocket API + USD-M User Data Stream).
 
+mod gate;
+mod interleavings;
+
 use super::live::{
     BinanceLiveConfig, RecoveryLimits, spawn_live_venue_rotating, spawn_live_venue_with,
 };
@@ -71,6 +74,29 @@ struct FakeState {
     /// one connects (a planned rotation), before the new one carries events.
     event_on_old_at_reconnect: Option<Value>,
     cancel_all_calls: usize,
+    /// Each REST request, and each order or cancel over the WebSocket API, as
+    /// it came in.
+    log: Vec<(Instant, String)>,
+    /// The next `order.place` gets no answer, and is kept here.
+    next_place_lost: bool,
+    lost_place: Option<Value>,
+    /// The status line `countdownCancelAll` is refused with.
+    countdown_refused: Option<&'static str>,
+    cancel_all_refused: bool,
+    /// Cancel-all reports success but leaves the orders on the book.
+    cancel_all_ignored: bool,
+    exchange_info_refused: bool,
+    commission_refused: bool,
+    /// What the account pays, maker and taker, as a share of notional.
+    commission: (String, String),
+    perp_min_notional: String,
+    portfolio_margin: bool,
+    portfolio_margin_retail: bool,
+    /// BNBUSDT's close in every minute.
+    bnb_close: Option<String>,
+    /// Keep the answers to `order.cancel` in `held_answers` for now.
+    hold_cancel_answers: bool,
+    held_answers: Vec<String>,
     ws_api_tx: Option<mpsc::UnboundedSender<String>>,
     user_stream_tx: Option<mpsc::UnboundedSender<String>>,
     drop_ws_api_tx: Option<mpsc::UnboundedSender<()>>,
@@ -93,6 +119,8 @@ impl FakeBinance {
             spot_quote_balance: "100000.0".into(),
             next_oid: 1000,
             next_tid: 5000,
+            commission: ("0.0002".into(), "0.0004".into()),
+            perp_min_notional: "100".into(),
             ..FakeState::default()
         }));
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
@@ -169,6 +197,8 @@ impl FakeBinance {
             usdm_user_stream_url: user_stream,
             api_key: "test_api_key".into(),
             api_secret: "test_api_secret".into(),
+            reduce_only_exempt: false,
+            live_gate: None,
         }
     }
 
@@ -216,7 +246,71 @@ async fn handle_rest(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
         .filter_map(|kv| kv.split_once('='))
         .collect();
 
+    {
+        let countdown = params
+            .get("countdownTime")
+            .map(|ms| format!(" {ms}"))
+            .unwrap_or_default();
+        let entry = format!("{method} {path}{countdown}");
+        state.lock().unwrap().log.push((Instant::now(), entry));
+    }
+
     let (status, body) = match (method, path) {
+        ("GET", "/fapi/v1/exchangeInfo") if state.lock().unwrap().exchange_info_refused => {
+            ("503 Service Unavailable", json!({"code": -1001, "msg": "Internal error."}))
+        }
+        ("POST", "/fapi/v1/countdownCancelAll") => match state.lock().unwrap().countdown_refused {
+            Some(status) => (status, json!({"code": -1003, "msg": "refused"})),
+            None => (
+                "200 OK",
+                json!({"symbol": params["symbol"], "countdownTime": params["countdownTime"]}),
+            ),
+        },
+        ("GET", "/fapi/v1/commissionRate") => {
+            let s = state.lock().unwrap();
+            if s.commission_refused {
+                ("503 Service Unavailable", json!({"code": -1001, "msg": "Internal error."}))
+            } else {
+                (
+                    "200 OK",
+                    json!({
+                        "symbol": "BTCUSDT",
+                        "makerCommissionRate": s.commission.0,
+                        "takerCommissionRate": s.commission.1
+                    }),
+                )
+            }
+        }
+        ("GET", "/sapi/v1/account/apiRestrictions") => {
+            let unified = state.lock().unwrap().portfolio_margin;
+            ("200 OK", json!({"enablePortfolioMarginTrading": unified}))
+        }
+        ("GET", "/sapi/v1/account/info") => {
+            let unified = state.lock().unwrap().portfolio_margin_retail;
+            ("200 OK", json!({"isPortfolioMarginRetailEnabled": unified}))
+        }
+        ("GET", "/fapi/v1/klines") => {
+            let start: u64 = params["startTime"].parse().unwrap();
+            let close = state.lock().unwrap().bnb_close.clone();
+            match close {
+                Some(close) if params["symbol"] == "BNBUSDT" && !params.contains_key("signature") => {
+                    ("200 OK", json!([[start, "1", "1", "1", close, "0", start + 59_999]]))
+                }
+                _ => ("400 Bad Request", json!({"code": -1121, "msg": "Invalid symbol."})),
+            }
+        }
+        ("DELETE", "/fapi/v1/order") => {
+            let cloid = params["origClientOrderId"];
+            let mut s = state.lock().unwrap();
+            s.open_orders.retain(|o| o.client_order_id != cloid);
+            match s.all_orders.get_mut(cloid) {
+                Some(order) => {
+                    order.status = "CANCELED".into();
+                    ("200 OK", json!({"clientOrderId": cloid, "status": "CANCELED"}))
+                }
+                None => ("400 Bad Request", json!({"code": -2011, "msg": "Unknown order sent."})),
+            }
+        }
         ("GET", "/api/v3/exchangeInfo") => (
             "200 OK",
             json!({
@@ -236,6 +330,11 @@ async fn handle_rest(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
         ("GET", "/fapi/v1/exchangeInfo") => (
             "200 OK",
             json!({
+                "rateLimits": [
+                    {"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 2400},
+                    {"rateLimitType": "ORDERS", "interval": "MINUTE", "intervalNum": 1, "limit": 1200},
+                    {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300}
+                ],
                 "symbols": [{
                     "symbol": "BTCUSDT",
                     "status": "TRADING",
@@ -246,7 +345,7 @@ async fn handle_rest(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
                     "filters": [
                         {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
                         {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
-                        {"filterType": "MIN_NOTIONAL", "notional": "100"}
+                        {"filterType": "MIN_NOTIONAL", "notional": state.lock().unwrap().perp_min_notional}
                     ]
                 }]
             }),
@@ -277,7 +376,11 @@ async fn handle_rest(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
         ("DELETE", "/api/v3/openOrders") | ("DELETE", "/fapi/v1/allOpenOrders") => {
             let mut s = state.lock().unwrap();
             s.cancel_all_calls += 1;
-            let sym = params.get("symbol").copied().unwrap_or("");
+            let sym = if s.cancel_all_ignored || s.cancel_all_refused {
+                "none"
+            } else {
+                params.get("symbol").copied().unwrap_or("")
+            };
             let cancelled: Vec<FakeOrder> = s
                 .open_orders
                 .iter()
@@ -316,7 +419,11 @@ async fn handle_rest(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
                     );
                 }
             }
-            ("200 OK", json!({"code": 200, "msg": "done"}))
+            if s.cancel_all_refused {
+                ("503 Service Unavailable", json!({"code": -1001, "msg": "Internal error."}))
+            } else {
+                ("200 OK", json!({"code": 200, "msg": "done"}))
+            }
         }
         ("GET", "/fapi/v2/account") => {
             let pos = state.lock().unwrap().perp_position.clone();
@@ -463,6 +570,16 @@ async fn handle_ws_api(stream: TcpStream, state: Arc<Mutex<FakeState>>) {
                     Some(Ok(Message::Text(text))) => {
                         let req: Value = serde_json::from_str(&text).unwrap();
                         let reply = process_ws_api_request(&req, &state);
+                        if reply.is_null() {
+                            continue;
+                        }
+                        if req["method"] == "order.cancel" {
+                            let mut s = state.lock().unwrap();
+                            if s.hold_cancel_answers {
+                                s.held_answers.push(reply.to_string());
+                                continue;
+                            }
+                        }
                         if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
                             break;
                         }
@@ -490,6 +607,11 @@ fn process_ws_api_request(req: &Value, state: &Arc<Mutex<FakeState>>) -> Value {
     let method = req["method"].as_str().unwrap_or("");
     let params = &req["params"];
     let mut s = state.lock().unwrap();
+    s.log.push((Instant::now(), method.to_owned()));
+    if method == "order.place" && std::mem::take(&mut s.next_place_lost) {
+        s.lost_place = Some(params.clone());
+        return Value::Null;
+    }
 
     match method {
         "userDataStream.subscribe.signature" => {
@@ -1347,7 +1469,7 @@ fn perp_modify_sends_total_orig_qty_and_handles_racing_pre_modify_fills() {
     //    still 0.005, so CancelAccepted must wait for the delayed 0.001 fill.
     let cxl_req = orders
         .prepare_cancel(
-            &cancel("p2", "BINANCE.BTCUSDTP", Side::Buy),
+            &InternalOrderId::from("p2"),
             7_000,
             1_700_000_000_040,
         )
@@ -2190,7 +2312,7 @@ fn ambiguous_cancel_modify_and_cancel_all_replies_trigger_recovery() {
         .unwrap();
     let cxl = orders
         .prepare_cancel(
-            &cancel("c1", "BINANCE.BTCUSDT", Side::Buy),
+            &InternalOrderId::from("c1"),
             2_000,
             1_700_000_000_002,
         )

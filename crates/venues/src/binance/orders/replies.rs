@@ -26,6 +26,9 @@ impl BinanceOrders {
             InflightRequest::Cancel { internal_order_id } => {
                 Ok(self.on_cancel_reply(&internal_order_id, status, msg, now_ns))
             }
+            InflightRequest::Sweep { internal_order_id } => {
+                Ok(self.on_sweep_reply(&internal_order_id, status, msg, now_ns))
+            }
             InflightRequest::Modify {
                 parent_id,
                 child_id,
@@ -156,14 +159,62 @@ impl BinanceOrders {
             order.cancel_early = false;
             return Vec::new();
         }
-        order.cancel = CancelState::None;
-        order.cancel_early = false;
+        order.cancel_refused();
         vec![VenueEvent::local(OrderEvent::CancelRejected {
             timestamp: now_ns,
             internal_order_id: internal_order_id.clone(),
             reason: classify_reject(code, &err_msg, true),
             transaction_hash: None,
         })]
+    }
+
+    /// The reply to a cancel the session sent by itself. A refusal is not
+    /// reported, for the order manager asked for nothing; an order still on
+    /// the book is swept again.
+    fn on_sweep_reply(
+        &mut self,
+        internal_order_id: &InternalOrderId,
+        status: u64,
+        msg: &Value,
+        now_ns: Timestamp,
+    ) -> Vec<VenueEvent> {
+        let Some(order) = self.orders.get_mut(internal_order_id) else {
+            return Vec::new();
+        };
+        order.sweeping = false;
+        if order.terminal {
+            return Vec::new();
+        }
+        let (kind, cloid) = (order.end_kind(), order.client_order_id.clone());
+        if status == 200 {
+            let cum_filled = self.cum_filled_for(&cloid);
+            let result = &msg["result"];
+            let venue_ms = result["transactTime"]
+                .as_u64()
+                .or_else(|| result["updateTime"].as_u64());
+            let ending = Ending {
+                kind,
+                venue_filled: result["executedQty"]
+                    .as_str()
+                    .and_then(|s| self.units.qty_from_str(s).ok())
+                    .unwrap_or(cum_filled),
+                at: Stamp::from_ms(venue_ms, now_ns),
+            };
+            let order = self.orders.get_mut(internal_order_id).expect("checked above");
+            order.ending = Some(ending);
+            return self
+                .maybe_flush_ending(internal_order_id)
+                .into_iter()
+                .collect();
+        }
+        let (code, err_msg) = parse_error(msg, status);
+        if is_ambiguous_reply(status, code) {
+            self.needs_recovery = Some(format!(
+                "Binance order.cancel ambiguous reply for {internal_order_id} \
+                 (status={status}, code={code}): {err_msg}; reconciling"
+            ));
+        }
+        Vec::new()
     }
 
     fn on_modify_reply(
@@ -411,7 +462,7 @@ impl BinanceOrders {
             if let Some(order) = self.orders.get_mut(id)
                 && !order.terminal
             {
-                order.cancel = CancelState::None;
+                order.cancel_refused();
                 events.push(VenueEvent::local(OrderEvent::CancelRejected {
                     timestamp: now_ns,
                     internal_order_id: id.clone(),
@@ -448,7 +499,7 @@ impl BinanceOrders {
                     if let Some(order) = self.orders.get_mut(id)
                         && !order.terminal
                     {
-                        order.cancel = CancelState::None;
+                        order.cancel_refused();
                         events.push(VenueEvent::local(OrderEvent::CancelRejected {
                             timestamp: now_ns,
                             internal_order_id: id.clone(),
@@ -680,7 +731,7 @@ impl BinanceOrders {
         };
         if let Some(parent) = self.orders.get_mut(parent_id) {
             parent.pending_replace = None;
-            parent.cancel = CancelState::None;
+            parent.cancel_refused();
             if !parent.terminal {
                 events.push(VenueEvent::local(OrderEvent::CancelRejected {
                     timestamp: now_ns,

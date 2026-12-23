@@ -29,8 +29,8 @@ pub enum NetworkConfig {
 }
 
 pub use binance::{
-    BinanceCategoryConfig, BinanceNetworkConfig, BinanceVenueConfig, DEFAULT_BINANCE_API_KEY_ENV,
-    DEFAULT_BINANCE_API_SECRET_ENV,
+    BinanceCategoryConfig, BinanceFuturesLineConfig, BinanceLiveGateConfig, BinanceNetworkConfig,
+    BinanceVenueConfig, DEFAULT_BINANCE_API_KEY_ENV, DEFAULT_BINANCE_API_SECRET_ENV,
 };
 pub use bitget::{BitgetDeadManSwitchConfig, BitgetPrivateWsModeConfig, BitgetVenueConfig};
 pub use bybit::{

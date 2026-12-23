@@ -265,7 +265,11 @@ Polymarket, QFEX, Kalshi, or Travix venue shares its key with nothing.
   or `perp`, inferred from `instrument` when omitted), `leverage` (perp only),
   `target_base_quantity` (spot only), and optionally `network`,
   `shutdown_grace_secs`, `api_key_env` (default `BINANCE_API_KEY`), and
-  `api_secret_env` (default `BINANCE_API_SECRET`); see
+  `api_secret_env` (default `BINANCE_API_SECRET`). Perps also take
+  `futures_line` (`public` or `dedicated`), `reduce_only_exempt`, and
+  `live_gate` (`off` or `required`); with `required`, `maker_cost_bps` and
+  `taker_cost_bps` are required, and `fee_tolerance_bps`,
+  `dead_man_switch_countdown_ms`, and `dead_man_switch_refresh_ms` optional; see
   [Binance Live](../venues/order-entry/binance.md).
 - `Bitget`: `instrument` (`BITGET.<SYMBOL>P`; USDT-settled perpetuals only), `symbol`
   (such as `ETHUSDT`), `tick_size`, and `leverage` (a whole number >= 1); for the optional

@@ -49,6 +49,54 @@ pub struct BinanceVenueConfig {
     /// or Ed25519 PKCS#8 PEM); defaults to `BINANCE_API_SECRET`.
     #[serde(default)]
     pub api_secret_env: Option<String>,
+    /// USD-M perpetual only: which of Binance's endpoints to trade over.
+    /// Defaults to `public`.
+    #[serde(default)]
+    pub futures_line: Option<BinanceFuturesLineConfig>,
+    /// USD-M perpetual only: send a reduce-only order below the minimum
+    /// notional instead of refusing it locally. Defaults to `false`.
+    #[serde(default)]
+    pub reduce_only_exempt: Option<bool>,
+    /// USD-M perpetual only: `required` refuses to trade unless the dead-man
+    /// switch is armed and the account's commissions are no higher than
+    /// `maker_cost_bps` and `taker_cost_bps`. Defaults to `off`.
+    #[serde(default)]
+    pub live_gate: Option<BinanceLiveGateConfig>,
+    /// Maker commission the strategy was priced with, in basis points of
+    /// notional; a rebate is negative. Required with the live gate, as is
+    /// `taker_cost_bps`.
+    #[serde(default)]
+    pub maker_cost_bps: Option<f64>,
+    #[serde(default)]
+    pub taker_cost_bps: Option<f64>,
+    /// How far commissions may exceed the costs above, in basis points.
+    #[serde(default)]
+    pub fee_tolerance_bps: Option<f64>,
+    /// How long after the last renewal Binance cancels every open order.
+    /// Defaults to 30000.
+    #[serde(default)]
+    pub dead_man_switch_countdown_ms: Option<u64>,
+    /// How often the countdown is renewed. Defaults to 10000.
+    #[serde(default)]
+    pub dead_man_switch_refresh_ms: Option<u64>,
+}
+
+/// Which of Binance's USD-M endpoints a session trades over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BinanceFuturesLineConfig {
+    #[default]
+    Public,
+    /// The market-maker endpoints: mainnet only, for accounts Binance approved.
+    Dedicated,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BinanceLiveGateConfig {
+    #[default]
+    Off,
+    Required,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -62,6 +110,13 @@ pub type BinanceNetworkConfig = super::NetworkConfig;
 
 pub const DEFAULT_BINANCE_API_KEY_ENV: &str = "BINANCE_API_KEY";
 pub const DEFAULT_BINANCE_API_SECRET_ENV: &str = "BINANCE_API_SECRET";
+pub const DEFAULT_BINANCE_DMS_COUNTDOWN_MS: u64 = 30_000;
+pub const DEFAULT_BINANCE_DMS_REFRESH_MS: u64 = 10_000;
+/// Longest countdown: how long orders may outlive the process.
+const MAX_DMS_COUNTDOWN_MS: u64 = 120_000;
+const MIN_DMS_REFRESH_MS: u64 = 1_000;
+/// Opening stops with less than this left, so a renewal has to be due sooner.
+const MIN_DMS_SLACK_MS: u64 = 20_000;
 
 impl BinanceVenueConfig {
     /// Resolved category: explicit `category`, or inferred from `instrument`
@@ -84,6 +139,24 @@ impl BinanceVenueConfig {
 
     pub fn is_perp(&self) -> bool {
         self.resolved_category() == Some(BinanceCategoryConfig::Perp)
+    }
+
+    pub fn futures_line(&self) -> BinanceFuturesLineConfig {
+        self.futures_line.unwrap_or_default()
+    }
+
+    pub fn requires_live_gate(&self) -> bool {
+        self.live_gate == Some(BinanceLiveGateConfig::Required)
+    }
+
+    pub fn dead_man_switch_countdown_ms(&self) -> u64 {
+        self.dead_man_switch_countdown_ms
+            .unwrap_or(DEFAULT_BINANCE_DMS_COUNTDOWN_MS)
+    }
+
+    pub fn dead_man_switch_refresh_ms(&self) -> u64 {
+        self.dead_man_switch_refresh_ms
+            .unwrap_or(DEFAULT_BINANCE_DMS_REFRESH_MS)
     }
 
     pub fn api_key_env(&self) -> &str {
@@ -155,9 +228,33 @@ pub(crate) fn validate_binance_venue(
                     "only used for Binance perp, not spot",
                 ));
             }
+            for (path, set) in [
+                ("venue.futures_line", venue.futures_line.is_some()),
+                (
+                    "venue.reduce_only_exempt",
+                    venue.reduce_only_exempt.is_some(),
+                ),
+                ("venue.live_gate", venue.live_gate.is_some()),
+            ] {
+                if set {
+                    errors.push(ValidationError::new(
+                        path,
+                        "only used for Binance perp, not spot",
+                    ));
+                }
+            }
         }
         None => {}
     }
+    if venue.futures_line() == BinanceFuturesLineConfig::Dedicated
+        && venue.network.unwrap_or_default() == BinanceNetworkConfig::Testnet
+    {
+        errors.push(ValidationError::new(
+            "venue.futures_line",
+            "the dedicated line exists on mainnet only",
+        ));
+    }
+    validate_live_gate(venue, errors);
 
     validate_env_names(
         &[
@@ -175,4 +272,72 @@ pub(crate) fn validate_binance_venue(
         venue.max_order_quote_notional,
         errors,
     );
+}
+
+fn validate_live_gate(venue: &BinanceVenueConfig, errors: &mut Vec<ValidationError>) {
+    if !venue.requires_live_gate() {
+        for (path, set) in [
+            ("venue.maker_cost_bps", venue.maker_cost_bps.is_some()),
+            ("venue.taker_cost_bps", venue.taker_cost_bps.is_some()),
+            ("venue.fee_tolerance_bps", venue.fee_tolerance_bps.is_some()),
+            (
+                "venue.dead_man_switch_countdown_ms",
+                venue.dead_man_switch_countdown_ms.is_some(),
+            ),
+            (
+                "venue.dead_man_switch_refresh_ms",
+                venue.dead_man_switch_refresh_ms.is_some(),
+            ),
+        ] {
+            if set {
+                errors.push(ValidationError::new(
+                    path,
+                    "only used with venue.live_gate = \"required\"",
+                ));
+            }
+        }
+        return;
+    }
+    for (path, cost) in [
+        ("venue.maker_cost_bps", venue.maker_cost_bps),
+        ("venue.taker_cost_bps", venue.taker_cost_bps),
+    ] {
+        if !cost.is_some_and(f64::is_finite) {
+            errors.push(ValidationError::new(
+                path,
+                "required with venue.live_gate = \"required\"",
+            ));
+        }
+    }
+    if venue
+        .fee_tolerance_bps
+        .is_some_and(|bps| !bps.is_finite() || bps < 0.0)
+    {
+        errors.push(ValidationError::new(
+            "venue.fee_tolerance_bps",
+            "must not be negative",
+        ));
+    }
+    let countdown = venue.dead_man_switch_countdown_ms();
+    let refresh = venue.dead_man_switch_refresh_ms();
+    if refresh < MIN_DMS_REFRESH_MS {
+        errors.push(ValidationError::new(
+            "venue.dead_man_switch_refresh_ms",
+            format!("must be at least {MIN_DMS_REFRESH_MS}"),
+        ));
+    }
+    if countdown > MAX_DMS_COUNTDOWN_MS {
+        errors.push(ValidationError::new(
+            "venue.dead_man_switch_countdown_ms",
+            format!("must be at most {MAX_DMS_COUNTDOWN_MS}"),
+        ));
+    }
+    if countdown < refresh.saturating_add(MIN_DMS_SLACK_MS) {
+        errors.push(ValidationError::new(
+            "venue.dead_man_switch_countdown_ms",
+            format!(
+                "must exceed venue.dead_man_switch_refresh_ms by at least {MIN_DMS_SLACK_MS}"
+            ),
+        ));
+    }
 }
