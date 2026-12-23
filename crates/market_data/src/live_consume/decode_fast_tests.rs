@@ -1,6 +1,7 @@
 //! Sizing the decoded lists ahead changes nothing they hold.
 use super::scratch_fast_tests::random_update;
 use super::wire::{FlatUpdate, WireUpdate};
+use super::row_times::RowTimes;
 use super::{
     book_update_from_value, canonical, decode_fast, decode_wire_update_list, flat_levels,
     flush_pending_book_updates, parse_normalized_update, update_type,
@@ -96,11 +97,12 @@ fn decode_by_lists(
                 side,
                 price,
                 quantity,
+                trade_id,
                 trade_id_core_seq,
             }) => {
                 let mut u = MarketDataUpdate::trade_update(
                     instrument.clone(),
-                    TradeUpdate::new(timestamp_ns, side, price, quantity),
+                    TradeUpdate::new(timestamp_ns, side, price, quantity).with_trade_id(trade_id),
                 );
                 if seq_gated {
                     u.header.source_sequence = trade_id_core_seq.or(envelope_source_sequence);
@@ -135,7 +137,12 @@ fn decode_by_lists(
                     pending_book_updates.push(book_update_from_value(&value, timestamp_ns)?);
                     continue;
                 }
-                let mut legacy = parse_normalized_update(&value, instrument.clone(), timestamp_ns)?;
+                let mut legacy = parse_normalized_update(
+                    &value,
+                    instrument.clone(),
+                    timestamp_ns,
+                    &mut RowTimes::default(),
+                )?;
                 if seq_gated {
                     let trade_seq = value
                         .get("trade_id")
@@ -159,6 +166,7 @@ fn decode_by_lists(
             instrument.clone(),
             timestamp_ns,
             seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
+            |_| None,
         );
         if onchain {
             // An on-chain recorder publishes whole updates stamped with block
@@ -175,6 +183,7 @@ fn decode_by_lists(
         instrument.clone(),
         timestamp_ns,
         seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
+        |_| None,
     );
     Ok(parsed_updates)
 }
@@ -195,7 +204,14 @@ fn reallocs(run: impl FnOnce()) -> usize {
 #[track_caller]
 fn decoded_the_same(json: &str, venue: &str) -> Option<usize> {
     let instrument = InstrumentId::from(format!("{venue}.BTCUSDTP"));
-    let sized = decode_wire_update_list(read(json), &instrument, 11, Some(12), Some(10));
+    let sized = decode_wire_update_list(
+        read(json),
+        &instrument,
+        11,
+        Some(12),
+        Some(10),
+        &mut RowTimes::default(),
+    );
     let grown = decode_by_lists(read(json), &instrument, 11, Some(12), Some(10));
     assert_eq!(format!("{sized:?}"), format!("{grown:?}"), "{venue} {json}");
     sized.ok().map(|updates| updates.len())
@@ -281,7 +297,10 @@ fn a_counted_list_is_decoded_without_regrowing_anything() {
         format!("[{}]", vec![T; 60].join(",")),
         format!("[{}]", vec![format!("{},{R}", deltas(6)); 30].join(",")),
     ] {
-        let decode = |updates| drop(decode_wire_update_list(updates, &instrument, 11, None, None).unwrap());
+        let decode = |updates| {
+            let mut times = RowTimes::default();
+            drop(decode_wire_update_list(updates, &instrument, 11, None, None, &mut times).unwrap());
+        };
         decode(read(&json));
         let updates = read(&json);
         assert_eq!(reallocs(|| decode(updates)), 0, "{json}");

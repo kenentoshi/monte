@@ -20,6 +20,7 @@ mod hex_bytes;
 mod level_batch;
 mod level_batch_fast;
 pub mod market_data;
+mod queue_rows;
 mod scalars;
 mod side_levels;
 mod source_exchange;
@@ -31,6 +32,7 @@ pub use curve::{BookCurves, CurveRange, CurveTable, LevelCurve};
 pub use depth_trims::{DepthTrimCounts, depth_trim_counts};
 pub use far_levels::{MIN_NEAR_LEVELS, NearBook};
 pub use market_data::*;
+pub use queue_rows::track_queue;
 pub use scalars::{FeedScalarUpdate, FeedScalars, ScalarUpdate};
 pub use source_exchange::SourceExchange;
 pub use stale_orders::{OrderKeyedBook, remove_orders_crossed_by};
@@ -1613,6 +1615,14 @@ pub struct TradeUpdate {
     pub side: Side,
     pub price: f64,
     pub size: f64,
+    /// The matching engine's time of this trade, where the publisher says it.
+    /// `timestamp` can be a receive time, and an envelope's one venue time is
+    /// only that of its last update, so neither stands in for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_timestamp_ns: Option<Timestamp>,
+    /// The venue's ID of the trade, where it is a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_id: Option<u64>,
 }
 
 impl TradeUpdate {
@@ -1622,7 +1632,19 @@ impl TradeUpdate {
             side,
             price,
             size,
+            venue_timestamp_ns: None,
+            trade_id: None,
         }
+    }
+
+    pub fn with_venue_time(mut self, venue_timestamp_ns: Option<Timestamp>) -> Self {
+        self.venue_timestamp_ns = venue_timestamp_ns;
+        self
+    }
+
+    pub fn with_trade_id(mut self, trade_id: Option<u64>) -> Self {
+        self.trade_id = trade_id;
+        self
     }
 }
 

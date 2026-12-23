@@ -74,6 +74,7 @@ secp256k1 = { version = "0.31", features = ["recovery", "global-context"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha3 = "0.10"
+smallvec = { version = "1", features = ["const_generics", "serde"] }
 sha2 = "0.10"
 # Extended signing: Starknet SNIP-12 Poseidon hashing and Stark curve arithmetic.
 # Pinned directly (without starknet-crypto) to avoid crypto-bigint 0.5 (RUSTSEC-2026-0387).

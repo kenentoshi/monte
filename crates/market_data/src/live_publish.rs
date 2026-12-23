@@ -1,6 +1,7 @@
 use crate::instrument_list::ListedMarket;
 use monte_core::Side;
 use monte_engine::MarketDataUpdate;
+use monte_feed::BookContent;
 #[cfg(test)]
 use serde_json::{Value as JsonValue, json};
 use std::{
@@ -80,10 +81,22 @@ impl BestEffortNatsPublisher {
         fields: LiveEnvelopeFields,
         updates: &[LiveMarketDataUpdate],
     ) {
+        self.publish_rows(header, fields, updates, &[]);
+    }
+
+    /// Like [`Self::publish`], with the content of the book rows among
+    /// `updates` for which it is known.
+    pub(crate) fn publish_rows(
+        &self,
+        header: &LiveEnvelopeHeader,
+        fields: LiveEnvelopeFields,
+        updates: &[LiveMarketDataUpdate],
+        rows: &[LiveBookRow],
+    ) {
         let Some(inner) = &self.inner else {
             return;
         };
-        let body = match EnvelopeBody::encode(header, &fields, updates) {
+        let body = match EnvelopeBody::encode(header, &fields, updates, rows) {
             Ok(body) => body,
             Err(error) => {
                 eprintln!("failed to serialize live market-data envelope: {error}");
@@ -235,6 +248,10 @@ pub enum LiveMarketDataUpdate {
         price: f64,
         quantity: f64,
         trade_id: Option<String>,
+        /// When the venue matched the trade, in milliseconds, rounded down.
+        /// Never a receive or publish time. The envelope carries it beside
+        /// its updates, not in the trade.
+        exch_ts_ms: Option<i64>,
     },
     Scalar {
         key: String,
@@ -247,6 +264,15 @@ pub enum LiveMarketDataUpdate {
     /// in one envelope stay two level batches, as replay builds them (see
     /// `LiveBatcher`). Gives no update.
     RowBoundary,
+}
+
+/// One book row among an envelope's updates: those from `from` up to `to`,
+/// and which depth supplied each of its prices when.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LiveBookRow {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) content: BookContent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +313,14 @@ fn header_is_plain(
         && header.writer_sequence.is_none()
         && header.source_sequence.is_none()
         && header.source_message_id.is_none()
+        && header.book_content.is_none()
+}
+
+/// `ts_ns` in milliseconds, if none of it is lost.
+fn whole_ms(ts_ns: monte_core::Timestamp) -> Option<i64> {
+    ts_ns.is_multiple_of(1_000_000)
+        .then(|| i64::try_from(ts_ns / 1_000_000).ok())
+        .flatten()
 }
 
 fn flat_book_delta(book: monte_feed::BookUpdate) -> LiveMarketDataUpdate {
@@ -397,13 +431,15 @@ pub fn flat_live_updates_for_timestamp(
                         &update.header,
                         SourceEventType::Generic(GenericSourceEventType::PublicTrade),
                     )
-                    && trade.timestamp == update.header.timestamp_ns =>
+                    && trade.timestamp == update.header.timestamp_ns
+                    && trade.venue_timestamp_ns.is_none_or(|ts| whole_ms(ts).is_some()) =>
             {
                 out.push(LiveMarketDataUpdate::Trade {
                     side: LiveSide::from(trade.side),
                     price: trade.price,
                     quantity: trade.size,
-                    trade_id: None,
+                    trade_id: trade.trade_id.map(|id| id.to_string()),
+                    exch_ts_ms: trade.venue_timestamp_ns.and_then(whole_ms),
                 });
             }
             MarketDataUpdatePayload::Scalar(scalar)
@@ -513,9 +549,10 @@ impl EnvelopeBody {
         header: &LiveEnvelopeHeader,
         fields: &LiveEnvelopeFields,
         updates: &[LiveMarketDataUpdate],
+        rows: &[LiveBookRow],
     ) -> serde_json::Result<Self> {
         let mut bytes = Vec::with_capacity(ENVELOPE_CAPACITY);
-        wire::write_envelope(&header.wire, &fields.0, updates, &mut bytes)?;
+        wire::write_envelope(&header.wire, &fields.0, updates, rows, &mut bytes)?;
         let closing = bytes.pop();
         debug_assert_eq!(closing, Some(b'}'));
         Ok(Self(bytes))
@@ -556,6 +593,7 @@ pub fn encode_envelope_payload(
         &LiveEnvelopeHeader::new(meta),
         &LiveEnvelopeFields::from(meta),
         updates,
+        &[],
     )?;
     Ok(body.stamped(published_ts_ns))
 }
@@ -583,6 +621,7 @@ pub(crate) fn encode_envelope(
         &LiveEnvelopeHeader::new(&meta),
         &LiveEnvelopeFields::from(&meta),
         &updates,
+        &[],
     )
     .unwrap()
     .stamped(now_unix_nanos())
@@ -596,7 +635,23 @@ pub(crate) fn encode_body(
     fields: LiveEnvelopeFields,
     updates: &[LiveMarketDataUpdate],
 ) -> Vec<u8> {
-    EnvelopeBody::encode(header, &fields, updates).unwrap().0
+    EnvelopeBody::encode(header, &fields, updates, &[])
+        .unwrap()
+        .0
+}
+
+/// An envelope's payload as [`BestEffortNatsPublisher::publish_rows`] sends
+/// it.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn encode_rows(
+    header: &LiveEnvelopeHeader,
+    fields: &LiveEnvelopeFields,
+    updates: &[LiveMarketDataUpdate],
+    rows: &[LiveBookRow],
+) -> Vec<u8> {
+    EnvelopeBody::encode(header, fields, updates, rows)
+        .unwrap()
+        .stamped(now_unix_nanos())
 }
 
 #[cfg(test)]
@@ -721,6 +776,7 @@ mod tests {
                     price: 1.24,
                     quantity: 3.0,
                     trade_id: Some("abc".to_string()),
+                    exch_ts_ms: None,
                 },
             ],
         );
@@ -742,6 +798,7 @@ mod tests {
             &[LiveMarketDataUpdate::Status {
                 message: "hi".to_string(),
             }],
+            &[],
         )
         .unwrap();
         for stamp in [0, 7, 1_795_000_000_123_456_789] {
@@ -1359,6 +1416,32 @@ mod tests {
 
         let cex = MarketDataUpdate::trade_update("HELLOTRADE.BTCUSDCP", trade(Side::Buy, 1.0, 0.5));
         assert_eq!(deliver("hellotrade", "BTCUSDCP", cex.clone()), [cex]);
+    }
+
+    /// The envelope holds a trade's venue time in milliseconds, so one with
+    /// more to it stays whole.
+    #[test]
+    fn a_trade_is_flattened_only_if_its_venue_time_survives() {
+        let trade = |venue_ns| {
+            let trade = TradeUpdate::new(100, Side::Buy, 100.5, 0.5)
+                .with_venue_time(Some(venue_ns))
+                .with_trade_id(Some(7));
+            MarketDataUpdate::trade_update("HELLOTRADE.BTCUSDCP", trade)
+        };
+        let flat = flat_live_updates_from_market_data_updates(vec![trade(5_000_000)]);
+        assert!(
+            matches!(
+                flat.as_slice(),
+                [LiveMarketDataUpdate::Trade { trade_id: Some(id), exch_ts_ms: Some(5), .. }]
+                    if id == "7"
+            ),
+            "{flat:?}"
+        );
+        let whole = flat_live_updates_from_market_data_updates(vec![trade(5_000_001)]);
+        assert!(
+            matches!(whole.as_slice(), [LiveMarketDataUpdate::Update(_)]),
+            "{whole:?}"
+        );
     }
 
     #[test]

@@ -110,6 +110,10 @@ enum CycleNotifications<'a> {
     Omit(&'a [SignalNotification]),
 }
 
+fn untimed(events: Vec<OrderEvent>) -> Vec<(OrderEvent, Option<Timestamp>)> {
+    events.into_iter().map(|event| (event, None)).collect()
+}
+
 /// Where a cycle gets its books. A batch run shares one `MarketDataEngine`
 /// with the other strategies, and that engine, not this strategy's own, is the
 /// one applying the updates the cycle is reacting to.
@@ -321,6 +325,7 @@ impl StrategyEngine {
         packet: MarketDataPacket,
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         let timestamp = self.market_data.cycle_timestamp(packet.timestamp());
+        self.track_queues(&packet, timestamp);
         let own_order_notifications = self.sync_own_resting_orders_for_packet(&packet);
         let signal_notifications = with_own_order_notifications(
             own_order_notifications,
@@ -340,6 +345,8 @@ impl StrategyEngine {
     }
 
     pub fn warm_up_market_data_packet(&mut self, packet: MarketDataPacket) -> StrategyEngineCycle {
+        let timestamp = self.market_data.cycle_timestamp(packet.timestamp());
+        self.track_queues(&packet, timestamp);
         let signal_notifications = self.market_data.on_packet_signal_notifications(packet);
         let end_of_packet_signal_notifications = self.market_data.on_before_end_of_packet();
         self.market_data.on_after_packet();
@@ -438,6 +445,7 @@ impl StrategyEngine {
         } else {
             let timestamp = self.market_data.cycle_timestamp(packet.timestamp());
             let force_actor_evaluation = !self.strategy.state.launch_fair_value_initialized;
+            self.track_queues(&packet, timestamp);
             let own_order_notifications = self.sync_own_resting_orders_for_packet(&packet);
             let signal_notifications = with_own_order_notifications(
                 own_order_notifications,
@@ -798,12 +806,21 @@ impl StrategyEngine {
         &mut self,
         events: Vec<OrderEvent>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderManagerError> {
+        self.on_timed_order_events(untimed(events))
+    }
+
+    /// [`Self::on_order_events`], each event with when the venue says it
+    /// happened, if it did.
+    pub fn on_timed_order_events(
+        &mut self,
+        events: Vec<(OrderEvent, Option<Timestamp>)>,
+    ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderManagerError> {
         if events.is_empty() {
             return Ok(Vec::new());
         }
         self.with_fair_values(|engine, fair_values| {
             engine.with_actor_books(|engine, books| {
-                engine.on_order_events_with_context(events, fair_values, books)
+                engine.on_timed_order_events_with_context(events, fair_values, books)
             })
         })
     }
@@ -823,6 +840,17 @@ impl StrategyEngine {
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderManagerError> {
+        self.on_timed_order_events_with_context(untimed(events), fair_values, books)
+    }
+
+    /// [`Self::on_order_events_with_context`], each event with when the venue
+    /// says it happened, if it did.
+    pub fn on_timed_order_events_with_context(
+        &mut self,
+        events: Vec<(OrderEvent, Option<Timestamp>)>,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        books: &BTreeMap<InstrumentId, BookEvent>,
+    ) -> Result<Vec<StrategyEngineOrderEventCycle>, OrderManagerError> {
         let with_empty = self.with_empty_books(books);
         let books = &*with_empty;
         #[cfg(feature = "profiling")]
@@ -832,8 +860,9 @@ impl StrategyEngine {
         let mut actor_order_events = Vec::new();
         let mut last_applied: Option<OrderEvent> = None;
         let mut last_fill: Option<OrderEvent> = None;
-        for event in events {
-            let (cycle, actor_order_event) = self.apply_order_event(event, fair_values, books)?;
+        for (event, venue_ts) in events {
+            let (cycle, actor_order_event) =
+                self.apply_order_event(event, venue_ts, fair_values, books)?;
             if let Some(applied_order_event) = &cycle.applied_order_event {
                 if matches!(applied_order_event, OrderEvent::Filled { .. }) {
                     last_fill = Some(applied_order_event.clone());
@@ -905,7 +934,7 @@ impl StrategyEngine {
         self.with_fair_values(|engine, fair_values| {
             engine.with_actor_books(|engine, books| {
                 engine
-                    .apply_order_event(event, fair_values, books)
+                    .apply_order_event(event, None, fair_values, books)
                     .map(|(cycle, _)| cycle)
             })
         })
@@ -917,6 +946,7 @@ impl StrategyEngine {
     fn apply_order_event(
         &mut self,
         event: OrderEvent,
+        venue_ts: Option<Timestamp>,
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
     ) -> Result<(StrategyEngineOrderEventCycle, Option<ActorOrderEvent>), OrderManagerError> {
@@ -938,7 +968,7 @@ impl StrategyEngine {
                 order.replaced_by.is_some()
                     && venue_capabilities_for_instrument(&order.instrument).pipelines_modifies()
             });
-        let applied_order_event = self.order_manager.apply_order_event(event)?;
+        let applied_order_event = self.order_manager.apply_timed_order_event(event, venue_ts)?;
         let mut metrics = None;
         let mut fill_record = None;
         let mut actor_order_event = None;

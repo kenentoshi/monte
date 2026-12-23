@@ -1230,9 +1230,15 @@ impl<V: LiveVenue> LiveRuntime<V> {
             .engine
             .market_data
             .set_live_now_ns(packet_receive_ts);
-        if let Some(hold) =
+        let sequence_change =
             self.feed_sequences
-                .observe(&mut self.runner.engine.market_data, &envelope.meta, now)
+                .observe(&mut self.runner.engine.market_data, &envelope.meta, now);
+        if sequence_change.is_some() {
+            // Before this envelope's packet is applied, and also for a new
+            // session, which holds no feed.
+            self.runner.engine.on_book_gap(&envelope.meta.instrument);
+        }
+        if let Some(hold) = sequence_change
             && let Some(trigger) = report_feed_hold(
                 &hold,
                 "live",
@@ -1277,6 +1283,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         // one time, not the recorder's clock the packet carries.
         let now = self.runner.engine.market_data.set_live_now_ns(received_ns);
         let crossed_before = self.runner.engine.crossed_feeds().clone();
+        let is_synthetic_image = packet.is_synthetic_image();
         // Marked before the packet is applied, so data the strategy cannot
         // trust never prices an order, and recovering releases the hold in the
         // same cycle. Strictly older out-of-order off-chain packets are dropped
@@ -1290,6 +1297,12 @@ impl<V: LiveVenue> LiveRuntime<V> {
             &mut self.feed_silence,
         ) {
             crate::live_feed_health::PreparePacketOutcome::DroppedOutOfOrder(report) => {
+                // The dropped snapshot's book is lost to the queue trackers.
+                if let Some(envelope) = envelope
+                    && !is_synthetic_image
+                {
+                    self.runner.engine.on_book_gap(&envelope.instrument);
+                }
                 if let Some(drop) = report {
                     let message = out_of_order_drop_message(&drop);
                     println!("live {message}");

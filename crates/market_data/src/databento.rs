@@ -648,6 +648,7 @@ impl MarketRuntime {
                         price: *price,
                         quantity: *size,
                         trade_id: None,
+                        exch_ts_ms: None,
                     }]
                 })
                 .unwrap_or_default(),

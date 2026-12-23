@@ -15,8 +15,10 @@
 //! an envelope waits only for the frames already read with it.
 
 use super::{
-    BestEffortNatsPublisher, LiveEnvelopeFields, LiveEnvelopeHeader, LiveMarketDataUpdate,
+    BestEffortNatsPublisher, LiveBookRow, LiveEnvelopeFields, LiveEnvelopeHeader,
+    LiveMarketDataUpdate,
 };
+use monte_feed::BookContent;
 
 /// Gathers one market's events into live envelopes, one per receive time.
 pub(crate) struct LiveBatcher {
@@ -25,6 +27,9 @@ pub(crate) struct LiveBatcher {
     instrument_id: monte_core::InstrumentId,
     next_sequence: i64,
     pending: Option<PendingEnvelope>,
+    /// Every envelope published since a test asked for them.
+    #[cfg(any(test, feature = "test-support"))]
+    sent: Option<Vec<Vec<u8>>>,
 }
 
 struct PendingEnvelope {
@@ -33,6 +38,8 @@ struct PendingEnvelope {
     received_ts_ns: i64,
     source_sequence: Option<i64>,
     updates: Vec<LiveMarketDataUpdate>,
+    /// The book rows in `updates` whose content is known, in order.
+    rows: Vec<LiveBookRow>,
 }
 
 impl LiveBatcher {
@@ -47,6 +54,8 @@ impl LiveBatcher {
             instrument_id,
             next_sequence: 0,
             pending: None,
+            #[cfg(any(test, feature = "test-support"))]
+            sent: None,
         }
     }
 
@@ -69,6 +78,19 @@ impl LiveBatcher {
         source_sequence: Option<i64>,
         updates: Vec<LiveMarketDataUpdate>,
     ) -> i64 {
+        self.add_row(event_ts_ns, received_ts_ns, source_sequence, updates, None)
+    }
+
+    /// Like [`Self::add`], for a book row that says when its quantities are
+    /// from.
+    pub(crate) fn add_row(
+        &mut self,
+        event_ts_ns: i64,
+        received_ts_ns: i64,
+        source_sequence: Option<i64>,
+        updates: Vec<LiveMarketDataUpdate>,
+        content: Option<BookContent>,
+    ) -> i64 {
         self.sequence_for(received_ts_ns);
         let pending = self
             .pending
@@ -81,6 +103,14 @@ impl LiveBatcher {
         // them keeps them apart: it parses to nothing but ends the run.
         if is_book_delta(pending.updates.last()) && is_book_delta(updates.first()) {
             pending.updates.push(LiveMarketDataUpdate::RowBoundary);
+        }
+        if let Some(content) = content.filter(|_| !updates.is_empty()) {
+            let from = pending.updates.len();
+            pending.rows.push(LiveBookRow {
+                from,
+                to: from + updates.len(),
+                content,
+            });
         }
         if pending.updates.is_empty() {
             // Most envelopes hold one event: keep its list rather than copy it.
@@ -114,6 +144,7 @@ impl LiveBatcher {
                     received_ts_ns,
                     source_sequence: None,
                     updates: Vec::new(),
+                    rows: Vec::new(),
                 }
             })
             .sequence
@@ -154,8 +185,24 @@ impl LiveBatcher {
             pending.received_ts_ns,
         )
         .with_source_sequence(pending.source_sequence);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(sent) = &mut self.sent {
+            sent.push(super::encode_rows(
+                &self.header,
+                &fields,
+                &pending.updates,
+                &pending.rows,
+            ));
+        }
         self.publisher
-            .publish(&self.header, fields, &pending.updates);
+            .publish_rows(&self.header, fields, &pending.updates, &pending.rows);
+    }
+
+    /// The payloads published since the last call, the first of which only
+    /// starts keeping them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn take_sent(&mut self) -> Vec<Vec<u8>> {
+        self.sent.replace(Vec::new()).unwrap_or_default()
     }
 
     /// The subject the envelopes go to.
@@ -217,6 +264,7 @@ mod tests {
             price,
             quantity: 1.0,
             trade_id: None,
+            exch_ts_ms: None,
         }
     }
 

@@ -7,6 +7,7 @@ use crate::{
     OrderRequest, OrderStatus, ReplaceOrderRequest, SubmitOrderRequest,
 };
 use monte_actors::{ActorOrderStatus, InFlightIoc, OrderIntent, RestingOrder};
+use monte_core::queue_position::QueueTracker;
 use monte_core::venue_capabilities::venue_capabilities_for_instrument;
 use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderType, Side, StrategyId, TimeInForce, Timestamp,
@@ -43,6 +44,8 @@ pub struct OrderManager {
     /// venue event (such as a fill for a request the transport failed to mark
     /// as sent) fails with `UnknownOrder` instead of being silently dropped.
     reverted_order_ids: BTreeSet<InternalOrderId>,
+    /// Queue positions, by instrument; see `queue.rs`.
+    pub(super) queues: BTreeMap<InstrumentId, QueueTracker>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -76,6 +79,7 @@ impl OrderManager {
             open_ioc_ids_by_actor_instrument: BTreeMap::new(),
             ended_unfilled: VecDeque::new(),
             reverted_order_ids: BTreeSet::new(),
+            queues: BTreeMap::new(),
         }
     }
 
@@ -137,6 +141,7 @@ impl OrderManager {
         if self.is_doomed_modify(order) {
             resting.status = ActorOrderStatus::PendingCancel;
         }
+        resting.queue = self.queue_estimate(order);
         resting
     }
 
@@ -372,6 +377,7 @@ impl OrderManager {
                 {
                     self.sync_cancelable_for_order(&order);
                 }
+                self.queue_sync(&cancel.internal_order_id);
             }
             OrderRequest::Replace(replace) => {
                 if self
@@ -393,6 +399,7 @@ impl OrderManager {
                     {
                         self.sync_cancelable_for_order(&parent);
                     }
+                    self.queue_sync(&replace.cancel.internal_order_id);
                 }
             }
         }
@@ -430,6 +437,7 @@ impl OrderManager {
                     if let Some(order) = self.orders.get(&internal_order_id).cloned() {
                         self.sync_cancelable_for_order(&order);
                     }
+                    self.queue_sync(&internal_order_id);
                 }
             }
         }
@@ -448,12 +456,24 @@ impl OrderManager {
         if order.is_open_ioc() {
             self.remove_open_ioc_order_id(&key, internal_order_id);
         }
+        self.queue_on_unsent(&order);
         Some(order)
     }
 
     pub fn apply_order_event(
         &mut self,
         event: OrderEvent,
+    ) -> Result<Option<OrderEvent>, OrderManagerError> {
+        self.apply_timed_order_event(event, None)
+    }
+
+    /// Applies `event`, which the venue says happened at `venue_ts`: for an
+    /// acceptance, when the order entered the book, and for a fill, when it
+    /// traded.
+    pub fn apply_timed_order_event(
+        &mut self,
+        event: OrderEvent,
+        venue_ts: Option<Timestamp>,
     ) -> Result<Option<OrderEvent>, OrderManagerError> {
         let internal_order_id = event.internal_order_id().clone();
         let default_cancel_id = self.default_cancel_identifier;
@@ -534,6 +554,9 @@ impl OrderManager {
         self.apply_resting_index_update(index_update);
         if changed && let OrderEvent::Filled { quantity, .. } = &event {
             self.adjust_kalshi_amend_quantity(&internal_order_id, *quantity);
+        }
+        if changed {
+            self.queue_on_event(&event, venue_ts);
         }
         Ok(changed.then_some(event))
     }
@@ -669,6 +692,7 @@ impl OrderManager {
                 .or_default()
                 .insert(order.internal_order_id.clone());
         }
+        self.queue_on_submit(&order);
         self.orders.insert(internal_order_id.clone(), order);
         undo_log.push(OrderUndo::RemoveOrder(internal_order_id.clone()));
 
@@ -815,6 +839,7 @@ impl OrderManager {
         let key = RestingOrderIndexKey::from_order(order);
         let req = OrderRequest::Cancel(cancel_request(order, timestamp));
         self.remove_cancelable_order_id(&key, internal_order_id);
+        self.queue_sync(internal_order_id);
 
         Ok(req)
     }
@@ -962,7 +987,7 @@ impl OrderManager {
             && order.is_cancelable_with(self.cancel_identifier_for(&order.instrument))
     }
 
-    fn resting_order_ids(
+    pub(super) fn resting_order_ids(
         &self,
         actor_id: &ActorId,
         instrument: &InstrumentId,
@@ -1130,6 +1155,7 @@ fn resting_order_from_live_order(order: &LiveOrder) -> RestingOrder {
                 .clone()
                 .map(monte_actors::ModifyGroup::Shared)
         },
+        queue: None,
     }
 }
 

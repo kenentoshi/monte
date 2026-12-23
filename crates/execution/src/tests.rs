@@ -217,6 +217,7 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
                 status: ActorOrderStatus::PendingCancel,
                 parent_internal_order_id: None,
                 modify_group: None,
+                queue: None,
             },
             RestingOrder {
                 internal_order_id: child.clone(),
@@ -227,6 +228,7 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
                 status: ActorOrderStatus::PendingSubmit,
                 parent_internal_order_id: Some(parent.clone()),
                 modify_group: None,
+                queue: None,
             },
         ]
     );
@@ -258,6 +260,7 @@ fn modify_cancels_the_parent_and_submits_a_new_order() {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: Some(parent),
             modify_group: None,
+            queue: None,
         }]
     );
 }
@@ -1417,6 +1420,7 @@ fn cancel_rejected_as_already_filled_waits_for_the_fill() {
             status: ActorOrderStatus::PendingCancel,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         }]
     );
 
@@ -2042,6 +2046,7 @@ fn resting_orders_exclude_iocs_and_completed_orders() {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         }]
     );
 }
@@ -2101,6 +2106,7 @@ fn terminal_gtc_orders_are_removed_from_resting_lookups() {
             status: ActorOrderStatus::PendingSubmit,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         }]
     );
 }

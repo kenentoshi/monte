@@ -1,7 +1,9 @@
+pub mod book_content;
 pub mod build_info;
 pub mod clock;
 pub mod endpoint_url;
 pub mod fees;
+pub mod queue_position;
 pub mod strategy_subjects;
 pub mod strategy_telemetry;
 pub mod venue_capabilities;

@@ -202,6 +202,7 @@ fn envelope_archiver_writes_segments_spool_events_and_replays_with_exact_parity(
                     price: 0.0250,
                     quantity: 150.0,
                     trade_id: Some("t-1".to_owned()),
+                    exch_ts_ms: None,
                 },
             ],
             T1,
@@ -1000,6 +1001,7 @@ fn canonical_wire_archive_preserves_unscaled_quantities_delta_batches_and_scales
                     price: 0.51,
                     quantity: 2.0,
                     trade_id: Some("t-42".to_owned()),
+                    exch_ts_ms: None,
                 },
                 LiveMarketDataUpdate::Scalar {
                     key: "skew_bps".to_owned(),

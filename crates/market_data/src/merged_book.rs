@@ -19,6 +19,7 @@ use crate::level_events::{Level, LevelChange};
 use crate::local_book::{PrevSequenceCheck, SequenceCheck};
 use anyhow::{Result, bail};
 use monte_core::Side;
+use monte_feed::{BookContent, DepthStamp, OwnerBand};
 use std::collections::BTreeMap;
 
 /// Specification of one subscribed depth channel in a [`MergedBook`].
@@ -60,6 +61,8 @@ struct DepthBook {
     asks: Levels,
     synced: bool,
     seq: Option<i64>,
+    /// The venue's time of the last frame applied, in milliseconds.
+    ts_ms: Option<i64>,
 }
 
 impl DepthBook {
@@ -70,6 +73,7 @@ impl DepthBook {
             asks: Levels::new(),
             synced: false,
             seq: None,
+            ts_ms: None,
         }
     }
 
@@ -105,6 +109,7 @@ impl DepthBook {
         self.asks.clear();
         self.synced = false;
         self.seq = None;
+        self.ts_ms = None;
     }
 }
 
@@ -195,6 +200,56 @@ impl MergedBook {
             .filter(|book| book.synced)
             .filter_map(|book| book.seq)
             .max()
+    }
+
+    /// Records the venue time of the frame just applied to `depth`, for
+    /// [`Self::content`]. Not for a frame the book ignored.
+    pub(crate) fn set_depth_ts(&mut self, depth: u16, ts_ms: i64) {
+        if let Some(book) = self
+            .books
+            .iter_mut()
+            .find(|book| book.depth == depth && book.synced)
+        {
+            book.ts_ms = Some(ts_ms);
+        }
+    }
+
+    /// Which synced depth supplies each price of the merged book, and the
+    /// venue time of that depth's last frame. `None` when a synced depth has
+    /// no time, since its prices could then not be told from fresh ones; no
+    /// depths and no bands when none is synced. The caller sets the flags.
+    pub(crate) fn content(&self) -> Option<BookContent> {
+        let mut content = BookContent::default();
+        for book in self.books.iter().filter(|book| book.synced) {
+            content.depths.push(DepthStamp {
+                depth_id: book.depth,
+                seq: u64::try_from(book.seq?).ok()?,
+                content_ts_ms: book.ts_ms?,
+            });
+        }
+        let stamp_of = |book: usize| {
+            let synced_before = self.books[..book].iter().filter(|b| b.synced).count();
+            u8::try_from(synced_before).ok()
+        };
+        // Bands run from the best price outward, each ending where the next
+        // begins. An `OwnerBand` includes its limit: a bid band's lowest key
+        // is in it, and an ask band's `hi` is one past its highest.
+        for band in &self.owners.bids {
+            content.bid_bands.push(OwnerBand {
+                limit_px_bits: band.lo,
+                depth: stamp_of(band.book)?,
+            });
+        }
+        for band in &self.owners.asks {
+            content.ask_bands.push(OwnerBand {
+                limit_px_bits: match band.hi {
+                    u64::MAX => u64::MAX,
+                    hi => hi - 1,
+                },
+                depth: stamp_of(band.book)?,
+            });
+        }
+        Some(content)
     }
 
     /// Apply a snapshot-only fast depth frame (e.g. Bitget `books1`/`books5`
@@ -868,5 +923,50 @@ mod tests {
                 vec![lvl(101.0, 1.0), lvl(102.0, 2.0)],
             ))
         );
+    }
+
+    /// The depth that [`MergedBook::content`] says supplies a price is the
+    /// one whose quantity the merged book has, out to each depth's last level
+    /// and no further.
+    #[test]
+    fn content_names_the_depth_behind_each_price() {
+        let spec = |depth, incremental| DepthSpec { depth, incremental };
+        let mut book = MergedBook::new(&[spec(1, false), spec(50, true)]);
+        assert_eq!(book.content(), Some(BookContent::default()));
+
+        let bids = [lvl(100.0, 5.0), lvl(99.9, 4.0), lvl(99.8, 3.0)];
+        let asks = [lvl(100.1, 5.0), lvl(100.2, 4.0), lvl(100.3, 3.0)];
+        book.apply_incremental_snapshot(50, 10, &bids, &asks).unwrap();
+        assert_eq!(book.content(), None, "a depth without a time");
+        book.set_depth_ts(50, 1_000);
+        book.set_depth_ts(1, 1_001);
+        let owner = |book: &MergedBook, side, px| {
+            let owner = book.content().unwrap().owner(side, px);
+            owner.map(|stamp| (stamp.depth_id, stamp.seq, stamp.content_ts_ms))
+        };
+        let deep = Some((50, 10, 1_000));
+        assert_eq!(owner(&book, Side::Buy, 100.0), deep);
+
+        book.apply_fast_snapshot(1, 11, &[lvl(100.0, 6.0)], &[lvl(100.1, 6.0)])
+            .unwrap();
+        book.set_depth_ts(1, 1_005);
+        let fast = Some((1, 11, 1_005));
+        for (side, best, next) in [(Side::Buy, 100.0, 99.99), (Side::Sell, 100.1, 100.11)] {
+            assert_eq!(owner(&book, side, best), fast);
+            assert_eq!(owner(&book, side, next), deep);
+        }
+        // A limit is the outermost price itself, not the bits past it: a
+        // reader takes the limit of `books1` for the best price.
+        let content = book.content().unwrap();
+        let limits = |bands: &[OwnerBand]| -> Vec<u64> {
+            bands.iter().map(|band| band.limit_px_bits).collect()
+        };
+        assert_eq!(limits(&content.bid_bands), [100.0_f64.to_bits(), 0]);
+        assert_eq!(limits(&content.ask_bands), [100.1_f64.to_bits(), u64::MAX]);
+        book.invalidate_depth(50).unwrap();
+        assert_eq!(owner(&book, Side::Buy, 100.0), fast);
+        assert_eq!(book.content().unwrap().depth(50), None);
+        book.invalidate_all();
+        assert_eq!(book.content(), Some(BookContent::default()));
     }
 }

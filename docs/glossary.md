@@ -385,6 +385,14 @@ telemetry, and accepting control commands, but not trading.
     any order in market data.
 - **Resting**: an order on the book.
   - Replaces: the `Live` variant of `OrderStatus` and `ActorOrderStatus`.
+- **Queue estimate**: how much is ahead of one of our resting orders at its
+  price (`QueueEstimate`). Its **upper bound** (`ahead_qty_upper`) is never
+  below the true quantity; act on no other field. There is none while the book
+  has not been seen from after the order entered it, and never one from a
+  publisher that does not send content times.
+- **Content time**: the venue's time of the book frame that supplies a price
+  (`DepthStamp::content_ts_ms`), which can be older than the update that
+  carries it: one update can merge several depths.
 - **Iterations**: a position measured in orders: `abs(position) / quantity`. An
   Actor's position limits are in iterations: `iterations_max` stops the side
   that grows the position, and a Quoter's `iterations_widen` is where its skew
