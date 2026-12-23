@@ -102,13 +102,24 @@ pub(crate) fn parse_book_channels(value: &str) -> Result<Vec<BookChannel>> {
     Ok(channels)
 }
 
+pub(crate) fn parse_trade_backfill(value: &str) -> Result<bool> {
+    match value.trim() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => bail!("unsupported BITGET_TRADE_BACKFILL {other:?}; use \"on\" or \"off\""),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
     pub(crate) data_dir: PathBuf,
     pub(crate) spot_ws_url: String,
     pub(crate) perp_ws_url: String,
+    pub(crate) rest_url: String,
     pub(crate) book_channels: Vec<BookChannel>,
     pub(crate) trade_connection: TradeConnection,
+    /// Whether trades missed are fetched from `rest_url`.
+    pub(crate) trade_backfill: bool,
     pub(crate) run_seconds: Option<Duration>,
     pub(crate) segment_duration: Option<Duration>,
     pub(crate) initial_lookback: Duration,
@@ -147,6 +158,10 @@ impl Config {
         let trade_connection = match env_var_any(&["BITGET_TRADE_CONNECTION"]) {
             Some(raw) => TradeConnection::parse(&raw)?,
             None => TradeConnection::Separate,
+        };
+        let trade_backfill = match env_var_any(&["BITGET_TRADE_BACKFILL"]) {
+            Some(raw) => parse_trade_backfill(&raw)?,
+            None => true,
         };
         let run_seconds = run_seconds_env()?;
         let segment_duration = parse_segment_duration_env()?;
@@ -203,8 +218,10 @@ impl Config {
             data_dir,
             spot_ws_url,
             perp_ws_url,
+            rest_url,
             book_channels,
             trade_connection,
+            trade_backfill,
             run_seconds,
             segment_duration,
             initial_lookback,

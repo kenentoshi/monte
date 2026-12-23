@@ -50,7 +50,8 @@ commit messages. Use these terms; do not introduce synonyms.
   the same segments a recorder would. Never use it for a process that follows
   the chain head. On-chain venues backfill by running their recorder with
   `END_BLOCK`; Databento and Pyth Pro have separate `databento_backfill` and
-  `pyth_backfill` for their historical APIs.
+  `pyth_backfill` for their historical APIs. Bitget's recorder backfills the
+  trades it missed by itself, into a dataset of their own rather than segments.
   - Replaces: backpopulate, historical writer.
 - **Follow**: a recorder keeps tailing new data instead of stopping at an end
   block or time.

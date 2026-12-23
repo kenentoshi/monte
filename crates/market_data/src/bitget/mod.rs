@@ -15,6 +15,9 @@
 //! sequence space, verifies `seq`/`pseq` continuity on incremental channels,
 //! resubscribes a gapped channel for a fresh snapshot, and writes a periodic
 //! minute book image so replay can seed close to any start time.
+//!
+//! Trades missed while disconnected or stopped are fetched later over REST,
+//! into a dataset of their own (see [`trade_backfill`]).
 
 mod config;
 #[cfg(test)]
@@ -24,7 +27,12 @@ mod sbe;
 mod subscriptions;
 #[cfg(test)]
 mod tests;
+mod trade_backfill;
+mod trade_backfill_files;
+#[cfg(test)]
+mod trade_backfill_tests;
 mod trade_gap;
+mod trade_history;
 
 use crate::background_avro_writer::BackgroundAvroWriter;
 use crate::config_refresh::{recv_refresh, spawn_config_watcher};
@@ -55,7 +63,8 @@ use std::path::PathBuf;
 use subscriptions::{Carries, Subscriptions, Topic, TradeConnection};
 use tokio::time::{Duration, Instant, interval};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use trade_gap::TradeTail;
+use trade_backfill::{BackfillSettings, TradeBackfill};
+use trade_gap::{TradeTail, Watermark};
 
 /// Consecutive sequence gaps on one market's channel from which resubscribing
 /// that channel has not helped: the whole market is emptied and resubscribed.
@@ -70,6 +79,9 @@ const MAX_REBUILD_DELAY: Duration = Duration::from_secs(60);
 /// the outage lasts. Must stay under the 30 s of silence it cancels them after.
 const LIVE_TRADE_GATE_AFTER_BOOK_DOWN: Duration =
     Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+/// How often the last trade recorded in each market is kept for the next run.
+/// Kept late it only costs time: that run looks for later trades on disk.
+const WATERMARK_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5_000 });
 /// Most turns of the run loop the venue's frames take while a minute image is
 /// due, so a socket that never runs dry delays an image but cannot stop it.
 const MAX_FRAME_TURNS_BEFORE_IMAGE: u32 = 32;
@@ -104,6 +116,7 @@ struct CategoryApp {
     markets: HashMap<String, MarketRuntime>,
     resubscribe: Vec<Resubscribe>,
     subscriptions: Subscriptions,
+    backfill: TradeBackfill,
     /// When the last frame handled was received, on any connection.
     last_received_ns: i64,
     min_event_timestamp_ns: i64,
@@ -133,8 +146,21 @@ impl CategoryApp {
             .iter()
             .map(|ch| ch.depth_spec())
             .collect();
+        let categories: Vec<_> = [Category::Spot, Category::Perp]
+            .into_iter()
+            .filter(|&category| config.markets.iter().any(|m| m.category == category))
+            .collect();
+        if categories.is_empty() {
+            bail!("the recorded instruments list no Bitget market");
+        }
+        let backfill = BackfillSettings {
+            data_dir: config.data_dir.clone(),
+            rest_url: config.rest_url.clone(),
+            codec: config.avro_codec.codec(),
+            enabled: config.trade_backfill,
+        };
         let mut apps = Vec::new();
-        for category in [Category::Spot, Category::Perp] {
+        for (category, mut backfill) in TradeBackfill::start(backfill, &categories)? {
             let markets = config
                 .markets
                 .iter()
@@ -152,13 +178,11 @@ impl CategoryApp {
                             config.segment_duration,
                             publisher.clone(),
                             &publisher_session_id,
+                            backfill.take_watermark(&market.venue_symbol),
                         )?,
                     ))
                 })
                 .collect::<Result<HashMap<_, _>>>()?;
-            if markets.is_empty() {
-                continue;
-            }
             apps.push(Self {
                 category,
                 ws_url: config.ws_url_for(category).to_string(),
@@ -172,6 +196,7 @@ impl CategoryApp {
                 markets,
                 resubscribe: Vec::new(),
                 subscriptions: Subscriptions::default(),
+                backfill,
                 last_received_ns: 0,
                 min_event_timestamp_ns,
                 publisher: publisher.clone(),
@@ -180,17 +205,27 @@ impl CategoryApp {
                 reports: Vec::new(),
             });
         }
-        if apps.is_empty() {
-            bail!("the recorded instruments list no Bitget market");
-        }
         Ok(apps)
     }
 
     async fn run(mut self) -> Result<()> {
         let result = self.run_loop(false).await;
+        result.and(self.stop())
+    }
+
+    /// Write out all there is, and where each market's trades end.
+    fn stop(&mut self) -> Result<()> {
         let flush_result = self.flush_live();
         let close_result = self.close_writers();
-        result.and(flush_result).and(close_result)
+        let result = flush_result.and(close_result);
+        let now_ns = now_timestamp_ns()?;
+        let watermark = |(symbol, market): (&String, &MarketRuntime)| {
+            let watermark = market.trades.watermark(now_ns, result.is_ok());
+            (symbol.clone(), watermark)
+        };
+        self.backfill
+            .save(self.markets.iter().map(watermark).collect());
+        result
     }
 
     /// Read the venue and publish until shutdown or an error. `images_due`
@@ -212,6 +247,7 @@ impl CategoryApp {
         image_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut rotate_tick = interval(Duration::from_secs(1));
         rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut watermark_tick = skip_interval(WATERMARK_INTERVAL);
         // Turns the venue's frames took since the last image, while one is due.
         let mut frame_turns = 0;
         // The lane read first when several have a frame ready: each in turn.
@@ -230,6 +266,7 @@ impl CategoryApp {
                     self.check_acknowledgements();
                     self.close_expired_writers(now_timestamp_ns()?)?;
                 }
+                _ = watermark_tick.tick() => self.save_moved_watermarks()?,
                 _ = image_tick.tick(), if periodic_images_enabled() => {
                     images_due = true;
                 }
@@ -284,8 +321,29 @@ impl CategoryApp {
         let mut lanes = try_join_all(opening).await?;
         for lane in &mut lanes {
             self.subscribe_all(lane).await?;
+            if lane.kind.has_trades() {
+                self.note_restored_trades(now_timestamp_ns()?);
+            }
         }
         Ok(lanes)
+    }
+
+    fn note_restored_trades(&mut self, restored_at_ns: i64) {
+        for market in self.markets.values_mut() {
+            market.trades.restored(restored_at_ns);
+        }
+    }
+
+    /// Keep where the trades of each market end, if there were any since.
+    fn save_moved_watermarks(&mut self) -> Result<()> {
+        let now_ns = now_timestamp_ns()?;
+        let moved = |(symbol, market): (&String, &mut MarketRuntime)| {
+            let watermark = market.trades.moved_watermark(now_ns)?;
+            Some((symbol.clone(), watermark))
+        };
+        self.backfill
+            .save(self.markets.iter_mut().filter_map(moved).collect());
+        Ok(())
     }
 
     /// Subscribe every market recorded, hot-added ones included.
@@ -317,9 +375,7 @@ impl CategoryApp {
         self.subscribe_all(lane).await?;
         let restored_at_ns = now_timestamp_ns()?;
         if lane.kind.has_trades() {
-            for market in self.markets.values_mut() {
-                market.trades.restored(restored_at_ns);
-            }
+            self.note_restored_trades(restored_at_ns);
         }
         self.report(json!({
             "event": "bitget_connection_restored",
@@ -346,6 +402,7 @@ impl CategoryApp {
         }));
         if carries.has_trades() {
             self.note_lost_trades(lost_at_ns, &reason);
+            self.save_moved_watermarks()?;
         }
         reconnecting?;
         self.subscriptions.forget(carries);
@@ -597,6 +654,7 @@ impl CategoryApp {
         let mut added_symbols = Vec::with_capacity(new_markets.len());
         for market in new_markets {
             let symbol = market.venue_symbol.clone();
+            let watermark = self.backfill.take_watermark(&symbol);
             let runtime = MarketRuntime::new(
                 market,
                 &depth_specs,
@@ -607,6 +665,7 @@ impl CategoryApp {
                 self.segment_duration,
                 self.publisher.clone(),
                 &self.publisher_session_id,
+                watermark,
             )?;
             self.markets.insert(symbol.clone(), runtime);
             added_symbols.push(symbol);
@@ -617,6 +676,13 @@ impl CategoryApp {
             let subscribed = self.subscribe(&mut link.ws, carries, &added_symbols);
             if let Err(error) = limit_write(subscribed).await {
                 self.lose(lane, error)?;
+            } else if carries.has_trades() {
+                let restored_at_ns = now_timestamp_ns()?;
+                for symbol in &added_symbols {
+                    if let Some(market) = self.markets.get_mut(symbol) {
+                        market.trades.restored(restored_at_ns);
+                    }
+                }
             }
         }
         eprintln!(
@@ -770,6 +836,8 @@ impl CategoryApp {
                 if !market.book.is_started() {
                     market.next_image_ns = None;
                     market.last_book_received_ns = None;
+                    // Trades go on being published without a book here too.
+                    market.book_lost_at.get_or_insert_with(Instant::now);
                 }
                 market.emit_merged_update(
                     merged,
@@ -816,6 +884,7 @@ impl CategoryApp {
         received_timestamp_ns: i64,
     ) -> Result<()> {
         let mut gaps = Vec::new();
+        let mut paused = Vec::new();
         for trade in trades {
             if trade.timestamp_ns < self.min_event_timestamp_ns {
                 continue;
@@ -823,8 +892,13 @@ impl CategoryApp {
             let Some(market) = self.markets.get_mut(&trade.venue_symbol) else {
                 continue;
             };
-            if let Some(gap) = market.trades.recorded(&trade.trade_id) {
-                gaps.push((trade.venue_symbol, gap));
+            let gap = market.trades.recorded(
+                &trade.trade_id,
+                trade.timestamp_ns,
+                received_timestamp_ns,
+            );
+            if let Some(gap) = gap {
+                gaps.push((trade.venue_symbol.clone(), gap));
             }
             let payload = BitgetPayload::Trade {
                 side: trade.side,
@@ -834,6 +908,9 @@ impl CategoryApp {
                 extra: (),
             };
             if market.withholds_live_trades() {
+                if !std::mem::replace(&mut market.live_trades_paused, true) {
+                    paused.push(trade.venue_symbol);
+                }
                 market.archive(
                     trade.timestamp_ns,
                     trade.event_timestamp_ns,
@@ -858,6 +935,17 @@ impl CategoryApp {
                 "category": self.category.as_str(),
                 "symbol": symbol,
                 "gap": gap,
+            }));
+            if let Some(market) = self.markets.get(&symbol) {
+                self.backfill.fill(&symbol, &market.config.instrument, gap);
+            }
+        }
+        for symbol in paused {
+            self.report(json!({
+                "event": "bitget_live_trades_paused",
+                "category": self.category.as_str(),
+                "symbol": symbol,
+                "paused_at_ns": received_timestamp_ns,
             }));
         }
         Ok(())
@@ -908,8 +996,20 @@ impl CategoryApp {
         for market in self.markets.values_mut() {
             market.live.flush();
         }
-        for market in self.markets.values_mut() {
+        let mut resumed = Vec::new();
+        for (symbol, market) in &mut self.markets {
             market.writer.release()?;
+            if let Some(resumed_at_ns) = market.live_trades_resumed_ns.take() {
+                resumed.push((symbol.clone(), resumed_at_ns));
+            }
+        }
+        for (symbol, resumed_at_ns) in resumed {
+            self.report(json!({
+                "event": "bitget_live_trades_resumed",
+                "category": self.category.as_str(),
+                "symbol": symbol,
+                "resumed_at_ns": resumed_at_ns,
+            }));
         }
         Ok(())
     }
@@ -933,9 +1033,14 @@ fn rebuild_delay(rebuilds: u32) -> Duration {
 struct MarketRuntime {
     config: MarketConfig,
     book: MergedBook,
-    /// When the book connection was lost, until the book is seeded again. Only
-    /// set if trades have a connection of their own.
+    /// When the market was left without a book while its trades went on, until
+    /// the book is seeded again: by the book connection being lost, if trades
+    /// have their own, or by sequence gaps.
     book_lost_at: Option<Instant>,
+    /// Whether a live trade has been withheld since the book was lost.
+    live_trades_paused: bool,
+    /// When live trades resumed, until it is reported.
+    live_trades_resumed_ns: Option<i64>,
     consecutive_gaps: HashMap<BookChannel, u32>,
     trades: TradeTail,
     next_image_ns: Option<i64>,
@@ -956,7 +1061,10 @@ impl MarketRuntime {
         segment_duration: Option<Duration>,
         publisher: BestEffortNatsPublisher,
         publisher_session_id: &str,
+        watermark: Option<Watermark>,
     ) -> Result<Self> {
+        let segment_duration_ns =
+            segment_duration.map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64);
         let live = LiveBatcher::new(
             publisher,
             LiveEnvelopeHeader::for_market(
@@ -995,8 +1103,10 @@ impl MarketRuntime {
             config,
             book: MergedBook::new(depth_specs),
             book_lost_at: None,
+            live_trades_paused: false,
+            live_trades_resumed_ns: None,
             consecutive_gaps: HashMap::new(),
-            trades: TradeTail::default(),
+            trades: TradeTail::new(recording_start_ns, segment_duration_ns, watermark),
             next_image_ns: None,
             last_book_received_ns: None,
             live,
@@ -1022,6 +1132,9 @@ impl MarketRuntime {
         let started = self.book.is_started();
         if started {
             self.book_lost_at = None;
+            if std::mem::take(&mut self.live_trades_paused) {
+                self.live_trades_resumed_ns = Some(received_timestamp_ns);
+            }
         }
         let payload = match update {
             MergedUpdate::Snapshot { bids, asks } => {
