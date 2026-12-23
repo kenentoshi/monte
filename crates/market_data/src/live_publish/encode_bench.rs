@@ -45,6 +45,7 @@ fn trade() -> Input {
         price: 97_123.4,
         quantity: 0.012,
         trade_id: Some("5b9f5f4c-6c1d-5f0a-8a8e-1d2b3c4d5e6f".to_string()),
+        exch_ts_ms: None,
     };
     (meta(), vec![update])
 }
@@ -101,7 +102,7 @@ fn envelope_encode_cost() {
     ] {
         let header = LiveEnvelopeHeader::new(&template);
         let fields = LiveEnvelopeFields::from(&template);
-        let bytes = EnvelopeBody::encode(&header, &fields, &updates)
+        let bytes = EnvelopeBody::encode(&header, &fields, &updates, &[])
             .unwrap()
             .0
             .len();
@@ -109,12 +110,12 @@ fn envelope_encode_cost() {
             let meta = black_box(meta());
             let header = LiveEnvelopeHeader::new(&meta);
             let fields = LiveEnvelopeFields::from(&meta);
-            black_box(EnvelopeBody::encode(&header, &fields, black_box(&updates)).unwrap());
+            black_box(EnvelopeBody::encode(&header, &fields, black_box(&updates), &[]).unwrap());
         });
         let with_header = nanos_per(|| {
             let fields = black_box(fields);
             black_box(
-                EnvelopeBody::encode(black_box(&header), &fields, black_box(&updates)).unwrap(),
+                EnvelopeBody::encode(black_box(&header), &fields, black_box(&updates), &[]).unwrap(),
             );
         });
         eprintln!(

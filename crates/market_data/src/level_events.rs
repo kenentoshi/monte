@@ -165,6 +165,16 @@ impl<T: TradeExtra> LevelPayload<T> {
     /// quantity or level index, and replay builds the same updates
     /// (`LevelEvent::into_updates`).
     pub(crate) fn live_updates(&self, trade_side: ArchivedTradeSide) -> Vec<LiveMarketDataUpdate> {
+        self.live_updates_at(trade_side, None)
+    }
+
+    /// Like [`Self::live_updates`], with a trade's match time on the venue in
+    /// milliseconds, rounded down.
+    pub(crate) fn live_updates_at(
+        &self,
+        trade_side: ArchivedTradeSide,
+        exch_ts_ms: Option<i64>,
+    ) -> Vec<LiveMarketDataUpdate> {
         match self {
             Self::Snapshot { bids, asks } => vec![LiveMarketDataUpdate::BookSnapshot {
                 bids: live_levels(bids),
@@ -196,6 +206,7 @@ impl<T: TradeExtra> LevelPayload<T> {
                 price: *price,
                 quantity: *size,
                 trade_id: Some(trade_id.clone()),
+                exch_ts_ms,
             }],
         }
     }

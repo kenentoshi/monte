@@ -28,12 +28,17 @@
 //! Anything else, down to a space between tokens, and the caller parses the
 //! envelope with serde instead. PENDLELOB snapshots use round-trip parsing
 //! for level prices and quantities to match archived floats exactly.
-//! The top-level header is parsed in the same pass, falling back to
+//! `book_content` and `trade_ts_ms`, which come before the updates they
+//! describe, are read here too, so a recorder that writes them stays on this
+//! path. The top-level header is parsed in the same pass, falling back to
 //! serde on any duplicate known key, escaped string, whitespace, or malformed
 //! value.
+use super::row_times::{ContentRows, TradeTimes, content_row, unknown_flags};
 use super::scratch_fast;
-use super::wire::{FlatLevel, FlatUpdate, WireEnvelope, WireUpdate};
+use super::wire::{FlatLevel, FlatUpdate, TradeId, WireEnvelope, WireUpdate};
 use monte_core::Side;
+use monte_feed::{DepthStamp, OwnerBand};
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -218,6 +223,8 @@ impl<'a> Reader<'a> {
         let mut normalized_ts_ns = None;
         let mut published_ts_ns = None;
         let mut source = None;
+        let mut book_content = None;
+        let mut trade_ts_ms = None;
         let mut updates = None;
         loop {
             let key = self.string()?;
@@ -281,6 +288,14 @@ impl<'a> Reader<'a> {
                     mark_seen(&mut seen, 1 << 12)?;
                     source = self.opt_source()?;
                 }
+                b"book_content" => {
+                    mark_seen(&mut seen, 1 << 14)?;
+                    book_content = Some(self.content_rows()?);
+                }
+                b"trade_ts_ms" => {
+                    mark_seen(&mut seen, 1 << 15)?;
+                    trade_ts_ms = Some(self.trade_times()?);
+                }
                 _ => self.skip_value(0)?,
             }
             if self.eat(b",").is_none() {
@@ -304,8 +319,103 @@ impl<'a> Reader<'a> {
             normalized_ts_ns,
             published_ts_ns,
             source,
+            book_content,
+            trade_ts_ms,
             updates,
         })
+    }
+
+    /// Reads `[item,...]`, each item with `item`.
+    fn list(&mut self, mut item: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
+        self.eat(b"[")?;
+        if self.eat(b"]").is_some() {
+            return Some(());
+        }
+        loop {
+            item(self)?;
+            if self.eat(b",").is_none() {
+                return self.eat(b"]");
+            }
+        }
+    }
+
+    /// `book_content`: per book row
+    /// `[from,to,flags,[[depth,seq,ts_ms],...],[[limit,depth],...],[[limit,depth],...]]`,
+    /// the bands bids first.
+    fn content_rows(&mut self) -> Option<ContentRows> {
+        let mut rows = ContentRows::new();
+        self.list(|reader| {
+            reader.eat(b"[")?;
+            let from = u32::try_from(reader.u64()?).ok()?;
+            reader.eat(b",")?;
+            let to = u32::try_from(reader.u64()?).ok()?;
+            reader.eat(b",")?;
+            let flags = reader.u64()?;
+            if unknown_flags(flags) {
+                return None;
+            }
+            reader.eat(b",")?;
+            let mut depths = SmallVec::new();
+            reader.list(|reader| {
+                reader.eat(b"[")?;
+                let depth_id = u16::try_from(reader.u64()?).ok()?;
+                reader.eat(b",")?;
+                let seq = reader.u64()?;
+                reader.eat(b",")?;
+                let content_ts_ms = i64::try_from(reader.u64()?).ok()?;
+                depths.push(DepthStamp {
+                    depth_id,
+                    seq,
+                    content_ts_ms,
+                });
+                reader.eat(b"]")
+            })?;
+            reader.eat(b",")?;
+            let bid_bands = reader.bands()?;
+            reader.eat(b",")?;
+            let ask_bands = reader.bands()?;
+            rows.push(content_row(
+                (from, to, flags),
+                depths,
+                bid_bands,
+                ask_bands,
+            ));
+            reader.eat(b"]")
+        })?;
+        Some(rows)
+    }
+
+    fn bands(&mut self) -> Option<SmallVec<[OwnerBand; 2]>> {
+        let mut bands = SmallVec::new();
+        self.list(|reader| {
+            reader.eat(b"[")?;
+            let limit_px_bits = reader.u64()?;
+            reader.eat(b",")?;
+            let depth = u8::try_from(reader.u64()?).ok()?;
+            bands.push(OwnerBand {
+                limit_px_bits,
+                depth,
+            });
+            reader.eat(b"]")
+        })?;
+        Some(bands)
+    }
+
+    /// `trade_ts_ms`: a time or `null` per trade, sized before it is filled.
+    fn trade_times(&mut self) -> Option<TradeTimes> {
+        let rest = self.bytes.get(self.at..)?;
+        let list = &rest[..rest.iter().position(|&byte| byte == b']')?];
+        let mut times = TradeTimes::with_capacity(
+            1 + list.iter().filter(|&&byte| byte == b',').count(),
+        );
+        self.list(|reader| {
+            times.push(match reader.eat(b"null") {
+                Some(()) => None,
+                None => Some(i64::try_from(reader.u64()?).ok()?),
+            });
+            Some(())
+        })?;
+        Some(times)
     }
 
     fn opt_source(&mut self) -> Option<Option<super::wire::WireSource>> {
@@ -581,17 +691,20 @@ impl<'a> Reader<'a> {
         self.eat(b",\"quantity\":")?;
         let quantity = self.number()?;
         let side = self.side()?;
-        let mut trade_id_core_seq = None;
+        let mut trade_id = TradeId::default();
         if self.eat(b",\"trade_id\":").is_some() {
             match self.peek()? {
                 b'"' => {
                     let bytes = self.string()?;
-                    trade_id_core_seq = std::str::from_utf8(bytes)
-                        .ok()
-                        .and_then(crate::atlas::parse_trade_core_seq);
+                    trade_id = TradeId::from_text(std::str::from_utf8(bytes).ok()?);
                 }
                 b'0'..=b'9' => {
-                    self.number()?;
+                    let start = self.at;
+                    trade_id.number = self.u64();
+                    if trade_id.number.is_none() {
+                        self.at = start;
+                        self.number()?;
+                    }
                 }
                 _ => return None,
             }
@@ -601,7 +714,8 @@ impl<'a> Reader<'a> {
             side,
             price,
             quantity,
-            trade_id_core_seq,
+            trade_id: trade_id.number,
+            trade_id_core_seq: trade_id.core_seq,
         })
     }
 

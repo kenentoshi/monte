@@ -7,6 +7,7 @@ pub use aggressor::Aggressor;
 pub use order_rules::OrderSizeRules;
 pub use quoter::{Quoter, QuoterPriceChangeMode};
 
+use monte_core::queue_position::QueueEstimate;
 use monte_core::{ActorId, BookEvent, InstrumentId, InternalOrderId, Side, Timestamp};
 use monte_signals::SignalSnapshot;
 use std::borrow::Cow;
@@ -91,6 +92,10 @@ pub struct RestingOrder {
     /// answers, both are listed, but at most one of them can end up resting.
     pub parent_internal_order_id: Option<InternalOrderId>,
     pub modify_group: Option<ModifyGroup>,
+    /// The quantity ahead of the order at its price, where it is bounded.
+    /// `None` on a venue whose book does not say when its quantities are
+    /// from, and in simulation and replay.
+    pub queue: Option<QueueEstimate>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1133,6 +1138,7 @@ mod tests {
                 status: ActorOrderStatus::Resting,
                 parent_internal_order_id: None,
                 modify_group: None,
+                queue: None,
             },
             RestingOrder {
                 internal_order_id: InternalOrderId::from("resting-sell"),
@@ -1143,6 +1149,7 @@ mod tests {
                 status: ActorOrderStatus::Resting,
                 parent_internal_order_id: None,
                 modify_group: None,
+                queue: None,
             },
         ];
 
@@ -1279,6 +1286,7 @@ mod tests {
             status: ActorOrderStatus::PendingSubmit,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         };
 
         let mut context = ctx(
@@ -1305,6 +1313,7 @@ mod tests {
             status: ActorOrderStatus::PendingSubmit,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         };
 
         let intents = quoter.on_signal_update(&ctx(
@@ -1703,6 +1712,7 @@ mod tests {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         };
         let accepted = |id: &str| ActorOrderEvent {
             timestamp: 10,
@@ -1755,6 +1765,7 @@ mod tests {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         };
         let desired_buy = RestingOrder {
             internal_order_id: InternalOrderId::from("new-buy"),
@@ -1765,6 +1776,7 @@ mod tests {
             status: ActorOrderStatus::PendingSubmit,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         };
 
         assert_eq!(
@@ -2207,6 +2219,7 @@ mod tests {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         }];
         assert!(
             quoter
@@ -2264,6 +2277,7 @@ mod tests {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         }];
         let mut slight_move = ctx(100_000.0, StrategyMode::Normal, true, zero_resting);
         slight_move.fair_value.value = SignalValue::Number(100.005); // resting_edge ≈ -0.5 >= -1.0
@@ -2328,6 +2342,7 @@ mod tests {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         };
         let intents = huge_edge_quoter.on_signal_update(&ctx(
             0.0,
@@ -2832,6 +2847,7 @@ mod tests {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         }
     }
 

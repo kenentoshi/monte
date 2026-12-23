@@ -19,6 +19,7 @@ pub struct StrategyEngineProfile {
     pub aggregate_books: TimedCounter,
     pub mark_to_fair_value: TimedCounter,
     pub sync_resting_orders: TimedCounter,
+    pub queue_track: TimedCounter,
     pub actor_intents: TimedCounter,
     pub order_manager_apply_intents: TimedCounter,
     pub action_records: TimedCounter,
@@ -58,6 +59,7 @@ impl StrategyEngineProfile {
             "sync_resting_orders",
             &self.sync_resting_orders,
         );
+        write_profile_counter_line(&mut output, "queue_track", &self.queue_track);
         write_profile_counter_line(&mut output, "actor_intents", &self.actor_intents);
         write_profile_counter_line(
             &mut output,

@@ -344,6 +344,7 @@ fn what_the_recorders_publish_is_read_by_hand() {
                         price: level(&mut rng).price,
                         quantity: level(&mut rng).quantity,
                         trade_id: rng.random_bool(0.8).then(|| format!("{n}-{round}")),
+                        exch_ts_ms: rng.random_bool(0.5).then(|| rng.random_range(0..1 << 41)),
                     },
                     3 => LiveMarketDataUpdate::RowBoundary,
                     _ => LiveMarketDataUpdate::BookDelta {

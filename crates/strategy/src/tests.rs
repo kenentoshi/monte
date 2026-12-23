@@ -470,6 +470,7 @@ fn runtime_price_collar_excludes_own_resting_orders_from_book_reference() {
                 status: ActorOrderStatus::Resting,
                 parent_internal_order_id: None,
                 modify_group: None,
+                queue: None,
             },
             RestingOrder {
                 internal_order_id: InternalOrderId::from("Strategy:s|Quoter:q1|buy|1"),
@@ -480,6 +481,7 @@ fn runtime_price_collar_excludes_own_resting_orders_from_book_reference() {
                 status: ActorOrderStatus::PendingCancel,
                 parent_internal_order_id: None,
                 modify_group: None,
+                queue: None,
             },
         ]);
     runtime.add_actor(slot);
@@ -1230,6 +1232,7 @@ fn runtime_short_limit_counts_a_sell_until_its_cancel_is_confirmed() {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         }]),
     );
 
@@ -1324,6 +1327,7 @@ fn runtime_short_limit_counts_a_modify_in_flight_once() {
                 status: ActorOrderStatus::PendingCancel,
                 parent_internal_order_id: None,
                 modify_group: None,
+                queue: None,
             },
             RestingOrder {
                 internal_order_id: InternalOrderId::from("new-sell"),
@@ -1334,6 +1338,7 @@ fn runtime_short_limit_counts_a_modify_in_flight_once() {
                 status: ActorOrderStatus::PendingSubmit,
                 parent_internal_order_id: Some(InternalOrderId::from("old-sell")),
                 modify_group: None,
+                queue: None,
             },
         ]),
     );
@@ -1480,6 +1485,7 @@ fn runtime_short_limit_for_modify_counts_only_added_sell_quantity() {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         }]),
     );
 
@@ -1528,6 +1534,7 @@ fn runtime_short_limit_converts_blocked_modify_to_cancel() {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         }]),
     );
 
@@ -1802,6 +1809,7 @@ fn a_side_valuation_turning_invalid_cancels_only_its_side() {
         status: ActorOrderStatus::Resting,
         parent_internal_order_id: None,
         modify_group: None,
+        queue: None,
     };
     let ask = RestingOrder {
         internal_order_id: InternalOrderId::from("resting-sell"),
@@ -1812,6 +1820,7 @@ fn a_side_valuation_turning_invalid_cancels_only_its_side() {
         status: ActorOrderStatus::Resting,
         parent_internal_order_id: None,
         modify_group: None,
+        queue: None,
     };
     let (runtime, fair_values) = side_valuation_runtime(101.0, false, vec![bid, ask]);
     // Only validity changed, which for `valuation` would go to
@@ -2008,6 +2017,7 @@ fn quoter_replenishes_fully_filled_side_on_fill_wakeup() {
             status: ActorOrderStatus::Resting,
             parent_internal_order_id: None,
             modify_group: None,
+            queue: None,
         }]),
     );
     let fair_values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
@@ -5592,6 +5602,92 @@ fn runner_with_two_resting_quotes(
     }
     runner.poll_venue().unwrap();
     (runner, quotes)
+}
+
+/// A book row that says when its quantities are from bounds what is ahead of
+/// each resting order, for its Quoter to see, until the book may have moved
+/// without us.
+#[test]
+fn book_rows_bound_the_queue_ahead_of_resting_orders() {
+    const OWN: f64 = 1_000.0;
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let config = quoter_with_reference_feed_config(r#""post_only": true,"#);
+    let options = RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:queue");
+    let mut engine =
+        StrategyEngine::from_config(&config, &options, &SignalRegistry::with_builtins()).unwrap();
+    let row = |ms: u64, bids: &[(f64, f64)], asks: &[(f64, f64)]| {
+        let levels = |levels: &[(f64, f64)]| {
+            let level = |&(px, qty)| FeedBookLevel::aggregate(px, qty);
+            levels.iter().map(level).collect::<Vec<_>>()
+        };
+        let mut content = monte_feed::BookContent::default();
+        content.depths.push(monte_feed::DepthStamp {
+            depth_id: 50,
+            seq: ms,
+            content_ts_ms: ms as i64,
+        });
+        let band = |limit_px_bits| monte_feed::OwnerBand {
+            limit_px_bits,
+            depth: 0,
+        };
+        content.bid_bands.push(band(0));
+        content.ask_bands.push(band(u64::MAX));
+        content.is_full_snapshot = true;
+        let snapshot =
+            BookSnapshot::new(ms * 1_000_000, "KURU1.MONUSDC", levels(bids), levels(asks));
+        let mut update = MarketDataUpdate::book_snapshot(snapshot);
+        update.header.book_content = Some(Box::new(content));
+        MarketDataPacket::single(update)
+    };
+    let queues = |engine: &StrategyEngine| {
+        let orders = engine.strategy.actors()[0].resting_orders.iter();
+        let bound = |order: &RestingOrder| order.queue.map(|queue| queue.ahead_qty_upper);
+        orders.map(bound).collect::<Vec<_>>()
+    };
+
+    let (bid, ask) = ((90.0, 10_000.0), (110.0, 10_000.0));
+    engine.on_market_data_packet(row(1, &[bid], &[ask])).unwrap();
+    let reference = BookSnapshot::new(
+        2_000_000,
+        "REF.MONUSDC",
+        [FeedBookLevel::aggregate(99.0, 10_000.0)],
+        [FeedBookLevel::aggregate(101.0, 10_000.0)],
+    );
+    let cycle = engine
+        .on_market_data_packet(MarketDataPacket::book_snapshot(reference))
+        .unwrap();
+    let (mut bids, mut asks) = (vec![], vec![]);
+    let mut accepted = Vec::new();
+    for request in &cycle.order_requests {
+        let OrderRequest::Submit(submit) = request else {
+            panic!("expected submits, got {request:?}");
+        };
+        assert_eq!(submit.quantity, OWN);
+        match submit.side {
+            Side::Buy => bids.push((submit.price, OWN + 500.0)),
+            Side::Sell => asks.push((submit.price, OWN + 500.0)),
+        }
+        let event = OrderEvent::Accepted {
+            timestamp: 3_000_000,
+            internal_order_id: submit.internal_order_id.clone(),
+            venue_order_id: VenueOrderId::from(format!("venue-{}", accepted.len())),
+            transaction_hash: None,
+        };
+        accepted.push((event, Some(3_000_000)));
+    }
+    assert_eq!((bids.len(), asks.len()), (1, 1));
+    engine.on_timed_order_events(accepted).unwrap();
+    assert_eq!(queues(&engine), [None, None]);
+
+    bids.push(bid);
+    asks.push(ask);
+    engine.on_market_data_packet(row(4, &bids, &asks)).unwrap();
+    assert_eq!(queues(&engine), [Some(500.0), Some(500.0)]);
+
+    engine.on_book_gap(&instrument);
+    assert_eq!(queues(&engine), [None, None]);
+    engine.on_market_data_packet(row(5, &bids, &asks)).unwrap();
+    assert_eq!(queues(&engine), [Some(500.0), Some(500.0)]);
 }
 
 /// A runner whose Quoter is on a traded feed whose book the strategy needs

@@ -799,6 +799,34 @@ fn a_snapshot_dates_an_unanswered_order_on_no_clock_of_its_own() {
     }
 }
 
+/// When an order entered the book, for its queue estimate, is what its private
+/// row says. The answer to a post-only order, stamped before the order was in
+/// the book, accepts nothing.
+#[test]
+fn an_order_is_accepted_at_the_time_of_its_private_row() {
+    let accepted_at = |changes: Option<Value>| {
+        let mut h = Harness::new();
+        h.run("post_only");
+        let mut frames = vec![answer(&h.flush().remove(0), "0")];
+        let row = order(&h.cloid, "live", "0", 7);
+        frames.extend(changes.map(|changes| push("order", merge(row, &changes))));
+        for frame in frames {
+            h.orders.on_text(&frame.to_string(), h.now()).unwrap();
+        }
+        let events = h.orders.take_events().into_iter();
+        events
+            .filter(|event| matches!(event.event, OrderEvent::Accepted { .. }))
+            .map(|event| event.venue_ts)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(accepted_at(None), []);
+    assert_eq!(accepted_at(Some(json!({}))), [Some(T * 1_000_000)]);
+    let no_created = json!({"createdTime": null});
+    assert_eq!(accepted_at(Some(no_created)), [Some((T + 7) * 1_000_000)]);
+    let neither = json!({"createdTime": null, "updatedTime": null});
+    assert_eq!(accepted_at(Some(neither)), [None]);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
     /// Random interleavings of acknowledgments, pushes, fills, duplicates, a

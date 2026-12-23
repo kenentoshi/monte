@@ -9,6 +9,7 @@ mod order_minimum;
 mod price_collar;
 #[cfg(feature = "profiling")]
 mod profile;
+mod queue;
 mod rate_limit_backoff;
 pub mod runner;
 pub mod runtime;

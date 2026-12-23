@@ -280,6 +280,12 @@ impl BackgroundAvroWriter {
         Ok(())
     }
 
+    /// Drop the held rows, for a test that reads only what is published.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn discard_held(&mut self) {
+        self.held.clear();
+    }
+
     pub(crate) fn close(&mut self) -> Result<()> {
         self.release()?;
         self.request(|reply| WriterCommand::Close { reply })

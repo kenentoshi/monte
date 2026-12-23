@@ -375,7 +375,7 @@ where
                 .into_iter()
                 .map(|timed_event| {
                     (
-                        timed_event.event,
+                        (timed_event.event, timed_event.timing.venue_ts),
                         (timed_event.timing, timed_event.venue_ts_follows),
                     )
                 })
@@ -383,9 +383,9 @@ where
             let group_cycles = match context {
                 Some((fair_values, books)) => {
                     self.engine
-                        .on_order_events_with_context(events, fair_values, books)?
+                        .on_timed_order_events_with_context(events, fair_values, books)?
                 }
-                None => self.engine.on_order_events(events)?,
+                None => self.engine.on_timed_order_events(events)?,
             };
             for (index, (cycle, (timing, venue_ts_follows))) in
                 group_cycles.iter().zip(timings).enumerate()

@@ -1422,6 +1422,8 @@ fn a_minute_images_envelope_and_row_are_fixed() {
         let received_ns = now_timestamp_ns().unwrap();
         let image_ns = next_image_ns(received_ns);
         let snapshot = books50("ETHUSDT", "snapshot", (0, 100), 2).to_string();
+        let venue_ms: JsonValue = serde_json::from_str(&snapshot).unwrap();
+        let venue_ms = venue_ms["ts"].clone();
         app.handle_text(&snapshot, received_ns).unwrap();
         app.flush_live().unwrap();
         app.write_due_images(image_ns).unwrap();
@@ -1446,6 +1448,7 @@ fn a_minute_images_envelope_and_row_are_fixed() {
                     r#""publisher_sequence":1,"publisher_session_id":"{session}","#,
                     r#""packet_type":"Data","event_ts_ns":{received_ns},"received_ts_ns":{received_ns},"normalized_ts_ns":{received_ns},"#,
                     r#""source":{{"source_sequence":100}},"#,
+                    r#""book_content":[[0,1,2,[[50,100,{venue_ms}]],[[0,0]],[[18446744073709551615,0]]]],"#,
                     r#""updates":[{{"#,
                     r#""asks":[{{"price":5000.1,"quantity":1.5}},{{"price":5000.2,"quantity":1.5}}],"#,
                     r#""bids":[{{"price":4999.9,"quantity":1.5}},{{"price":4999.8,"quantity":1.5}}],"type":"BookSnapshot"}}],"#,
@@ -1453,6 +1456,7 @@ fn a_minute_images_envelope_and_row_are_fixed() {
                 ),
                 session = session,
                 received_ns = received_ns,
+                venue_ms = venue_ms,
                 published_ns = published_ns,
             )
         );

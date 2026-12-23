@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 serde.workspace = true
+smallvec.workspace = true
 url.workspace = true
 
 [dev-dependencies]

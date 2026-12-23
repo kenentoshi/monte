@@ -9,6 +9,7 @@
 //! update kinds and spellings are buffered into a `Value` for the
 //! field-by-field parser in the parent module.
 use super::normalized_token;
+use super::row_times::{ContentRows, TradeTimes, serde_content_rows, serde_trade_times};
 use monte_core::Side;
 use monte_engine::MarketDataUpdate;
 use serde::Deserialize;
@@ -93,6 +94,11 @@ pub(super) struct WireEnvelope<U> {
     pub published_ts_ns: Option<u64>,
     #[serde(default)]
     pub source: Option<WireSource>,
+    /// See [`super::row_times`].
+    #[serde(default, deserialize_with = "serde_content_rows")]
+    pub book_content: Option<ContentRows>,
+    #[serde(default, deserialize_with = "serde_trade_times")]
+    pub trade_ts_ms: Option<TradeTimes>,
     #[serde(default = "Option::default")]
     pub updates: Option<U>,
 }
@@ -114,6 +120,8 @@ impl<U> WireEnvelope<U> {
             normalized_ts_ns: self.normalized_ts_ns,
             published_ts_ns: self.published_ts_ns,
             source: self.source,
+            book_content: self.book_content,
+            trade_ts_ms: self.trade_ts_ms,
             updates: self.updates.map(map),
         }
     }
@@ -168,6 +176,7 @@ pub(super) enum FlatUpdate {
         side: Side,
         price: f64,
         quantity: f64,
+        trade_id: Option<u64>,
         trade_id_core_seq: Option<u64>,
     },
     BookSnapshot {
@@ -472,11 +481,7 @@ impl<'de> RawFields<'de> {
             qty_before: raw_field(self.qty_before, raw_f64)?,
             quantity: raw_field(self.quantity, raw_f64)?,
             level: raw_field(self.level, raw_u64)?,
-            trade_id: self.trade_id.is_some(),
-            trade_id_core_seq: self
-                .trade_id
-                .and_then(raw_str)
-                .and_then(|s| crate::atlas::parse_trade_core_seq(&s)),
+            trade_id: raw_field(self.trade_id, raw_json)?,
             bids: raw_field(self.bids, raw_json)?,
             asks: raw_field(self.asks, raw_json)?,
         })
@@ -508,47 +513,64 @@ struct TypedFields<'de> {
     qty_before: Option<f64>,
     quantity: Option<f64>,
     level: Option<u64>,
-    trade_id: bool,
-    trade_id_core_seq: Option<u64>,
+    trade_id: Option<TradeId>,
     bids: Option<Vec<FlatLevel>>,
     asks: Option<Vec<FlatLevel>>,
 }
 
-struct TradeIdCoreSeq(Option<u64>);
+/// What a `trade_id` of any JSON type says: the number it is, as a number or
+/// as a decimal string, and the core sequence an Atlas one holds.
+#[derive(Default)]
+pub(super) struct TradeId {
+    pub number: Option<u64>,
+    pub core_seq: Option<u64>,
+}
 
-impl<'de> Deserialize<'de> for TradeIdCoreSeq {
+impl TradeId {
+    pub fn from_text(text: &str) -> Self {
+        Self {
+            number: text.parse().ok(),
+            core_seq: crate::atlas::parse_trade_core_seq(text),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TradeId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct TradeIdVisitor;
         impl<'de> Visitor<'de> for TradeIdVisitor {
-            type Value = TradeIdCoreSeq;
+            type Value = TradeId;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("any JSON trade_id value")
             }
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(TradeIdCoreSeq(crate::atlas::parse_trade_core_seq(value)))
+                Ok(TradeId::from_text(value))
             }
             fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(TradeIdCoreSeq(None))
+                Ok(TradeId::default())
             }
             fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(TradeIdCoreSeq(None))
+                Ok(TradeId::default())
             }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(TradeIdCoreSeq(None))
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(TradeId {
+                    number: Some(value),
+                    core_seq: None,
+                })
             }
             fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(TradeIdCoreSeq(None))
+                Ok(TradeId::default())
             }
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(TradeIdCoreSeq(None))
+                Ok(TradeId::default())
             }
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(TradeIdCoreSeq(None))
+                Ok(TradeId::default())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(TradeIdCoreSeq(None))
+                Ok(TradeId::default())
             }
         }
         deserializer.deserialize_any(TradeIdVisitor)
@@ -567,10 +589,7 @@ impl<'de> TypedFields<'de> {
             "qty_before" => self.qty_before = Some(map.next_value()?),
             "quantity" => self.quantity = Some(map.next_value()?),
             "level" => self.level = Some(map.next_value()?),
-            "trade_id" => {
-                self.trade_id_core_seq = map.next_value::<TradeIdCoreSeq>()?.0;
-                self.trade_id = true;
-            }
+            "trade_id" => self.trade_id = Some(map.next_value()?),
             "bids" => self.bids = Some(map.next_value()?),
             "asks" => self.asks = Some(map.next_value()?),
             _ => return Err(de::Error::custom("not a flat update field")),
@@ -589,7 +608,7 @@ impl<'de> TypedFields<'de> {
             ("qty_before", self.qty_before.is_some()),
             ("quantity", self.quantity.is_some()),
             ("level", self.level.is_some()),
-            ("trade_id", self.trade_id),
+            ("trade_id", self.trade_id.is_some()),
             ("bids", self.bids.is_some()),
             ("asks", self.asks.is_some()),
         ];
@@ -614,11 +633,13 @@ impl<'de> TypedFields<'de> {
             if !only(&["type", "price", "side", "quantity", "trade_id"]) {
                 return None;
             }
+            let trade_id = self.trade_id.unwrap_or_default();
             Some(FlatUpdate::Trade {
                 side: side_token(self.side.as_deref()?)?,
                 price: self.price?,
                 quantity: self.quantity?,
-                trade_id_core_seq: self.trade_id_core_seq,
+                trade_id: trade_id.number,
+                trade_id_core_seq: trade_id.core_seq,
             })
         } else if kind.eq_ignore_ascii_case("RowBoundary") {
             only(&["type"]).then_some(FlatUpdate::RowBoundary)

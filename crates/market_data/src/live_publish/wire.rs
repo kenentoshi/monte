@@ -6,7 +6,9 @@
 //! vectors. Building one `serde_json::Map` per update, and per snapshot
 //! level, made allocation most of the cost of an envelope. The bytes are the
 //! ones those maps wrote, keys in the same sorted order.
-use super::{LiveBookLevel, LiveEnvelopeMeta, LiveMarketDataUpdate, LiveSide};
+use super::{LiveBookLevel, LiveBookRow, LiveEnvelopeMeta, LiveMarketDataUpdate, LiveSide};
+use crate::live_consume::{DEPTH_INVALIDATION, FULL_SNAPSHOT, SYNTHETIC_IMAGE};
+use monte_feed::OwnerBand;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::ser::{CompactFormatter, Formatter as _};
 use std::fmt::{self, Display, Write as _};
@@ -73,6 +75,7 @@ pub(super) fn write_envelope(
     header: &Header,
     fields: &Fields,
     updates: &[LiveMarketDataUpdate],
+    rows: &[LiveBookRow],
     out: &mut Vec<u8>,
 ) -> serde_json::Result<()> {
     use std::io::Write as _;
@@ -86,10 +89,99 @@ pub(super) fn write_envelope(
         fields.event_ts_ns, fields.received_ts_ns, fields.normalized_ts_ns
     );
     serde_json::to_writer(&mut *out, &Source(fields.source_sequence))?;
+    write_content_rows(out, rows);
+    write_trade_times(out, updates);
     out.extend_from_slice(br#","updates":"#);
     write_updates(out, updates)?;
     out.push(b'}');
     Ok(())
+}
+
+/// `,"book_content":[...]`, or nothing without a row to describe. Each row is
+/// `[from,to,flags,[[depth,seq,ts_ms],...],[[limit,depth],...],[[limit,depth],...]]`:
+/// the updates it covers, `to` excluded, then its depths, and its bands, bids
+/// first, with prices as the bit patterns they are compared by.
+fn write_content_rows(out: &mut Vec<u8>, rows: &[LiveBookRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    out.extend_from_slice(br#","book_content":"#);
+    write_list(out, rows, |out, row| {
+        let content = &row.content;
+        let flags = [
+            (content.is_full_snapshot, FULL_SNAPSHOT),
+            (content.is_synthetic_image, SYNTHETIC_IMAGE),
+            (content.is_depth_invalidation, DEPTH_INVALIDATION),
+        ]
+        .iter()
+        .fold(0, |flags, (set, bit)| flags | if *set { *bit } else { 0 });
+        out.push(b'[');
+        write_integer(out, row.from as u64);
+        out.push(b',');
+        write_integer(out, row.to as u64);
+        out.push(b',');
+        write_integer(out, flags);
+        out.push(b',');
+        write_list(out, &content.depths, |out, depth| {
+            out.push(b'[');
+            write_integer(out, u64::from(depth.depth_id));
+            out.push(b',');
+            write_integer(out, depth.seq);
+            out.push(b',');
+            write_signed(out, depth.content_ts_ms);
+            out.push(b']');
+        });
+        for bands in [&content.bid_bands, &content.ask_bands] {
+            out.push(b',');
+            write_list(out, bands, write_band);
+        }
+        out.push(b']');
+    });
+}
+
+fn write_band(out: &mut Vec<u8>, band: &OwnerBand) {
+    out.push(b'[');
+    write_integer(out, band.limit_px_bits);
+    out.push(b',');
+    write_integer(out, u64::from(band.depth));
+    out.push(b']');
+}
+
+/// `,"trade_ts_ms":[...]`, the match time of each trade in `updates` in
+/// order, `null` for one without. Nothing when no trade has one, so a venue
+/// that sends none keeps its envelopes' bytes.
+fn write_trade_times(out: &mut Vec<u8>, updates: &[LiveMarketDataUpdate]) {
+    let times = || {
+        updates.iter().filter_map(|update| match update {
+            LiveMarketDataUpdate::Trade { exch_ts_ms, .. } => Some(*exch_ts_ms),
+            _ => None,
+        })
+    };
+    if times().flatten().next().is_none() {
+        return;
+    }
+    out.extend_from_slice(br#","trade_ts_ms":["#);
+    for (index, time) in times().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        match time {
+            Some(ts_ms) => write_signed(out, ts_ms),
+            None => out.extend_from_slice(b"null"),
+        }
+    }
+    out.push(b']');
+}
+
+fn write_list<T>(out: &mut Vec<u8>, items: &[T], write: impl Fn(&mut Vec<u8>, &T)) {
+    out.push(b'[');
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        write(out, item);
+    }
+    out.push(b']');
 }
 
 /// Serialize a header field onto `out`. Writing to a `Vec` cannot fail, nor
@@ -212,6 +304,7 @@ fn write_update(out: &mut Vec<u8>, update: &LiveMarketDataUpdate) -> serde_json:
             price,
             quantity,
             trade_id,
+            exch_ts_ms: _,
         } => {
             out.extend_from_slice(br#"{"price":"#);
             write_f64(out, *price);
@@ -281,6 +374,11 @@ fn write_f64(out: &mut Vec<u8>, value: f64) {
     } else {
         out.extend_from_slice(b"null");
     }
+}
+
+fn write_signed(out: &mut Vec<u8>, value: i64) {
+    // Writing to a `Vec` cannot fail.
+    let _ = CompactFormatter.write_i64(out, value);
 }
 
 fn write_integer(out: &mut Vec<u8>, value: u64) {
@@ -405,6 +503,7 @@ mod tests {
                     price,
                     quantity,
                     trade_id,
+                    exch_ts_ms: _,
                 } => {
                     let mut value = serde_json::Map::new();
                     value.insert("type".to_string(), json!("Trade"));
@@ -445,7 +544,7 @@ mod tests {
 
     fn encode(meta: &LiveEnvelopeMeta, updates: &[LiveMarketDataUpdate]) -> Vec<u8> {
         let mut out = Vec::new();
-        write_envelope(&Header::new(meta), &Fields::from(meta), updates, &mut out).unwrap();
+        write_envelope(&Header::new(meta), &Fields::from(meta), updates, &[], &mut out).unwrap();
         out
     }
 
@@ -500,6 +599,7 @@ mod tests {
                 price: float(rng),
                 quantity: float(rng),
                 trade_id: rng.random_bool(0.5).then(|| text(rng)),
+                exch_ts_ms: None,
             },
             2 => LiveMarketDataUpdate::BookSnapshot {
                 bids: levels(rng),

@@ -40,6 +40,8 @@ pub mod output_access;
 pub mod polymarket;
 pub mod kalshi;
 pub mod qfex;
+#[cfg(test)]
+mod queue_position_tests;
 pub mod secrets_env;
 pub mod signal_runner;
 pub mod strategy_simulation;

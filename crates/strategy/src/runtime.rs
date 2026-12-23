@@ -468,6 +468,14 @@ impl StrategyRuntime {
             .find(|slot| slot.actor.id() == actor_id && &slot.instrument == instrument)
     }
 
+    /// Refreshes only the queue estimates, which market data moves, on the
+    /// orders [`Self::sync_resting_orders`] last projected.
+    pub(crate) fn refresh_queue_estimates(&mut self, order_manager: &OrderManager) {
+        for slot in &mut self.actors {
+            order_manager.refresh_queue_estimates(&slot.instrument, &mut slot.resting_orders);
+        }
+    }
+
     pub fn sync_resting_orders(&mut self, order_manager: &OrderManager) {
         for slot in &mut self.actors {
             slot.resting_orders =

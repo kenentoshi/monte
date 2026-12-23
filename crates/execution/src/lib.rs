@@ -6,6 +6,7 @@ pub mod live_wake;
 mod manager;
 mod manager_fast;
 mod order;
+mod queue;
 mod reject;
 mod replace;
 mod request;

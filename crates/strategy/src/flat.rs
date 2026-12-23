@@ -70,7 +70,7 @@ impl StrategyRuntime {
         Some(leftovers)
     }
 
-    fn order_rules_for_instrument(&self, instrument: &InstrumentId) -> OrderSizeRules {
+    pub(crate) fn order_rules_for_instrument(&self, instrument: &InstrumentId) -> OrderSizeRules {
         self.actors()
             .iter()
             .find(|slot| &slot.instrument == instrument)

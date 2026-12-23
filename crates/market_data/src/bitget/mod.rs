@@ -25,6 +25,8 @@ mod lane_tests;
 mod parse;
 mod sbe;
 mod subscriptions;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 mod trade_backfill;
@@ -55,6 +57,7 @@ use apache_avro::{Codec, Schema, types::Value};
 use config::{BookChannel, Config, MarketConfig};
 use dotenvy::dotenv;
 use futures_util::{Sink, SinkExt, future::try_join_all};
+use monte_feed::BookContent;
 use monte_venues::bitget::{self, Category};
 use parse::{BitgetPayload, BookUpdate, ParsedMessage, ParsedTrade, parse_message};
 use serde_json::json;
@@ -136,10 +139,18 @@ struct Resubscribe {
 
 impl CategoryApp {
     fn from_config(config: Config, schema: &'static Schema) -> Result<Vec<Self>> {
+        let publisher = BestEffortNatsPublisher::from_env("bitget-market-data-writer");
+        Self::with_publisher(config, schema, publisher)
+    }
+
+    fn with_publisher(
+        config: Config,
+        schema: &'static Schema,
+        publisher: BestEffortNatsPublisher,
+    ) -> Result<Vec<Self>> {
         let lookback_ns = config.initial_lookback.as_nanos().min(i64::MAX as u128) as i64;
         let recording_start_ns = now_timestamp_ns()?;
         let min_event_timestamp_ns = recording_start_ns.saturating_sub(lookback_ns);
-        let publisher = BestEffortNatsPublisher::from_env("bitget-market-data-writer");
         let publisher_session_id = new_publisher_session_id("bitget");
         let depth_specs: Vec<DepthSpec> = config
             .book_channels
@@ -443,12 +454,17 @@ impl CategoryApp {
     /// Forget the lost connection's books: an empty `Snapshot`, published at
     /// once, for each market that had one, until the new connection seeds it.
     fn forget_books(&mut self, now_ns: i64) -> Result<()> {
+        self.empty_books(now_ns)?;
+        self.flush_live()
+    }
+
+    fn empty_books(&mut self, now_ns: i64) -> Result<()> {
         for market in self.markets.values_mut() {
             market.consecutive_gaps.clear();
             let cleared = market.book.invalidate_all();
             market.emit_merged_update(cleared, false, now_ns, None, now_ns, None)?;
         }
-        self.flush_live()
+        Ok(())
     }
 
     /// Print one line for whoever reads the log, or a program that does.
@@ -772,6 +788,9 @@ impl CategoryApp {
                 market
                     .book
                     .apply_fast_snapshot(depth, update.seq, &update.bids, &update.asks)?;
+            if applied.accepted {
+                market.book.set_depth_ts(depth, venue_ms(update.timestamp_ns));
+            }
             return market.emit_merged_update(
                 applied.update,
                 applied.accepted,
@@ -788,6 +807,7 @@ impl CategoryApp {
                 &update.bids,
                 &update.asks,
             )?;
+            market.book.set_depth_ts(depth, venue_ms(update.timestamp_ns));
             market.last_book_received_ns = Some(received_timestamp_ns);
             market.next_image_ns = Some(next_image_ns(received_timestamp_ns));
             return market.emit_merged_update(
@@ -868,6 +888,7 @@ impl CategoryApp {
         let seq = update.seq;
         let changes = update.into_changes();
         let merged = market.book.apply_incremental_delta(depth, seq, &changes)?;
+        market.book.set_depth_ts(depth, venue_ms(timestamp_ns));
         market.emit_merged_update(
             merged,
             true,
@@ -970,6 +991,10 @@ impl CategoryApp {
                 continue;
             };
             market.next_image_ns = Some(next_image_ns(now_ns));
+            let content = market.book.content().map(|content| BookContent {
+                is_synthetic_image: true,
+                ..content
+            });
             // Synthetic minute image: timestamp_ns == received_timestamp_ns so
             // replay::venue_time returns None, and event_timestamp_ns is None.
             market.append_minute_image(
@@ -977,6 +1002,7 @@ impl CategoryApp {
                 last_received_ns,
                 market.book.seq(),
                 BitgetPayload::Snapshot { bids, asks },
+                content,
             )?;
             return Ok(true);
         }
@@ -1020,6 +1046,12 @@ impl CategoryApp {
         }
         Ok(())
     }
+}
+
+/// A venue time in milliseconds, rounded down: books and trades are compared
+/// at the millisecond Bitget stamps both with.
+fn venue_ms(timestamp_ns: i64) -> i64 {
+    timestamp_ns.div_euclid(1_000_000)
 }
 
 /// The wait before a market's rebuild, given how many it had just before.
@@ -1136,6 +1168,7 @@ impl MarketRuntime {
                 self.live_trades_resumed_ns = Some(received_timestamp_ns);
             }
         }
+        let whole = matches!(update, MergedUpdate::Snapshot { .. });
         let payload = match update {
             MergedUpdate::Snapshot { bids, asks } => {
                 if started {
@@ -1164,12 +1197,22 @@ impl MarketRuntime {
                 BitgetPayload::L2Update { changes }
             }
         };
-        self.append_event(
+        let content = self.book.content().map(|content| BookContent {
+            is_full_snapshot: whole && started,
+            // A frame the book did not take gets this far only for the levels
+            // it cost: those of a depth that lost its place, or all of them.
+            is_depth_invalidation: !accepted,
+            ..content
+        });
+        self.append_event_with_live_time(
             timestamp_ns,
             event_timestamp_ns,
             received_timestamp_ns,
+            timestamp_ns,
+            received_timestamp_ns,
             source_sequence,
             payload,
+            content,
         )
     }
 
@@ -1189,6 +1232,7 @@ impl MarketRuntime {
             received_timestamp_ns,
             source_sequence,
             payload,
+            None,
         )
     }
 
@@ -1198,6 +1242,7 @@ impl MarketRuntime {
         live_received_ns: i64,
         source_sequence: Option<i64>,
         payload: BitgetPayload,
+        content: Option<BookContent>,
     ) -> Result<()> {
         self.append_event_with_live_time(
             now_ns,
@@ -1207,6 +1252,7 @@ impl MarketRuntime {
             live_received_ns,
             source_sequence,
             payload,
+            content,
         )
     }
 
@@ -1220,13 +1266,17 @@ impl MarketRuntime {
         live_received_timestamp_ns: i64,
         source_sequence: Option<i64>,
         payload: BitgetPayload,
+        content: Option<BookContent>,
     ) -> Result<()> {
-        let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
-        let sequence_number = self.live.add(
+        // A trade's `timestamp_ns` is the time Bitget matched it.
+        let updates =
+            payload.live_updates_at(ArchivedTradeSide::Aggressor, Some(venue_ms(timestamp_ns)));
+        let sequence_number = self.live.add_row(
             live_timestamp_ns,
             live_received_timestamp_ns,
             source_sequence,
             updates,
+            content,
         );
         self.archive(
             timestamp_ns,

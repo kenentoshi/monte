@@ -3,6 +3,7 @@ pub use crate::aftermath_perps::{
     AftermathPerpsTradeOrderUpdate, AftermathPerpsUnheldOrderFillUpdate,
 };
 pub use crate::source_exchange::SourceExchange;
+pub use monte_core::book_content::{BookContent, DepthStamp, OwnerBand};
 use monte_core::{InstrumentId, Side, Timestamp};
 use crate::{
     BookCurves, BookUpdate, CrossingEvidence, FeedBookLevel, MultiLevelBookUpdate, OrderBookUpdate,
@@ -136,6 +137,12 @@ pub struct MarketUpdateHeader {
     pub source_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_message_id: Option<String>,
+    /// When the quantities of a book row are from, and which depth supplies
+    /// each price: set on the live rows of a book the recorder merges from
+    /// several depths. `None` for any other venue, for a recorder from before
+    /// it was published, and in replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_content: Option<Box<BookContent>>,
 }
 
 impl MarketUpdateHeader {
@@ -155,6 +162,7 @@ impl MarketUpdateHeader {
             writer_sequence: None,
             source_sequence: None,
             source_message_id: None,
+            book_content: None,
         }
     }
 }
@@ -1114,6 +1122,15 @@ impl MarketDataPacket {
 
     pub fn is_empty(&self) -> bool {
         false
+    }
+
+    /// Whether this is only a recorder's periodic image of the book. Queue
+    /// trackers ignore it, so losing it costs them nothing.
+    pub fn is_synthetic_image(&self) -> bool {
+        self.updates.iter().all(|update| {
+            let content = update.header.book_content.as_deref();
+            content.is_some_and(|content| content.is_synthetic_image)
+        })
     }
 
     /// Whether any update in this packet updates `instrument`'s book.

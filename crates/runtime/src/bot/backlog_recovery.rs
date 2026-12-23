@@ -178,6 +178,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             .cloned()
             .collect();
         for instrument in incremental_ready {
+            self.runner.engine.on_book_gap(&instrument);
             self.feed_sequences.reset_instrument(&instrument);
             self.feed_silence.reset_packet_ts(&instrument);
             self.runner
@@ -224,6 +225,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             // Deliberate, validated full-book replacement after discarded
             // deltas. Restart sequence tracking and packet-timestamp watermark
             // here rather than releasing on a timer.
+            self.runner.engine.on_book_gap(instrument);
             self.feed_sequences.reset_instrument(instrument);
             self.feed_silence.reset_packet_ts(instrument);
             if update.is_recorder_book_snapshot() {

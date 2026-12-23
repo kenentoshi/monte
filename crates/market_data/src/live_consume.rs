@@ -2,7 +2,9 @@ use crate::live_publish::market_data_subject;
 use crate::nats_auth;
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate, SourceExchange};
-use monte_feed::{BookUpdate, FeedBookLevel, MultiLevelBookUpdate, ScalarUpdate, TradeUpdate};
+use monte_feed::{
+    BookContent, BookUpdate, FeedBookLevel, MultiLevelBookUpdate, ScalarUpdate, TradeUpdate,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -23,6 +25,9 @@ mod one_pass_tests;
 #[cfg(test)]
 mod parse_bench;
 mod permissions;
+mod row_times;
+#[cfg(test)]
+mod row_times_tests;
 mod scratch_fast;
 #[cfg(test)]
 mod scratch_fast_tests;
@@ -30,6 +35,9 @@ mod wire;
 pub use permissions::{PermissionDenials, PermissionsViolation};
 #[cfg(feature = "profiling")]
 pub use scratch_fast::counts::{WireUpdateBufferCounts, wire_update_buffer_counts};
+pub(crate) use row_times::{DEPTH_INVALIDATION, FULL_SNAPSHOT, SYNTHETIC_IMAGE};
+pub use row_times::trade_ts_misaligned_total;
+use row_times::RowTimes;
 use wire::{FlatLevel, FlatUpdate, OnePassUpdate, WireEnvelope, WireUpdate};
 
 /// How long the rest of a message may take once its `MSG` line has been read.
@@ -912,7 +920,8 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
         return Ok(Some(ParsedEnvelope { meta, packet: None }));
     }
 
-    let parsed_updates = decode_wire_update_list(updates, &meta.instrument, timestamp_ns, envelope_source_sequence, venue_ts_ns)?;
+    let mut times = RowTimes::new(envelope.book_content, envelope.trade_ts_ms, &updates);
+    let parsed_updates = decode_wire_update_list(updates, &meta.instrument, timestamp_ns, envelope_source_sequence, venue_ts_ns, &mut times)?;
     let packet = if let Some(first) = parsed_updates.first() {
         let first_ts = first.timestamp();
         anyhow::ensure!(
@@ -929,7 +938,8 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
 
 /// Decode a canonical `schema_version: 1` wire `updates` JSON array into
 /// unscaled domain updates using the exact same parser and delta-batching rules
-/// as live NATS consumption. Used by `GenericHistoricalSource` on replay.
+/// as live NATS consumption. Used by `GenericHistoricalSource` on replay. The
+/// array holds no `book_content` or `trade_ts_ms`, so neither do the updates.
 pub(crate) fn decode_wire_updates(
     updates_json: &str,
     instrument: &InstrumentId,
@@ -945,7 +955,7 @@ pub(crate) fn decode_wire_updates(
                 .context("invalid canonical wire updates JSON")?,
         }
     };
-    let decoded = decode_wire_update_list(updates, instrument, timestamp_ns, None, None)?;
+    let decoded = decode_wire_update_list(updates, instrument, timestamp_ns, None, None, &mut RowTimes::default())?;
     validate_archive_instrument(&decoded, instrument)?;
     Ok(decoded)
 }
@@ -956,6 +966,7 @@ fn decode_wire_update_list(
     timestamp_ns: Timestamp,
     envelope_source_sequence: Option<u64>,
     venue_ts_ns: Option<Timestamp>,
+    times: &mut RowTimes,
 ) -> Result<Vec<MarketDataUpdate>> {
     let decoded = decode_drained_updates(
         &mut updates.drain(..),
@@ -963,6 +974,7 @@ fn decode_wire_update_list(
         timestamp_ns,
         envelope_source_sequence,
         venue_ts_ns,
+        times,
     );
     scratch_fast::give_back(updates);
     decoded
@@ -974,6 +986,7 @@ fn decode_drained_updates(
     timestamp_ns: Timestamp,
     envelope_source_sequence: Option<u64>,
     venue_ts_ns: Option<Timestamp>,
+    times: &mut RowTimes,
 ) -> Result<Vec<MarketDataUpdate>> {
     let source = SourceExchange::from_instrument(instrument);
     let seq_gated = source.trades_lead_the_book_by_sequence();
@@ -982,7 +995,10 @@ fn decode_drained_updates(
     let mut parsed_updates = Vec::with_capacity(out_len.unwrap_or(updates.len()));
     let mut pending_book_updates = Vec::new();
     let mut run_len = 0;
+    let mut next_index = 0;
     while let Some(update) = updates.next() {
+        let index = next_index;
+        next_index += 1;
         let (mut single, mut normalized) = match update {
             WireUpdate::Update(update) => (None, vec![*update]),
             WireUpdate::Flat(FlatUpdate::BookDelta {
@@ -1013,11 +1029,14 @@ fn decode_drained_updates(
                 side,
                 price,
                 quantity,
+                trade_id,
                 trade_id_core_seq,
             }) => {
                 let mut u = MarketDataUpdate::trade_update(
                     instrument.clone(),
-                    TradeUpdate::new(timestamp_ns, side, price, quantity),
+                    TradeUpdate::new(timestamp_ns, side, price, quantity)
+                        .with_venue_time(times.next_trade())
+                        .with_trade_id(trade_id),
                 );
                 if seq_gated {
                     u.header.source_sequence = trade_id_core_seq.or(envelope_source_sequence);
@@ -1032,6 +1051,7 @@ fn decode_drained_updates(
                     flat_levels(bids),
                     flat_levels(asks),
                 ));
+                u.header.book_content = times.content(index, next_index);
                 if seq_gated {
                     u.header.source_sequence = envelope_source_sequence;
                     u.header.venue_timestamp_ns = venue_ts_ns;
@@ -1053,7 +1073,8 @@ fn decode_drained_updates(
                     pending_book_updates.push(book_update_from_value(&value, timestamp_ns)?);
                     continue;
                 }
-                let mut legacy = parse_normalized_update(&value, instrument.clone(), timestamp_ns)?;
+                let mut legacy =
+                    parse_normalized_update(&value, instrument.clone(), timestamp_ns, times)?;
                 if seq_gated {
                     let trade_seq = value
                         .get("trade_id")
@@ -1080,6 +1101,7 @@ fn decode_drained_updates(
             instrument.clone(),
             timestamp_ns,
             seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
+            |deltas| times.content(index - deltas, index),
         );
         if onchain {
             // An on-chain recorder publishes whole updates stamped with block
@@ -1102,6 +1124,7 @@ fn decode_drained_updates(
         instrument.clone(),
         timestamp_ns,
         seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
+        |deltas| times.content(next_index - deltas, next_index),
     );
     if let Some(out_len) = out_len {
         decode_fast::check_len("updates", parsed_updates.len(), out_len);
@@ -1126,14 +1149,17 @@ fn flush_pending_book_updates(
     instrument: InstrumentId,
     timestamp_ns: Timestamp,
     seq_meta: Option<(Option<u64>, Option<Timestamp>)>,
+    content: impl FnOnce(usize) -> Option<Box<BookContent>>,
 ) {
     if pending_book_updates.is_empty() {
         return;
     }
+    let content = content(pending_book_updates.len());
     let mut update = MarketDataUpdate::multi_level_book_update(
         instrument,
         MultiLevelBookUpdate::new(timestamp_ns, std::mem::take(pending_book_updates)),
     );
+    update.header.book_content = content;
     if let Some((source_sequence, venue_timestamp_ns)) = seq_meta {
         update.header.source_sequence = source_sequence;
         update.header.venue_timestamp_ns = venue_timestamp_ns;
@@ -1145,6 +1171,7 @@ fn parse_normalized_update(
     value: &JsonValue,
     instrument: InstrumentId,
     timestamp_ns: Timestamp,
+    times: &mut RowTimes,
 ) -> Result<Vec<MarketDataUpdate>> {
     let update_type = update_type(value)?;
     match update_type.as_str() {
@@ -1175,7 +1202,12 @@ fn parse_normalized_update(
                 side_from_value(value, &["side", "trade_side", "tradeSide"])?,
                 required_f64(value, &["price"])?,
                 required_f64(value, &["quantity", "qty", "size"])?,
-            );
+            )
+            .with_venue_time(times.next_trade())
+            .with_trade_id(value.get("trade_id").and_then(|id| match id {
+                JsonValue::String(id) => id.parse().ok(),
+                id => id.as_u64(),
+            }));
             Ok(vec![MarketDataUpdate::trade_update(instrument, update)])
         }
         "scalar" => {
@@ -2229,7 +2261,12 @@ mod tests {
             "price": "NaN",
             "quantity": "1.0"
         });
-        assert!(parse_normalized_update(&trade_nan, InstrumentId::from("EXT_TEST.BTC"), 100).is_err());
+        assert!(parse_normalized_update(
+                &trade_nan,
+                InstrumentId::from("EXT_TEST.BTC"),
+                100,
+                &mut RowTimes::default(),
+            ).is_err());
 
         let delta_inf = serde_json::json!({
             "type": "book_delta",
@@ -2238,7 +2275,12 @@ mod tests {
             "qty_before": "inf",
             "qty_after": "2.0"
         });
-        assert!(parse_normalized_update(&delta_inf, InstrumentId::from("EXT_TEST.BTC"), 100).is_err());
+        assert!(parse_normalized_update(
+                &delta_inf,
+                InstrumentId::from("EXT_TEST.BTC"),
+                100,
+                &mut RowTimes::default(),
+            ).is_err());
 
         let scalar_nan = serde_json::json!({
             "type": "scalar",
@@ -2246,7 +2288,12 @@ mod tests {
             "value": "NaN"
         });
         let updates =
-            parse_normalized_update(&scalar_nan, InstrumentId::from("EXT_TEST.BTC"), 100).unwrap();
+            parse_normalized_update(
+                &scalar_nan,
+                InstrumentId::from("EXT_TEST.BTC"),
+                100,
+                &mut RowTimes::default(),
+            ).unwrap();
         assert_eq!(updates.len(), 1);
         let scalar = updates[0]
             .as_scalar_update()

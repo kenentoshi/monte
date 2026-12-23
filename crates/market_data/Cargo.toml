@@ -7,6 +7,8 @@ license.workspace = true
 
 [features]
 profiling = ["monte-engine/profiling", "monte-signals/profiling"]
+# A recorder driven by hand, for other crates' tests.
+test-support = []
 
 [dependencies]
 monte-core.workspace = true
@@ -34,6 +36,7 @@ rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smallvec.workspace = true
 zstd.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time", "signal"] }
 tokio-tungstenite.workspace = true
