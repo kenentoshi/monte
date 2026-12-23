@@ -119,6 +119,12 @@ impl LiveBatcher {
             .sequence
     }
 
+    /// The last sequence number taken, or -1 before the first. For an event
+    /// archived but not published.
+    pub(crate) fn last_sequence(&self) -> i64 {
+        self.next_sequence - 1
+    }
+
     /// Flushes the pending envelope if it already holds updates with a
     /// different `(event_ts_ns, source_sequence)`. Used by sequence-gated
     /// venues (ATLAS) so book, BBO, and trade frames arriving in one socket

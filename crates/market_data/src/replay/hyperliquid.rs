@@ -230,6 +230,25 @@ struct SavedBbo {
     ask: Option<HyperliquidLevel>,
 }
 
+/// Where an `l2Book` record came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum L2BookSource {
+    /// The venue, at its own time where the record kept one.
+    Venue(Option<i64>),
+    /// The recorder, which writes an empty, untimed book (the venue times
+    /// every book) once it loses its connection: no book until the next one's.
+    ConnectionLost,
+}
+
+impl L2BookSource {
+    fn of(venue_ts: Option<i64>, bids: &[HyperliquidLevel], asks: &[HyperliquidLevel]) -> Self {
+        match venue_ts {
+            None if bids.is_empty() && asks.is_empty() => Self::ConnectionLost,
+            venue_ts => Self::Venue(venue_ts),
+        }
+    }
+}
+
 /// One market's book as Hyperliquid's messages build it: each `l2Book`
 /// replaces the book's depth, and each `bbo` updates its top. Because `l2Book`
 /// and `bbo` arrive on separate subscriptions, when an `l2Book` carries an
@@ -284,7 +303,6 @@ impl HyperliquidBookState {
         self.bids.extend_from_slice(bids);
         self.asks.clear();
         self.asks.extend_from_slice(asks);
-        self.seeded = true;
         self.finish_l2_book(venue_timestamp_ns, instrument);
         self.live_book_snapshot()
     }
@@ -325,7 +343,14 @@ impl HyperliquidBookState {
             .collect()
     }
 
+    /// Finish replacing the book with an `l2Book`'s levels, already in place.
     fn finish_l2_book(&mut self, venue_timestamp_ns: Option<i64>, instrument: &str) {
+        let source = L2BookSource::of(venue_timestamp_ns, &self.bids, &self.asks);
+        let L2BookSource::Venue(venue_timestamp_ns) = source else {
+            self.forget();
+            return;
+        };
+        self.seeded = true;
         self.sort();
         if let (Some(ts), Some(saved_bbo)) = (venue_timestamp_ns, self.last_bbo)
             && ts < saved_bbo.venue_ts
@@ -349,6 +374,17 @@ impl HyperliquidBookState {
             self.last_book_venue_ts =
                 Some(self.last_book_venue_ts.map_or(ts, |last| last.max(ts)));
         }
+    }
+
+    /// Forget a lost connection's book, `bbo` and venue time: the next
+    /// connection's first snapshot or `bbo`, maybe older, must neither take
+    /// the old top back nor be dropped as stale.
+    fn forget(&mut self) {
+        *self = Self {
+            stale_bbo_dropped: self.stale_bbo_dropped,
+            l2_book_preserved_bbo_top: self.l2_book_preserved_bbo_top,
+            ..Self::default()
+        };
     }
 
     fn apply_bbo_state_with_deltas(
@@ -428,7 +464,6 @@ impl HyperliquidBookState {
                 // an older venue timestamp across the two subscriptions.
                 self.bids = bids;
                 self.asks = asks;
-                self.seeded = true;
                 self.finish_l2_book(venue_timestamp_ns, instrument.as_str());
                 Ok(vec![MarketDataUpdate::book_snapshot(BookSnapshot::new(
                     timestamp,
@@ -1100,6 +1135,75 @@ mod tests {
         assert_eq!(untimed_bbo.len(), 1);
         assert_eq!(book.bids[0].price, 100.2);
         assert_eq!(book.asks[0].price, 101.2);
+    }
+
+    /// The bid prices of the whole book `state` emits for `kind`, timed
+    /// `venue_ts`, in replay or the `live` stream; `None` for changes or none.
+    fn whole_book(
+        state: &mut HyperliquidBookState,
+        live: bool,
+        venue_ts: Option<i64>,
+        kind: HyperliquidRawEventKind,
+    ) -> Option<Vec<f64>> {
+        let inst = "HYPERLIQUID.MONUSDCP";
+        if !live {
+            let updates = state.updates(0, venue_ts, kind, inst.into()).unwrap();
+            let book = updates.first()?.as_book_snapshot()?;
+            return Some(book.bids.iter().map(|level| level.price).collect());
+        }
+        let updates = match kind {
+            HyperliquidRawEventKind::L2Book { bids, asks } => {
+                vec![state.apply_l2_book_live(venue_ts, &bids, &asks, inst)]
+            }
+            HyperliquidRawEventKind::Bbo { bid, ask } => {
+                state.apply_bbo_live(venue_ts, bid, ask, inst)
+            }
+            HyperliquidRawEventKind::Trade { .. } => unreachable!("books only"),
+        };
+        let [LiveMarketDataUpdate::BookSnapshot { bids, .. }] = updates.as_slice() else {
+            return None;
+        };
+        Some(bids.iter().map(|level| level.price).collect())
+    }
+
+    /// Once a lost connection's empty, untimed book arrives, nothing that
+    /// connection left reaches the next one's book, in replay and the live
+    /// stream alike, whichever subscription the next one hears from first:
+    /// neither the old `bbo` top (venue time 2000) over the new, older
+    /// snapshot (1999), nor the old venue time over the new, older `bbo`.
+    #[test]
+    fn a_lost_connection_leaves_nothing_in_the_next_ones_book() {
+        use HyperliquidRawEventKind::{Bbo, L2Book};
+        use L2BookSource::{ConnectionLost, Venue};
+        let book = |bids: &[f64]| L2Book {
+            bids: bids.iter().map(|&bid| level(bid, 7.0)).collect(),
+            asks: bids.iter().map(|&bid| level(bid + 3.0, 8.0)).collect(),
+        };
+        let bbo = |bid, ask| Bbo {
+            bid: Some(level(bid, 2.0)),
+            ask: Some(level(ask, 2.0)),
+        };
+        for (live, bbo_first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("live {live}, bbo first {bbo_first}");
+            let mut state = HyperliquidBookState::default();
+            let mut take = |venue_ts, kind| whole_book(&mut state, live, venue_ts, kind);
+            take(Some(1_000), book(&[100.0]));
+            assert_eq!(take(Some(2_000), bbo(100.5, 100.8)), None, "{case}");
+            assert_eq!(take(None, book(&[])), Some(vec![]), "{case}");
+            if bbo_first {
+                let top = take(Some(1_999), bbo(99.5, 100.5));
+                assert_eq!(top, Some(vec![99.5]), "{case}");
+            }
+            let seeded = take(Some(1_999), book(&[99.0]));
+            assert_eq!(seeded, Some(vec![99.0]), "{case}");
+            assert_eq!(take(Some(2_100), bbo(99.0, 102.0)), None, "{case}");
+            let counts = (state.stale_bbo_dropped, state.l2_book_preserved_bbo_top);
+            assert_eq!(counts, (0, 0), "{case}");
+        }
+        // Only an untimed empty book is the recorder's.
+        assert_eq!(L2BookSource::of(None, &[], &[]), ConnectionLost);
+        assert_eq!(L2BookSource::of(None, &[], &[level(1.0, 1.0)]), Venue(None));
+        assert_eq!(L2BookSource::of(Some(5), &[], &[]), Venue(Some(5)));
     }
 
     #[test]

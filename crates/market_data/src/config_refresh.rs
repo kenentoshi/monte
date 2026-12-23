@@ -12,6 +12,9 @@ use tokio::{
 
 const DEFAULT_REFRESH_SECONDS: u64 = 60;
 
+/// The configs [`spawn_config_watcher`] sends as its file changes, if it watches one.
+pub(crate) type ConfigRefresh<T> = Option<UnboundedReceiver<T>>;
+
 pub fn spawn_config_watcher<T, F, Fut>(
     config_env_keys: &'static [&'static str],
     load: F,

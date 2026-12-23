@@ -86,7 +86,7 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
   - **Replay** seeds from the newest archived `Snapshot` within 15 minutes before the requested start (`replay::binance`) and replays events forward, giving a complete book from the first packet.
   - **Live** waits for a `Snapshot` (arriving at least every 60 s) before marking the feed valid. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
 - **Partial stream gaps:** on `@depth20@100ms`, a `previousFinalUpdateId` mismatch indicates a dropped frame, but no resync is needed because the next message is a full image.
-- **Disconnects & backfill:** Binance is live-only with no backfill. The recorder exits on disconnect so systemd restarts it, resubscribes, and re-seeds from REST. It pings every 20 s and also exits when a connection goes silent without closing: no frame of any kind for 60 s, or no data message for 120 s while pongs still arrive.
+- **Disconnects & backfill:** Binance is live-only with no backfill. The recorder [reconnects in process](../../operations/recorder-setup/README.md#reconnects) when the venue closes or resets the connection (or sends `serverShutdown` on Spot SBE): it unseeds every book with an empty `Snapshot`, resubscribes every market, re-seeds each diff-depth book from a new REST snapshot, and keeps writing the open segments. It pings every 20 s and also treats a connection as lost when it goes silent without closing: no frame of any kind for 60 s, or no data message for 120 s while pongs still arrive.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
 
 ### Recording history

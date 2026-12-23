@@ -95,7 +95,12 @@ impl RotatingAvroWriter {
         spec: RotatingWriterSpec,
     ) -> Result<BackgroundAvroWriter> {
         let label: &'static str = spec.label;
-        BackgroundAvroWriter::spawn(label, thread_name, Self::new(spec))
+        let subject = format!(
+            "{label} {}",
+            spec.dataset_dir.join(&spec.market_dir).display()
+        );
+        let writer = BackgroundAvroWriter::spawn(label, thread_name, Self::new(spec))?;
+        Ok(writer.describe(subject))
     }
 
     pub(crate) fn append(&mut self, timestamp_ns: i64, value: Value) -> Result<()> {

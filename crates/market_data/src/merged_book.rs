@@ -99,6 +99,13 @@ impl DepthBook {
             Side::Sell => &self.asks,
         }
     }
+
+    fn invalidate(&mut self) {
+        self.bids.clear();
+        self.asks.clear();
+        self.synced = false;
+        self.seq = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -339,12 +346,15 @@ impl MergedBook {
     /// supplied.
     pub(crate) fn invalidate_depth(&mut self, depth: u16) -> Result<MergedUpdate> {
         let index = self.book_index(depth)?;
-        let book = &mut self.books[index];
-        book.bids.clear();
-        book.asks.clear();
-        book.synced = false;
-        book.seq = None;
+        self.books[index].invalidate();
         Ok(self.merge(false, index, [Vec::new(), Vec::new()]))
+    }
+
+    /// Invalidate every depth, as on a lost connection: an empty `Snapshot` to
+    /// unseed consumers if the merged book had started, else no change.
+    pub(crate) fn invalidate_all(&mut self) -> MergedUpdate {
+        self.books.iter_mut().for_each(DepthBook::invalidate);
+        self.merge(false, 0, [Vec::new(), Vec::new()])
     }
 
     fn owners(&self) -> Owners {
@@ -799,6 +809,28 @@ mod tests {
             book.image(),
             Some((vec![lvl(100.0, 1.5)], vec![lvl(101.0, 1.0)]))
         );
+    }
+
+    /// A lost connection unseeds every depth; any next frame restarts the book.
+    #[test]
+    fn invalidating_every_depth_unseeds_and_any_next_frame_restarts_whole() -> Result<()> {
+        let spec = |depth, incremental| DepthSpec { depth, incremental };
+        let mut book = MergedBook::new(&[spec(1, false), spec(500, true)]);
+        assert_eq!(book.invalidate_all(), MergedUpdate::Changes(vec![]));
+        let (bids, asks) = (vec![lvl(100.0, 1.0)], vec![lvl(101.0, 1.0)]);
+        book.apply_incremental_snapshot(500, 100, &bids, &asks)?;
+        book.apply_fast_snapshot(1, 101, &bids, &asks)?;
+        let empty = (Vec::new(), Vec::new());
+        let snapshot = |(bids, asks)| MergedUpdate::Snapshot { bids, asks };
+        assert_eq!(book.invalidate_all(), snapshot(empty));
+        assert!(!book.is_started() && !book.is_depth_synced(1) && !book.is_depth_synced(500));
+        assert_eq!(book.seq(), None);
+        // A fast frame older than before the loss is not stale; no delta
+        // applies to the deep depth before its new snapshot.
+        let restarted = book.apply_fast_snapshot(1, 50, &bids, &asks)?;
+        assert_eq!(restarted.update, snapshot((bids, asks)));
+        assert!(book.apply_incremental_delta(500, 51, &[]).is_err());
+        Ok(())
     }
 
     #[test]

@@ -58,6 +58,7 @@ Related docs:
 | `RUN_SECONDS` | No | *(forever)* | Bounds a smoke test; omit for persistent recording. |
 | `INITIAL_LOOKBACK_SECONDS` | No | `5` | Initial lookback window on startup where supported. |
 | `MARKET_DATA_CONFIG_REFRESH_SECONDS` | No | `60` | Poll interval for hot-reloading `MARKET_DATA_RECORDED_INSTRUMENTS` (`0` disables). |
+| `WS_RECONNECT_LIMIT` | No | `10` | Reconnects in a row, none to a healthy connection, before a recorder that [reconnects in process](#reconnects) exits (`0` exits on the first lost connection). |
 
 ### Config refresh
 
@@ -74,6 +75,33 @@ disables):
 - **Restart is still required** to remove markets, point
   `MARKET_DATA_RECORDED_INSTRUMENTS` at a different path, or change websocket /
   depth settings.
+
+### Reconnects
+
+Binance, Bitget, Bybit, Gate, Hyperliquid, and KuCoin recover a lost connection
+(closed, reset, or silent past the recorder's limit) in process:
+
+- **Separate connections:** Bitget's books and trades, and Bybit's fast and deep
+  depths, reconnect independently. The rest of this list applies to what the
+  lost connection fed.
+- **Live trades need a book:** when Bitget's book connection stays down for
+  15 s, trades are still archived but leave the live stream until each market's
+  book is back, so that consumers find the feed
+  [stale](../../architecture/feed-validity.md#silent-feeds) and cancel their
+  orders.
+- **No stale book:** each market gets an empty book record at the loss (on
+  Bybit, only the lost depths leave the merged book); only
+  the new connection's own snapshots (on Binance diff depth, a new REST
+  snapshot) seed it again. It subscribes every market, hot-added ones included.
+- **Whole segments:** the open 15-minute segments keep being written.
+- **Backoff:** 250 ms, 500 ms, 1 s, 2 s, 5 s, then 10 s between reconnects in a
+  row, starting over after a connection that carried market data (books, book
+  changes, tops of book or trades) for 30 s; pings, acknowledgements and empty
+  batches do not count.
+- **Giving up:** after `WS_RECONNECT_LIMIT` reconnects in a row, on any other
+  error, on a handshake refused with a 4xx other than `408` or `429`, or when
+  the first connection fails, the recorder exits as before. A shutdown signal
+  or `RUN_SECONDS` stops it at once, mid-connect or mid-backoff included.
 
 ### Compression level
 
@@ -192,10 +220,13 @@ HelloTrade uses its own writer and currently requires the
   perpetual-futures categories — or Databento's namespace dir), so
   subscriptions run side by side.
 - **Fail-fast disconnects:** exits with an error when the venue closes the
-  websocket so systemd restarts it.
+  websocket so systemd restarts it, unless it
+  [reconnects in process](#reconnects).
 - **Async writers:** rows and rotations queue on bounded writer threads before
   live publishing, keeping the network thread unblocked; write/rotation errors
-  stop the recorder, and clean exits flush queued rows.
+  stop the recorder, and clean exits flush queued rows. A queue three quarters
+  full, or full and holding up the recorder, logs `avro_writer_backpressure`
+  with running counts, at most every 10 s per writer.
 - **File naming & windows (UTC epoch nanoseconds):** active files are
   `STARTNS.avro`; finalized files are `STARTNS_STOPNS.avro`. Files rotate on
   even `SEGMENT_SECONDS` boundaries (`:00`, `:15`, `:30`, `:45`), never resume

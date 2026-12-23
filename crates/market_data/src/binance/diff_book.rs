@@ -19,7 +19,7 @@
 //!   stamped with its receive time.
 //! - after a lost canonical diff, an empty `Snapshot` record: the book is
 //!   unknown until the next REST snapshot, and a consumer sees no prices rather
-//!   than wrong ones.
+//!   than wrong ones. A lost connection does the same for every market.
 //! - every minute while in sync, the recorder's own canonical book as a
 //!   `Snapshot` record, so a replay starting mid-stream can seed from the
 //!   newest one (`replay::binance`). Its `sourceSequence` is the last canonical
@@ -78,6 +78,17 @@ impl DiffBook {
     fn schedule_retry(&mut self, now: Instant) {
         self.retry_at = Some(now + self.retry_delay);
         self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
+    }
+
+    /// Start over, as before the first diff. A fetch in flight seeds the book
+    /// only if it bridges the diffs that arrive from here on.
+    fn forget(&mut self) {
+        self.sync.reset();
+        self.fast_depth.reset();
+        self.retry_at = None;
+        self.retry_delay = FIRST_RETRY_DELAY;
+        self.next_image_ns = None;
+        self.last_book_received_ns = None;
     }
 }
 
@@ -389,6 +400,27 @@ impl CategoryApp {
             snapshot.last_update_id
         );
         Ok(())
+    }
+
+    /// Forget the lost connection's books: an empty `Snapshot`, published at
+    /// once, for each market, until the new connection seeds it.
+    pub(super) fn forget_books(&mut self) -> Result<()> {
+        let received_timestamp_ns = now_timestamp_ns()?;
+        for (symbol, market) in &mut self.markets {
+            if let Some(diff_book) = self.diff_books.get_mut(symbol) {
+                diff_book.forget();
+            }
+            market.append_event(snapshot_event(
+                self.category,
+                symbol,
+                received_timestamp_ns,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            ))?;
+        }
+        self.flush_live()
     }
 
     /// Retry depth-snapshot fetches whose backoff has elapsed.

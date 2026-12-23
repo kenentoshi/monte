@@ -1,11 +1,14 @@
 //! End-to-end Bitget recorder tests against a fake REST API and scripted WebSocket.
 
 use super::*;
+use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::replay::HistoricalMarketDataReader;
 use crate::test_env::{
-    run_until_done, scripted_socket, segment_definition, segment_files, serve_json,
-    with_recorder_env,
+    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, one_segment_books,
+    reconnecting_socket, run_until_done, scripted_socket, segment_definition, segment_files,
+    serve_json, with_recorder_env,
 };
+use futures_util::StreamExt;
 use monte_core::{InstrumentId, Side};
 use monte_engine::{MarketDataUpdatePayload, PublicTradeUpdate, SnapshotUpdate};
 use serde_json::{Value as JsonValue, json};
@@ -95,6 +98,8 @@ fn with_bitget(
             ("BITGET_BOOK_CHANNEL", None),
             ("BITGET_BOOK_CHANNELS", None),
             ("BITGET_CATEGORY", category),
+            // Most tests script one connection for everything.
+            ("BITGET_TRADE_CONNECTION", Some("shared")),
         ],
         body,
     );
@@ -118,6 +123,72 @@ fn a_close_frame_ends_the_recorder() {
             );
         },
     );
+}
+
+/// A closed, then a reset connection are recovered into the one open segment, each loss
+/// unseeding the book until a new snapshot; then the recorder gives up on a venue that is down.
+/// Acknowledgements, pongs, pings and empty trade batches do not make a connection healthy.
+#[test]
+fn lost_connections_reconnect_in_process() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest_url = runtime.block_on(serve_json(|target, _| rest_response(target)));
+    let markets = [json!({"category": "spot", "symbol": "BTCUSDT"})];
+    // Record spot `BTCUSDT` `books50` from `ws_url`, check the root, and tell how it ended.
+    let record = |ws_url: &str, limit: &str, check: &mut dyn FnMut(&std::path::Path)| {
+        let vars = [
+            ("BITGET_REST_URL", Some(rest_url.as_str())),
+            ("BITGET_WS_URL", Some(ws_url)),
+            ("BITGET_SPOT_WS_URL", None),
+            ("BITGET_PERP_WS_URL", None),
+            ("BITGET_BOOK_CHANNEL", None),
+            ("BITGET_BOOK_CHANNELS", Some("books50")),
+            ("BITGET_CATEGORY", Some("spot")),
+            ("BITGET_TRADE_CONNECTION", Some("shared")),
+            (RECONNECT_LIMIT_ENV, Some(limit)),
+        ];
+        let mut ended = None;
+        with_recorder_env("bitget_reconnect", &markets, &vars, |root| {
+            ended = Some(run_until_done(&runtime, run_from_env));
+            check(root);
+        });
+        ended.unwrap()
+    };
+    let now_ms = now_timestamp_ns().unwrap() / 1_000_000;
+    // A snapshot (`pseq` 0) or update, its bid at 49000 + `seq`.
+    let book = |seq: i64, pseq: i64| {
+        let action = if pseq == 0 { "snapshot" } else { "update" };
+        json!({
+            "action": action,
+            "arg": {"instType": "spot", "topic": "books50", "symbol": "BTCUSDT"},
+            "data": [{
+                "a": [["60000", "1"]], "b": [[(49_000 + seq).to_string(), "1"]],
+                "seq": seq, "pseq": pseq, "ts": (now_ms + seq).to_string()
+            }],
+            "ts": now_ms + seq
+        })
+    };
+    let first = frames([book(1000, 0), book(1005, 1000)]);
+    let second = frames([book(1006, 1005), book(2000, 0), book(2001, 2000)]);
+    let scripts = vec![(first, Hangup::Away), (second, Hangup::Drop)];
+    let socket = runtime.block_on(reconnecting_socket(1, Pace::Now, scripts));
+    let result = record(&socket.url, "3", &mut |root| {
+        let rows = one_segment_books(&root.join("market_data/bitget/spot/events/BTCUSDT"));
+        let first = ["Snapshot [50000.0]", "L2Update []", "Snapshot []"];
+        let second = ["Snapshot [51000.0]", "L2Update []", "Snapshot []"];
+        assert_eq!(rows, [first, second].concat());
+    });
+    assert_gave_up(result, &socket, 3, "failed to connect");
+
+    let arg = json!({"instType": "SPOT", "topic": "books50", "symbol": "BTCUSDT"});
+    let mut control = frames([json!({"event": "subscribe", "arg": arg})]);
+    control.push(Message::Text("pong".into()));
+    control.push(Message::Ping(Vec::new().into()));
+    let trades = json!({"instType": "SPOT", "topic": "publicTrade", "symbol": "BTCUSDT"});
+    let no_trades = frames([json!({"action": "update", "arg": trades, "data": [], "ts": 1})]);
+    let idle = (1, Hangup::Away, "closed by the venue");
+    assert_idle_unhealthy(&runtime, idle, vec![vec![], control, no_trades], |url| {
+        record(url, "1", &mut |_| {})
+    });
 }
 
 #[test]
@@ -363,81 +434,6 @@ fn records_perp_snapshot_and_replays_in_base_units() {
 }
 
 #[test]
-fn three_consecutive_sequence_gaps_exit_the_recorder() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let now_ms = now_timestamp_ns().unwrap() / 1_000_000;
-    let snap = |seq: i64| {
-        json!({
-            "action": "snapshot",
-            "arg": {"instType": "spot", "topic": "books50", "symbol": "BTCUSDT"},
-            "data": [{
-                "a": [["50001.00", "1.0"]],
-                "b": [["50000.00", "1.0"]],
-                "seq": seq,
-                "pseq": 0,
-                "ts": (now_ms + seq).to_string()
-            }],
-            "ts": now_ms + seq
-        })
-    };
-    let gap = |pseq: i64, seq: i64| {
-        json!({
-            "action": "update",
-            "arg": {"instType": "spot", "topic": "books50", "symbol": "BTCUSDT"},
-            "data": [{
-                "a": [["50001.00", "2.0"]],
-                "b": [],
-                "seq": seq,
-                "pseq": pseq,
-                "ts": (now_ms + seq).to_string()
-            }],
-            "ts": now_ms + seq
-        })
-    };
-    let frames = vec![
-        snap(10),
-        gap(11, 12), // gap 1 -> resubscribe
-        snap(20),
-        gap(21, 22), // gap 2 -> resubscribe
-        snap(30),
-        gap(31, 32), // gap 3 -> circuit breaker exits with error
-    ];
-
-    let socket = runtime.block_on(scripted_socket(1, frames));
-    with_bitget(
-        &runtime,
-        "bitget_three_gaps",
-        &[json!({"category": "spot", "symbol": "BTCUSDT"})],
-        &socket.url,
-        Some("spot"),
-        |root| {
-            let err = run_until_done(&runtime, run_from_env).expect_err("circuit breaker");
-            assert!(
-                err.to_string().contains("3 consecutive sequence gaps"),
-                "{err:#}"
-            );
-            let reader = HistoricalMarketDataReader::new(Some(root.join("market_data"))).unwrap();
-            let before_ns = ((now_ms - 60_000) * 1_000_000) as u64;
-            let after_ns = ((now_ms + 60_000) * 1_000_000) as u64;
-            let packets = reader
-                .load_packets(&InstrumentId::new("BITGET.BTCUSDT"), before_ns, after_ns)
-                .unwrap();
-            let snapshots: Vec<(usize, usize)> = packets
-                .iter()
-                .flat_map(|p| p.updates())
-                .filter_map(|u| match &u.payload {
-                    MarketDataUpdatePayload::Snapshot(
-                        monte_engine::SnapshotUpdate::BookSnapshot(s),
-                    ) => Some((s.bids.len(), s.asks.len())),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(snapshots, vec![(1, 1), (0, 0), (1, 1), (0, 0), (1, 1)]);
-        },
-    );
-}
-
-#[test]
 fn venue_error_frame_exits_the_recorder() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let frames = vec![json!({
@@ -596,6 +592,7 @@ fn arbitrates_books1_and_books5_over_books50() {
             ("BITGET_BOOK_CHANNEL", None),
             ("BITGET_BOOK_CHANNELS", Some("books1,books5,books50")),
             ("BITGET_CATEGORY", Some("spot")),
+            ("BITGET_TRADE_CONNECTION", Some("shared")),
         ],
         |root| {
             let err = run_until_done(&runtime, run_from_env).expect_err("closed after script");
@@ -887,6 +884,39 @@ fn single_category_json_override_and_legacy_book_channel_alias() {
     );
 }
 
+/// Trades have a connection of their own unless `shared` puts them back on
+/// the book connection.
+#[test]
+fn trade_connection_is_separate_unless_shared() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest_url = runtime.block_on(serve_json(|target, _| rest_response(target)));
+    for (value, expected) in [
+        (None, Some(TradeConnection::Separate)),
+        (Some("separate"), Some(TradeConnection::Separate)),
+        (Some("shared"), Some(TradeConnection::Shared)),
+        (Some("both"), None),
+    ] {
+        with_recorder_env(
+            "bitget_trade_connection",
+            &[json!({"category": "spot", "symbol": "BTCUSDT"})],
+            &[
+                ("BITGET_REST_URL", Some(rest_url.as_str())),
+                ("BITGET_BOOK_CHANNEL", None),
+                ("BITGET_BOOK_CHANNELS", None),
+                ("BITGET_CATEGORY", Some("spot")),
+                ("BITGET_TRADE_CONNECTION", value),
+            ],
+            |_| match (runtime.block_on(Config::from_env()), expected) {
+                (Ok(config), Some(expected)) => assert_eq!(config.trade_connection, expected),
+                (Err(error), None) => {
+                    assert!(error.to_string().contains("BITGET_TRADE_CONNECTION"));
+                }
+                (config, _) => panic!("{value:?}: {config:?}"),
+            },
+        );
+    }
+}
+
 #[test]
 fn sbe_books50_gap_keeps_books1_live_and_resubscribes_only_books50() {
     use super::sbe::test_encode::{encode_books1, encode_books50};
@@ -1023,6 +1053,7 @@ fn the_minute_image_is_published_live_as_a_whole_book() {
             spot_ws_url: "ws://127.0.0.1:1".to_owned(),
             perp_ws_url: "ws://127.0.0.1:1".to_owned(),
             book_channels: vec![BookChannel::Books1, BookChannel::Books50],
+            trade_connection: TradeConnection::Shared,
             run_seconds: None,
             segment_duration: None,
             initial_lookback: Duration::from_secs(5),
@@ -1071,13 +1102,26 @@ fn the_minute_image_is_published_live_as_a_whole_book() {
 
 /// A perp recorder of `symbols`, reading `ws_url` and archiving under `root`.
 fn perp_app(root: &std::path::Path, ws_url: &str, symbols: &[String]) -> CategoryApp {
+    let books = vec![BookChannel::Books50];
+    perp_app_of(root, ws_url, symbols, books, TradeConnection::Shared)
+}
+
+/// [`perp_app`], with its book channels and connections.
+pub(super) fn perp_app_of(
+    root: &std::path::Path,
+    ws_url: &str,
+    symbols: &[String],
+    book_channels: Vec<BookChannel>,
+    trade_connection: TradeConnection,
+) -> CategoryApp {
     let schema = include_str!("../../schemas/bitget_market_event.avsc");
     let schema = Box::leak(Box::new(Schema::parse_str(schema).unwrap()));
     let config = Config {
         data_dir: root.join("bitget"),
         spot_ws_url: "ws://127.0.0.1:1".to_owned(),
         perp_ws_url: ws_url.to_owned(),
-        book_channels: vec![BookChannel::Books50],
+        book_channels,
+        trade_connection,
         run_seconds: None,
         segment_duration: None,
         initial_lookback: Duration::from_secs(60),
@@ -1097,7 +1141,12 @@ fn perp_app(root: &std::path::Path, ws_url: &str, symbols: &[String]) -> Categor
     CategoryApp::from_config(config, schema).unwrap().remove(0)
 }
 
-fn books50(symbol: &str, action: &str, (pseq, seq): (i64, i64), levels: usize) -> JsonValue {
+pub(super) fn books50(
+    symbol: &str,
+    action: &str,
+    (pseq, seq): (i64, i64),
+    levels: usize,
+) -> JsonValue {
     let ms = now_timestamp_ns().unwrap() / 1_000_000;
     let side = |sign: f64| {
         (1..=levels)
@@ -1116,7 +1165,7 @@ fn books50(symbol: &str, action: &str, (pseq, seq): (i64, i64), levels: usize) -
     })
 }
 
-fn trade(symbol: &str, id: usize) -> JsonValue {
+pub(super) fn trade(symbol: &str, id: usize) -> JsonValue {
     let ms = now_timestamp_ns().unwrap() / 1_000_000;
     json!({
         "action": "update", "ts": ms,
@@ -1126,7 +1175,7 @@ fn trade(symbol: &str, id: usize) -> JsonValue {
 }
 
 /// The envelopes among `payloads`, in the order they were published.
-fn published(payloads: &std::sync::Mutex<Vec<Vec<u8>>>) -> Vec<JsonValue> {
+pub(super) fn published(payloads: &std::sync::Mutex<Vec<Vec<u8>>>) -> Vec<JsonValue> {
     let payloads = payloads.lock().unwrap();
     let envelopes = payloads
         .iter()
@@ -1179,7 +1228,11 @@ fn a_turn_publishes_before_it_writes_to_the_venue() {
         });
         let pong = Message::Pong("7".into());
         runtime
-            .block_on(app.finish_turn(&mut std::pin::pin!(venue), Some(pong.clone())))
+            .block_on(app.finish_turn(
+                &mut std::pin::pin!(venue),
+                Carries::Everything,
+                Some(pong.clone()),
+            ))
             .unwrap();
         assert_eq!(sent[0], pong);
         let requests: Vec<_> = sent[1..]
@@ -1257,7 +1310,7 @@ fn a_lost_book_resubscribes_after_the_updates_read_with_it() {
 
 /// Wait out the end of a minute: an image made due by hand comes due again on
 /// the boundary, which a test counting images must not cross.
-fn clear_the_minute_boundary() {
+pub(super) fn clear_the_minute_boundary() {
     let now_ns = now_timestamp_ns().unwrap();
     let left = Duration::from_nanos((next_image_ns(now_ns) - now_ns) as u64);
     if left < Duration::from_secs(5) {

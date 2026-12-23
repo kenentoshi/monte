@@ -12,7 +12,7 @@
 //! archival.
 
 use crate::background_avro_writer::BackgroundAvroWriter;
-use crate::config_refresh::{recv_refresh, spawn_config_watcher};
+use crate::config_refresh::{ConfigRefresh, recv_refresh, spawn_config_watcher};
 use crate::instrument_metadata::InstrumentMetadataCatalog;
 use crate::level_events::{ArchivedTradeSide, Level, LevelChange, LevelPayload, TradeExtra};
 use crate::live_publish::{
@@ -22,11 +22,13 @@ use crate::local_book::SequenceCheck;
 use crate::merged_book::{DepthSpec, MergedBook, MergedUpdate};
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
 use crate::recorder_common::{
-    AvroCodecChoice, IMAGE_TICK, ShutdownSignal, env_var_any, initial_lookback_env,
-    market_data_root_env, next_image_ns, now_timestamp_ns, optional_long_value,
-    parse_segment_duration_env, periodic_images_enabled, run_seconds_env,
+    AvroCodecChoice, IMAGE_TICK, env_var_any, initial_lookback_env, market_data_root_env,
+    next_image_ns, now_timestamp_ns, optional_long_value, parse_segment_duration_env,
+    periodic_images_enabled, run_seconds_env,
 };
-use crate::recorder_websocket::{ReadyFrames, connect_websocket};
+use crate::recorder_websocket::{
+    Connection, Handled, ReadyFrames, Session, bail_lost, connect_websocket, record_connections,
+};
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, bail};
 use apache_avro::{Codec, Schema, types::Value};
@@ -41,8 +43,8 @@ use std::pin::Pin;
 use tokio::time::{Duration, Instant, interval, sleep_until};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
-/// Exit if no WebSocket frame arrives within ~3x the ping cadence so the
-/// service manager restarts a silently half-open connection.
+/// Lose the connection if no WebSocket frame arrives within ~3x the ping
+/// cadence: it is silently half-open.
 const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 /// Consecutive OBU sequence gaps on one market before exiting with an error
 /// rather than resubscribing forever.
@@ -410,7 +412,13 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
     }
 
     async fn run_loop(&mut self) -> Result<()> {
-        let mut shutdown = ShutdownSignal::new()?;
+        let refresh = spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], V::load_config)?;
+        let steps = (Self::connect, Self::record, Self::forget_books);
+        record_connections(self.run_seconds, self, refresh, steps).await
+    }
+
+    /// Connect, and subscribe every market recorded, hot-added ones included.
+    async fn connect(&mut self) -> Result<Connection> {
         let (mut ws, receive_clock) = connect_websocket(&self.ws_url)
             .await
             .with_context(|| format!("failed to connect {}", self.ws_url))?;
@@ -418,8 +426,16 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         let mut pairs: Vec<String> = self.markets.keys().cloned().collect();
         pairs.sort();
         self.subscribe(&mut ws, &pairs).await?;
+        Ok((ws, receive_clock))
+    }
 
-        let stop_at = self.run_seconds.map(|duration| Instant::now() + duration);
+    /// Record from a connection until it is lost or the recorder stops.
+    async fn record(
+        &mut self,
+        (mut ws, receive_clock): Connection,
+        config_refresh: &mut ConfigRefresh<ObuConfig>,
+        (shutdown, stop_at, health): Session<'_>,
+    ) -> Result<()> {
         let mut last_message = Instant::now();
         let mut heartbeat = tokio::time::interval_at(
             Instant::now() + V::DEFAULT_HEARTBEAT_PERIOD,
@@ -430,14 +446,12 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         image_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut rotate_tick = interval(Duration::from_secs(1));
         rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut config_refresh =
-            spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], V::load_config)?;
 
         loop {
             tokio::select! {
                 _ = rotate_tick.tick() => {
                     if last_message.elapsed() > SILENCE_LIMIT {
-                        bail!(
+                        bail_lost!(
                             "{} {} websocket silent for {:?}",
                             V::LABEL,
                             self.category,
@@ -449,11 +463,11 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                 _ = image_tick.tick(), if periodic_images_enabled() => {
                     self.write_due_images(now_timestamp_ns()?)?;
                 }
-                refresh = recv_refresh(&mut config_refresh) => {
+                refresh = recv_refresh(config_refresh) => {
                     if let Some(new_config) = refresh {
                         self.refresh_config(&mut ws, new_config).await?;
                     } else {
-                        config_refresh = None;
+                        *config_refresh = None;
                     }
                 }
                 _ = shutdown.recv() => break,
@@ -476,24 +490,24 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                     loop {
                         let (message, received_timestamp_ns) = frame;
                         let Some(message) = message else {
-                            bail!("{} websocket closed for {}", V::LABEL, self.category);
+                            bail_lost!("{} websocket closed for {}", V::LABEL, self.category);
                         };
                         last_message = Instant::now();
                         match message.with_context(|| format!("{} websocket error", V::LABEL))? {
                             Message::Text(text) => {
                                 let parsed = V::parse_message(&text)?;
-                                self.handle_parsed(parsed, received_timestamp_ns, &mut heartbeat)?
+                                health.note(self.handle_parsed(parsed, received_timestamp_ns, &mut heartbeat)?)
                             }
                             Message::Binary(bytes) => {
                                 let parsed = V::parse_binary(self.category, &bytes)?;
-                                self.handle_parsed(parsed, received_timestamp_ns, &mut heartbeat)?
+                                health.note(self.handle_parsed(parsed, received_timestamp_ns, &mut heartbeat)?)
                             }
                             Message::Ping(payload) => {
                                 ws.send(Message::Pong(payload))
                                     .await
                                     .with_context(|| format!("failed to send {} pong", V::LABEL))?;
                             }
-                            Message::Close(frame) => bail!(
+                            Message::Close(frame) => bail_lost!(
                                 "{} {} websocket closed by the venue: {frame:?}",
                                 V::LABEL,
                                 self.category
@@ -512,6 +526,19 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         }
 
         Ok(())
+    }
+
+    /// Forget the lost connection's books: an empty `Snapshot`, published at
+    /// once, for each market that had one, until the new connection seeds it.
+    fn forget_books(&mut self) -> Result<()> {
+        self.resubscribe.clear();
+        let now_ns = now_timestamp_ns()?;
+        for market in self.markets.values_mut() {
+            market.consecutive_gaps = 0;
+            let cleared = market.book.invalidate_all();
+            market.emit_merged_update(cleared, false, now_ns, None, now_ns, None)?;
+        }
+        self.flush_live()
     }
 
     async fn subscribe<S>(&mut self, ws: &mut S, pairs: &[String]) -> Result<()>
@@ -615,7 +642,7 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
         parsed: ParsedMessage<V::TradeExtra>,
         received_timestamp_ns: i64,
         heartbeat: &mut tokio::time::Interval,
-    ) -> Result<()> {
+    ) -> Result<Handled> {
         match parsed {
             ParsedMessage::Welcome { ping_interval_ms } => {
                 if let Some(ms) = ping_interval_ms {
@@ -624,14 +651,21 @@ impl<V: SequencedObuVenue> CategoryApp<V> {
                     *heartbeat = tokio::time::interval_at(Instant::now() + period, period);
                     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 }
-                Ok(())
+                Ok(Handled::Control)
             }
-            ParsedMessage::Control => Ok(()),
+            ParsedMessage::Control => Ok(Handled::Control),
             ParsedMessage::Error(err) => {
                 bail!("{} {} websocket error: {err}", V::LABEL, self.category)
             }
-            ParsedMessage::Obu(obu) => self.handle_obu(obu, received_timestamp_ns),
-            ParsedMessage::Trades(trades) => self.handle_trades(trades, received_timestamp_ns),
+            ParsedMessage::Obu(obu) => {
+                self.handle_obu(obu, received_timestamp_ns)?;
+                Ok(Handled::MarketData)
+            }
+            ParsedMessage::Trades(trades) => {
+                let handled = Handled::batch_of(&trades);
+                self.handle_trades(trades, received_timestamp_ns)
+                    .map(|()| handled)
+            }
         }
     }
 

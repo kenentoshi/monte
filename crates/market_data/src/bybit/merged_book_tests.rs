@@ -262,6 +262,34 @@ fn losing_every_depth_writes_an_empty_book() {
     assert!(matches!(restarted.update, MergedUpdate::Snapshot { .. }));
 }
 
+/// Dropping a lost connection's depths leaves the others' levels, whichever
+/// supplied each price, until a snapshot brings the depth back.
+#[test]
+fn dropped_depths_leave_the_other_depths_book() {
+    for lost in [1, 3] {
+        let mut book = two_depths();
+        book.apply(snapshot(1, 20, &[(100.0, 8.0)], &[(101.0, 9.0)]))
+            .unwrap();
+        let before = (book.bids.clone(), book.asks.clone());
+        let update = book.drop_depths(|depth| depth == lost);
+        let after = rebuilt_reference(&book);
+        assert_ne!(before, after, "depth {lost}");
+        assert_eq!((&book.bids, &book.asks), (&after.0, &after.1));
+        let expected = MergedUpdate::Changes(reference_changes(&before, &after));
+        assert_eq!(update, expected, "depth {lost}");
+        // Lost already: nothing to drop.
+        let again = book.drop_depths(|depth| depth == lost);
+        assert_eq!(again, MergedUpdate::Changes(vec![]));
+    }
+    let mut book = two_depths();
+    let empty = MergedUpdate::Snapshot {
+        bids: vec![],
+        asks: vec![],
+    };
+    assert_eq!(book.drop_depths(|_| true), empty);
+    assert_eq!(book.image(), None);
+}
+
 #[test]
 fn seq_is_the_freshest_merged_book() {
     let mut book = two_depths();
@@ -333,8 +361,8 @@ fn reference_changes(old: &(Levels, Levels), new: &(Levels, Levels)) -> Vec<Leve
 }
 
 /// Random messages on a narrow price grid, so windows overlap, cross and
-/// shrink below their depth, with `seq` out of arrival order, lost deltas and
-/// restarts: every merged level and every change must match the merge
+/// shrink below their depth, with `seq` out of arrival order, lost deltas,
+/// lost connections and restarts: every merged level and every change must match the merge
 /// rebuilt whole.
 #[test]
 fn merging_only_what_moved_matches_rebuilding_the_whole_book() {
@@ -342,10 +370,29 @@ fn merging_only_what_moved_matches_rebuilding_the_whole_book() {
     let depths = [1_u16, 3, 5, 10];
     for seed in 0..40 {
         let mut rng = StdRng::seed_from_u64(seed);
+        let mut losses = StdRng::seed_from_u64(seed + 1_000);
         let mut book = MergedBook::new(&depths);
         let mut update_ids = [0_i64; 4];
         let mut seq = 0_i64;
         for _ in 0..200 {
+            if losses.random_bool(0.03) {
+                let split = losses.random_range(0..=10_u16);
+                let before = (book.bids.clone(), book.asks.clone());
+                let update = book.drop_depths(|depth| depth <= split);
+                let expected = rebuilt_reference(&book);
+                assert_eq!(
+                    (&book.bids, &book.asks),
+                    (&expected.0, &expected.1),
+                    "seed {seed}"
+                );
+                if let MergedUpdate::Changes(changes) = update {
+                    assert_eq!(
+                        changes,
+                        reference_changes(&before, &expected),
+                        "seed {seed}"
+                    );
+                }
+            }
             let index = rng.random_range(0..depths.len());
             let depth = depths[index];
             seq += 1;

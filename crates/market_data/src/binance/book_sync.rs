@@ -146,6 +146,11 @@ impl<T> BookSync<T> {
         }
     }
 
+    /// Forget the book and its held diffs: the next diff waits for a snapshot.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(self.sequencing);
+    }
+
     /// The last update id the book holds, once it is in sync.
     pub(crate) fn last_update_id(&self) -> Option<i64> {
         self.position.map(|position| position.last_update_id)

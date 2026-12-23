@@ -5,6 +5,11 @@
 //! the merged book: written whole when it starts, after a depth deeper than
 //! one restarts, and every minute, and as the level changes each message makes
 //! to it in between. A message that changes nothing is not recorded.
+//!
+//! Each category reads a fast connection (depths up to 50, and trades) and,
+//! when it records deeper books, a deep one. Each is reconnected on its own:
+//! losing one drops only the depths it fed, and the book goes on from the
+//! others.
 
 mod config;
 mod merged_book;
@@ -25,15 +30,14 @@ use crate::recorder_common::{
     optional_value, parse_decimal_f64, periodic_images_enabled, raw_bool, raw_field, raw_str,
     timestamp_ms_to_ns,
 };
-use crate::recorder_websocket::{
-    ReadyFrames, ReceiveClock, RecorderWebSocket, connect_websocket, skip_interval,
-};
+use crate::recorder_lanes::{Lane, LaneEvent, limit_write, next_event, stopped, unless_stopped};
+use crate::recorder_websocket::{Handled, skip_interval};
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, bail};
 use apache_avro::{Codec, Schema, types::Value};
 use config::{BybitCategory, Config, MarketConfig, is_fast_depth};
 use dotenvy::dotenv;
-use futures_util::{Sink, SinkExt, StreamExt, future::try_join_all};
+use futures_util::{Sink, SinkExt, future::try_join_all};
 use merged_book::{DepthMessage, MergedBook, MergedUpdate};
 use monte_core::Side;
 use monte_venues::bybit;
@@ -41,7 +45,7 @@ use sbe::SbeMessage;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json, value::RawValue};
 use std::{collections::HashMap, path::PathBuf};
-use tokio::time::{Duration, Instant, sleep_until};
+use tokio::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 /// The venue as error messages name it.
@@ -53,9 +57,6 @@ const MAX_FAST_STREAK: u8 = 4;
 /// Most turns of the run loop the venue's frames take while a minute image is
 /// due, so a socket that never runs dry delays an image but cannot stop it.
 const MAX_FRAME_TURNS_BEFORE_IMAGE: u32 = 32;
-/// Exit if no WebSocket frame arrives within 3x the 20 s ping cadence so the
-/// supervisor restarts a half-open connection.
-const SILENCE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FastProtocol {
@@ -77,16 +78,14 @@ impl WsLane {
             Self::Deep => "deep",
         }
     }
-}
 
-struct WsConn {
-    ws: RecorderWebSocket,
-    receive_clock: ReceiveClock,
-    last_message: Instant,
-    lane: WsLane,
-    /// The answer to a ping read this turn, sent once the frames read with
-    /// it are published.
-    pong: Option<Message>,
+    /// Whether this connection feeds the book of `depth`.
+    fn feeds(self, depth: u16) -> bool {
+        match self {
+            Self::Fast(_) => is_fast_depth(depth),
+            Self::Deep => !is_fast_depth(depth),
+        }
+    }
 }
 
 pub async fn run_from_env() -> Result<()> {
@@ -190,14 +189,21 @@ impl CategoryApp {
         }
     }
 
-    fn fast_ws_url(&self) -> &str {
-        self.sbe_ws_url.as_deref().unwrap_or(&self.ws_url)
+    /// The connections this category reads, the fast one first.
+    fn lane_kinds(&self) -> Vec<WsLane> {
+        let deep = WsLane::Deep;
+        let has_deep = self.orderbook_depths.iter().any(|&depth| deep.feeds(depth));
+        [WsLane::Fast(self.fast_protocol())]
+            .into_iter()
+            .chain(has_deep.then_some(deep))
+            .collect()
     }
 
-    fn has_deep_depths(&self) -> bool {
-        self.orderbook_depths
-            .iter()
-            .any(|&depth| !is_fast_depth(depth))
+    fn lane_url(&self, kind: WsLane) -> &str {
+        match (kind, &self.sbe_ws_url) {
+            (WsLane::Fast(FastProtocol::Sbe), Some(url)) => url,
+            _ => &self.ws_url,
+        }
     }
 
     async fn run(mut self) -> Result<()> {
@@ -207,24 +213,26 @@ impl CategoryApp {
         result.and(flush_result).and(close_result)
     }
 
-    async fn connect_lane(&self, url: &str, lane: WsLane, args: &[String]) -> Result<WsConn> {
-        let (mut ws, receive_clock) = connect_websocket(url)
-            .await
-            .with_context(|| format!("failed to connect {url}"))?;
-        self.send_op(
-            &mut ws,
-            "subscribe",
-            args,
-            &format!("Bybit {} ({})", self.category.as_str(), lane.label()),
-        )
-        .await?;
-        Ok(WsConn {
-            ws,
-            receive_clock,
-            last_message: Instant::now(),
-            lane,
-            pong: None,
-        })
+    /// Open every lane and subscribe what it carries.
+    async fn connect(&self) -> Result<Vec<Lane<WsLane>>> {
+        let opening = self.lane_kinds().into_iter().map(|kind| async move {
+            let venue = format!("{VENUE} {}", self.category.as_str());
+            let url = self.lane_url(kind).to_owned();
+            let mut lane = Lane::open(kind, venue, kind.label(), url).await?;
+            self.subscribe_all(&mut lane).await?;
+            Ok(lane)
+        });
+        try_join_all(opening).await
+    }
+
+    /// Subscribe every market recorded, hot-added ones included.
+    async fn subscribe_all(&self, lane: &mut Lane<WsLane>) -> Result<()> {
+        let kind = lane.kind;
+        let symbols: Vec<String> = self.markets.keys().cloned().collect();
+        match lane.link() {
+            Some(link) => limit_write(self.subscribe(&mut link.ws, kind, &symbols)).await,
+            None => Ok(()),
+        }
     }
 
     /// Read the venue and publish until shutdown or an error. `images_due`
@@ -234,35 +242,11 @@ impl CategoryApp {
     /// itself, not as long as every market's.
     async fn run_loop(&mut self, mut images_due: bool) -> Result<()> {
         let mut shutdown = ShutdownSignal::new()?;
-        let fast_lane = WsLane::Fast(self.fast_protocol());
-        let mut fast_args = Vec::new();
-        for market in self.markets.values() {
-            fast_args.extend(self.fast_topics(&market.config.symbol)?);
-        }
-        let (mut fast_conn, mut deep_conn) = if self.has_deep_depths() {
-            let deep_args = self
-                .markets
-                .values()
-                .flat_map(|market| self.deep_topics(&market.config.symbol))
-                .collect::<Vec<_>>();
-            let (fast, deep) = tokio::try_join!(
-                self.connect_lane(self.fast_ws_url(), fast_lane, &fast_args),
-                self.connect_lane(&self.ws_url, WsLane::Deep, &deep_args),
-            )?;
-            (fast, Some(deep))
-        } else {
-            let fast = self
-                .connect_lane(self.fast_ws_url(), fast_lane, &fast_args)
-                .await?;
-            (fast, None)
-        };
-        let connected_at = Instant::now();
-        fast_conn.last_message = connected_at;
-        if let Some(conn) = deep_conn.as_mut() {
-            conn.last_message = connected_at;
-        }
-
         let stop_at = self.run_seconds.map(|duration| Instant::now() + duration);
+        let connected = unless_stopped(&mut shutdown, stop_at, self.connect()).await;
+        let Some(mut lanes) = connected.transpose()? else {
+            return Ok(());
+        };
         let mut heartbeat = skip_interval(Duration::from_secs(20));
         let mut rotate_tick = skip_interval(Duration::from_secs(1));
         let mut image_tick = skip_interval(IMAGE_TICK);
@@ -275,24 +259,20 @@ impl CategoryApp {
         loop {
             tokio::select! {
                 biased;
-                _ = shutdown.recv() => break,
-                _ = async {
-                    if let Some(stop_at) = stop_at {
-                        sleep_until(stop_at).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => break,
+                () = stopped(&mut shutdown, stop_at) => break,
                 _ = heartbeat.tick() => {
-                    self.send_ping(&mut fast_conn).await?;
-                    if let Some(conn) = deep_conn.as_mut() {
-                        self.send_ping(conn).await?;
+                    for lane in &mut lanes {
+                        let Some(link) = lane.link() else { continue };
+                        if let Err(error) = limit_write(self.send_ping(&mut link.ws)).await {
+                            self.lose(lane, error)?;
+                        }
                     }
                 }
                 _ = rotate_tick.tick() => {
-                    self.check_silence(&fast_conn)?;
-                    if let Some(conn) = deep_conn.as_ref() {
-                        self.check_silence(conn)?;
+                    for lane in &mut lanes {
+                        if let Err(error) = lane.check_silence() {
+                            self.lose(lane, error)?;
+                        }
                     }
                     self.close_expired_writers(now_timestamp_ns()?)?;
                 }
@@ -301,36 +281,24 @@ impl CategoryApp {
                 }
                 refresh = recv_refresh(&mut config_refresh) => {
                     if let Some(new_config) = refresh {
-                        self.refresh_config(
-                            &mut fast_conn.ws,
-                            deep_conn.as_mut().map(|conn| &mut conn.ws),
-                            new_config,
-                        )
-                        .await?;
+                        self.refresh_config(&mut lanes, new_config).await?;
                     } else {
                         config_refresh = None;
                     }
                 }
-                (is_fast, message) = next_socket_frame(
-                    &mut fast_conn,
-                    deep_conn.as_mut(),
-                    fast_streak < MAX_FAST_STREAK,
-                ), if !images_due || frame_turns < MAX_FRAME_TURNS_BEFORE_IMAGE => {
+                // The fast lane first, except after a streak of its frames.
+                (index, event) = next_event(&mut lanes, usize::from(fast_streak >= MAX_FAST_STREAK)),
+                    if !images_due || frame_turns < MAX_FRAME_TURNS_BEFORE_IMAGE =>
+                {
                     if images_due {
                         frame_turns += 1;
                     }
-                    if is_fast {
-                        fast_streak = if fast_streak < MAX_FAST_STREAK {
-                            fast_streak + 1
-                        } else {
-                            0
-                        };
-                        self.drain_socket(&mut fast_conn, message)?;
-                    } else {
-                        fast_streak = 0;
-                        let conn = deep_conn.as_mut().expect("deep connection active");
-                        self.drain_socket(conn, message)?;
-                    }
+                    let lane = &mut lanes[index];
+                    fast_streak = match lane.kind {
+                        WsLane::Fast(_) if fast_streak < MAX_FAST_STREAK => fast_streak + 1,
+                        WsLane::Fast(_) | WsLane::Deep => 0,
+                    };
+                    self.handle_event(lane, event).await?;
                 }
                 // Last, so an image waits for every frame that is ready.
                 // Yielding first lets the runtime poll the sockets, without
@@ -344,9 +312,10 @@ impl CategoryApp {
             // then answer pings and send any delta-loss resubscribes off the
             // live-publish critical path.
             self.flush_live()?;
-            self.answer_venue(&mut fast_conn).await?;
-            if let Some(conn) = deep_conn.as_mut() {
-                self.answer_venue(conn).await?;
+            for lane in &mut lanes {
+                if let Err(error) = self.answer_venue(lane).await {
+                    self.lose(lane, error)?;
+                }
             }
         }
         if images_due {
@@ -356,115 +325,174 @@ impl CategoryApp {
         Ok(())
     }
 
-    /// Send what this turn owes the venue on `conn`: the answer to a ping,
-    /// then the resubscribes of the books that lost a delta.
-    async fn answer_venue(&mut self, conn: &mut WsConn) -> Result<()> {
-        if let Some(pong) = conn.pong.take() {
-            conn.ws.send(pong).await.with_context(|| {
-                format!(
-                    "failed to send Bybit {} pong ({})",
-                    self.category.as_str(),
-                    conn.lane.label()
-                )
+    async fn handle_event(&mut self, lane: &mut Lane<WsLane>, event: LaneEvent) -> Result<()> {
+        let kind = lane.kind;
+        let handled = match event {
+            LaneEvent::Frame(first) => lane.drain(first, |message, read_ns| {
+                self.handle_message(message, kind, read_ns)
+            }),
+            LaneEvent::Reconnected => self.resume(lane).await,
+            LaneEvent::GaveUp(error) => return Err(error),
+        };
+        match handled {
+            Ok(()) => Ok(()),
+            Err(error) => self.lose(lane, error),
+        }
+    }
+
+    /// Subscribe a lane that is connected again.
+    async fn resume(&mut self, lane: &mut Lane<WsLane>) -> Result<()> {
+        self.subscribe_all(lane).await?;
+        let line = json!({
+            "event": "bybit_connection_restored",
+            "category": self.category.as_str(),
+            "connection": lane.name(),
+            "restored_at_ns": now_timestamp_ns()?,
+        });
+        eprintln!("{line}");
+        Ok(())
+    }
+
+    /// Reconnect a lane `error` ended, dropping only the depths it fed, or
+    /// return the error to stop with.
+    fn lose(&mut self, lane: &mut Lane<WsLane>, error: anyhow::Error) -> Result<()> {
+        let lost_at_ns = now_timestamp_ns()?.max(self.last_received_ns);
+        let line = json!({
+            "event": "bybit_connection_lost",
+            "category": self.category.as_str(),
+            "connection": lane.name(),
+            "lost_at_ns": lost_at_ns,
+            "reason": format!("{error:#}"),
+        });
+        eprintln!("{line}");
+        lane.lose(error)?;
+        // Subscribed with the rest once connected again.
+        self.resubscribe_queue(lane.kind).clear();
+        self.last_received_ns = lost_at_ns;
+        self.drop_lane_depths(lane.kind, lost_at_ns)
+    }
+
+    /// Drop the depths `kind` fed from every market's book, and publish what
+    /// that changes at once.
+    fn drop_lane_depths(&mut self, kind: WsLane, now_ns: i64) -> Result<()> {
+        for market in self.markets.values_mut() {
+            let update = market.book.drop_depths(|depth| kind.feeds(depth));
+            let Some(payload) = market.book_payload(update, false, now_ns) else {
+                continue;
+            };
+            market.append_event(BybitEvent {
+                timestamp_ns: now_ns,
+                received_timestamp_ns: now_ns,
+                category: self.category,
+                symbol: market.config.symbol.clone(),
+                source_sequence: None,
+                update_id: None,
+                book_depth: None,
+                payload,
             })?;
         }
-        self.resubscribe_lost_books(conn).await
+        self.flush_live()
     }
 
-    /// Take every frame ready on `conn` before publishing, so the frames of
-    /// one socket read go out as one envelope per market.
-    fn drain_socket(
-        &mut self,
-        conn: &mut WsConn,
-        first_message: Option<Result<Message, WsError>>,
-    ) -> Result<()> {
-        let mut ready = ReadyFrames::new();
-        let mut frame = (first_message, conn.receive_clock.last_read_ns());
-        loop {
-            let (message, raw_received_ns) = frame;
-            let Some(message) = message else {
-                bail!(
-                    "Bybit websocket closed for {} ({})",
-                    self.category.as_str(),
-                    conn.lane.label()
-                );
-            };
-            let received_timestamp_ns = raw_received_ns.max(self.last_received_ns);
-            self.last_received_ns = received_timestamp_ns;
-            conn.last_message = Instant::now();
-            match message.with_context(|| {
-                format!(
-                    "Bybit {} websocket error ({})",
-                    self.category.as_str(),
-                    conn.lane.label()
-                )
-            })? {
-                Message::Text(text) => self.handle_text(&text, conn.lane, received_timestamp_ns)?,
-                Message::Binary(bytes) => match conn.lane {
-                    WsLane::Fast(FastProtocol::Sbe) => {
-                        self.handle_sbe(&bytes, received_timestamp_ns)?;
-                    }
-                    WsLane::Fast(FastProtocol::Json) | WsLane::Deep => {
-                        let text = std::str::from_utf8(&bytes).with_context(|| {
-                            format!(
-                                "Bybit {} websocket binary message is not UTF-8 ({})",
-                                self.category.as_str(),
-                                conn.lane.label()
-                            )
-                        })?;
-                        self.handle_text(text, conn.lane, received_timestamp_ns)?;
-                    }
-                },
-                Message::Ping(payload) => conn.pong = Some(Message::Pong(payload)),
-                Message::Close(frame) => bail!(
-                    "Bybit {} websocket closed by the venue ({}): {frame:?}",
-                    self.category.as_str(),
-                    conn.lane.label()
-                ),
-                Message::Pong(_) | Message::Frame(_) => {}
+    fn resubscribe_queue(&mut self, kind: WsLane) -> &mut Vec<String> {
+        match kind {
+            WsLane::Fast(_) => &mut self.fast_resubscribe,
+            WsLane::Deep => &mut self.deep_resubscribe,
+        }
+    }
+
+    /// Send what this turn owes the venue on `lane`: the answer to a ping,
+    /// then the resubscribes of the books that lost a delta.
+    async fn answer_venue(&mut self, lane: &mut Lane<WsLane>) -> Result<()> {
+        let kind = lane.kind;
+        let Some(link) = lane.link() else {
+            return Ok(());
+        };
+        let pong = link.pong.take();
+        if pong.is_none() && self.resubscribe_queue(kind).is_empty() {
+            return Ok(());
+        }
+        let topics = std::mem::take(self.resubscribe_queue(kind));
+        limit_write(async {
+            if let Some(pong) = pong {
+                link.ws.send(pong).await.with_context(|| {
+                    format!(
+                        "failed to send Bybit {} pong ({})",
+                        self.category.as_str(),
+                        kind.label()
+                    )
+                })?;
             }
-            let Some(next) = ready.next(&mut conn.ws, &conn.receive_clock) else {
-                break;
-            };
-            frame = (next.message, next.received_ns);
+            self.resubscribe_lost_books(&mut link.ws, kind, &topics)
+                .await
+        })
+        .await
+    }
+
+    /// Handle a text or binary frame. Rows are archived in the order they were
+    /// received, so a frame one lane read before what the other just recorded
+    /// takes the later time.
+    fn handle_message(&mut self, message: Message, lane: WsLane, read_ns: i64) -> Result<Handled> {
+        self.last_received_ns = self.last_received_ns.max(read_ns);
+        let received_ns = self.last_received_ns;
+        match message {
+            Message::Text(text) => self.handle_text(&text, lane, received_ns),
+            Message::Binary(bytes) => match lane {
+                WsLane::Fast(FastProtocol::Sbe) => self.handle_sbe(&bytes, received_ns),
+                WsLane::Fast(FastProtocol::Json) | WsLane::Deep => {
+                    let text = std::str::from_utf8(&bytes).with_context(|| {
+                        format!(
+                            "Bybit {} websocket binary message is not UTF-8 ({})",
+                            self.category.as_str(),
+                            lane.label()
+                        )
+                    })?;
+                    self.handle_text(text, lane, received_ns)
+                }
+            },
+            _ => Ok(Handled::Control),
         }
-        Ok(())
     }
 
-    async fn send_ping(&self, conn: &mut WsConn) -> Result<()> {
-        conn.ws
-            .send(Message::Text(json!({"op": "ping"}).to_string().into()))
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to send Bybit {} ping ({})",
-                    self.category.as_str(),
-                    conn.lane.label()
-                )
-            })
-    }
-
-    fn check_silence(&self, conn: &WsConn) -> Result<()> {
-        if conn.last_message.elapsed() > SILENCE_LIMIT {
-            bail!(
-                "Bybit {} websocket silent for {:?} ({})",
-                self.category.as_str(),
-                conn.last_message.elapsed(),
-                conn.lane.label()
-            );
-        }
-        Ok(())
-    }
-
-    async fn refresh_config<S>(
-        &mut self,
-        fast_ws: &mut S,
-        mut deep_ws: Option<&mut S>,
-        new_config: Config,
-    ) -> Result<()>
+    async fn send_ping<S>(&self, ws: &mut S) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
+        ws.send(Message::Text(json!({"op": "ping"}).to_string().into()))
+            .await
+            .with_context(|| format!("failed to send Bybit {} ping", self.category.as_str()))
+    }
+
+    /// Record the markets `new_config` adds. A lane that is down subscribes
+    /// them with the rest once it is connected again.
+    async fn refresh_config(
+        &mut self,
+        lanes: &mut [Lane<WsLane>],
+        new_config: Config,
+    ) -> Result<()> {
+        let added = self.add_new_markets(&new_config)?;
+        if added.is_empty() {
+            return Ok(());
+        }
+        for lane in lanes {
+            let kind = lane.kind;
+            let Some(link) = lane.link() else { continue };
+            let subscribed = limit_write(self.subscribe(&mut link.ws, kind, &added)).await;
+            if let Err(error) = subscribed {
+                self.lose(lane, error)?;
+            }
+        }
+        eprintln!(
+            "hot-added Bybit {} markets: {}",
+            self.category.as_str(),
+            added.join(", ")
+        );
+        Ok(())
+    }
+
+    /// Start recording the markets only `new_config` lists, and return their
+    /// symbols: none if its connection settings differ, which needs a restart.
+    fn add_new_markets(&mut self, new_config: &Config) -> Result<Vec<String>> {
         if new_config.ws_url_for(self.category) != self.ws_url
             || new_config.sbe_ws_url_for(self.category) != self.sbe_ws_url
             || new_config.orderbook_depths != self.orderbook_depths
@@ -472,64 +500,32 @@ impl CategoryApp {
             eprintln!(
                 "Bybit websocket or orderbook settings changed; restart required to apply connection settings"
             );
-            return Ok(());
+            return Ok(Vec::new());
         }
-
-        let new_markets = new_config
-            .markets
-            .iter()
-            .filter(|market| {
-                market.category == self.category && !self.markets.contains_key(&market.symbol)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for market in new_markets {
-            self.subscribe_market(fast_ws, deep_ws.as_deref_mut(), &market)
-                .await?;
-            self.add_market(&new_config, market.clone())?;
-            eprintln!(
-                "hot-added Bybit {} market {}",
-                self.category.as_str(),
-                market.symbol
-            );
+        let mut added = Vec::new();
+        for market in &new_config.markets {
+            if market.category == self.category && !self.markets.contains_key(&market.symbol) {
+                self.add_market(new_config, market.clone())?;
+                added.push(market.symbol.clone());
+            }
         }
-        Ok(())
+        Ok(added)
     }
 
-    async fn subscribe_market<S>(
-        &self,
-        fast_ws: &mut S,
-        deep_ws: Option<&mut S>,
-        market: &MarketConfig,
-    ) -> Result<()>
+    /// Subscribe what `kind` carries of each of `symbols`.
+    async fn subscribe<S>(&self, ws: &mut S, kind: WsLane, symbols: &[String]) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
-        let fast_args = self.fast_topics(&market.symbol)?;
-        self.send_op(
-            fast_ws,
-            "subscribe",
-            &fast_args,
-            &format!(
-                "Bybit {} ({})",
-                market.symbol,
-                WsLane::Fast(self.fast_protocol()).label()
-            ),
-        )
-        .await?;
-        if let Some(deep_ws) = deep_ws {
-            let deep_args = self.deep_topics(&market.symbol);
-            if !deep_args.is_empty() {
-                self.send_op(
-                    deep_ws,
-                    "subscribe",
-                    &deep_args,
-                    &format!("Bybit {} ({})", market.symbol, WsLane::Deep.label()),
-                )
-                .await?;
+        let mut topics = Vec::new();
+        for symbol in symbols {
+            match kind {
+                WsLane::Fast(_) => topics.extend(self.fast_topics(symbol)?),
+                WsLane::Deep => topics.extend(self.deep_topics(symbol)),
             }
         }
-        Ok(())
+        let description = format!("Bybit {} ({})", self.category.as_str(), kind.label());
+        self.send_op(ws, "subscribe", &topics, &description).await
     }
 
     /// Fast-lane topics for one market: depths <= 50 plus trades (SBE or JSON).
@@ -564,26 +560,25 @@ impl CategoryApp {
             .collect()
     }
 
-    /// Resubscribe each book that lost a delta on `conn`'s lane, which brings a
-    /// new venue snapshot of it.
-    async fn resubscribe_lost_books(&mut self, conn: &mut WsConn) -> Result<()> {
-        let queue = match conn.lane {
-            WsLane::Fast(_) => &mut self.fast_resubscribe,
-            WsLane::Deep => &mut self.deep_resubscribe,
-        };
-        if queue.is_empty() {
-            return Ok(());
-        }
-        let topics = std::mem::take(queue);
+    /// Resubscribe the `topics` whose books lost a delta, which brings a new
+    /// venue snapshot of each.
+    async fn resubscribe_lost_books<S>(
+        &self,
+        ws: &mut S,
+        kind: WsLane,
+        topics: &[String],
+    ) -> Result<()>
+    where
+        S: Sink<Message, Error = WsError> + Unpin,
+    {
         let description = format!(
             "Bybit {} lost books ({})",
             self.category.as_str(),
-            conn.lane.label()
+            kind.label()
         );
-        self.send_op(&mut conn.ws, "unsubscribe", &topics, &description)
+        self.send_op(ws, "unsubscribe", topics, &description)
             .await?;
-        self.send_op(&mut conn.ws, "subscribe", &topics, &description)
-            .await
+        self.send_op(ws, "subscribe", topics, &description).await
     }
 
     async fn send_op<S>(
@@ -691,7 +686,12 @@ impl CategoryApp {
 
     /// Route on a few fields read without building the message, then
     /// decode the message straight from its text.
-    fn handle_text(&mut self, text: &str, lane: WsLane, received_timestamp_ns: i64) -> Result<()> {
+    fn handle_text(
+        &mut self,
+        text: &str,
+        lane: WsLane,
+        received_timestamp_ns: i64,
+    ) -> Result<Handled> {
         // Fast path: Bybit data frames lead with `{"topic":"orderbook.` or
         // `{"topic":"publicTrade.`. Going straight to the typed decoder avoids
         // scanning the entire JSON payload twice.
@@ -709,21 +709,21 @@ impl CategoryApp {
             bail!("Bybit websocket command failed: {text}");
         }
         if route.op.is_some() {
-            return Ok(());
+            return Ok(Handled::Control);
         }
         let Some(topic) = route.topic.and_then(raw_str) else {
-            return Ok(());
+            return Ok(Handled::Control);
         };
         if topic.starts_with("orderbook.") {
             self.handle_orderbook_json(text, lane, received_timestamp_ns)
         } else if topic.starts_with("publicTrade.") {
             self.handle_trades_json(text, received_timestamp_ns)
         } else {
-            Ok(())
+            Ok(Handled::Control)
         }
     }
 
-    fn handle_sbe(&mut self, bytes: &[u8], received_timestamp_ns: i64) -> Result<()> {
+    fn handle_sbe(&mut self, bytes: &[u8], received_timestamp_ns: i64) -> Result<Handled> {
         match sbe::decode_market_message(bytes)? {
             SbeMessage::Orderbook(ob) => {
                 let symbol = normalize_symbol(&ob.symbol);
@@ -741,11 +741,13 @@ impl CategoryApp {
                     WsLane::Fast(FastProtocol::Sbe),
                     received_timestamp_ns,
                 )
+                .map(|()| Handled::MarketData)
             }
             SbeMessage::Trades(batch) => {
+                let handled = Handled::batch_of(&batch.trades);
                 let symbol = normalize_symbol(&batch.symbol);
                 let Some(market) = self.markets.get_mut(&symbol) else {
-                    return Ok(());
+                    return Ok(handled);
                 };
                 for trade in batch.trades {
                     if trade.timestamp_ns < self.min_event_timestamp_ns {
@@ -768,7 +770,7 @@ impl CategoryApp {
                         },
                     })?;
                 }
-                Ok(())
+                Ok(handled)
             }
         }
     }
@@ -778,12 +780,12 @@ impl CategoryApp {
         text: &str,
         lane: WsLane,
         received_timestamp_ns: i64,
-    ) -> Result<()> {
+    ) -> Result<Handled> {
         let message: WsOrderbookMessage =
             serde_json::from_str(text).context("failed to decode Bybit orderbook message")?;
         let symbol = normalize_symbol(&message.data.symbol);
         if !self.markets.contains_key(&symbol) {
-            return Ok(());
+            return Ok(Handled::MarketData);
         }
         let timestamp_ns = timestamp_ms_to_ns(VENUE, message.cts.unwrap_or(message.ts))?;
         let depth = topic_depth(&message.topic)?;
@@ -809,6 +811,7 @@ impl CategoryApp {
             lane,
             received_timestamp_ns,
         )
+        .map(|()| Handled::MarketData)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -852,39 +855,10 @@ impl CategoryApp {
                 WsLane::Deep => self.deep_resubscribe.push(resubscribe_topic),
             }
         }
-        let started = market.book.is_started();
-        let bump_book_received = |slot: &mut Option<i64>| {
-            *slot = Some(slot.map_or(received_timestamp_ns, |prev| {
-                prev.max(received_timestamp_ns)
-            }));
-        };
-        let payload = match applied.update {
-            MergedUpdate::Snapshot { bids, asks } => {
-                if started {
-                    bump_book_received(&mut market.last_book_received_ns);
-                    if market.next_image_ns.is_none() {
-                        market.next_image_ns = Some(next_image_ns(received_timestamp_ns));
-                    }
-                } else {
-                    market.last_book_received_ns = None;
-                    market.next_image_ns = None;
-                }
-                BybitPayload::Snapshot { bids, asks }
-            }
-            MergedUpdate::Changes(changes) if changes.is_empty() => {
-                if !started {
-                    market.last_book_received_ns = None;
-                } else if applied.accepted {
-                    bump_book_received(&mut market.last_book_received_ns);
-                }
-                return Ok(());
-            }
-            MergedUpdate::Changes(changes) => {
-                if applied.accepted {
-                    bump_book_received(&mut market.last_book_received_ns);
-                }
-                BybitPayload::L2Update { changes }
-            }
+        let Some(payload) =
+            market.book_payload(applied.update, applied.accepted, received_timestamp_ns)
+        else {
+            return Ok(());
         };
         market.append_event(BybitEvent {
             timestamp_ns,
@@ -898,9 +872,10 @@ impl CategoryApp {
         })
     }
 
-    fn handle_trades_json(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
+    fn handle_trades_json(&mut self, text: &str, received_timestamp_ns: i64) -> Result<Handled> {
         let message: WsTradeMessage =
             serde_json::from_str(text).context("failed to decode Bybit trade message")?;
+        let handled = Handled::batch_of(&message.data);
         for trade in message.data {
             let symbol = normalize_symbol(&trade.symbol);
             let Some(market) = self.markets.get_mut(&symbol) else {
@@ -931,39 +906,8 @@ impl CategoryApp {
                 },
             })?;
         }
-        Ok(())
+        Ok(handled)
     }
-}
-
-async fn next_socket_frame(
-    fast: &mut WsConn,
-    mut deep: Option<&mut WsConn>,
-    prefer_fast: bool,
-) -> (bool, Option<Result<Message, WsError>>) {
-    std::future::poll_fn(|cx| {
-        if prefer_fast {
-            if let std::task::Poll::Ready(msg) = fast.ws.poll_next_unpin(cx) {
-                return std::task::Poll::Ready((true, msg));
-            }
-            if let Some(conn) = deep.as_deref_mut()
-                && let std::task::Poll::Ready(msg) = conn.ws.poll_next_unpin(cx)
-            {
-                return std::task::Poll::Ready((false, msg));
-            }
-            std::task::Poll::Pending
-        } else {
-            if let Some(conn) = deep.as_deref_mut()
-                && let std::task::Poll::Ready(msg) = conn.ws.poll_next_unpin(cx)
-            {
-                return std::task::Poll::Ready((false, msg));
-            }
-            if let std::task::Poll::Ready(msg) = fast.ws.poll_next_unpin(cx) {
-                return std::task::Poll::Ready((true, msg));
-            }
-            std::task::Poll::Pending
-        }
-    })
-    .await
 }
 
 fn sbe_orderbook_topic(depth: u16, symbol: &str) -> Result<String> {
@@ -1018,6 +962,34 @@ impl MarketRuntime {
             next_image_ns: None,
             last_book_received_ns: None,
         })
+    }
+
+    /// What to record of `update` to the merged book, if anything, keeping
+    /// when the book was last received and its next image is due. `accepted`
+    /// says that a message to a synced depth made it.
+    fn book_payload(
+        &mut self,
+        update: MergedUpdate,
+        accepted: bool,
+        received_ns: i64,
+    ) -> Option<BybitPayload> {
+        let started = self.book.is_started();
+        let whole = matches!(update, MergedUpdate::Snapshot { .. });
+        if !started {
+            self.last_book_received_ns = None;
+            self.next_image_ns = None;
+        } else if whole || accepted {
+            let last = self.last_book_received_ns.unwrap_or(received_ns);
+            self.last_book_received_ns = Some(last.max(received_ns));
+            if whole && self.next_image_ns.is_none() {
+                self.next_image_ns = Some(next_image_ns(received_ns));
+            }
+        }
+        match update {
+            MergedUpdate::Snapshot { bids, asks } => Some(BybitPayload::Snapshot { bids, asks }),
+            MergedUpdate::Changes(changes) if changes.is_empty() => None,
+            MergedUpdate::Changes(changes) => Some(BybitPayload::L2Update { changes }),
+        }
     }
 
     fn append_event(&mut self, event: BybitEvent) -> Result<()> {

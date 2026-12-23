@@ -1,10 +1,12 @@
 //! End-to-end Gate recorder tests against a fake REST API and scripted WebSocket.
 
 use super::*;
+use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::replay::HistoricalMarketDataReader;
 use crate::test_env::{
-    run_until_done, scripted_socket, segment_definition, segment_files, serve_json,
-    with_recorder_env,
+    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, one_segment_books,
+    reconnecting_socket, run_until_done, scripted_socket, segment_definition, segment_files,
+    serve_json, with_recorder_env,
 };
 use monte_core::{InstrumentId, Side};
 use monte_engine::{MarketDataUpdatePayload, PublicTradeUpdate, SnapshotUpdate};
@@ -114,6 +116,71 @@ fn a_close_frame_ends_the_recorder() {
             );
         },
     );
+}
+
+/// A closed, then a reset connection are recovered into the one open segment, each loss
+/// unseeding the book until a new snapshot; then the recorder gives up on a venue that is down.
+/// Acknowledgements, pongs, pings and empty trade batches do not make a connection healthy.
+#[test]
+fn lost_connections_reconnect_in_process() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest_url = runtime.block_on(serve_json(|target, _| rest_response(target)));
+    let markets = [json!({"category": "spot", "symbol": "BTC_USDT"})];
+    // Record spot `BTC_USDT` from `ws_url`, check the root, and tell how it ended.
+    let record = |ws_url: &str, limit: &str, check: &mut dyn FnMut(&std::path::Path)| {
+        let vars = [
+            ("GATE_REST_URL", Some(rest_url.as_str())),
+            ("GATE_WS_URL", Some(ws_url)),
+            ("GATE_SPOT_WS_URL", None),
+            ("GATE_PERP_WS_URL", None),
+            ("GATE_OBU_DEPTH", None),
+            ("GATE_CATEGORY", Some("spot")),
+            (RECONNECT_LIMIT_ENV, Some(limit)),
+        ];
+        let mut ended = None;
+        with_recorder_env("gate_reconnect", &markets, &vars, |root| {
+            ended = Some(run_until_done(&runtime, run_from_env));
+            check(root);
+        });
+        ended.unwrap()
+    };
+    let now_us = chrono::Utc::now().timestamp_micros();
+    // A full snapshot (no `first`) or an update, its bid at 45700 + `last`.
+    let obu = |first: Option<i64>, last: i64| {
+        let mut result = json!({
+            "t": (now_us + last) / 1_000, "t_us": now_us + last, "s": "ob.BTC_USDT.50",
+            "u": last, "b": [[(45_700 + last).to_string(), "1"]], "a": [["47000", "1"]]
+        });
+        match first {
+            Some(first) => result["U"] = json!(first),
+            None => result["full"] = json!(true),
+        }
+        json!({"channel": "spot.obu", "event": "update", "result": result})
+    };
+    let first = frames([obu(None, 100), obu(Some(101), 102)]);
+    let second = frames([obu(Some(103), 104), obu(None, 200), obu(Some(201), 202)]);
+    let scripts = vec![(first, Hangup::Away), (second, Hangup::Drop)];
+    let socket = runtime.block_on(reconnecting_socket(2, Pace::Now, scripts));
+    let result = record(&socket.url, "3", &mut |root| {
+        let rows = one_segment_books(&root.join("market_data/gate/spot/events/BTC_USDT"));
+        let first = ["Snapshot [45800.0]", "L2Update []", "Snapshot []"];
+        let second = ["Snapshot [45900.0]", "L2Update []", "Snapshot []"];
+        assert_eq!(rows, [first, second].concat());
+    });
+    assert_gave_up(result, &socket, 3, "failed to connect");
+
+    let subscribed = json!({"status": "success"});
+    let mut control = frames([
+        json!({"time": 1, "channel": "spot.obu", "event": "subscribe", "result": subscribed}),
+        json!({"time": 1, "channel": "spot.pong", "event": "", "result": null}),
+    ]);
+    control.push(Message::Ping(Vec::new().into()));
+    let trades = json!({"time": 1, "channel": "futures.trades", "event": "update", "result": []});
+    let idle = (2, Hangup::Away, "closed by the venue");
+    let controls = vec![vec![], control, frames([trades])];
+    assert_idle_unhealthy(&runtime, idle, controls, |url| {
+        record(url, "1", &mut |_| {})
+    });
 }
 
 #[test]

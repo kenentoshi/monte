@@ -233,6 +233,25 @@ impl MergedBook {
         })
     }
 
+    /// Drop the books of the depths `lost` names, whose connection is gone,
+    /// until each has a new venue snapshot. The depths left supply the prices
+    /// those did.
+    pub(super) fn drop_depths(&mut self, lost: impl Fn(u16) -> bool) -> MergedUpdate {
+        let mut dropped = None;
+        for (index, book) in self.books.iter_mut().enumerate() {
+            if book.synced && lost(book.depth) {
+                *book = DepthBook::new(book.depth);
+                dropped = Some(index);
+            }
+        }
+        match dropped {
+            // A dropped book leaves the merge whole, so the change of owners
+            // covers every price it supplied: no price need be named.
+            Some(index) => self.merge(false, index, [Vec::new(), Vec::new()]),
+            None => MergedUpdate::Changes(Vec::new()),
+        }
+    }
+
     /// True once the merged book holds a synced book.
     pub(super) fn is_started(&self) -> bool {
         self.started
