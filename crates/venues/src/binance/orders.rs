@@ -80,13 +80,41 @@ pub(crate) struct Order {
     pub(crate) order_id: Option<u64>,
     pub(crate) placing: bool,
     pub(crate) accepted: bool,
+    /// The cancel the order manager asked for, on its own or as part of a
+    /// replace. One the session sends by itself is `sweeping` instead.
     pub(crate) cancel: CancelState,
     pub(crate) cancel_early: bool,
+    /// A cancel the session sent by itself is unanswered.
+    pub(crate) sweeping: bool,
     pub(crate) pending_replace: Option<InternalOrderId>,
     pub(crate) filled_steps: u64,
     pub(crate) ending: Option<Ending>,
     pub(crate) terminal: bool,
     pub(crate) rejected: bool,
+}
+
+impl Order {
+    /// How the order ends if it leaves the book unfilled now. The order
+    /// manager takes a `CancelAccepted` only for an order it asked to cancel;
+    /// one that anything else took down has expired.
+    fn end_kind(&self) -> EndKind {
+        if self.cancel != CancelState::None || self.pending_replace.is_some() {
+            EndKind::Cancelled
+        } else {
+            EndKind::Expired
+        }
+    }
+
+    /// The cancel the order manager asked for was refused, so it holds the
+    /// order as resting again. If something else already ended the order and
+    /// only its fills are awaited, it now ends as expired.
+    fn cancel_refused(&mut self) {
+        self.cancel = CancelState::None;
+        self.cancel_early = false;
+        if let Some(ending) = &mut self.ending {
+            ending.kind = EndKind::Expired;
+        }
+    }
 }
 
 /// An outbound Binance WebSocket API request ready to write to the socket.
@@ -112,6 +140,10 @@ pub(crate) enum InflightRequest {
         internal_order_id: InternalOrderId,
     },
     Cancel {
+        internal_order_id: InternalOrderId,
+    },
+    /// A cancel the session sent by itself.
+    Sweep {
         internal_order_id: InternalOrderId,
     },
     Modify {
@@ -290,11 +322,24 @@ impl BinanceOrders {
         self.orders.get(id).is_some_and(|order| !order.terminal)
     }
 
-    /// Live orders that nothing has asked Binance to cancel or replace.
-    pub(crate) fn uncancelled(&self) -> Vec<InternalOrderId> {
+    /// Whether the order is live and the order manager has not asked to cancel
+    /// or replace it. The session may be sweeping it all the same.
+    pub(crate) fn is_uncancelled(&self, id: &InternalOrderId) -> bool {
+        self.orders
+            .get(id)
+            .is_some_and(|order| !order.terminal && order.cancel == CancelState::None)
+    }
+
+    /// Orders that may be on the book with no cancel for them on its way.
+    pub(crate) fn unswept(&self) -> Vec<InternalOrderId> {
         self.orders
             .values()
-            .filter(|order| !order.terminal && order.cancel == CancelState::None)
+            .filter(|order| {
+                !order.terminal
+                    && order.cancel == CancelState::None
+                    && !order.sweeping
+                    && order.ending.is_none()
+            })
             .map(|order| order.internal_order_id.clone())
             .collect()
     }
@@ -470,6 +515,7 @@ impl BinanceOrders {
             accepted: false,
             cancel: CancelState::None,
             cancel_early: false,
+            sweeping: false,
             pending_replace: None,
             filled_steps: 0,
             ending: None,
@@ -529,6 +575,38 @@ impl BinanceOrders {
                 internal_order_id: internal_order_id.clone(),
             },
             vec![internal_order_id.clone()],
+        ))
+    }
+
+    /// Build a signed `order.cancel` the order manager did not ask for, or
+    /// `None` if the order has ended. It leaves `cancel` alone, so the order
+    /// ends as [`OrderEvent::Expired`] unless the order manager asks to cancel
+    /// it as well, and Binance refusing it is nothing to report.
+    pub(crate) fn prepare_sweep(
+        &mut self,
+        internal_order_id: &InternalOrderId,
+        timestamp_ms: u64,
+    ) -> Option<OutboundWsRequest> {
+        let order = self.orders.get_mut(internal_order_id)?;
+        if order.terminal {
+            return None;
+        }
+        order.sweeping = true;
+        let mut params = BTreeMap::new();
+        params.insert("symbol".into(), Value::String(self.symbol.clone()));
+        params.insert(
+            "origClientOrderId".into(),
+            Value::String(order.client_order_id.clone()),
+        );
+        Some(self.build_ws_request(
+            "order.cancel",
+            params,
+            timestamp_ms,
+            InflightRequest::Sweep {
+                internal_order_id: internal_order_id.clone(),
+            },
+            // No request of the order manager's to time.
+            Vec::new(),
         ))
     }
 
@@ -645,6 +723,7 @@ impl BinanceOrders {
                     accepted: false,
                     cancel: CancelState::None,
                     cancel_early: false,
+                    sweeping: false,
                     pending_replace: None,
                     filled_steps: 0,
                     ending: None,
@@ -703,6 +782,7 @@ impl BinanceOrders {
                     accepted: false,
                     cancel: CancelState::None,
                     cancel_early: false,
+                    sweeping: false,
                     pending_replace: None,
                     filled_steps: 0,
                     ending: None,
@@ -970,6 +1050,9 @@ impl BinanceOrders {
     /// settled via REST during recovery).
     pub(crate) fn clear_inflight(&mut self) {
         self.inflight.clear();
+        for order in self.orders.values_mut() {
+            order.sweeping = false;
+        }
         self.needs_recovery = None;
     }
 

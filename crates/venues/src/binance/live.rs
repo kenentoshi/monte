@@ -561,8 +561,13 @@ impl Session {
         }
         self.adopt_rules(&gate);
         if gate.needs_ws_sweep() {
-            for internal_order_id in self.orders.uncancelled() {
-                if let Some(end) = self.cancel(&internal_order_id).await {
+            for internal_order_id in self.orders.unswept() {
+                let timestamp_ms = self.rest.adjusted_now_ms();
+                let Some(req) = self.orders.prepare_sweep(&internal_order_id, timestamp_ms) else {
+                    continue;
+                };
+                gate.cancel_sent();
+                if let Some(end) = self.send_ws_request(req).await {
                     return Some(end);
                 }
             }
@@ -807,7 +812,7 @@ impl Session {
             reason,
             transaction_hash: None,
         });
-        if self.orders.uncancelled().contains(parent) {
+        if self.orders.is_uncancelled(parent) {
             return self.cancel(parent).await;
         }
         None

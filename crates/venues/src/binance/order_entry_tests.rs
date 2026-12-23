@@ -2,6 +2,7 @@
 //! local fake Binance server (HTTP REST + WebSocket API + USD-M User Data Stream).
 
 mod gate;
+mod interleavings;
 
 use super::live::{
     BinanceLiveConfig, RecoveryLimits, spawn_live_venue_rotating, spawn_live_venue_with,
@@ -93,6 +94,9 @@ struct FakeState {
     portfolio_margin_retail: bool,
     /// BNBUSDT's close in every minute.
     bnb_close: Option<String>,
+    /// Keep the answers to `order.cancel` in `held_answers` for now.
+    hold_cancel_answers: bool,
+    held_answers: Vec<String>,
     ws_api_tx: Option<mpsc::UnboundedSender<String>>,
     user_stream_tx: Option<mpsc::UnboundedSender<String>>,
     drop_ws_api_tx: Option<mpsc::UnboundedSender<()>>,
@@ -568,6 +572,13 @@ async fn handle_ws_api(stream: TcpStream, state: Arc<Mutex<FakeState>>) {
                         let reply = process_ws_api_request(&req, &state);
                         if reply.is_null() {
                             continue;
+                        }
+                        if req["method"] == "order.cancel" {
+                            let mut s = state.lock().unwrap();
+                            if s.hold_cancel_answers {
+                                s.held_answers.push(reply.to_string());
+                                continue;
+                            }
                         }
                         if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
                             break;

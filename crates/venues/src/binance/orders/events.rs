@@ -3,7 +3,7 @@
 //!   over the Spot WebSocket API).
 //! - USD-M Futures: `ORDER_TRADE_UPDATE` (over `wss://fstream.binance.com/private/ws/<listenKey>`).
 
-use super::{BinanceOrders, CancelState, EndKind, Ending, EventResult};
+use super::{BinanceOrders, EndKind, Ending, EventResult};
 use crate::worker::Stamp;
 use monte_core::{Timestamp, VenueOrderId};
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
@@ -242,13 +242,8 @@ impl BinanceOrders {
                 if order.terminal {
                     return Ok(events);
                 }
-                let kind = if order.cancel != CancelState::None || order.pending_replace.is_some() {
-                    EndKind::Cancelled
-                } else {
-                    EndKind::Expired
-                };
                 order.ending = Some(Ending {
-                    kind,
+                    kind: order.end_kind(),
                     venue_filled: cum_steps,
                     at: stamp,
                 });

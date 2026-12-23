@@ -1,7 +1,7 @@
 //! Reconnect settlement: applying REST trade history and order status reads to
 //! reconcile any fills or cancellations missed while disconnected.
 
-use super::{BinanceOrders, CancelState, EventResult, FillInput};
+use super::{BinanceOrders, EndKind, EventResult, FillInput};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InternalOrderId, Timestamp};
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
@@ -172,8 +172,7 @@ impl BinanceOrders {
                             // end it now.
                             order.terminal = true;
                             order.ending = None;
-                            let had_cancel =
-                                order.cancel != CancelState::None || order.pending_replace.is_some();
+                            let had_cancel = order.end_kind() == EndKind::Cancelled;
                             order.pending_replace = None;
                             let event = if had_cancel {
                                 OrderEvent::CancelAccepted {
@@ -195,8 +194,7 @@ impl BinanceOrders {
                         }
                         "CANCELED" => {
                             order.terminal = true;
-                            let had_cancel =
-                                order.cancel != CancelState::None || order.pending_replace.is_some();
+                            let had_cancel = order.end_kind() == EndKind::Cancelled;
                             order.pending_replace = None;
                             let event = if had_cancel {
                                 OrderEvent::CancelAccepted {

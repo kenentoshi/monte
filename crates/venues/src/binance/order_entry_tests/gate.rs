@@ -6,7 +6,8 @@
 use super::*;
 use crate::binance::live::BinanceLiveGate;
 use crate::binance::{DmsTiming, FEE_TOLERANCE_BPS, FeeRates};
-use monte_execution::ExecutionError;
+use monte_actors::OrderIntent;
+use monte_execution::{ExecutionError, OrderManager};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -30,6 +31,11 @@ impl Drop for Gated {
 
 impl Gated {
     fn new() -> Self {
+        Self::scaled_down(10)
+    }
+
+    /// With every time of the switch divided by `divisor`.
+    fn scaled_down(divisor: u32) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let lock_dir = std::env::temp_dir().join(format!(
             "monte-gate-{}-{}",
@@ -41,7 +47,7 @@ impl Gated {
         let config = BinanceLiveConfig {
             live_gate: Some(BinanceLiveGate {
                 fees: FeeRates::new(2.0, 4.0, FEE_TOLERANCE_BPS).unwrap(),
-                dms: DmsTiming::default().scaled_down(10),
+                dms: DmsTiming::default().scaled_down(divisor),
                 lock_dir: lock_dir.clone(),
                 lock_account: "424242".into(),
                 account_probe_url: Some(fake.rest_url.clone()),
@@ -106,6 +112,135 @@ impl Gated {
                   "n": commission, "N": asset, "m": true, "t": trade,
                   "T": 1_700_000_005_000u64}
         }));
+    }
+}
+
+/// The order `next_place_lost` kept from the book rests after all, still
+/// without an answer.
+fn lost_place_lands(s: &mut FakeState) {
+    let params = s.lost_place.take().unwrap();
+    let order = FakeOrder {
+        order_id: 77,
+        client_order_id: params["newClientOrderId"].as_str().unwrap().into(),
+        symbol: "BTCUSDT".into(),
+        side: "BUY".into(),
+        price: "80000".into(),
+        qty: "0.01".into(),
+        executed_qty: "0".into(),
+        status: "NEW".into(),
+        post_only: true,
+    };
+    s.all_orders.insert(order.client_order_id.clone(), order.clone());
+    s.open_orders.push(order);
+}
+
+/// The live loop's side of a session: a real order manager that makes the
+/// requests and takes every event. An event it refuses would end the loop.
+struct Engine {
+    manager: OrderManager,
+    venue: WorkerVenue,
+    events: Vec<OrderEvent>,
+}
+
+impl Engine {
+    fn start(gated: &Gated) -> Self {
+        Self {
+            manager: OrderManager::new("test"),
+            venue: gated.start().unwrap(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Send what `intent` asks for, and return the order it makes, if any.
+    fn act(&mut self, intent: OrderIntent) -> Option<InternalOrderId> {
+        let requests = self.manager.apply_intents([intent], 1).unwrap();
+        let mut made = None;
+        for request in requests {
+            match request {
+                OrderRequest::Submit(request) => {
+                    made = Some(request.internal_order_id.clone());
+                    self.venue.submit(request).unwrap();
+                }
+                OrderRequest::Replace(request) => {
+                    made = Some(request.submit.internal_order_id.clone());
+                    self.venue.replace(request).unwrap();
+                }
+                OrderRequest::Cancel(request) => self.venue.cancel(request).unwrap(),
+            }
+        }
+        made
+    }
+
+    fn quote(&mut self, actor: &str) -> InternalOrderId {
+        self.act(OrderIntent::SubmitLimit {
+            actor_id: ActorId::from(actor),
+            instrument: InstrumentId::from(PERP),
+            side: Side::Buy,
+            price: 80_000.0,
+            quantity: 0.010,
+            post_only: true,
+        })
+        .unwrap()
+    }
+
+    fn requote(&mut self, actor: &str, price: f64) -> Option<InternalOrderId> {
+        self.act(OrderIntent::ModifyLimit {
+            actor_id: ActorId::from(actor),
+            instrument: InstrumentId::from(PERP),
+            side: Side::Buy,
+            price,
+            quantity: 0.010,
+        })
+    }
+
+    fn cancel(&mut self, actor: &str) {
+        self.act(OrderIntent::Cancel {
+            actor_id: ActorId::from(actor),
+            instrument: InstrumentId::from(PERP),
+            side: Side::Buy,
+        });
+    }
+
+    fn pump(&mut self) {
+        self.venue.check_health().unwrap();
+        for event in self.venue.poll() {
+            let shown = format!("{event:?}");
+            if let Err(error) = self.manager.apply_order_event(event.clone()) {
+                panic!("the order manager refused {shown}: {error:?}");
+            }
+            self.events.push(event);
+        }
+    }
+
+    fn pump_until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+        wait_until(what, Duration::from_secs(10), || {
+            self.pump();
+            done(self)
+        });
+    }
+
+    /// The names of the events of `id`, in order.
+    fn story(&self, id: &InternalOrderId) -> Vec<&'static str> {
+        let of_id = self.events.iter().filter(|e| e.internal_order_id() == id);
+        of_id
+            .map(|event| match event {
+                OrderEvent::Accepted { .. } => "accepted",
+                OrderEvent::CancelAccepted { .. } => "cancelled",
+                OrderEvent::CancelRejected { .. } => "cancel refused",
+                OrderEvent::Expired { .. } => "expired",
+                OrderEvent::Rejected { .. } => "rejected",
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Nothing is left open on either side, and it stays so.
+    fn all_ended(&mut self, gated: &Gated) {
+        self.pump_until("every order ended", |engine| !engine.manager.has_open_orders());
+        std::thread::sleep(Duration::from_millis(100));
+        self.pump();
+        assert!(!self.manager.has_open_orders());
+        assert_eq!(gated.open_cloids(), Vec::<String>::new());
     }
 }
 
@@ -380,6 +515,147 @@ fn a_sweep_rest_refuses_goes_over_the_websocket() {
     gated.set(|s| s.cancel_all_refused = false);
 }
 
+/// Orders the session takes down by itself, over either way, end as expired:
+/// the order manager asked to cancel none of them, whether it holds one as
+/// resting or still waits for its answer. Those it cancels end as cancelled.
+#[test]
+fn the_order_manager_takes_every_end_of_a_sweep_and_of_a_cancel() {
+    for over_websocket in [true, false] {
+        let gated = Gated::new();
+        let mut engine = Engine::start(&gated);
+        let resting = ["Quoter:a", "Quoter:b"].map(|actor| engine.quote(actor));
+        let asked = engine.quote("Quoter:c");
+        engine.pump_until("the orders rest", |engine| engine.events.len() == 3);
+        gated.set(|s| s.next_place_lost = true);
+        let unanswered = engine.quote("Quoter:d");
+        wait_until("it is sent", Duration::from_secs(2), || {
+            gated.fake.state.lock().unwrap().lost_place.is_some()
+        });
+        gated.set(|s| {
+            lost_place_lands(s);
+            s.countdown_refused = Some("503 Service Unavailable");
+            s.cancel_all_refused = over_websocket;
+        });
+        engine.cancel("Quoter:c");
+        engine.all_ended(&gated);
+        for id in &resting {
+            assert_eq!(engine.story(id), ["accepted", "expired"]);
+        }
+        assert_eq!(engine.story(&unanswered), ["expired"]);
+        assert_eq!(engine.story(&asked), ["accepted", "cancelled"]);
+        let cancels = if over_websocket { 4 } else { 1 };
+        assert_eq!(gated.count("order.cancel"), cancels);
+
+        // The session goes on, and so does the order manager.
+        gated.set(|s| {
+            s.countdown_refused = None;
+            s.cancel_all_refused = false;
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let id = engine.quote("Quoter:a");
+            engine.pump_until("it is answered", |engine| !engine.story(&id).is_empty());
+            if engine.story(&id) == ["accepted"] {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no order rests again");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        engine.cancel("Quoter:a");
+        engine.all_ended(&gated);
+    }
+}
+
+/// The order manager cancels and modifies orders the session is sweeping, and
+/// the answers come back either way round.
+#[test]
+fn a_cancel_that_meets_a_sweep_ends_the_order_once() {
+    for sweep_answered_first in [true, false] {
+        let gated = Gated::scaled_down(5);
+        let mut engine = Engine::start(&gated);
+        let ids = ["Quoter:a", "Quoter:b", "Quoter:c"].map(|actor| engine.quote(actor));
+        engine.pump_until("the orders rest", |engine| engine.events.len() == 3);
+        gated.set(|s| {
+            s.countdown_refused = Some("503 Service Unavailable");
+            s.cancel_all_refused = true;
+            s.hold_cancel_answers = true;
+        });
+        let held = |count: usize| {
+            wait_until("the cancels are sent", Duration::from_secs(8), || {
+                gated.fake.state.lock().unwrap().held_answers.len() == count
+            });
+        };
+        held(3);
+        engine.cancel("Quoter:a");
+        // Too late for a new order, so this only cancels the old one.
+        let child = engine.requote("Quoter:b", 80_001.0).unwrap();
+        held(5);
+        gated.set(|s| {
+            let mut answers = std::mem::take(&mut s.held_answers);
+            if !sweep_answered_first {
+                answers.reverse();
+            }
+            for answer in answers {
+                s.ws_api_tx.as_ref().unwrap().send(answer).unwrap();
+            }
+            s.hold_cancel_answers = false;
+        });
+        engine.all_ended(&gated);
+        let [a, b, c] = &ids;
+        let asked: &[&str] = if sweep_answered_first {
+            &["accepted", "cancelled"]
+        } else {
+            // Binance no longer knows the order when our cancel gets there.
+            &["accepted", "cancel refused", "expired"]
+        };
+        assert_eq!(engine.story(a), asked);
+        assert_eq!(engine.story(b), asked);
+        assert_eq!(engine.story(&child), ["rejected"]);
+        assert_eq!(engine.story(c), ["accepted", "expired"]);
+    }
+}
+
+/// Orders go out and are modified without a break while the switch is renewed
+/// again and again: a renewal that is merely due holds back nothing.
+#[test]
+fn healthy_renewals_hold_back_no_order() {
+    const REFRESH: Duration = Duration::from_millis(2_500);
+    let gated = Gated::scaled_down(4);
+    let mut engine = Engine::start(&gated);
+    let countdown = "POST /fapi/v1/countdownCancelAll 7500";
+    let first = gated.count(countdown);
+    let renewed = |gated: &Gated| gated.count(countdown) - first;
+    engine.quote("Quoter:a");
+    let mut turn = 0u32;
+    while renewed(&gated) < 3 || gated.last(countdown).elapsed() < Duration::from_millis(300) {
+        turn += 1;
+        assert!(turn < 1_000, "not renewed");
+        match turn % 4 {
+            1 => {
+                engine.quote("Quoter:b");
+            }
+            3 => engine.cancel("Quoter:b"),
+            _ => {
+                engine.requote("Quoter:a", 80_000.0 + f64::from(turn % 50));
+            }
+        }
+        // Close together around the renewal, sparser between, to stay within
+        // Binance's order limit.
+        let age = gated.last(countdown).elapsed();
+        let near = age + Duration::from_millis(50) >= REFRESH || age < Duration::from_millis(50);
+        std::thread::sleep(Duration::from_millis(if near { 10 } else { 80 }));
+        engine.pump();
+        let refused = engine.events.iter().find(|event| {
+            matches!(event, OrderEvent::Rejected { .. } | OrderEvent::CancelRejected { .. })
+        });
+        assert_eq!(refused, None, "held back {age:?} after a renewal was sent");
+    }
+    assert!(gated.count("order.modify") > 20 && gated.count("order.place") > 10);
+    engine.cancel("Quoter:a");
+    engine.cancel("Quoter:b");
+    engine.all_ended(&gated);
+}
+
 /// Another instance on the market ends the session for good: our own orders
 /// are cancelled one by one, and the switch is left to its new owner.
 #[test]
@@ -468,21 +744,7 @@ fn closing_waits_out_an_order_whose_fate_is_unknown() {
         let arrival = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(250));
             if arrives {
-                let mut s = state.lock().unwrap();
-                let params = s.lost_place.take().unwrap();
-                let order = FakeOrder {
-                    order_id: 77,
-                    client_order_id: params["newClientOrderId"].as_str().unwrap().into(),
-                    symbol: "BTCUSDT".into(),
-                    side: "BUY".into(),
-                    price: "80000".into(),
-                    qty: "0.01".into(),
-                    executed_qty: "0".into(),
-                    status: "NEW".into(),
-                    post_only: true,
-                };
-                s.all_orders.insert(order.client_order_id.clone(), order.clone());
-                s.open_orders.push(order);
+                lost_place_lands(&mut state.lock().unwrap());
             }
         });
         drop(venue);

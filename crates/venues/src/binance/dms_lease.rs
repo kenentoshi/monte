@@ -109,16 +109,18 @@ impl DmsTiming {
         self.refresh / 10
     }
 
-    /// How long a renewal may be on its way before it counts as missed for
-    /// opening orders. Renewals go out just as the lease reaches the floor, so
-    /// without this each one would stop quoting for a round trip.
+    /// How long past its due time a renewal may be sent and confirmed before
+    /// it counts as missed for opening orders. It is due just as the lease
+    /// reaches the floor, so without this each one would stop quoting until
+    /// the session next looks at the lease, and then for a round trip.
     fn on_time(&self) -> Duration {
         self.open_floor / 20
     }
 
-    /// How often the session looks at the lease.
+    /// How often the session looks at the lease: often enough that a renewal
+    /// leaves with most of [`Self::on_time`] left for its round trip.
     pub(crate) fn tick(&self) -> Duration {
-        self.refresh / 40
+        (self.refresh / 40).min(self.on_time() / 4)
     }
 
     /// How long after its last send an order Binance does not know may still
@@ -242,10 +244,10 @@ impl DmsLease {
         if ioc || left >= self.timing.open_floor {
             return None;
         }
-        let on_its_way = matches!(self.state, DmsState::Refreshing { .. })
-            && !self.missed
-            && left + self.timing.on_time() >= self.timing.open_floor;
-        (!on_its_way).then(|| {
+        // Due and not sent yet, or on its way. Once one failed there is no
+        // such allowance.
+        let on_time = !self.missed && left + self.timing.on_time() >= self.timing.open_floor;
+        (!on_time).then(|| {
             format!("the dead-man switch has {left:?} left and its renewal is overdue")
         })
     }
@@ -576,6 +578,73 @@ mod tests {
         assert_eq!(lease.refuses_opening(t0 + s(11.1), true), None);
     }
 
+    /// The session looks at the lease only every so often, so a renewal leaves
+    /// a little after it is due. That must not stop quoting, wherever the
+    /// looks fall.
+    #[test]
+    fn a_renewal_due_but_not_sent_yet_does_not_stop_quoting() {
+        let timing = DmsTiming::default();
+        assert_eq!(timing.tick(), s(0.25));
+        let t0 = Instant::now();
+        let lease = armed(t0);
+        for at in [10.0, 10.05, 10.25, 11.0] {
+            assert!(matches!(lease.state(), DmsState::Armed { .. }));
+            assert_eq!(lease.refuses_opening(t0 + s(at), false), None, "{at}");
+        }
+        // Never sent at all is overdue like one that is not answered.
+        assert!(lease.refuses_opening(t0 + s(11.05), false).is_some());
+        assert_eq!(lease.refuses_opening(t0 + s(11.05), true), None);
+
+        for first_look in [0.001, 0.05, 0.125, 0.249, 0.25] {
+            for round_trip in [0.0, 0.1, 0.7] {
+                let mut lease = armed(t0);
+                let mut look = t0 + s(first_look);
+                let mut on_its_way = None;
+                let mut renewals = 0;
+                for step in 0..6_000 {
+                    let now = t0 + s(0.05) + s(0.01) * step;
+                    if let Some((request, answered)) = on_its_way
+                        && now >= answered
+                    {
+                        lease.confirm(request, answered);
+                        on_its_way = None;
+                        look = answered + timing.tick();
+                        renewals += 1;
+                    }
+                    while on_its_way.is_none() && look <= now {
+                        if lease.next_renewal(look).is_some_and(|due| due <= look) {
+                            let request = lease.begin(look).unwrap();
+                            on_its_way = Some((request, look + s(round_trip)));
+                        }
+                        look += timing.tick();
+                    }
+                    let refused = lease.refuses_opening(now, false);
+                    assert_eq!(refused, None, "{:?} in, {first_look} {round_trip}", now - t0);
+                }
+                assert!(renewals >= 5, "{renewals}");
+            }
+        }
+    }
+
+    /// The time allowed for a renewal to be late ends with the first failure,
+    /// and never reaches the sweep.
+    #[test]
+    fn a_renewal_that_fails_or_hangs_gets_no_further_allowance() {
+        let t0 = Instant::now();
+        let mut lease = armed(t0);
+        let renewal = lease.begin(t0 + s(10.2)).unwrap();
+        assert_eq!(lease.refuses_opening(t0 + s(10.3), false), None);
+        lease.fail(renewal, t0 + s(10.3));
+        assert!(matches!(lease.state(), DmsState::Armed { .. }));
+        assert!(lease.refuses_opening(t0 + s(10.3), false).is_some());
+        assert_eq!(lease.sweep_at(), Some(t0 + s(20.0)));
+
+        let mut lease = armed(t0);
+        let _hangs = lease.begin(t0 + s(10.2)).unwrap();
+        assert!(lease.refuses_opening(t0 + s(11.05), false).is_some());
+        assert_eq!(lease.sweep_at(), Some(t0 + s(20.0)));
+    }
+
     #[test]
     fn a_failed_renewal_stops_quoting_below_twenty_seconds_and_sweeps_below_ten() {
         let t0 = Instant::now();
@@ -644,6 +713,10 @@ mod tests {
         assert!(DmsTiming::new(s(29.0), s(10.0)).is_err());
         assert!(DmsTiming::new(s(30.0), s(0.5)).is_err());
         assert!(DmsTiming::new(s(121.0), s(10.0)).is_err());
+        // However rare the renewals, the session looks often enough to send
+        // one on time.
+        let rare = DmsTiming::new(s(120.0), s(100.0)).unwrap();
+        assert_eq!(rare.tick(), s(0.25));
     }
 
     fn lock_dir(name: &str) -> PathBuf {
@@ -765,6 +838,10 @@ mod tests {
                 }
                 if lease.refuses_opening(now, true).is_none() {
                     prop_assert!(lease.remaining(now).is_some());
+                }
+                if lease.refuses_opening(now, false).is_none() {
+                    let left = lease.remaining(now).unwrap();
+                    prop_assert!(left >= OPEN_FLOOR || (!lease.missed && left >= s(19.0)));
                 }
             }
         }

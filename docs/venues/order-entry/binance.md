@@ -96,11 +96,13 @@ The switch cancels the symbol's resting orders when its countdown runs out. It d
 | Time left (default countdown) | Behavior |
 | --- | --- |
 | **20 s or more** | Trades; a renewal goes out every `dead_man_switch_refresh_ms` |
-| **Under 20 s, renewal failed or overdue** | No new resting order that adds risk; an IOC still goes |
+| **Under 20 s, renewal failed or over 1 s late** | No new resting order that adds risk; an IOC still goes |
 | **Under 10 s** | Also cancels every order on the symbol over REST, and over the WS API if that fails |
 | **Ran out** | Does not assume Binance cancelled: runs a [recovery](#failures-and-recovery), and arms the switch again only once no order is open and orders, fills, and position agree |
 
 Closing keeps renewing the switch, and stops it (`countdownTime=0`) only once Binance lists no open order and no order's fate is unknown. If that cannot be shown within 10 s, the switch is left to run out.
+
+The session's own thread renews the switch, whether or not the strategy's main loop still runs. Until the main loop's heartbeat is wired to it (M4-b), a main loop that hangs while the session thread lives does not stop the renewals, so the switch does not cancel the orders it left resting.
 
 ### Rate limits
 
