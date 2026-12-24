@@ -406,7 +406,8 @@ telemetry, and accepting control commands, but not trading.
   filled (`order already filled`), off the book and waiting for that fill
   (`OrderStatus::PendingFill`).
 - **Modify**: an actor's request to move a resting order to a new price or size
-  (`ModifyLimit`). The order manager carries it out as a **replace**
+  (`ModifyLimit` for the order on a side, `ModifyOrder` for one named by its
+  internal order ID). The order manager carries it out as a **replace**
   (`ReplaceOrderRequest`): it cancels the **parent** order and submits a new
   order that names it (`parent_internal_order_id`). The new order has its own
   internal order ID. Only a venue with a **native modify**, which sends both as

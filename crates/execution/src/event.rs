@@ -57,6 +57,16 @@ pub enum OrderEvent {
         internal_order_id: InternalOrderId,
         transaction_hash: Option<String>,
     },
+    /// What the new order of a modify can still fill, from an adapter that
+    /// counts it (`VenueCapabilities::reports_amend_capacity`): the total the
+    /// modify asked for, less every fill the order had by the time the modify
+    /// applied. It comes after the new order's `Accepted`. It only ever takes
+    /// from the order; one with nothing left has ended.
+    AmendCapacity {
+        timestamp: Timestamp,
+        internal_order_id: InternalOrderId,
+        remaining: f64,
+    },
 }
 
 impl OrderEvent {
@@ -79,6 +89,9 @@ impl OrderEvent {
             }
             | Self::Expired {
                 internal_order_id, ..
+            }
+            | Self::AmendCapacity {
+                internal_order_id, ..
             } => internal_order_id,
         }
     }
@@ -90,7 +103,8 @@ impl OrderEvent {
             | Self::CancelAccepted { timestamp, .. }
             | Self::CancelRejected { timestamp, .. }
             | Self::Filled { timestamp, .. }
-            | Self::Expired { timestamp, .. } => *timestamp,
+            | Self::Expired { timestamp, .. }
+            | Self::AmendCapacity { timestamp, .. } => *timestamp,
         }
     }
 
@@ -101,7 +115,8 @@ impl OrderEvent {
             | Self::CancelAccepted { timestamp: at, .. }
             | Self::CancelRejected { timestamp: at, .. }
             | Self::Filled { timestamp: at, .. }
-            | Self::Expired { timestamp: at, .. } => *at = timestamp,
+            | Self::Expired { timestamp: at, .. }
+            | Self::AmendCapacity { timestamp: at, .. } => *at = timestamp,
         }
     }
 }

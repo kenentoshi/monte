@@ -296,6 +296,14 @@ where
         timestamp: Timestamp,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
         let cycle = self.engine.request_shutdown_cancels(timestamp)?;
+        // A modify would leave an order resting after the strategy has gone.
+        debug_assert!(
+            cycle
+                .order_requests
+                .iter()
+                .all(|request| matches!(request, OrderRequest::Cancel(_))),
+            "a shutdown only cancels"
+        );
         self.send_and_write_action_records(
             &cycle.order_requests,
             &cycle.action_records,

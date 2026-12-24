@@ -231,6 +231,10 @@ impl PostTradeResponseRecord {
                 record.response_lifecycle_timestamps = timing;
                 Self::Fill(record)
             }),
+            // Not something the venue did to the order: the fills it counts
+            // are recorded themselves, and an order it ends is recorded as
+            // expired.
+            OrderEvent::AmendCapacity { .. } => None,
         }
     }
 }

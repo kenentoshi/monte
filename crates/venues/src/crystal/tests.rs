@@ -152,6 +152,7 @@ fn ids(events: &[OrderEvent]) -> Vec<(&'static str, &str)> {
                 OrderEvent::CancelRejected { .. } => "cancel_rejected",
                 OrderEvent::Filled { .. } => "filled",
                 OrderEvent::Expired { .. } => "expired",
+                OrderEvent::AmendCapacity { .. } => "amend_capacity",
             };
             (kind, event.internal_order_id().as_str())
         })

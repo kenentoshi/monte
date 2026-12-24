@@ -1,6 +1,6 @@
 use crate::transitions::{
-    apply_accepted, apply_cancel_accepted, apply_cancel_rejected, apply_expired, apply_fill,
-    apply_left_book, apply_rejected, validate_positive_finite,
+    apply_accepted, apply_amend_capacity, apply_cancel_accepted, apply_cancel_rejected,
+    apply_expired, apply_fill, apply_left_book, apply_rejected, validate_positive_finite,
 };
 use crate::{
     CancelOrderIdentifier, CancelOrderRequest, LiveOrder, OrderEvent, OrderManagerError,
@@ -44,6 +44,10 @@ pub struct OrderManager {
     /// venue event (such as a fill for a request the transport failed to mark
     /// as sent) fails with `UnknownOrder` instead of being silently dropped.
     reverted_order_ids: BTreeSet<InternalOrderId>,
+    /// Orders ended here because late fills of the order they replaced used up
+    /// their modify's total. The venue's own report that one ended is still to
+    /// come; see [`Self::adjust_amend_capacity`].
+    ended_by_capacity: BTreeSet<InternalOrderId>,
     /// Queue positions, by instrument; see `queue.rs`.
     pub(super) queues: BTreeMap<InstrumentId, QueueTracker>,
 }
@@ -79,6 +83,7 @@ impl OrderManager {
             open_ioc_ids_by_actor_instrument: BTreeMap::new(),
             ended_unfilled: VecDeque::new(),
             reverted_order_ids: BTreeSet::new(),
+            ended_by_capacity: BTreeSet::new(),
             queues: BTreeMap::new(),
         }
     }
@@ -292,6 +297,27 @@ impl OrderManager {
                             requests.push(request);
                         }
                     }
+                    OrderIntent::ModifyOrder {
+                        actor_id,
+                        instrument,
+                        internal_order_id,
+                        price,
+                        quantity,
+                        post_only,
+                    } => {
+                        if let Some(request) = self.modify_order(
+                            &actor_id,
+                            &instrument,
+                            &internal_order_id,
+                            price,
+                            quantity,
+                            post_only,
+                            timestamp,
+                            &mut undo_log,
+                        )? {
+                            requests.push(request);
+                        }
+                    }
                     OrderIntent::Cancel {
                         actor_id,
                         instrument,
@@ -470,6 +496,10 @@ impl OrderManager {
     /// Applies `event`, which the venue says happened at `venue_ts`: for an
     /// acceptance, when the order entered the book, and for a fill, when it
     /// traded.
+    ///
+    /// Returns what it did to the order, or `None` if nothing: `event`, or for
+    /// an `AmendCapacity` that left the order nothing, the `Expired` that
+    /// amounts to.
     pub fn apply_timed_order_event(
         &mut self,
         event: OrderEvent,
@@ -531,6 +561,14 @@ impl OrderManager {
                     filled
                 }
                 OrderEvent::Expired { timestamp, .. } => apply_expired(order, *timestamp)?,
+                OrderEvent::AmendCapacity {
+                    timestamp,
+                    remaining,
+                    ..
+                } => {
+                    validate_amend_capacity(order, *remaining)?;
+                    apply_amend_capacity(order, *timestamp, *remaining)
+                }
             };
             if !was_ended_unfilled && is_pruned_status(order.status) {
                 self.ended_unfilled
@@ -550,24 +588,54 @@ impl OrderManager {
             }
         };
 
-        let changed = index_update.changed;
+        let mut changed = index_update.changed;
         self.apply_resting_index_update(index_update);
-        if changed && let OrderEvent::Filled { quantity, .. } = &event {
-            self.adjust_kalshi_amend_quantity(&internal_order_id, *quantity);
+        match &event {
+            OrderEvent::Filled {
+                timestamp,
+                quantity,
+                ..
+            } if changed => {
+                self.adjust_amend_capacity(&internal_order_id, *quantity, *timestamp);
+            }
+            // The order already ended here; this is the venue saying so, and
+            // the first anyone outside hears of it.
+            OrderEvent::Expired { .. } | OrderEvent::CancelAccepted { .. } => {
+                changed |= self.ended_by_capacity.remove(&internal_order_id);
+            }
+            _ => {}
         }
+        let event = match event {
+            OrderEvent::AmendCapacity { timestamp, .. }
+                if !self.orders[&internal_order_id].is_open() =>
+            {
+                OrderEvent::Expired {
+                    timestamp,
+                    internal_order_id,
+                    transaction_hash: None,
+                }
+            }
+            event => event,
+        };
         if changed {
             self.queue_on_event(&event, venue_ts);
         }
         Ok(changed.then_some(event))
     }
 
-    /// Kalshi amends specify a cumulative maximum. A late fill on a replaced
-    /// order consumes capacity on already accepted successors. The fill itself
-    /// belongs only to the original order, including its fee and execution price.
-    fn adjust_kalshi_amend_quantity(&mut self, id: &InternalOrderId, quantity: f64) {
+    /// Where a modify's quantity is the order's total, a late fill of a
+    /// replaced order takes from what its accepted successors have left. The
+    /// fill itself belongs only to the original order, including its fee and
+    /// execution price. An adapter that reports the remainder itself
+    /// (`OrderEvent::AmendCapacity`) has already counted the fill.
+    ///
+    /// A successor left with nothing ends here, before the venue reports it.
+    fn adjust_amend_capacity(&mut self, id: &InternalOrderId, quantity: f64, timestamp: Timestamp) {
         let original = &self.orders[id];
         if original.status != OrderStatus::Canceled
-            || !original.instrument.as_str().starts_with("KALSHI.")
+            || original.replaced_by.is_none()
+            || !venue_capabilities_for_instrument(&original.instrument)
+                .late_parent_fill_uses_child_capacity()
         {
             return;
         }
@@ -581,10 +649,17 @@ impl OrderManager {
             if child.venue_order_id.is_none() {
                 break;
             }
-            if child.is_open() {
-                child.remaining_quantity = (child.remaining_quantity - quantity).max(0.0);
-            }
+            let was_open = child.is_open();
+            let capacity = child.remaining_quantity - quantity;
+            apply_amend_capacity(child, timestamp, capacity);
             next = child.replaced_by.clone();
+            if was_open && !child.is_open() {
+                let key = RestingOrderIndexKey::from_order(child);
+                self.remove_cancelable_order_id(&key, &child_id);
+                self.remove_resting_order_id(&key, &child_id);
+                self.ended_unfilled.push_back((timestamp, child_id.clone()));
+                self.ended_by_capacity.insert(child_id);
+            }
         }
     }
 
@@ -603,6 +678,7 @@ impl OrderManager {
                 .is_some_and(|order| is_pruned_status(order.status))
             {
                 self.orders.remove(&internal_order_id);
+                self.ended_by_capacity.remove(&internal_order_id);
             }
         }
     }
@@ -786,6 +862,45 @@ impl OrderManager {
         };
 
         self.replace_by_id(&internal_order_id, price, quantity, timestamp, undo_log)
+            .map(Some)
+    }
+
+    /// Modify the order `internal_order_id` names, and no other. Nothing is
+    /// sent for an order that is gone, is not this Actor's, or cannot be
+    /// modified yet, as for a `ModifyLimit` that finds none. An order whose
+    /// venue takes no such modify, or whose post-only flag it would have to
+    /// change, is cancelled: the Actor wants it off its price.
+    #[allow(clippy::too_many_arguments)]
+    fn modify_order(
+        &mut self,
+        actor_id: &ActorId,
+        instrument: &InstrumentId,
+        internal_order_id: &InternalOrderId,
+        price: f64,
+        quantity: f64,
+        post_only: bool,
+        timestamp: Timestamp,
+        undo_log: &mut Vec<OrderUndo>,
+    ) -> Result<Option<OrderRequest>, OrderManagerError> {
+        validate_positive_finite("price", price)?;
+        validate_positive_finite("quantity", quantity)?;
+
+        let Some(order) = self.orders.get(internal_order_id) else {
+            return Ok(None);
+        };
+        if &order.actor_id != actor_id || &order.instrument != instrument {
+            return Ok(None);
+        }
+        if order.post_only != post_only
+            || !venue_capabilities_for_instrument(instrument).allows_modify(post_only)
+        {
+            return self.cancel_order(actor_id, instrument, internal_order_id, timestamp, undo_log);
+        }
+        if !self.is_replaceable(order) {
+            return Ok(None);
+        }
+
+        self.replace_by_id(internal_order_id, price, quantity, timestamp, undo_log)
             .map(Some)
     }
 
@@ -1114,6 +1229,24 @@ struct RestingIndexUpdate {
     was_open_ioc: bool,
     is_open_ioc: bool,
     changed: bool,
+}
+
+/// Only the new order of a modify has a share of the old one's total, and only
+/// an adapter that reports it leaves the order manager's own count out.
+fn validate_amend_capacity(order: &LiveOrder, remaining: f64) -> Result<(), OrderManagerError> {
+    let message = if !remaining.is_finite() {
+        "amend capacity must be finite"
+    } else if order.parent_internal_order_id.is_none() {
+        "amend capacity for an order that replaced none"
+    } else if !venue_capabilities_for_instrument(&order.instrument).reports_amend_capacity {
+        "amend capacity from a venue whose adapter does not report it"
+    } else {
+        return Ok(());
+    };
+    Err(OrderManagerError::InvalidOrder {
+        field: "remaining",
+        message: message.to_owned(),
+    })
 }
 
 fn cancel_request(order: &LiveOrder, timestamp: Timestamp) -> CancelOrderRequest {

@@ -1,8 +1,15 @@
 mod levels;
+pub(crate) mod reprice;
+#[cfg(test)]
+mod reprice_tests;
 
+use monte_core::venue_capabilities::{AmendCapability, venue_capabilities_for_instrument};
 use monte_core::{ActorId, Side};
 
 use self::levels::side_orders;
+use self::reprice::{
+    OrderPurpose, RepriceInput, RepriceKind, RepriceRoute, RepriceRouting, classify_reprice, route,
+};
 use crate::helpers::{
     edge_bps, order_quantity, round_down_to_tick, round_up_to_tick, side_allowed, skewed_edges,
     tradable,
@@ -30,6 +37,7 @@ pub struct Quoter {
     post_only: bool,
     num_levels: usize,
     level_spacing: Option<f64>,
+    reprice_routing: Option<(RepriceRouting, AmendCapability)>,
 }
 
 impl Quoter {
@@ -80,6 +88,7 @@ impl Quoter {
             post_only,
             num_levels: 1,
             level_spacing: None,
+            reprice_routing: None,
         }
     }
 
@@ -90,6 +99,24 @@ impl Quoter {
     pub fn with_levels(mut self, num_levels: usize, level_spacing: Option<f64>) -> Self {
         self.num_levels = num_levels.max(1);
         self.level_spacing = level_spacing;
+        self
+    }
+
+    /// Choose between keeping, cancelling, and amending the resting order by
+    /// which way each reprice moves it, in place of the price change mode.
+    /// Without this the price change mode decides alone. It applies to a
+    /// single level: more than one is kept in step by submits and cancels,
+    /// never by a modify.
+    ///
+    /// Nothing is amended on a venue whose adapter sends no modify.
+    pub fn with_reprice_routing(mut self, routing: RepriceRouting) -> Self {
+        let capabilities = venue_capabilities_for_instrument(&self.params.instrument);
+        let routing = if capabilities.allows_modify(self.post_only) {
+            routing
+        } else {
+            routing.without_amends()
+        };
+        self.reprice_routing = Some((routing, capabilities.amend));
         self
     }
 
@@ -376,6 +403,18 @@ impl Quoter {
             self.cancel_side(ctx, side, intents);
             return;
         }
+        if let Some((routing, capability)) = &self.reprice_routing {
+            self.reprice_routed(
+                ctx,
+                resting,
+                desired_price,
+                desired_quantity,
+                routing,
+                capability,
+                intents,
+            );
+            return;
+        }
         match self.price_change_mode {
             QuoterPriceChangeMode::CancelThenSubmit => {
                 intents.push(OrderIntent::Cancel {
@@ -420,6 +459,71 @@ impl Quoter {
                     });
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reprice_routed(
+        &self,
+        ctx: &ActorContext,
+        resting: &RestingOrder,
+        desired_price: f64,
+        desired_quantity: f64,
+        routing: &RepriceRouting,
+        capability: &AmendCapability,
+        intents: &mut Vec<OrderIntent>,
+    ) {
+        let side = resting.side;
+        let reduces_position = match side {
+            Side::Buy => ctx.instrument_position < 0.0,
+            Side::Sell => ctx.instrument_position > 0.0,
+        };
+        let input = RepriceInput {
+            side,
+            old_px: resting.price,
+            new_px: desired_price,
+            old_rem: resting.remaining_quantity,
+            new_rem: desired_quantity,
+            tick: ctx.tick_size,
+            purpose: if reduces_position {
+                OrderPurpose::Closing
+            } else {
+                OrderPurpose::Opening
+            },
+            retreat_cooling: false,
+        };
+        // The new order of a modify starts with no fills of its own, though
+        // the order at the venue may have some from before.
+        let filled = if resting.parent_internal_order_id.is_some() {
+            f64::NAN
+        } else {
+            resting.filled_quantity
+        };
+        let kind = classify_reprice(&input);
+        match route(kind, &input, routing, capability, filled) {
+            RepriceRoute::Keep => {}
+            RepriceRoute::CancelThenHold => self.cancel_side(ctx, side, intents),
+            RepriceRoute::Amend
+                if self.post_only && post_only_price_crosses_book(ctx, side, desired_price) =>
+            {
+                self.cancel_side(ctx, side, intents);
+            }
+            // Only an order the venue has acknowledged can be amended by its
+            // ID; the next cycle looks again.
+            RepriceRoute::Amend if resting.status != ActorOrderStatus::Resting => {}
+            RepriceRoute::Amend => intents.push(OrderIntent::ModifyOrder {
+                actor_id: self.params.id.clone(),
+                instrument: self.params.instrument.clone(),
+                internal_order_id: resting.internal_order_id.clone(),
+                // A smaller quantity keeps its place only at the exact price.
+                price: if kind == RepriceKind::SizeDown {
+                    resting.price
+                } else {
+                    desired_price
+                },
+                quantity: desired_quantity,
+                post_only: self.post_only,
+            }),
         }
     }
 

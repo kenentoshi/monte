@@ -451,3 +451,94 @@ fn an_ioc_goes_out_while_its_side_is_blocked_and_the_venue_is_muted() {
         "the IOC was held back: {requests:?}"
     );
 }
+
+fn modify_order(id: &InternalOrderId, price: f64) -> OrderIntent {
+    OrderIntent::ModifyOrder {
+        actor_id: "Quoter:q".into(),
+        instrument: INSTRUMENT.into(),
+        internal_order_id: id.clone(),
+        price,
+        quantity: 1.0,
+        post_only: true,
+    }
+}
+
+/// A `ModifyOrder` on a muted venue cancels the order it names. The other
+/// order on that side stays. The filter is read by itself: this venue takes no
+/// modify, so the order manager would turn one that got through into the same
+/// cancel.
+#[test]
+fn a_modify_order_while_muted_cancels_only_the_order_it_names() {
+    let mut engine = engine();
+    resting(&mut engine, Side::Buy, 99.0, T0);
+    let second = resting(&mut engine, Side::Buy, 98.0, T0);
+    let intent = modify_order(&second, 98.5);
+    let filter = |engine: &mut StrategyEngine, now| {
+        engine
+            .rate_limit_backoff
+            .filter_intents(vec![intent.clone()], now, &engine.order_manager)
+    };
+    assert_eq!(filter(&mut engine, T0), std::slice::from_ref(&intent));
+
+    refuse_submit(&mut engine, Side::Sell, 101.0, T0 + MS);
+    assert_eq!(filter(&mut engine, T0 + 2 * MS), [cancel(&second)]);
+
+    let requests = engine
+        .apply_order_intents(vec![intent.clone()], T0 + 2 * MS)
+        .unwrap();
+    assert!(
+        matches!(
+            requests.as_slice(),
+            [OrderRequest::Cancel(cancel)] if cancel.internal_order_id == second
+        ),
+        "{requests:?}"
+    );
+}
+
+/// A `ModifyOrder` to a price and size the venue just refused, or of an order
+/// the order manager does not have, cancels the order it names. One on the
+/// other side is let through: the hold is on a side's submit.
+#[test]
+fn a_modify_order_the_submit_reject_policy_blocks_cancels_only_the_order_it_names() {
+    let mut engine = engine();
+    engine.submit_reject_policy = Some(SubmitRejectPolicy::new(
+        crate::submit_reject_policy::SubmitRejectPolicyConfig::minimal_live(),
+        0.5,
+        BTreeMap::new(),
+    ));
+    resting(&mut engine, Side::Buy, 99.0, T0);
+    let bid = resting(&mut engine, Side::Buy, 98.0, T0);
+    let ask = resting(&mut engine, Side::Sell, 101.0, T0);
+    let refused = engine
+        .apply_order_intents(vec![submit(Side::Buy, 98.5)], T0)
+        .unwrap()[0]
+        .internal_order_id()
+        .clone();
+    engine
+        .on_order_event(OrderEvent::Rejected {
+            timestamp: T0 + MS,
+            internal_order_id: refused,
+            reason: RejectReason::VenueError("no".to_owned()),
+            transaction_hash: None,
+        })
+        .unwrap();
+
+    let gone = InternalOrderId::from("gone");
+    assert_eq!(
+        engine.filter_submit_reject_policy(
+            vec![
+                modify_order(&bid, 98.5),
+                modify_order(&bid, 97.0),
+                modify_order(&ask, 98.5),
+                modify_order(&gone, 97.0),
+            ],
+            T0 + 2 * MS,
+        ),
+        [
+            cancel(&bid),
+            modify_order(&bid, 97.0),
+            modify_order(&ask, 98.5),
+            cancel(&gone),
+        ]
+    );
+}

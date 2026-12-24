@@ -266,9 +266,9 @@ impl RateLimitBackoff {
     }
 
     /// Hold back what the backoff mutes: a submit on a muted venue is dropped
-    /// and a modify becomes a cancel of its side; a cancel on a venue whose
-    /// cancels are delayed is dropped and owed. Cancels owed on venues no
-    /// longer delayed go first.
+    /// and a modify becomes a cancel of its side, or of the order it names; a
+    /// cancel on a venue whose cancels are delayed is dropped and owed. Cancels
+    /// owed on venues no longer delayed go first.
     pub fn filter_intents(
         &mut self,
         intents: Vec<OrderIntent>,
@@ -280,25 +280,25 @@ impl RateLimitBackoff {
         }
         let mut result = self.owed_cancel_intents(now, manager);
         for intent in intents {
-            let intent = match intent {
-                OrderIntent::ModifyLimit {
-                    actor_id,
-                    instrument,
-                    side,
-                    ..
-                } if self.submits_muted(&instrument, now) => OrderIntent::Cancel {
-                    actor_id,
-                    instrument,
-                    side,
-                },
-                intent => intent,
+            let intent = match &intent {
+                OrderIntent::ModifyLimit { instrument, .. }
+                | OrderIntent::ModifyOrder { instrument, .. }
+                    if self.submits_muted(instrument, now) =>
+                {
+                    let Some(cancel) = intent.cancel_if_blocked() else {
+                        continue;
+                    };
+                    cancel
+                }
+                _ => intent,
             };
             match &intent {
                 // An IOC rests nothing and may be what closes a position: it
                 // goes out while the venue's submits are muted.
                 OrderIntent::SubmitIoc { .. } => result.push(intent),
                 OrderIntent::SubmitLimit { instrument, .. }
-                | OrderIntent::ModifyLimit { instrument, .. } => {
+                | OrderIntent::ModifyLimit { instrument, .. }
+                | OrderIntent::ModifyOrder { instrument, .. } => {
                     if !self.submits_muted(instrument, now) {
                         result.push(intent);
                     }

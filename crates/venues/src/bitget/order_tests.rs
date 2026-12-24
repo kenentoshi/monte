@@ -38,6 +38,7 @@ pub(super) fn brief(event: &OrderEvent) -> String {
         OrderEvent::CancelAccepted { .. } => "cancelled".to_owned(),
         OrderEvent::CancelRejected { reason, .. } => format!("uncancelled {}", why(reason)),
         OrderEvent::Expired { .. } => "expired".to_owned(),
+        OrderEvent::AmendCapacity { remaining, .. } => format!("capacity {remaining}"),
         OrderEvent::Filled {
             side,
             price,

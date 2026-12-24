@@ -1,5 +1,5 @@
 use monte_actors::OrderIntent;
-use monte_core::InternalOrderId;
+use monte_core::{InstrumentId, InternalOrderId, Side};
 use monte_execution::{OrderEvent, OrderManager, OrderStatus, RejectReason};
 use std::collections::BTreeSet;
 
@@ -52,19 +52,42 @@ impl CancelRecovery {
                 internal_order_id: order.internal_order_id.clone(),
             })
             .collect();
-        result.extend(intents.into_iter().filter(|intent| {
-            match intent {
+        let recovering = |instrument: &InstrumentId, side: Side| {
+            orders
+                .iter()
+                .any(|order| order.instrument == *instrument && order.side == side)
+        };
+        for intent in intents {
+            let blocked = match &intent {
                 OrderIntent::SubmitLimit {
                     instrument, side, ..
                 }
                 | OrderIntent::ModifyLimit {
                     instrument, side, ..
-                } => !orders
-                    .iter()
-                    .any(|order| order.instrument == *instrument && order.side == *side),
-                _ => true,
+                } => recovering(instrument, *side),
+                OrderIntent::ModifyOrder {
+                    internal_order_id, ..
+                } => manager
+                    .live_order(internal_order_id)
+                    .is_none_or(|order| recovering(&order.instrument, order.side)),
+                OrderIntent::SubmitIoc { .. }
+                | OrderIntent::Cancel { .. }
+                | OrderIntent::CancelOrder { .. }
+                | OrderIntent::CancelAllForActor { .. } => false,
+            };
+            if !blocked {
+                result.push(intent);
+            } else if matches!(intent, OrderIntent::ModifyOrder { .. }) {
+                // It can name an order other than the one being recovered,
+                // which nothing above cancels. A `ModifyLimit` means the side,
+                // whose recovery is already cancelling it.
+                result.extend(
+                    intent
+                        .cancel_if_blocked()
+                        .filter(|cancel| !result.contains(cancel)),
+                );
             }
-        }));
+        }
         result
     }
 }

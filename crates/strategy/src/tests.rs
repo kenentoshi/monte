@@ -1501,6 +1501,125 @@ fn runtime_short_limit_for_modify_counts_only_added_sell_quantity() {
     );
 }
 
+fn modify_sell(id: &str, price: f64, quantity: f64) -> OrderIntent {
+    OrderIntent::ModifyOrder {
+        actor_id: ActorId::from("Actor:test"),
+        instrument: InstrumentId::from("KURU1.MONUSDC"),
+        internal_order_id: InternalOrderId::from(id),
+        price,
+        quantity,
+        post_only: true,
+    }
+}
+
+fn cancel_named(id: &str) -> OrderIntent {
+    OrderIntent::CancelOrder {
+        actor_id: ActorId::from("Actor:test"),
+        instrument: InstrumentId::from("KURU1.MONUSDC"),
+        internal_order_id: InternalOrderId::from(id),
+    }
+}
+
+/// A strategy whose Actor asks for `intents` with two sells of 100 and a buy
+/// resting.
+fn runtime_with_two_sells(state: StrategyState, intents: Vec<OrderIntent>) -> StrategyRuntime {
+    let resting = |id: &str, side, price| RestingOrder {
+        internal_order_id: InternalOrderId::from(id),
+        side,
+        price,
+        remaining_quantity: 100.0,
+        filled_quantity: 0.0,
+        status: ActorOrderStatus::Resting,
+        parent_internal_order_id: None,
+        modify_group: None,
+        queue: None,
+    };
+    let mut runtime = StrategyRuntime::new(state);
+    runtime.add_actor(
+        ActorSlot::new(
+            Box::new(StaticIntentActor::new("Actor:test", intents)),
+            "Midpoint:fair",
+            "KURU1.MONUSDC",
+            0.01,
+        )
+        .with_resting_orders(vec![
+            resting("sell-1", Side::Sell, 101.0),
+            resting("sell-2", Side::Sell, 102.0),
+            resting("buy-1", Side::Buy, 99.0),
+        ]),
+    );
+    runtime
+}
+
+/// The short limit counts what a `ModifyOrder` adds to the order it names, and
+/// a blocked one cancels that order, not the side.
+#[test]
+fn runtime_short_limit_cancels_only_the_order_a_blocked_modify_order_names() {
+    let modified = |id: &str, quantity| {
+        let state = flat_state(DrawdownParams::new(500.0, 1500.0)).with_max_short_position(1000.0);
+        let mut runtime = runtime_with_two_sells(state, vec![modify_sell(id, 103.0, quantity)]);
+        // With the two sells resting, 20 more is all the limit has room for.
+        runtime.set_position_for_instrument("KURU1.MONUSDC", -780.0);
+        runtime.collect_actor_intents(fair_value(100.0, true), &books())
+    };
+    assert_eq!(
+        modified("sell-2", 120.0),
+        [modify_sell("sell-2", 103.0, 120.0)]
+    );
+    assert_eq!(modified("sell-2", 130.0), [cancel_named("sell-2")]);
+    // A buy adds nothing to the short; an order not resting may be a sell.
+    assert_eq!(
+        modified("buy-1", 500.0),
+        [modify_sell("buy-1", 103.0, 500.0)]
+    );
+    assert_eq!(modified("gone", 1.0), [cancel_named("gone")]);
+}
+
+/// Every mode and the price collar turn a `ModifyOrder` they block into a
+/// cancel of the order it names, and none lets it through.
+#[test]
+fn runtime_gates_cancel_only_the_order_a_blocked_modify_order_names() {
+    let gate = |mode, position, id: &str| {
+        let mut state = flat_state(DrawdownParams::new(500.0, 1500.0));
+        state.mode = mode;
+        let mut runtime = runtime_with_two_sells(state, Vec::new());
+        runtime.set_position_for_instrument("KURU1.MONUSDC", position);
+        runtime.gate_intent(modify_sell(id, 103.0, 100.0), None)
+    };
+    for mode in [
+        StrategyMode::Stopped,
+        StrategyMode::NormalPaused,
+        StrategyMode::ReducePositionPaused,
+        StrategyMode::NormalOutsideTradingHours,
+        StrategyMode::ReducePositionOutsideTradingHours,
+    ] {
+        assert_eq!(
+            gate(mode, 500.0, "sell-2"),
+            Some(cancel_named("sell-2")),
+            "{mode:?}"
+        );
+    }
+    let reduce = |position, id| gate(StrategyMode::ReducePosition, position, id);
+    assert_eq!(
+        reduce(500.0, "sell-2"),
+        Some(modify_sell("sell-2", 103.0, 100.0))
+    );
+    assert_eq!(reduce(-500.0, "sell-2"), Some(cancel_named("sell-2")));
+    assert_eq!(reduce(500.0, "buy-1"), Some(cancel_named("buy-1")));
+    assert_eq!(reduce(500.0, "gone"), Some(cancel_named("gone")));
+
+    // The book's microprice is 100, so the band is 95 to 105.
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let runtime =
+        runtime_with_two_sells(flat_state(DrawdownParams::new(500.0, 1500.0)), Vec::new())
+            .with_max_order_price_deviation_bps(instrument.clone(), 500.0);
+    let books = books();
+    let collar =
+        |price| runtime.gate_intent(modify_sell("sell-2", price, 100.0), books.get(&instrument));
+    assert_eq!(collar(105.0), Some(modify_sell("sell-2", 105.0, 100.0)));
+    assert_eq!(collar(105.01), Some(cancel_named("sell-2")));
+}
+
 #[test]
 fn runtime_short_limit_converts_blocked_modify_to_cancel() {
     let state = flat_state(DrawdownParams::new(500.0, 1500.0)).with_max_short_position(1000.0);

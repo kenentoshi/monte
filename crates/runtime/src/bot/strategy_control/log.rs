@@ -219,7 +219,7 @@ pub(crate) fn order_event_entry(
                 reject_reason: None,
             });
         }
-        OrderEvent::Expired { .. } => return None,
+        OrderEvent::Expired { .. } | OrderEvent::AmendCapacity { .. } => return None,
     };
     // A rejected cancel leaves what was still resting. An accepted cancel has
     // already zeroed that, so it took off whatever had not filled. Anything
