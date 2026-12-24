@@ -332,6 +332,28 @@ pub(crate) fn apply_expired(
     }
 }
 
+/// The most the new order of a modify can still fill is `capacity`, which
+/// never gives it more than it had. Within rounding of zero, or below it when
+/// the fills went past the modify's total, nothing is left to rest: the order
+/// has ended, and is never left open with nothing remaining.
+pub(crate) fn apply_amend_capacity(
+    order: &mut LiveOrder,
+    timestamp: Timestamp,
+    capacity: f64,
+) -> bool {
+    if !order.is_open() || capacity >= order.remaining_quantity {
+        return false;
+    }
+    if capacity <= fill_slack(order.quantity) {
+        order.remaining_quantity = 0.0;
+        order.status = OrderStatus::Expired;
+    } else {
+        order.remaining_quantity = capacity;
+    }
+    order.updated_timestamp = timestamp;
+    true
+}
+
 fn invalid_transition(order: &LiveOrder, event: &'static str) -> OrderManagerError {
     OrderManagerError::InvalidTransition {
         internal_order_id: order.internal_order_id.clone(),

@@ -10,7 +10,7 @@ use monte_config::{
     ActorConfig, ActorFields, GlobalPositionProjectorConfig, IterationConfig, PnlMonitorParams,
     PriceChangeMode, QuoterConfig, StrategyConfig,
 };
-use monte_core::{ActorId, BookEvent, InstrumentId, Side, SignalId, StrategyId};
+use monte_core::{ActorId, BookEvent, InstrumentId, InternalOrderId, Side, SignalId, StrategyId};
 use monte_execution::{CancelOrderIdentifier, OrderManager};
 use monte_signals::{SignalNotification, SignalSnapshot};
 use serde_json::{Map, Value};
@@ -836,6 +836,7 @@ impl StrategyRuntime {
                 OrderIntent::Cancel { .. }
                 | OrderIntent::CancelOrder { .. }
                 | OrderIntent::CancelAllForActor { .. } => return Some(intent),
+                OrderIntent::ModifyOrder { .. } => return intent.cancel_if_blocked(),
                 OrderIntent::SubmitLimit { .. }
                 | OrderIntent::SubmitIoc { .. }
                 | OrderIntent::ModifyLimit { .. } => return None,
@@ -862,12 +863,34 @@ impl StrategyRuntime {
                         return None;
                     }
                 }
+                OrderIntent::ModifyOrder {
+                    ref instrument,
+                    ref internal_order_id,
+                    ..
+                } => {
+                    let reduces = self.resting_order(internal_order_id).is_some_and(|order| {
+                        side_reduces_position(order.side, self.position_for_instrument(instrument))
+                    });
+                    if reduces {
+                        intent
+                    } else {
+                        return intent.cancel_if_blocked();
+                    }
+                }
                 OrderIntent::Cancel { .. }
                 | OrderIntent::CancelOrder { .. }
                 | OrderIntent::CancelAllForActor { .. } => return Some(intent),
             },
         };
         crate::price_collar::gate_price_collar(self, intent, book)
+    }
+
+    /// The Actors' resting order with this ID.
+    fn resting_order(&self, id: &InternalOrderId) -> Option<&RestingOrder> {
+        self.actors
+            .iter()
+            .flat_map(|slot| &slot.resting_orders)
+            .find(|order| order.internal_order_id == *id)
     }
 
     fn gate_short_capacity(
@@ -899,7 +922,28 @@ impl StrategyRuntime {
                 let existing = preferred_resting_quantity(slot, Side::Sell).unwrap_or(0.0);
                 (*quantity - existing).max(0.0)
             }
-            _ => return Some(intent),
+            OrderIntent::ModifyOrder {
+                internal_order_id,
+                quantity,
+                ..
+            } => {
+                let order = slot
+                    .resting_orders
+                    .iter()
+                    .find(|order| order.internal_order_id == *internal_order_id);
+                match order {
+                    Some(order) if order.side == Side::Buy => return Some(intent),
+                    Some(order) => (*quantity - resting_exposure(slot, order)).max(0.0),
+                    // Its side is not known, so it may be a sell.
+                    None => return intent.cancel_if_blocked(),
+                }
+            }
+            OrderIntent::SubmitLimit { .. }
+            | OrderIntent::SubmitIoc { .. }
+            | OrderIntent::ModifyLimit { .. }
+            | OrderIntent::Cancel { .. }
+            | OrderIntent::CancelOrder { .. }
+            | OrderIntent::CancelAllForActor { .. } => return Some(intent),
         };
 
         let projected_sell_quantity = projected_sell_quantities
@@ -908,19 +952,7 @@ impl StrategyRuntime {
         let next_projected_sell_quantity = *projected_sell_quantity + sell_quantity;
         let position = self.position_for_instrument(&slot.instrument);
         if short_exposure(position, next_projected_sell_quantity) > max_short_position {
-            return match intent {
-                OrderIntent::ModifyLimit {
-                    actor_id,
-                    instrument,
-                    side,
-                    ..
-                } => Some(OrderIntent::Cancel {
-                    actor_id,
-                    instrument,
-                    side,
-                }),
-                _ => None,
-            };
+            return intent.cancel_if_blocked();
         }
 
         *projected_sell_quantity = next_projected_sell_quantity;
@@ -978,20 +1010,23 @@ fn short_exposure(position: f64, working_sell_quantity: f64) -> f64 {
 
 fn preferred_resting_quantity(slot: &ActorSlot, side: Side) -> Option<f64> {
     let order = preferred_resting_order(&slot.resting_orders, side)?;
+    Some(resting_exposure(slot, order))
+}
+
+/// What `order` already counts for in the working quantity of its side.
+fn resting_exposure(slot: &ActorSlot, order: &RestingOrder) -> f64 {
     let Some(ModifyGroup::Shared(root)) = &order.modify_group else {
-        return Some(order.remaining_quantity);
+        return order.remaining_quantity;
     };
     // The existing exposure already includes the largest version.
-    Some(
-        slot.resting_orders
-            .iter()
-            .filter(|other| {
-                other.modify_group == order.modify_group
-                    || (other.modify_group.is_none() && &other.internal_order_id == root)
-            })
-            .map(|other| other.remaining_quantity)
-            .fold(order.remaining_quantity, f64::max),
-    )
+    slot.resting_orders
+        .iter()
+        .filter(|other| {
+            other.modify_group == order.modify_group
+                || (other.modify_group.is_none() && &other.internal_order_id == root)
+        })
+        .map(|other| other.remaining_quantity)
+        .fold(order.remaining_quantity, f64::max)
 }
 
 fn drawdown_params_from_config(config: &PnlMonitorParams) -> DrawdownParams {

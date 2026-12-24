@@ -5,6 +5,7 @@
 //! so a strategy that simulates also passes live validation and behaves in
 //! simulation as its venue lets it behave live.
 
+use crate::queue_position::QueueOnAmend;
 use crate::{InstrumentId, is_perp_symbol};
 
 /// Whether a Quoter can reprice with a modify (`price_change_mode: modify`):
@@ -32,6 +33,64 @@ pub enum ModifyPipelining {
     /// The simulator applies them in the order sent.
     Unordered,
 }
+
+/// What the quantity of a modify counts at the venue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmendQuantity {
+    /// What is to rest from now on.
+    Remaining,
+    /// The order's total, fills before the modify included. A fill the
+    /// request did not know of therefore takes from what the new order has
+    /// left.
+    TotalIncludingFilled,
+    /// Not established. A partially filled order is then never amended, as
+    /// the new order could rest more, or less, than asked for.
+    Unknown,
+}
+
+/// What shows that a modify took effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmendConfirm {
+    /// Only the order's new price and quantity, on the private order stream
+    /// or in an order query. The answer to the request says no more than that
+    /// it was received.
+    OrderPushOrRead,
+    /// The answer to the request.
+    Ack,
+}
+
+/// What changing a resting order in place does at a venue, for a caller that
+/// chooses between that, keeping the order, and cancelling it.
+///
+/// It describes the venue; whether the adapter sends a modify at all is
+/// [`VenueCapabilities::modify`]. A value that has not been established is
+/// `Unknown` or `false`, which rules amending out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AmendCapability {
+    /// What a smaller quantity at the same price does to the queue position.
+    pub size_down: QueueOnAmend,
+    pub price_change: QueueOnAmend,
+    pub quantity: AmendQuantity,
+    /// Whether an order that has partly filled can be amended.
+    pub partial_fill_amend: bool,
+    /// Whether an amend can change the order's reduce-only flag.
+    pub reduce_only_amend: bool,
+    pub applied_by: AmendConfirm,
+    /// Whether the order rests on unchanged when its amend is refused. Always
+    /// [`VenueCapabilities::rejected_modify_keeps_parent`].
+    pub parent_survives_rejection: bool,
+}
+
+/// A venue whose amends nothing has been established about.
+const UNVERIFIED_AMEND: AmendCapability = AmendCapability {
+    size_down: QueueOnAmend::Unknown,
+    price_change: QueueOnAmend::Unknown,
+    quantity: AmendQuantity::Unknown,
+    partial_fill_amend: false,
+    reduce_only_amend: false,
+    applied_by: AmendConfirm::Ack,
+    parent_survives_rejection: true,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VenueCapabilities {
@@ -102,6 +161,15 @@ pub struct VenueCapabilities {
     /// sent without it; see `SubmitOrderRequest::priority_fee_refusal`. Read it
     /// for an instrument, as `reduce_only`.
     pub priority_fee: bool,
+    /// What amending a resting order does. Read it for an instrument, as
+    /// `reduce_only`.
+    pub amend: AmendCapability,
+    /// Whether the adapter reports what is left of a modify's new order with
+    /// `OrderEvent::AmendCapacity`. It knows which fills its request counted;
+    /// the order manager does not. Where it reports that, the order manager
+    /// takes no late fill of the old order from the new one, or the fill would
+    /// count twice.
+    pub reports_amend_capacity: bool,
 }
 
 impl VenueCapabilities {
@@ -112,6 +180,13 @@ impl VenueCapabilities {
             ModifySupport::PostOnlyOnly => post_only,
             ModifySupport::Supported => true,
         }
+    }
+
+    /// Whether the order manager takes a late fill of a modified order from
+    /// what its new order has left: the two share one total, and the adapter
+    /// does not report the new order's part itself.
+    pub fn late_parent_fill_uses_child_capacity(&self) -> bool {
+        self.amend.quantity == AmendQuantity::TotalIncludingFilled && !self.reports_amend_capacity
     }
 
     /// Whether an order the venue has not acknowledged can be cancelled.
@@ -141,6 +216,8 @@ const NO_ADAPTER: VenueCapabilities = VenueCapabilities {
     cancel_all: false,
     reduce_only: false,
     priority_fee: false,
+    amend: UNVERIFIED_AMEND,
+    reports_amend_capacity: false,
 };
 
 /// The rules of `venue`, a venue ID as instrument IDs spell it (`KURU2`,
@@ -150,7 +227,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         .iter()
         .find(|(old, _)| *old == venue)
         .map_or(venue, |(_, new)| new);
-    match venue {
+    let mut capabilities = match venue {
         // Kuru's first protocol (retired) cancelled by the book's order ID,
         // and its adapter had no modify.
         "KURU1" => VenueCapabilities {
@@ -227,6 +304,8 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: true,
             reduce_only: false,
             priority_fee: false,
+            amend: UNVERIFIED_AMEND,
+            reports_amend_capacity: false,
         },
         // Orders are named by client order ID (`clientOrderId`, 16 bytes),
         // assigned before sending; `cancelOrder` takes it as its target, so an
@@ -292,6 +371,8 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: false,
             reduce_only: false,
             priority_fee: false,
+            amend: UNVERIFIED_AMEND,
+            reports_amend_capacity: false,
         },
         // Established from Based API documentation (docs.based.trade/differences)
         // and the Based API server implementation (apps/api, rust/crates/based-api):
@@ -326,10 +407,22 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // order on one symbol and emit a cancel report for each. USD-M perps
         // take `reduceOnly` in One-way mode, the only mode the adapter runs in
         // (USD-M WebSocket API docs, New Order); Spot has no such parameter.
+        // `amend` is USD-M's `order.modify`, whose `quantity` is the order's
+        // total, keeps its reduce-only flag, and requeues the order; Spot's
+        // differs, see `venue_capabilities_for_instrument`. Once a modify is
+        // applied the adapter puts every fill on the new order, so the old one
+        // has no late fill to take from it.
         "BINANCE" => VenueCapabilities {
             rejected_modify_keeps_parent: false,
             cancel_all: true,
             reduce_only: true,
+            amend: AmendCapability {
+                size_down: QueueOnAmend::LosesQueue,
+                price_change: QueueOnAmend::LosesQueue,
+                quantity: AmendQuantity::TotalIncludingFilled,
+                partial_fill_amend: true,
+                ..UNVERIFIED_AMEND
+            },
             ..NO_ADAPTER
         },
         // Orders are named by `orderLinkId`, assigned before sending, and
@@ -346,11 +439,28 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             ..NO_ADAPTER
         },
         // Bitget UTA v3, checked on mainnet: a cancel by `clientOid` may precede
-        // the placement's ack; no modify (`modify-order`'s partial-fill `qty` is
-        // unverified); no cancel-all (`batch-cancel` frames of up to 20 instead).
+        // the placement's ack; no cancel-all (`batch-cancel` frames of up to 20
+        // instead). The adapter sends no modify yet, so `modify` stays
+        // `Unsupported` until it does, and `amend` and
+        // `reports_amend_capacity` have no effect until then. They describe
+        // `modify-order`, measured on mainnet: a smaller quantity at the same
+        // price kept the queue in every sample, all of orders not yet filled;
+        // `qty` is the order's total; an accepted request that would cross
+        // still leaves the order as it was, so only the order's own price and
+        // quantity show that it applied. A price change is unmeasured.
         "BITGET" => VenueCapabilities {
             modify: ModifySupport::Unsupported,
             reduce_only: true,
+            amend: AmendCapability {
+                size_down: QueueOnAmend::KeepsQueue,
+                price_change: QueueOnAmend::Unknown,
+                quantity: AmendQuantity::TotalIncludingFilled,
+                partial_fill_amend: true,
+                reduce_only_amend: false,
+                applied_by: AmendConfirm::OrderPushOrRead,
+                parent_survives_rejection: true,
+            },
+            reports_amend_capacity: true,
             ..NO_ADAPTER
         },
         // Established from Coinbase Advanced Trade API docs
@@ -403,6 +513,8 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: false,
             reduce_only: false,
             priority_fee: false,
+            amend: UNVERIFIED_AMEND,
+            reports_amend_capacity: false,
         },
         // Established from Travix frontend API client and in-app API docs
         // (`beta.perp.travix.finance/api-management/api-list`, 2026-12):
@@ -461,6 +573,8 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: false,
             reduce_only: false,
             priority_fee: false,
+            amend: UNVERIFIED_AMEND,
+            reports_amend_capacity: false,
         },
         // Established from Kalshi Trade API V2 and Perps/Margin API docs
         // (`docs.kalshi.com`, 2026-12):
@@ -492,15 +606,27 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: false,
             reduce_only: false,
             priority_fee: false,
+            // An amend's `count` is the most the order may ever fill, so it
+            // includes what has filled. What it does to the queue has not
+            // been measured.
+            amend: AmendCapability {
+                quantity: AmendQuantity::TotalIncludingFilled,
+                partial_fill_amend: true,
+                ..UNVERIFIED_AMEND
+            },
+            reports_amend_capacity: false,
         },
         _ => NO_ADAPTER,
-    }
+    };
+    capabilities.amend.parent_survives_rejection = capabilities.rejected_modify_keeps_parent;
+    capabilities
 }
 
 /// [`venue_capabilities`] for the venue of `instrument`. Hyperliquid and
 /// Binance also trade markets that hold no position to reduce (spot, HIP-4
 /// outcomes), so there `reduce_only` holds for perps alone. An outcome takes no
-/// priority fee either.
+/// priority fee either. Binance Spot has no in-place amend:
+/// `order.cancelReplace` places a new order for the quantity it names.
 pub fn venue_capabilities_for_instrument(instrument: &InstrumentId) -> VenueCapabilities {
     let (venue, symbol) = instrument
         .as_str()
@@ -511,12 +637,63 @@ pub fn venue_capabilities_for_instrument(instrument: &InstrumentId) -> VenueCapa
         capabilities.reduce_only &= is_perp_symbol(symbol);
     }
     capabilities.priority_fee &= !symbol.starts_with("OUTCOME.");
+    if venue == "BINANCE" && !is_perp_symbol(symbol) {
+        capabilities.amend = AmendCapability {
+            parent_survives_rejection: capabilities.rejected_modify_keeps_parent,
+            ..UNVERIFIED_AMEND
+        };
+    }
     capabilities
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What each venue's amends do, as established. Every other venue is
+    /// `Unknown`, which rules amending out.
+    fn expected_amend(venue: &str, parent_survives_rejection: bool) -> AmendCapability {
+        use QueueOnAmend::{KeepsQueue, LosesQueue, Unknown};
+        let (size_down, price_change, quantity, partial_fill_amend, applied_by) = match venue {
+            "BITGET" => (
+                KeepsQueue,
+                Unknown,
+                AmendQuantity::TotalIncludingFilled,
+                true,
+                AmendConfirm::OrderPushOrRead,
+            ),
+            "BINANCE" => (
+                LosesQueue,
+                LosesQueue,
+                AmendQuantity::TotalIncludingFilled,
+                true,
+                AmendConfirm::Ack,
+            ),
+            "KALSHI" => (
+                Unknown,
+                Unknown,
+                AmendQuantity::TotalIncludingFilled,
+                true,
+                AmendConfirm::Ack,
+            ),
+            _ => (
+                Unknown,
+                Unknown,
+                AmendQuantity::Unknown,
+                false,
+                AmendConfirm::Ack,
+            ),
+        };
+        AmendCapability {
+            size_down,
+            price_change,
+            quantity,
+            partial_fill_amend,
+            reduce_only_amend: false,
+            applied_by,
+            parent_survives_rejection,
+        }
+    }
 
     /// Pins every venue with an order adapter.
     #[test]
@@ -769,6 +946,8 @@ mod tests {
                     reduce_only: matches!(venue, "BITGET" | "HYPERLIQUID" | "BINANCE"),
                     // As above: any other would drop the fee.
                     priority_fee: venue == "HYPERLIQUID",
+                    amend: expected_amend(venue, keeps_parent),
+                    reports_amend_capacity: venue == "BITGET",
                 },
                 "{venue}"
             );
@@ -787,9 +966,25 @@ mod tests {
         );
     }
 
-    /// Only a perp holds a position an order can be held to reducing, and a
-    /// HIP-4 outcome takes no priority fee. The rest of a venue's rules do not
-    /// depend on the market.
+    /// Exactly one of the two mechanisms sizes the new order of a modify where
+    /// the venue counts the order's total, and neither does elsewhere.
+    #[test]
+    fn a_late_parent_fill_is_taken_from_the_child_once() {
+        let deducts = |instrument: &str| {
+            venue_capabilities_for_instrument(&InstrumentId::from(instrument))
+                .late_parent_fill_uses_child_capacity()
+        };
+        assert!(deducts("KALSHI.KXTEST-26DEC"));
+        assert!(deducts("BINANCE.BTCUSDTP"));
+        assert!(!deducts("BINANCE.BTCUSDT"));
+        assert!(!deducts("OKX.BTCUSDTP"));
+        assert!(!deducts("BITGET.BTCUSDTP"));
+        assert!(venue_capabilities("BITGET").reports_amend_capacity);
+    }
+
+    /// Only a perp holds a position an order can be held to reducing, a HIP-4
+    /// outcome takes no priority fee, and Binance Spot has no in-place amend.
+    /// The rest of a venue's rules do not depend on the market.
     #[test]
     fn reduce_only_and_the_priority_fee_depend_on_the_market() {
         for (instrument, reduce_only, priority_fee) in [
@@ -814,11 +1009,16 @@ mod tests {
             assert_eq!(capabilities.reduce_only, reduce_only, "{instrument}");
             assert_eq!(capabilities.priority_fee, priority_fee, "{instrument}");
             let venue = instrument.as_str().split('.').next().unwrap();
+            let amend = match venue {
+                "BINANCE" if !reduce_only => expected_amend("", false),
+                _ => venue_capabilities(venue).amend,
+            };
             assert_eq!(
                 capabilities,
                 VenueCapabilities {
                     reduce_only,
                     priority_fee,
+                    amend,
                     ..venue_capabilities(venue)
                 },
                 "{instrument}"

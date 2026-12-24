@@ -349,3 +349,51 @@ fn a_rollback_after_a_failed_modify_still_recovers_the_old_order() {
             .is_empty()
     );
 }
+
+/// While one bid's cancel is being recovered, a `ModifyOrder` of another bid
+/// cancels that one, which recovery itself would not. One of the recovering
+/// order adds nothing to the cancel it already gets, and the other side is
+/// not held back.
+#[test]
+fn a_modify_order_during_recovery_cancels_only_the_order_it_names() {
+    let mut engine = engine();
+    let mut resting = |side, price| {
+        let requests = engine
+            .apply_order_intents(vec![submit(side, price)], 1)
+            .unwrap();
+        let id = requests[0].internal_order_id().clone();
+        engine
+            .on_order_event(OrderEvent::Accepted {
+                timestamp: 1,
+                internal_order_id: id.clone(),
+                venue_order_id: format!("v{id}").as_str().into(),
+                transaction_hash: None,
+            })
+            .unwrap();
+        id
+    };
+    let other_bid = resting(Side::Buy, 98.0);
+    let ask = resting(Side::Sell, 101.0);
+    let recovering = start_recovery(&mut engine);
+
+    let modify = |id: &InternalOrderId| OrderIntent::ModifyOrder {
+        actor_id: "Quoter:runner".into(),
+        instrument: "KURU1.MONUSDC".into(),
+        internal_order_id: id.clone(),
+        price: 98.5,
+        quantity: 10.0,
+        post_only: true,
+    };
+    let cancel = |id: &InternalOrderId| OrderIntent::CancelOrder {
+        actor_id: "Quoter:runner".into(),
+        instrument: "KURU1.MONUSDC".into(),
+        internal_order_id: id.clone(),
+    };
+    assert_eq!(
+        engine.cancel_recovery.filter_intents(
+            vec![modify(&recovering), modify(&other_bid), modify(&ask)],
+            &engine.order_manager,
+        ),
+        [cancel(&recovering), cancel(&other_bid), modify(&ask)]
+    );
+}

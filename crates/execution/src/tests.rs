@@ -3234,3 +3234,300 @@ fn a_priority_fee_goes_only_to_a_market_that_takes_one() {
     assert_eq!(reducing.refusal(), reducing.reduce_only_refusal());
     assert!(reducing.refusal().is_some());
 }
+
+fn modify_order_on(
+    instrument: &str,
+    id: &InternalOrderId,
+    price: f64,
+    quantity: f64,
+    post_only: bool,
+) -> OrderIntent {
+    OrderIntent::ModifyOrder {
+        actor_id: ActorId::from("Quoter:q1"),
+        instrument: InstrumentId::from(instrument),
+        internal_order_id: id.clone(),
+        price,
+        quantity,
+        post_only,
+    }
+}
+
+/// A `ModifyOrder` modifies the order it names, whichever that is of several
+/// on the side. Where the venue cannot, it cancels that order.
+#[test]
+fn a_modify_order_touches_only_the_order_it_names() {
+    let two_bids = |instrument: &str| {
+        let mut manager = OrderManager::new("Strategy:test");
+        let ids: Vec<_> = manager
+            .apply_intents([submit_bid_on(instrument), submit_bid_on(instrument)], 100)
+            .unwrap()
+            .iter()
+            .map(|request| request.internal_order_id().clone())
+            .collect();
+        for id in &ids {
+            manager
+                .apply_order_event(OrderEvent::Accepted {
+                    timestamp: 110,
+                    internal_order_id: id.clone(),
+                    venue_order_id: VenueOrderId::from(format!("venue-{id}")),
+                    transaction_hash: None,
+                })
+                .unwrap();
+        }
+        (manager, ids)
+    };
+
+    let instrument = "OKX.PERP.BTCUSDT";
+    let (mut manager, ids) = two_bids(instrument);
+    let requests = manager
+        .apply_intents([modify_order_on(instrument, &ids[1], 99.0, 4.0, true)], 120)
+        .unwrap();
+    let [OrderRequest::Replace(replace)] = requests.as_slice() else {
+        panic!("expected a replace, got {requests:?}");
+    };
+    assert_eq!(replace.cancel.internal_order_id, ids[1]);
+    assert_eq!((replace.submit.price, replace.submit.quantity), (99.0, 4.0));
+    assert_eq!(status(&manager, &ids[0]), OrderStatus::Resting);
+    // In flight, it cannot be modified again.
+    assert!(
+        manager
+            .apply_intents([modify_order_on(instrument, &ids[1], 98.0, 4.0, true)], 121)
+            .unwrap()
+            .is_empty()
+    );
+
+    // (venue, the intent's post-only flag): no modify at all, one only for
+    // post-only orders, and a flag that is not the order's.
+    for (instrument, post_only) in [
+        ("BITGET.PERP.BTCUSDT", true),
+        ("KURU2.MONUSDC", false),
+        ("OKX.PERP.BTCUSDT", false),
+    ] {
+        let (mut manager, ids) = two_bids(instrument);
+        let requests = manager
+            .apply_intents(
+                [modify_order_on(instrument, &ids[1], 99.0, 4.0, post_only)],
+                120,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                requests.as_slice(),
+                [OrderRequest::Cancel(cancel)] if cancel.internal_order_id == ids[1]
+            ),
+            "{instrument}: {requests:?}"
+        );
+        assert_eq!(status(&manager, &ids[0]), OrderStatus::Resting);
+    }
+
+    let (mut manager, _) = two_bids(instrument);
+    let gone = InternalOrderId::from("gone");
+    assert!(
+        manager
+            .apply_intents([modify_order_on(instrument, &gone, 99.0, 4.0, true)], 120)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A bid of 2.0 on `instrument` whose modify to 1.5 the venue has applied,
+/// having counted no fill when the request was built: the manager, the old
+/// order, and the new one.
+fn amended_bid(instrument: &str) -> (OrderManager, InternalOrderId, InternalOrderId) {
+    let mut manager = OrderManager::new("Strategy:test");
+    let mut submit = submit_bid_on(instrument);
+    let mut modify = modify_bid_on(instrument, 99.5);
+    if let OrderIntent::SubmitLimit { quantity, .. } = &mut submit {
+        *quantity = 2.0;
+    }
+    if let OrderIntent::ModifyLimit { quantity, .. } = &mut modify {
+        *quantity = 1.5;
+    }
+    let parent = manager.apply_intents([submit], 100).unwrap()[0]
+        .internal_order_id()
+        .clone();
+    manager
+        .apply_order_event(OrderEvent::Accepted {
+            timestamp: 110,
+            internal_order_id: parent.clone(),
+            venue_order_id: VenueOrderId::from("venue-1"),
+            transaction_hash: None,
+        })
+        .unwrap();
+    let requests = manager.apply_intents([modify], 120).unwrap();
+    let [OrderRequest::Replace(replace)] = requests.as_slice() else {
+        panic!("expected a replace, got {requests:?}");
+    };
+    let replacement = replace.replacement();
+    for event in replacement.accepted(130, VenueOrderId::from("venue-1"), None) {
+        assert!(manager.apply_order_event(event).unwrap().is_some());
+    }
+    (manager, parent, replacement.child)
+}
+
+fn amend_capacity(timestamp: u64, id: &InternalOrderId, remaining: f64) -> OrderEvent {
+    OrderEvent::AmendCapacity {
+        timestamp,
+        internal_order_id: id.clone(),
+        remaining,
+    }
+}
+
+fn remaining(manager: &OrderManager, id: &InternalOrderId) -> f64 {
+    manager.live_order(id).unwrap().remaining_quantity
+}
+
+#[track_caller]
+fn assert_near(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+}
+
+/// T-21. 2.0 modified to a total of 1.5, and 0.8 of the old order fills
+/// meanwhile: the new order can fill 0.7 more, not 1.5. The order manager
+/// takes the late fill off itself where the adapter does not count.
+#[test]
+fn a_late_parent_fill_comes_out_of_the_modified_total() {
+    let (mut manager, parent, child) = amended_bid("KALSHI.KXBTC");
+    assert!(
+        manager
+            .apply_order_event(bid_fill(140, &parent, "late", 0.8))
+            .unwrap()
+            .is_some()
+    );
+    assert_near(remaining(&manager, &child), 0.7);
+    assert_eq!(status(&manager, &child), OrderStatus::Resting);
+    assert_near(manager.live_order(&parent).unwrap().filled_quantity, 0.8);
+    assert_eq!(manager.live_order(&child).unwrap().filled_quantity, 0.0);
+    // Heard twice, it counts once.
+    assert!(
+        manager
+            .apply_order_event(bid_fill(141, &parent, "late", 0.8))
+            .unwrap()
+            .is_none()
+    );
+    assert_near(remaining(&manager, &child), 0.7);
+
+    // The rest of the total fills the new order.
+    manager
+        .apply_order_event(bid_fill(150, &child, "rest", 0.7))
+        .unwrap();
+    assert_eq!(status(&manager, &child), OrderStatus::Filled);
+}
+
+/// T-21 where the adapter counts: its `AmendCapacity` already has the late
+/// fill in it, so the fill is not taken off again, whichever comes first.
+#[test]
+fn a_late_parent_fill_the_adapter_counted_is_not_taken_twice() {
+    for fill_first in [true, false] {
+        let (mut manager, parent, child) = amended_bid("BITGET.PERP.BTCUSDT");
+        let fill = bid_fill(140, &parent, "late", 0.8);
+        let capacity = amend_capacity(140, &child, 0.7);
+        let events = if fill_first {
+            [fill, capacity]
+        } else {
+            [capacity, fill]
+        };
+        for event in events {
+            assert_eq!(
+                manager.apply_order_event(event.clone()).unwrap(),
+                Some(event)
+            );
+        }
+        assert_near(remaining(&manager, &child), 0.7);
+        // It only takes away.
+        for same_or_more in [0.7, 1.5, 9.0] {
+            assert!(
+                manager
+                    .apply_order_event(amend_capacity(150, &child, same_or_more))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_near(remaining(&manager, &child), 0.7);
+        }
+    }
+}
+
+/// T-27. Fills at or past the modify's total leave the new order nothing: it
+/// ends, and never rests on with a quantity of zero.
+#[test]
+fn a_modified_total_already_filled_ends_the_new_order() {
+    let actor = ActorId::from("Quoter:q1");
+    for (instrument, late_fill) in [
+        ("KALSHI.KXBTC", Some(1.5)),
+        ("KALSHI.KXBTC", Some(1.6)),
+        ("BITGET.PERP.BTCUSDT", None),
+    ] {
+        for nothing in [0.0, -0.1, 1e-16] {
+            let (mut manager, parent, child) = amended_bid(instrument);
+            let applied = match late_fill {
+                Some(quantity) => {
+                    let fill = bid_fill(140, &parent, "late", quantity);
+                    let applied = manager.apply_order_event(fill.clone()).unwrap();
+                    assert_eq!(applied, Some(fill));
+                    None
+                }
+                None => manager
+                    .apply_order_event(amend_capacity(140, &child, nothing))
+                    .unwrap(),
+            };
+            let order = manager.live_order(&child).unwrap();
+            assert_eq!(order.status, OrderStatus::Expired, "{instrument}");
+            assert_eq!(order.remaining_quantity, 0.0);
+            let instrument = InstrumentId::from(instrument);
+            assert!(manager.resting_orders_for(&actor, &instrument).is_empty());
+            assert!(!manager.has_open_orders());
+            let expired = |timestamp| OrderEvent::Expired {
+                timestamp,
+                internal_order_id: child.clone(),
+                transaction_hash: None,
+            };
+            if late_fill.is_none() {
+                assert_eq!(applied, Some(expired(140)));
+            } else {
+                // The order manager ended it; the venue's own report of that
+                // is still news, once.
+                assert_eq!(
+                    manager.apply_order_event(expired(150)).unwrap(),
+                    Some(expired(150))
+                );
+            }
+            assert_eq!(manager.apply_order_event(expired(160)).unwrap(), None);
+            // An acknowledgement that comes late does not bring it back.
+            let _ = manager.apply_order_event(OrderEvent::Accepted {
+                timestamp: 170,
+                internal_order_id: child.clone(),
+                venue_order_id: VenueOrderId::from("venue-1"),
+                transaction_hash: None,
+            });
+            assert_eq!(status(&manager, &child), OrderStatus::Expired);
+        }
+    }
+}
+
+/// Only an adapter that counts may say what is left, only of a modify's new
+/// order, and only a real number.
+#[test]
+fn an_amend_capacity_that_makes_no_sense_is_refused() {
+    let (mut kalshi, _, child) = amended_bid("KALSHI.KXBTC");
+    assert!(
+        kalshi
+            .apply_order_event(amend_capacity(140, &child, 0.7))
+            .is_err()
+    );
+    let (mut bitget, parent, child) = amended_bid("BITGET.PERP.BTCUSDT");
+    for (id, capacity) in [
+        (&parent, 0.7),
+        (&child, f64::NAN),
+        (&child, f64::INFINITY),
+        (&child, f64::NEG_INFINITY),
+    ] {
+        assert!(
+            bitget
+                .apply_order_event(amend_capacity(140, id, capacity))
+                .is_err(),
+            "{id:?} {capacity}"
+        );
+    }
+    assert_eq!(remaining(&kalshi, &child), 1.5);
+    assert_eq!(remaining(&bitget, &child), 1.5);
+}

@@ -951,7 +951,7 @@ impl StrategyEngine {
         books: &BTreeMap<InstrumentId, BookEvent>,
     ) -> Result<(StrategyEngineOrderEventCycle, Option<ActorOrderEvent>), OrderManagerError> {
         let timestamp = event.timestamp();
-        let response_order_event = event.clone();
+        let mut response_order_event = event.clone();
         // Applying a cancel rejection clears replaced_by. A venue refusal
         // routed to a superseded version also identifies the surviving quote.
         let shared_cancel_refused = matches!(
@@ -969,6 +969,10 @@ impl StrategyEngine {
                     && venue_capabilities_for_instrument(&order.instrument).pipelines_modifies()
             });
         let applied_order_event = self.order_manager.apply_timed_order_event(event, venue_ts)?;
+        if let Some(applied @ OrderEvent::Expired { .. }) = &applied_order_event {
+            // An order whose capacity ran out is recorded as the expiry it is.
+            response_order_event = applied.clone();
+        }
         let mut metrics = None;
         let mut fill_record = None;
         let mut actor_order_event = None;
@@ -1040,13 +1044,12 @@ impl StrategyEngine {
             // Marked before the Actors run, so a fill that takes drawdown past
             // a limit changes the mode they see.
             metrics = Some(self.mark_to_fair_value_from(fair_values, timestamp));
-            let mut actor_event = actor_order_event_from_execution(applied_order_event, &order);
-            if shared_cancel_refused {
+            actor_order_event = actor_order_event_from_execution(applied_order_event, &order);
+            if shared_cancel_refused && let Some(actor_event) = &mut actor_order_event {
                 // Only the Actor needs the recheck. Keep the actual refusal
                 // for rate-limit backoff, cancel policy and response records.
                 actor_event.event = ActorOrderEventKind::ModifyOvertaken;
             }
-            actor_order_event = Some(actor_event);
         }
         let metrics =
             metrics.unwrap_or_else(|| self.mark_to_fair_value_from(fair_values, timestamp));
@@ -1750,29 +1753,32 @@ impl StrategyEngine {
         let Some(policy) = &mut self.submit_reject_policy else {
             return order_intents;
         };
+        let manager = &self.order_manager;
         // Mirror `RateLimitBackoff::filter_intents`: when a side is blocked or
-        // an identical order is in its 5 s hold, a `ModifyLimit` must cancel
-        // its stale resting order rather than silently leaving it exposed on
-        // the book.
+        // an identical order is in its 5 s hold, a modify must cancel its
+        // stale resting order rather than silently leaving it exposed on the
+        // book.
         order_intents
             .into_iter()
             .filter_map(|intent| {
-                if policy.allows_intent(&intent, timestamp) {
+                let allowed = match &intent {
+                    // It names an order, not a side. One the order manager no
+                    // longer has is cancelled, which does nothing.
+                    OrderIntent::ModifyOrder {
+                        internal_order_id,
+                        price,
+                        quantity,
+                        post_only,
+                        ..
+                    } => manager.live_order(internal_order_id).is_some_and(|order| {
+                        policy.allows_modify_order(order, *price, *quantity, *post_only, timestamp)
+                    }),
+                    intent => policy.allows_intent(intent, timestamp),
+                };
+                if allowed {
                     Some(intent)
                 } else {
-                    match intent {
-                        OrderIntent::ModifyLimit {
-                            actor_id,
-                            instrument,
-                            side,
-                            ..
-                        } => Some(OrderIntent::Cancel {
-                            actor_id,
-                            instrument,
-                            side,
-                        }),
-                        _ => None,
-                    }
+                    intent.cancel_if_blocked()
                 }
             })
             .collect()
@@ -1955,8 +1961,13 @@ fn pnl_mark_instruments(
         .collect()
 }
 
-fn actor_order_event_from_execution(event: &OrderEvent, order: &LiveOrder) -> ActorOrderEvent {
-    ActorOrderEvent {
+/// The event as `order`'s Actor sees it, or `None` where nothing happened that
+/// it would act on.
+fn actor_order_event_from_execution(
+    event: &OrderEvent,
+    order: &LiveOrder,
+) -> Option<ActorOrderEvent> {
+    Some(ActorOrderEvent {
         timestamp: event.timestamp(),
         internal_order_id: event.internal_order_id().clone(),
         actor_id: order.actor_id.clone(),
@@ -1965,8 +1976,8 @@ fn actor_order_event_from_execution(event: &OrderEvent, order: &LiveOrder) -> Ac
         status: actor_order_status(order.status),
         remaining_quantity: order.remaining_quantity,
         filled_quantity: order.filled_quantity,
-        event: actor_order_event_kind(event),
-    }
+        event: actor_order_event_kind(event)?,
+    })
 }
 
 fn order_manager_from_options(options: &RuntimeBuildOptions) -> OrderManager {
@@ -1979,8 +1990,8 @@ fn order_manager_from_options(options: &RuntimeBuildOptions) -> OrderManager {
     manager
 }
 
-fn actor_order_event_kind(event: &OrderEvent) -> ActorOrderEventKind {
-    match event {
+fn actor_order_event_kind(event: &OrderEvent) -> Option<ActorOrderEventKind> {
+    Some(match event {
         OrderEvent::Accepted { .. } => ActorOrderEventKind::Accepted,
         OrderEvent::Rejected { reason, .. } => ActorOrderEventKind::Rejected {
             reason: reason.to_string(),
@@ -2006,7 +2017,10 @@ fn actor_order_event_kind(event: &OrderEvent) -> ActorOrderEventKind {
             fee_quote: *fee_quote,
         },
         OrderEvent::Expired { .. } => ActorOrderEventKind::Expired,
-    }
+        // The order rests on with less left, which its Actor reads from its
+        // resting orders; the fill that took the rest has its own event.
+        OrderEvent::AmendCapacity { .. } => return None,
+    })
 }
 
 /// The intent behind a cancel the rate-limit backoff sent when it owed one,

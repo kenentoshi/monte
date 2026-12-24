@@ -684,10 +684,10 @@ pub struct StrategyConfig {
     #[serde(default)]
     pub max_short_position: Option<f64>,
     /// Optional per-instrument price collar in basis points. When set for an
-    /// instrument, `SubmitLimit`, `SubmitIoc`, and `ModifyLimit` intents whose
-    /// price deviates further than this from the instrument's own book
-    /// (excluding own resting orders) are blocked (`ModifyLimit` becomes a
-    /// `Cancel`).
+    /// instrument, `SubmitLimit`, `SubmitIoc`, `ModifyLimit`, and `ModifyOrder`
+    /// intents whose price deviates further than this from the instrument's own
+    /// book (excluding own resting orders) are blocked (`ModifyLimit` becomes a
+    /// `Cancel`, and `ModifyOrder` a `CancelOrder` of the order it names).
     #[serde(default)]
     pub max_order_price_deviation_bps: BTreeMap<InstrumentId, f64>,
     #[serde(default)]

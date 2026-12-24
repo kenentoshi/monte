@@ -132,7 +132,9 @@ impl ActionTriggerType {
             OrderEvent::CancelAccepted { .. } => Self::CancelAccepted,
             OrderEvent::CancelRejected { .. } => Self::CancelRejected,
             OrderEvent::Filled { .. } => Self::Fill,
-            OrderEvent::Expired { .. } => Self::Expired,
+            // What it leaves is the Actor's business only once that is nothing,
+            // which the order manager reports as an expiry.
+            OrderEvent::Expired { .. } | OrderEvent::AmendCapacity { .. } => Self::Expired,
         }
     }
 }

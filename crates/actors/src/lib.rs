@@ -5,6 +5,10 @@ mod quoter;
 
 pub use aggressor::Aggressor;
 pub use order_rules::OrderSizeRules;
+pub use quoter::reprice::{
+    ChaseInRoute, OrderPurpose, RepriceInput, RepriceKind, RepriceRoute, RepriceRouting,
+    SizeDownRoute, classify_reprice, route,
+};
 pub use quoter::{Quoter, QuoterPriceChangeMode};
 
 use monte_core::queue_position::QueueEstimate;
@@ -202,6 +206,20 @@ pub enum OrderIntent {
         price: f64,
         quantity: f64,
     },
+    /// Modify one order, named by its ID. `ModifyLimit` modifies whichever
+    /// order it finds on the side, so it cannot say which of several levels
+    /// it means.
+    ModifyOrder {
+        actor_id: ActorId,
+        instrument: InstrumentId,
+        internal_order_id: InternalOrderId,
+        price: f64,
+        /// What is to rest from now on, fills so far not included.
+        quantity: f64,
+        /// The order's own flag, which a modify cannot change: where the two
+        /// differ, the order is cancelled instead.
+        post_only: bool,
+    },
     Cancel {
         actor_id: ActorId,
         instrument: InstrumentId,
@@ -226,6 +244,42 @@ pub enum OrderIntent {
         actor_id: ActorId,
         instrument: InstrumentId,
     },
+}
+
+impl OrderIntent {
+    /// What goes out in place of an intent that may not: a cancel of the order
+    /// a modify would have changed, which must not be left at a price the
+    /// Actor moved away from, and nothing for any other intent. A
+    /// `ModifyOrder` cancels only the order it names, never its side.
+    pub fn cancel_if_blocked(self) -> Option<Self> {
+        match self {
+            Self::ModifyLimit {
+                actor_id,
+                instrument,
+                side,
+                ..
+            } => Some(Self::Cancel {
+                actor_id,
+                instrument,
+                side,
+            }),
+            Self::ModifyOrder {
+                actor_id,
+                instrument,
+                internal_order_id,
+                ..
+            } => Some(Self::CancelOrder {
+                actor_id,
+                instrument,
+                internal_order_id,
+            }),
+            Self::SubmitLimit { .. }
+            | Self::SubmitIoc { .. }
+            | Self::Cancel { .. }
+            | Self::CancelOrder { .. }
+            | Self::CancelAllForActor { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

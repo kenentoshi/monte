@@ -866,3 +866,124 @@ fn post_trade_write_failure_before_send_reverts_unsent_order_requests() {
         OrderStatus::Resting
     );
 }
+
+/// Takes the first of the shutdown's requests, then fails.
+#[derive(Default)]
+struct ShutdownVenue {
+    requests: Vec<OrderRequest>,
+}
+
+impl ExecutionVenue for ShutdownVenue {
+    fn submit(&mut self, _: SubmitOrderRequest) -> Result<(), ExecutionError> {
+        unreachable!()
+    }
+    fn cancel(&mut self, _: CancelOrderRequest) -> Result<(), ExecutionError> {
+        unreachable!()
+    }
+    fn poll(&mut self) -> Vec<OrderEvent> {
+        Vec::new()
+    }
+    fn defers_action_records_until_timing(&self) -> bool {
+        true
+    }
+    fn send_shutdown_cancels(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
+        self.requests = requests.to_vec();
+        Err(BatchSendError {
+            error: ExecutionError::new("connection lost"),
+            sent_internal_order_ids: vec![requests[0].internal_order_id().clone()],
+        })
+    }
+}
+
+/// A shutdown cancels what rests, a modify's new order included, and modifies
+/// nothing. Each cancel is registered before the venue sees any: one that went
+/// out before the send failed keeps its record.
+#[test]
+fn a_shutdown_registers_its_cancels_before_it_sends_them_and_never_modifies() {
+    use monte_actors::OrderIntent;
+
+    let mut runner = StrategyRunner::new(
+        engine(),
+        ShutdownVenue::default(),
+        InMemoryPostTradeSink::new(),
+    );
+    let actor = monte_core::ActorId::from("Quoter:runner");
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let manager = &mut runner.engine.order_manager;
+    let accept = |manager: &mut monte_execution::OrderManager, id: &InternalOrderId| {
+        manager
+            .apply_order_event(OrderEvent::Accepted {
+                timestamp: 2,
+                internal_order_id: id.clone(),
+                venue_order_id: format!("v-{id}").as_str().into(),
+                transaction_hash: None,
+            })
+            .unwrap();
+    };
+    let mut resting = Vec::new();
+    for (side, price) in [(Side::Buy, 99.0), (Side::Sell, 101.0), (Side::Sell, 102.0)] {
+        let seeded = manager
+            .apply_intents(
+                [OrderIntent::SubmitLimit {
+                    actor_id: actor.clone(),
+                    instrument: instrument.clone(),
+                    side,
+                    price,
+                    quantity: 10.0,
+                    post_only: true,
+                }],
+                1,
+            )
+            .unwrap();
+        let id = seeded[0].internal_order_id().clone();
+        accept(manager, &id);
+        resting.push(id);
+    }
+    // The bid's modify applied; its new order is what rests now.
+    let modify = manager
+        .apply_intents(
+            [OrderIntent::ModifyLimit {
+                actor_id: actor.clone(),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                price: 99.5,
+                quantity: 10.0,
+            }],
+            3,
+        )
+        .unwrap();
+    let [OrderRequest::Replace(replace)] = modify.as_slice() else {
+        panic!("expected a replace, got {modify:?}");
+    };
+    for event in replace.replacement().accepted(4, "v-new".into(), None) {
+        manager.apply_order_event(event).unwrap();
+    }
+    resting[0] = replace.submit.internal_order_id.clone();
+
+    assert!(runner.request_shutdown_cancels(5).is_err());
+
+    let requests = &runner.venue.requests;
+    assert!(
+        requests
+            .iter()
+            .all(|request| matches!(request, OrderRequest::Cancel(_))),
+        "{requests:?}"
+    );
+    let mut cancelled: Vec<_> = requests
+        .iter()
+        .map(|request| request.internal_order_id().clone())
+        .collect();
+    let sent = cancelled[0].clone();
+    cancelled.sort();
+    resting.sort();
+    assert_eq!(cancelled, resting);
+    // The send returned an error, so only what was registered before it is here.
+    assert_eq!(
+        runner.pending_action_records.keys().collect::<Vec<_>>(),
+        [&sent]
+    );
+    assert_eq!(
+        runner.pending_action_records[&sent][0].action_type,
+        ActionType::Cancel
+    );
+}

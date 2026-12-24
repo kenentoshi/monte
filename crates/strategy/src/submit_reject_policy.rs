@@ -188,22 +188,75 @@ impl SubmitRejectPolicy {
             // flag, which the intent does not carry, so a matching reject with
             // either flag blocks it.
             return [false, true].into_iter().all(|post_only| {
-                let fingerprint = self.fingerprint(
-                    actor_id,
-                    instrument,
-                    *side,
-                    OrderType::Limit,
-                    TimeInForce::Gtc,
-                    post_only,
-                    *price,
-                    *quantity,
-                );
-                self.allows_fingerprint(&fingerprint, timestamp)
+                self.allows_limit(
+                    actor_id, instrument, *side, post_only, *price, *quantity, timestamp,
+                )
+            });
+        }
+        if let OrderIntent::ModifyOrder {
+            actor_id,
+            instrument,
+            price,
+            quantity,
+            post_only,
+            ..
+        } = intent
+        {
+            // The intent does not say its order's side, so either one being
+            // blocked blocks it; `allows_modify_order` knows the side.
+            return [Side::Buy, Side::Sell].into_iter().all(|side| {
+                self.allows_limit(
+                    actor_id, instrument, side, *post_only, *price, *quantity, timestamp,
+                )
             });
         }
         let Some(fingerprint) = self.fingerprint_for_intent(intent) else {
             return true;
         };
+        self.allows_fingerprint(&fingerprint, timestamp)
+    }
+
+    /// [`Self::allows_intent`] for a `ModifyOrder` of `order`.
+    pub(crate) fn allows_modify_order(
+        &mut self,
+        order: &LiveOrder,
+        price: f64,
+        quantity: f64,
+        post_only: bool,
+        timestamp: Timestamp,
+    ) -> bool {
+        self.allows_limit(
+            &order.actor_id,
+            &order.instrument,
+            order.side,
+            post_only,
+            price,
+            quantity,
+            timestamp,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allows_limit(
+        &mut self,
+        actor_id: &ActorId,
+        instrument: &InstrumentId,
+        side: Side,
+        post_only: bool,
+        price: f64,
+        quantity: f64,
+        timestamp: Timestamp,
+    ) -> bool {
+        let fingerprint = self.fingerprint(
+            actor_id,
+            instrument,
+            side,
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            post_only,
+            price,
+            quantity,
+        );
         self.allows_fingerprint(&fingerprint, timestamp)
     }
 
@@ -346,6 +399,7 @@ impl SubmitRejectPolicy {
                 *quantity,
             )),
             OrderIntent::ModifyLimit { .. }
+            | OrderIntent::ModifyOrder { .. }
             | OrderIntent::Cancel { .. }
             | OrderIntent::CancelOrder { .. }
             | OrderIntent::CancelAllForActor { .. } => None,

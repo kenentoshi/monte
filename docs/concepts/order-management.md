@@ -109,6 +109,7 @@ ID.
 | `PendingCancel` | Cancel rejected for any other reason | `Resting` |
 | Any open status | Fill | Same status, or `Filled` if nothing remains. A fill before the ack moves a pending submit to `Resting` and a pending submit-and-cancel to `PendingCancel`. |
 | Any open status | Expired | `Expired` |
+| Any open status, for a modify's new order | Fills of its parent use up the modify's total | `Expired` |
 | `Canceled` | Fill | Stays `Canceled`; the fill still counts, up to the quantity the order never filled. |
 
 - A `Canceled`, `Rejected`, or `Expired` order is pruned from the order
@@ -207,6 +208,13 @@ new order. The order manager sends both as one `ReplaceOrderRequest`:
 - The new order gets its own internal order ID, names its parent
   (`parent_internal_order_id`), and goes to `PendingSubmit`.
 
+`OrderIntent::ModifyOrder` does the same to the order it names by internal order
+ID, for an Actor with several orders on a side. If the venue takes no such
+modify, or the intent's post-only flag is not the order's, that order is
+cancelled instead. Whatever else blocks a modify (the strategy's mode, a price
+collar, the short limit, a cooldown) also leaves a cancel in its place:
+`ModifyLimit` of the side, `ModifyOrder` of the named order only.
+
 Only a `Resting` order the venue can cancel can be modified, except on a venue
 that pipelines modifies (below). The order manager has no modify state: until
 the venue answers, the parent cannot be cancelled or modified again, and the
@@ -264,6 +272,16 @@ post replies to requests and uses the venue order ID (`oid`) to route fills
 and terminal updates. When an earlier request survives, the order manager
 returns that order to `Resting` and the Quoter reevaluates the latest signal
 immediately. The quote can fill at the older price before the correction.
+
+Some venues read a modify's quantity as the order's total, fills included
+(`AmendCapability::quantity` in the capability table). A fill of the parent that
+arrives after the modify applied then comes out of what the new order has left.
+On most of them the order manager takes it off. An adapter that knows which
+fills its request counted says what is left itself, with
+`OrderEvent::AmendCapacity` after the new order's `Accepted`
+(`reports_amend_capacity`), and the order manager then takes nothing off, so no
+fill counts twice. Either way the new order's remaining quantity only goes down,
+and a new order with nothing left ends as `Expired`.
 
 The simulator applies modifies in send order. A cancel of the last pending
 order cancels the whole chain in simulation.
