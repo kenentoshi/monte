@@ -103,6 +103,7 @@ repo's commit (`<binary> git_commit=<monte> ext=<crate>@<ext> exe=<path>`):
 | `wrap_live_venue` | A `--live` venue has connected | A risk check in front of it. Pass on every `ExecutionVenue` method, and never hold back a cancel or a reduce-only order |
 | `on_hook_tick` | Every 250 ms, whether or not data arrives | Watching the run; it can end it with `HookAction::TakeoverFlatten` |
 | `on_takeover_flatten` | Once, as the run ends | Cancelling what is open and closing the position |
+| `dual_takeover` | At startup, and as a run of two venues ends | Returning your `DualTakeover`, if the bot may run two venues ([below](#two-venues)) |
 | `on_shutdown_heartbeat` | Before the takeover, then every 250 ms while the venue closes | Telling a supervisor the process is alive |
 | `on_live_exit` | Last | The exit code |
 
@@ -123,8 +124,25 @@ recovered, a venue counts as alive and refuses each request as `NotSent`.
 - A takeover that panics, or returns `is_flat: false`, leaves the venue's
   dead-man switch armed.
 
-Hooks run one venue, and not KURU2. `--max-messages 0`, which only checks that
-everything assembles, ends without a takeover.
+Hooks run one venue, or two with a `DualTakeover`, and never KURU2.
+`--max-messages 0`, which only checks that everything assembles, ends without a
+takeover.
+
+#### Two venues
+
+A run of two venues starts only if `dual_takeover` returns a `DualTakeover`; the
+default returns `None`. Three or more are always refused. `on_hook_tick` then
+runs for each venue, and `DualTakeover::on_dual_takeover` runs in place of
+`on_takeover_flatten`, with a `TakeoverVenue` for each, in config order: its own
+context, its own `ExecutionVenue`, and why it stopped, if it did.
+
+- **One venue fails:** the strategy stops at once, and the other's connection
+  stays up. It takes cancels and orders and answers them until the takeover
+  returns; only then are both closed. `TakeoverContext::venue_alive` says which
+  is which.
+- **Time:** nothing cuts the takeover short, so give it a deadline. Touch both
+  leases meanwhile, or their dead-man switches run out.
+- **Outcome:** one for both. Unless it is flat, both switches are left armed.
 
 For [candle replay](candle-replay.md), an optional `src/bin/candle_replay.rs`
 calls `monte_runtime::candle_replay::run_cli(env::args_os().skip(1), &my_signals::signal_registry())`.

@@ -2,12 +2,17 @@
 //! and the work that keeps it so while the session trades.
 //!
 //! [`Gate::keep`] runs beside the session for as long as it lives, through
-//! reconnects and the close as well. It renews the dead-man switch, cancels the
-//! orders itself when a renewal is long overdue, rereads the market's rules, and
-//! prices commissions paid in a third asset. The session asks
-//! [`Gate::admit`] before each order; cancels are never asked about, and an
-//! order that may only reduce the position is held back by nothing but the
-//! order limit.
+//! reconnects and the close as well. It renews the dead-man switch for as long
+//! as the engine's loop is alive, cancels the orders itself when a renewal is
+//! long overdue, rereads the market's rules, and prices commissions paid in a
+//! third asset. The session asks [`Gate::admit`] before each order; cancels are
+//! never asked about, and an order that may only reduce the position is held
+//! back by nothing but the order limit.
+//!
+//! The session has its own thread, which would keep the orders of an engine
+//! that hangs alive forever. So the engine's loop touches a [`DcpLease`], and
+//! while that has lapsed the switch is not renewed: the gate cancels the orders
+//! as the countdown runs low, and Binance does when it runs out.
 
 use super::BinanceLiveConfig;
 use super::rest::{MarketRules, Rest};
@@ -15,6 +20,7 @@ use crate::binance::Category;
 use crate::binance::dms_lease::{BookCheck, DmsLease, DmsLock, DmsState, DmsTiming};
 use crate::binance::fee_gate::{FeeRates, FeeWatch};
 use crate::binance::limiter::{BinanceLimiter, OrderClass};
+use crate::bitget::DcpLease;
 use crate::live_session::within;
 use monte_core::{OrderType, TimeInForce};
 use monte_execution::{RejectReason, SubmitOrderRequest};
@@ -23,6 +29,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
@@ -48,6 +55,9 @@ pub struct BinanceLiveGate {
     pub account_probe_url: Option<String>,
     /// How often `exchangeInfo` is read again.
     pub rules_refresh: Duration,
+    /// Touched by the engine's loop. The dead-man switch is renewed only while
+    /// this is valid, and stopped at the close only if this permits it.
+    pub engine_lease: Arc<DcpLease>,
 }
 
 struct Rules {
@@ -68,8 +78,23 @@ pub(super) struct Gate {
     rules: RefCell<Rules>,
     rules_refresh: Duration,
     timing: DmsTiming,
+    engine_lease: Arc<DcpLease>,
+    /// Whether the engine's lease had lapsed at the last look.
+    engine_silent: Cell<bool>,
     sweep_failed: Cell<bool>,
     last_order_sent: Cell<Option<Instant>>,
+}
+
+/// How the dead-man switch was left by one attempt to close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closed {
+    /// Something may still be open.
+    NotYet,
+    /// Nothing is open, and the switch no longer runs.
+    Stopped,
+    /// Nothing is open. The engine's lease does not permit stopping the
+    /// switch, so it runs out.
+    RunsOut,
 }
 
 /// Claim the market and make the rate limiter, before anything is sent.
@@ -134,6 +159,8 @@ impl Gate {
             }),
             rules_refresh: config.rules_refresh,
             timing: config.dms,
+            engine_lease: Arc::clone(&config.engine_lease),
+            engine_silent: Cell::new(false),
             sweep_failed: Cell::new(false),
             last_order_sent: Cell::new(None),
         }
@@ -211,11 +238,30 @@ impl Gate {
                 lease.expire(now);
                 lease.next_renewal(now).is_some_and(|at| at <= now)
             };
-            if due {
+            if self.engine_alive(now) && due {
                 // Recorded in the lease, which says when to try again.
                 let _ = self.count_down().await;
             }
         }
+    }
+
+    /// Whether the engine's loop was heard from lately enough to renew the
+    /// switch for it. Logs each change.
+    fn engine_alive(&self, now: Instant) -> bool {
+        let alive = self.engine_lease.is_valid(now);
+        if self.engine_silent.replace(!alive) == alive {
+            eprintln!(
+                "Binance: dead-man switch {}",
+                if alive {
+                    "renewed again: the engine's loop is back"
+                } else if self.engine_lease.is_revoked() {
+                    "no longer renewed: the engine's lease was revoked"
+                } else {
+                    "no longer renewed: the engine's loop is silent"
+                }
+            );
+        }
+        alive
     }
 
     /// Cancel every order ourselves once the switch is about to run out.
@@ -340,10 +386,10 @@ impl Gate {
             submit.order_type == OrderType::Ioc || submit.time_in_force == TimeInForce::Ioc;
         if !submit.reduce_only {
             let rules = self.rules.borrow();
-            let refused = self
-                .lease
-                .borrow()
-                .refuses_opening(Instant::now(), ioc)
+            let now = Instant::now();
+            let refused = (!self.engine_lease.is_valid(now))
+                .then(|| "the engine's lease on the dead-man switch lapsed".to_owned())
+                .or_else(|| self.lease.borrow().refuses_opening(now, ioc))
                 .or_else(|| self.fees.borrow().refuses_opening())
                 .or_else(|| {
                     rules
@@ -411,8 +457,9 @@ impl Gate {
     }
 
     /// Take down every order and stop the switch, but only once nothing is
-    /// open and nothing we sent can still arrive. Otherwise the switch is left
-    /// to run out, which takes down what is left. The switch is renewed
+    /// open and nothing we sent can still arrive, and only if the engine's
+    /// lease permits it. Otherwise the switch is left to run out, which takes
+    /// down what is left. The switch is renewed
     /// meanwhile by [`Self::keep`]. `cloids` are the orders of ours not known
     /// to have ended.
     pub(super) async fn close(&self, cloids: Vec<String>) {
@@ -424,16 +471,16 @@ impl Gate {
                 break Err(format!("left to its new owner: {because}"));
             }
             match self.close_once(&mut unsettled).await {
-                Ok(true) => break Ok(()),
+                Ok(closed @ (Closed::Stopped | Closed::RunsOut)) => break Ok(closed),
                 // Whether it stopped or runs out, there is nothing left to do.
                 Err(error) if self.lease.borrow().state() == DmsState::Disarming => {
                     break Err(error);
                 }
-                Ok(false) if Instant::now() < deadline => {}
+                Ok(Closed::NotYet) if Instant::now() < deadline => {}
                 Err(error) if Instant::now() < deadline => {
                     eprintln!("Binance close (will retry): {error}");
                 }
-                Ok(false) => {
+                Ok(Closed::NotYet) => {
                     break Err(format!("{} orders with unknown fate", unsettled.len()));
                 }
                 Err(error) => break Err(error),
@@ -442,14 +489,17 @@ impl Gate {
         };
         self.lease.borrow_mut().let_run_out();
         match outcome {
-            Ok(()) => eprintln!("Binance: no order open; dead-man switch stopped"),
+            Ok(Closed::RunsOut) => {
+                eprintln!("Binance: no order open; dead-man switch left to run out");
+            }
+            Ok(_) => eprintln!("Binance: no order open; dead-man switch stopped"),
             Err(reason) => eprintln!("Binance: dead-man switch not stopped: {reason}"),
         }
     }
 
-    /// One attempt to close: whether the book is known to be empty and the
-    /// switch stopped.
-    async fn close_once(&self, unsettled: &mut Vec<String>) -> Result<bool, String> {
+    /// One attempt to close: whether the book is known to be empty, and what
+    /// became of the switch.
+    async fn close_once(&self, unsettled: &mut Vec<String>) -> Result<Closed, String> {
         self.rest.cancel_all_open_orders().await?;
         let mut ended = HashSet::new();
         for cloid in unsettled.iter() {
@@ -476,23 +526,26 @@ impl Gate {
         };
         let stopping = {
             let mut lease = self.lease.borrow_mut();
-            let stopping = lease.begin_disarm(book, Instant::now());
             let clear = book.open == 0 && book.unknown == 0;
+            if clear && !self.engine_lease.can_disarm() {
+                return Ok(Closed::RunsOut);
+            }
+            let stopping = lease.begin_disarm(book, Instant::now());
             if !stopping && clear && lease.state() == DmsState::Expired {
                 // Ran out, and nothing is left for it to take down.
-                return Ok(true);
+                return Ok(Closed::Stopped);
             }
             stopping
         };
         if !stopping {
-            return Ok(false);
+            return Ok(Closed::NotYet);
         }
         self.rest
             .countdown_cancel_all(0)
             .await
             .map_err(|error| format!("cannot stop the dead-man switch: {error}"))?;
         self.lease.borrow_mut().disarmed();
-        Ok(true)
+        Ok(Closed::Stopped)
     }
 
     /// Cancel our own orders one by one, leaving another instance's alone.

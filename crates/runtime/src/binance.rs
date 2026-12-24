@@ -12,7 +12,7 @@
 
 use crate::RuntimeBuildError;
 use crate::wallet_lock::WALLET_LOCK_DIR_ENV;
-use crate::worker_venue::{WorkerLiveExecutionVenue, guard};
+use crate::worker_venue::{LiveVenueHandles, WorkerLiveExecutionVenue, guard};
 use monte_config::{
     BinanceCategoryConfig, BinanceFuturesLineConfig, BinanceNetworkConfig, BinanceVenueConfig,
     VenueConfig,
@@ -22,8 +22,10 @@ use monte_venues::binance::{
     BinanceLiveConfig, BinanceLiveGate, BinanceNetwork, Category, DmsTiming, FEE_TOLERANCE_BPS,
     FeeRates, FuturesLine, connect_binance_live_venue,
 };
+use monte_venues::bitget::DcpLease;
 use monte_venues::{signing::api_key_fingerprint, strategy_key};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How often a gated session reads the market's rules again.
@@ -75,14 +77,22 @@ pub fn binance_account_label(venue: &BinanceVenueConfig) -> Result<String, Strin
 }
 
 /// What a session with `live_gate = "required"` has to satisfy, or `None`.
-/// `account` names the account in the lock on its market.
+/// `account` names the account in the lock on its market. The engine's loop
+/// has to touch `engine_lease`: without one, nothing would tell a session whose
+/// engine hangs to let its orders go.
 fn binance_live_gate(
     venue: &BinanceVenueConfig,
     account: String,
+    engine_lease: Option<&Arc<DcpLease>>,
 ) -> Result<Option<BinanceLiveGate>, RuntimeBuildError> {
     if !venue.requires_live_gate() {
         return Ok(None);
     }
+    let engine_lease = engine_lease.map(Arc::clone).ok_or_else(|| {
+        venue_error(
+            "live_gate = \"required\" needs a lease the engine's loop touches".to_owned(),
+        )
+    })?;
     let maker_bps = venue
         .maker_cost_bps
         .ok_or(RuntimeBuildError::MissingField("venue.maker_cost_bps"))?;
@@ -108,12 +118,15 @@ fn binance_live_gate(
         lock_account: account,
         account_probe_url,
         rules_refresh: RULES_REFRESH,
+        engine_lease,
     }))
 }
 
-/// Connect to Binance (Spot or USD-M perpetual) and start the worker venue.
+/// Connect to Binance (Spot or USD-M perpetual) and start the worker venue,
+/// which shares `handles`: a session behind the live gate needs the lease.
 pub fn build_binance_live_venue(
     venue_config: &VenueConfig,
+    handles: &LiveVenueHandles,
 ) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
     let venue = binance_venue_config(venue_config)?;
     let instrument = venue
@@ -197,7 +210,7 @@ pub fn build_binance_live_venue(
         api_key,
         api_secret,
         reduce_only_exempt: venue.reduce_only_exempt.unwrap_or(false),
-        live_gate: binance_live_gate(venue, lock_account)?,
+        live_gate: binance_live_gate(venue, lock_account, handles.dcp_lease.as_ref())?,
     })
     .map_err(|error| venue_error(error.to_string()))?;
 
@@ -227,12 +240,19 @@ mod tests {
         .unwrap()
     }
 
+    fn gate(venue: &BinanceVenueConfig) -> Result<Option<BinanceLiveGate>, RuntimeBuildError> {
+        binance_live_gate(venue, "7".into(), Some(&Arc::default()))
+    }
+
     #[test]
     fn the_live_gate_takes_its_config_over() {
-        assert!(binance_live_gate(&venue(""), "7".into()).unwrap().is_none());
+        assert!(gate(&venue("")).unwrap().is_none());
 
         let costs = r#", "live_gate": "required", "maker_cost_bps": 1.5, "taker_cost_bps": 4"#;
-        let gate = binance_live_gate(&venue(costs), "7".into()).unwrap().unwrap();
+        let lease = Arc::new(DcpLease::default());
+        let taken = binance_live_gate(&venue(costs), "7".into(), Some(&lease));
+        let gate = taken.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&gate.engine_lease, &lease));
         assert_eq!(
             format!("{:?}", gate.fees),
             format!("{:?}", FeeRates::new(1.5, 4.0, FEE_TOLERANCE_BPS).unwrap())
@@ -245,7 +265,7 @@ mod tests {
             r#"{costs}, "network": "testnet", "fee_tolerance_bps": 0.5,
                "dead_man_switch_countdown_ms": 60000, "dead_man_switch_refresh_ms": 15000"#
         );
-        let gate = binance_live_gate(&venue(&set), "7".into()).unwrap().unwrap();
+        let gate = self::gate(&venue(&set)).unwrap().unwrap();
         assert_eq!(
             format!("{:?}", gate.fees),
             format!("{:?}", FeeRates::new(1.5, 4.0, 0.5).unwrap())
@@ -259,8 +279,32 @@ mod tests {
     fn the_live_gate_needs_both_costs() {
         for costs in [r#", "maker_cost_bps": 2"#, r#", "taker_cost_bps": 4"#, ""] {
             let venue = venue(&format!(r#", "live_gate": "required"{costs}"#));
-            let refused = binance_live_gate(&venue, "7".into()).unwrap_err();
+            let refused = gate(&venue).unwrap_err();
             assert!(matches!(refused, RuntimeBuildError::MissingField(_)), "{refused:?}");
         }
+    }
+
+    /// Nothing would tell a session whose engine hangs to let its orders go.
+    #[test]
+    fn the_live_gate_needs_a_lease_of_the_engines_loop() {
+        let costs = r#", "live_gate": "required", "maker_cost_bps": 1.5, "taker_cost_bps": 4"#;
+        let refused = binance_live_gate(&venue(costs), "7".into(), None).unwrap_err();
+        assert!(format!("{refused:?}").contains("needs a lease"), "{refused:?}");
+        assert!(binance_live_gate(&venue(""), "7".into(), None).unwrap().is_none());
+    }
+
+    /// Only a gated session takes a lease. A plain run may stop the switch once
+    /// it has closed clean; a takeover has to permit that first.
+    #[test]
+    fn only_a_gated_session_shares_a_lease() {
+        let config = |extra: &str| VenueConfig::Binance(venue(extra));
+        let off = config("");
+        assert!(LiveVenueHandles::for_plain_run(&off).dcp_lease.is_none());
+        assert!(LiveVenueHandles::for_venue(&off).dcp_lease.is_none());
+        let gated = config(r#", "live_gate": "required""#);
+        let plain = LiveVenueHandles::for_plain_run(&gated).dcp_lease.unwrap();
+        assert!(plain.can_disarm());
+        let hooked = LiveVenueHandles::for_venue(&gated).dcp_lease.unwrap();
+        assert!(!hooked.can_disarm());
     }
 }

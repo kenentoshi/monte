@@ -6,6 +6,7 @@
 use super::*;
 use crate::binance::live::BinanceLiveGate;
 use crate::binance::{DmsTiming, FEE_TOLERANCE_BPS, FeeRates};
+use crate::bitget::DcpLease;
 use monte_actors::OrderIntent;
 use monte_execution::{ExecutionError, OrderManager};
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ const OPEN_ORDERS: &str = "GET /fapi/v1/openOrders";
 struct Gated {
     fake: FakeBinance,
     config: BinanceLiveConfig,
+    engine_lease: Arc<DcpLease>,
     lock_dir: PathBuf,
 }
 
@@ -34,8 +36,16 @@ impl Gated {
         Self::scaled_down(10)
     }
 
-    /// With every time of the switch divided by `divisor`.
+    /// With every time of the switch divided by `divisor`, and an engine whose
+    /// loop is always heard from and lets the switch be stopped.
     fn scaled_down(divisor: u32) -> Self {
+        let lease = DcpLease::new(Duration::MAX);
+        lease.permit_disarm();
+        Self::with_engine(divisor, lease)
+    }
+
+    fn with_engine(divisor: u32, engine_lease: DcpLease) -> Self {
+        let engine_lease = Arc::new(engine_lease);
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let lock_dir = std::env::temp_dir().join(format!(
             "monte-gate-{}-{}",
@@ -52,12 +62,14 @@ impl Gated {
                 lock_account: "424242".into(),
                 account_probe_url: Some(fake.rest_url.clone()),
                 rules_refresh: Duration::from_millis(240),
+                engine_lease: Arc::clone(&engine_lease),
             }),
             ..fake.config(Category::Perp)
         };
         Self {
             fake,
             config,
+            engine_lease,
             lock_dir,
         }
     }
@@ -612,6 +624,155 @@ fn a_cancel_that_meets_a_sweep_ends_the_order_once() {
         assert_eq!(engine.story(b), asked);
         assert_eq!(engine.story(&child), ["rejected"]);
         assert_eq!(engine.story(c), ["accepted", "expired"]);
+    }
+}
+
+/// Binance fails on a cancel of our sweep, which may or may not have reached
+/// the book. The session finds out by a recovery, though the switch is renewed
+/// again by then and nothing else would ask, and the order ends once.
+#[test]
+fn a_sweep_answered_with_a_server_error_is_reconciled() {
+    let gated = Gated::scaled_down(4);
+    let mut engine = Engine::start(&gated);
+    let id = engine.quote("Quoter:a");
+    engine.pump_until("the order rests", |engine| engine.story(&id) == ["accepted"]);
+    gated.set(|s| {
+        s.countdown_refused = Some("503 Service Unavailable");
+        s.cancel_all_refused = true;
+        s.hold_cancel_answers = true;
+    });
+    wait_until("the sweep is sent", Duration::from_secs(8), || {
+        gated.fake.state.lock().unwrap().held_answers.len() == 1
+    });
+    let refused = gated.count("POST /fapi/v1/countdownCancelAll 7500");
+    gated.set(|s| {
+        s.countdown_refused = None;
+        s.cancel_all_refused = false;
+        s.hold_cancel_answers = false;
+    });
+    wait_until("the switch is renewed", Duration::from_secs(2), || {
+        gated.count("POST /fapi/v1/countdownCancelAll 7500") > refused
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    engine.pump();
+    assert_eq!(engine.story(&id), ["accepted"], "ended before the answer");
+
+    // Only a recovery asks after an order by itself.
+    let query = "GET /fapi/v1/order";
+    let asked = gated.count(query);
+    gated.set(|s| {
+        let held: Value = serde_json::from_str(&s.held_answers.remove(0)).unwrap();
+        let answer = json!({
+            "id": held["id"], "status": 503,
+            "error": {"code": -1008, "msg": "Request throttled by system-level protection."}
+        });
+        s.ws_api_tx.as_ref().unwrap().send(answer.to_string()).unwrap();
+    });
+    engine.all_ended(&gated);
+    assert_eq!(engine.story(&id), ["accepted", "expired"]);
+    assert!(gated.count(query) > asked, "no recovery ran");
+    assert_eq!(gated.count("order.cancel"), 1);
+}
+
+// --- The engine's heartbeat ---
+
+/// As long as the engine's loop is heard from, the switch is renewed over and
+/// over and no order is held back.
+#[test]
+fn a_beating_engine_keeps_the_switch_renewed() {
+    let gated = Gated::with_engine(10, DcpLease::new(Duration::from_secs(1)));
+    let mut engine = Engine::start(&gated);
+    let first = gated.count(COUNTDOWN);
+    let swept = gated.count(CANCEL_ALL);
+    let mut turn = 0u32;
+    while gated.count(COUNTDOWN) < first + 4 {
+        turn += 1;
+        assert!(turn < 1_000, "not renewed");
+        gated.engine_lease.touch(Instant::now());
+        if turn % 2 == 1 {
+            engine.quote("Quoter:a");
+        } else {
+            engine.cancel("Quoter:a");
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        engine.pump();
+        let refused = engine
+            .events
+            .iter()
+            .find(|event| matches!(event, OrderEvent::Rejected { .. }));
+        assert_eq!(refused, None);
+    }
+    assert!(gated.count("order.place") > 10);
+    assert_eq!(gated.count(CANCEL_ALL), swept, "swept under a healthy engine");
+}
+
+/// The engine hangs while the session's thread lives on: the switch is renewed
+/// no more, nothing that adds risk goes out, and the resting order is
+/// cancelled before the countdown ends. Once the loop is back, so is the
+/// session.
+#[test]
+fn a_silent_engine_stops_the_renewals_and_loses_its_orders() {
+    let gated = Gated::with_engine(10, DcpLease::new(Duration::from_secs(1)));
+    let mut venue = gated.start().unwrap();
+    let silent = Instant::now();
+    gated.engine_lease.touch(silent);
+    accepted(&mut venue, opening("p1"));
+    wait_until("the lease lapses", Duration::from_secs(3), || {
+        !gated.engine_lease.is_valid(Instant::now())
+    });
+    held_back(&gated, &mut venue, opening("p2"), "engine's lease");
+    held_back(&gated, &mut venue, hedge("h1"), "engine's lease");
+    accepted(&mut venue, reducing("r1"));
+    let ended = wait_for_events(&mut venue, 2);
+    assert!(
+        matches!(ended[..], [OrderEvent::Expired { .. }, OrderEvent::Expired { .. }]),
+        "{ended:?}"
+    );
+    assert!(gated.open_cloids().is_empty());
+    // The last renewal went out within the lease's second and runs 3 s; our own
+    // cancel-all comes 1 s before that ends.
+    let log = gated.log();
+    let swept = log.iter().find(|(at, entry)| *at > silent && entry == CANCEL_ALL);
+    let swept = swept.unwrap().0 - silent;
+    assert!(
+        swept > Duration::from_millis(1_900) && swept < Duration::from_millis(3_900),
+        "swept after {swept:?}"
+    );
+
+    // The switch has run out by now, and the session has recovered, but it does
+    // not arm it for an engine that is still silent.
+    std::thread::sleep(Duration::from_millis(5_500).saturating_sub(silent.elapsed()));
+    let renewed = gated.last(COUNTDOWN).saturating_duration_since(silent);
+    assert!(renewed < Duration::from_millis(1_500), "renewed after {renewed:?}");
+    venue.check_health().unwrap();
+    held_back(&gated, &mut venue, opening("p3"), "engine's lease");
+
+    let count = gated.count(COUNTDOWN);
+    wait_until("the switch is armed again", Duration::from_secs(3), || {
+        gated.engine_lease.touch(Instant::now());
+        gated.count(COUNTDOWN) > count
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    accepted(&mut venue, opening("p4"));
+}
+
+/// The close still clears the book, but the switch keeps running unless the
+/// lease permits stopping it: a takeover may not be done with the position.
+#[test]
+fn closing_stops_the_switch_only_if_the_engine_permits_it() {
+    for revoked in [false, true] {
+        let gated = Gated::with_engine(10, DcpLease::new(Duration::MAX));
+        let mut venue = gated.start().unwrap();
+        accepted(&mut venue, opening("p1"));
+        if revoked {
+            gated.engine_lease.permit_disarm();
+            gated.engine_lease.revoke();
+        }
+        let closing = Instant::now();
+        drop(venue);
+        assert!(closing.elapsed() < Duration::from_millis(900), "waited for nothing");
+        assert_eq!(gated.count(STOP), 0);
+        assert!(gated.open_cloids().is_empty());
     }
 }
 

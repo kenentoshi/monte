@@ -14,12 +14,15 @@
 //! takeover chose.
 //!
 //! Hooks run one venue, which must trade from a worker thread: the takeover
-//! deals with one position, and KURU2's bookkeeping cannot be wrapped.
+//! deals with one position, and KURU2's bookkeeping cannot be wrapped. Hooks
+//! that also implement [`DualTakeover`] may run two such venues, and then take
+//! both over at once: when one venue fails, the other's connection stays up
+//! until they are done with it.
 
 use crate::worker_venue::LiveVenueHandles;
 use monte_config::StrategyConfig;
 use monte_core::{InstrumentId, InternalOrderId, Side, VenueOrderId};
-use monte_execution::{ExecutionVenue, FatalKind};
+use monte_execution::{ExecutionError, ExecutionVenue, FatalKind};
 use monte_signals::SignalRegistry;
 use monte_strategy::{RuntimeBuildOptions, StrategyEngine, StrategyMetrics, StrategyMode};
 use monte_venues::bitget::{DcpLease, OrderSnapshotHandle};
@@ -54,7 +57,7 @@ pub struct LiveStatusSnapshot {
     pub messages: u64,
 }
 
-/// What a hook tick is given.
+/// What a hook tick is given: one venue's side of the run.
 #[derive(Clone, Debug)]
 pub struct HookTickContext {
     pub now: Instant,
@@ -91,7 +94,9 @@ pub enum TakeoverTrigger {
     /// Market data is gone: the NATS connection failed, or feeds stayed stale.
     FeedOrNatsFatal,
     /// The venue stopped, and nothing suggests the position is not what we
-    /// count.
+    /// count. In a run of two venues the one that still trades is given this
+    /// too when the other stopped; [`TakeoverContext::venue_alive`] tells them
+    /// apart.
     VenueFatal,
     /// The position may not be what we count: someone else trades the account,
     /// the venue liquidated it or reports another position, or the run
@@ -200,6 +205,30 @@ pub struct ShutdownOutcome {
     pub takeover: TakeoverOutcome,
 }
 
+/// One of the two venues a [`DualTakeover`] is handed.
+pub struct TakeoverVenue<'a> {
+    /// What is known of this venue: its instrument, position, orders, and
+    /// lease. Nothing in it is the other venue's.
+    pub ctx: TakeoverContext,
+    /// This venue alone. While `ctx.venue_alive`, its connection is up and
+    /// takes cancels and orders, and answers them, whatever became of the
+    /// other venue.
+    pub venue: &'a mut dyn ExecutionVenue,
+    /// Why the venue stopped, if it has.
+    pub failure: Option<ExecutionError>,
+}
+
+/// The takeover of a run of two venues; see
+/// [`LiveExtensionHooks::dual_takeover`].
+pub trait DualTakeover {
+    /// [`LiveExtensionHooks::on_takeover_flatten`] for both venues, in config
+    /// order, called once in its place. Neither venue is closed before this
+    /// returns, so it has to bound its own time, and to touch both leases
+    /// meanwhile. The outcome is that of both: `is_flat` only if neither has a
+    /// position or an open order left.
+    fn on_dual_takeover(&mut self, venues: [TakeoverVenue<'_>; 2]) -> TakeoverOutcome;
+}
+
 /// Hooks of an application built on the live bot; see the module docs.
 pub trait LiveExtensionHooks: Send {
     /// Adjust the options the strategy engine is built with.
@@ -232,7 +261,8 @@ pub trait LiveExtensionHooks: Send {
 
     /// Runs on the loop's thread every [`HOOK_TICK_INTERVAL`], the first time
     /// as the loop starts, whether or not market data arrives or the status
-    /// changes.
+    /// changes. In a run of two venues it runs for each, in config order, until
+    /// one says to stop.
     fn on_hook_tick(&mut self, _ctx: &HookTickContext) -> HookAction {
         HookAction::Continue
     }
@@ -256,6 +286,13 @@ pub trait LiveExtensionHooks: Send {
         venue: &mut dyn ExecutionVenue,
         ctx: &TakeoverContext,
     ) -> TakeoverOutcome;
+
+    /// These hooks as the takeover of two venues, for those that can stop each
+    /// on its own. Without it, a run of two venues is refused at startup. The
+    /// answer must be the same throughout a run.
+    fn dual_takeover(&mut self) -> Option<&mut dyn DualTakeover> {
+        None
+    }
 
     /// The last call of a live run, after its venue has closed. `result` is
     /// what the run ended with; `shutdown` is `None` if it failed before its
@@ -334,14 +371,28 @@ pub(super) struct TakeoverLimits {
     pub(super) tick_size: f64,
 }
 
-/// What the live loop keeps for the hooks.
-pub(super) struct LiveExtension {
-    pub(super) host: SharedHooks,
+/// A venue the hooks take over as the run ends.
+pub(super) struct HookedVenue {
     pub(super) instrument: InstrumentId,
     pub(super) handles: LiveVenueHandles,
     pub(super) limits: TakeoverLimits,
+    pub(super) last_mark: Option<(f64, Instant)>,
+}
+
+impl HookedVenue {
+    pub(super) fn saw_mark(&mut self, price: Option<f64>, now: Instant) {
+        if let Some(price) = price {
+            self.last_mark = Some((price, now));
+        }
+    }
+}
+
+/// What the live loop keeps for the hooks.
+pub(super) struct LiveExtension {
+    pub(super) host: SharedHooks,
+    /// One, or the two of a [`DualTakeover`], in config order.
+    pub(super) venues: Vec<HookedVenue>,
     next_tick: Option<Instant>,
-    last_mark: Option<(f64, Instant)>,
     takeover_started: bool,
 }
 
@@ -352,21 +403,36 @@ impl LiveExtension {
         handles: LiveVenueHandles,
         limits: TakeoverLimits,
     ) -> Self {
-        Self {
+        let mut extension = Self {
             host,
+            venues: Vec::new(),
+            next_tick: None,
+            takeover_started: false,
+        };
+        extension.add_venue(instrument, handles, limits);
+        extension
+    }
+
+    pub(super) fn add_venue(
+        &mut self,
+        instrument: InstrumentId,
+        handles: LiveVenueHandles,
+        limits: TakeoverLimits,
+    ) {
+        self.venues.push(HookedVenue {
             instrument,
             handles,
             limits,
-            next_tick: None,
             last_mark: None,
-            takeover_started: false,
-        }
+        });
     }
 
     /// The loop is alive at `now`; says whether a hook tick is due.
     pub(super) fn pass(&mut self, now: Instant) -> bool {
-        if let Some(lease) = &self.handles.dcp_lease {
-            lease.touch(now);
+        for venue in &self.venues {
+            if let Some(lease) = &venue.handles.dcp_lease {
+                lease.touch(now);
+            }
         }
         if self.next_tick.is_some_and(|at| now < at) {
             return false;
@@ -379,16 +445,6 @@ impl LiveExtension {
     pub(super) fn until_tick(&self, now: Instant) -> Duration {
         self.next_tick
             .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
-    }
-
-    pub(super) fn saw_mark(&mut self, price: Option<f64>, now: Instant) {
-        if let Some(price) = price {
-            self.last_mark = Some((price, now));
-        }
-    }
-
-    pub(super) fn last_mark(&self) -> Option<(f64, Instant)> {
-        self.last_mark
     }
 
     /// The hooks for the takeover, the first time only: there is one.

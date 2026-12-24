@@ -25,30 +25,57 @@ pub(crate) fn offchain_shutdown_grace(secs: Option<u64>) -> Duration {
     secs.map_or(DEFAULT_OFFCHAIN_SHUTDOWN_GRACE, Duration::from_secs)
 }
 
-/// What a run that takes its position over as it ends shares with its venue's
-/// worker. Only Bitget's worker takes any; elsewhere both stay empty.
+/// What a run shares with its venue's worker. A worker that takes none of it
+/// leaves both empty.
 #[derive(Clone, Debug, Default)]
 pub struct LiveVenueHandles {
+    /// The dead-man switch is refreshed only while the run's loop touches this.
     pub dcp_lease: Option<Arc<DcpLease>>,
     pub order_snapshot: Option<Arc<OrderSnapshotHandle>>,
 }
 
 impl LiveVenueHandles {
-    /// The handles `config`'s worker takes.
+    /// The handles `config`'s worker takes in a run that takes its position
+    /// over as it ends. The dead-man switch is stopped only once the takeover
+    /// permits it.
     pub fn for_venue(config: &VenueConfig) -> Self {
         match config {
             VenueConfig::Bitget(_) => Self {
                 dcp_lease: Some(Arc::default()),
                 order_snapshot: Some(Arc::default()),
             },
-            _ => Self::default(),
+            _ => Self {
+                dcp_lease: requires_engine_lease(config).then(Arc::default),
+                order_snapshot: None,
+            },
+        }
+    }
+
+    /// The handles `config`'s worker takes in a run without a takeover. The
+    /// worker stops the dead-man switch itself once it has closed clean.
+    pub fn for_plain_run(config: &VenueConfig) -> Self {
+        Self {
+            dcp_lease: requires_engine_lease(config).then(|| {
+                let lease = DcpLease::default();
+                lease.permit_disarm();
+                Arc::new(lease)
+            }),
+            order_snapshot: None,
         }
     }
 }
 
+/// Whether `config`'s worker trades only under a lease of the run's loop, with
+/// a takeover or without.
+fn requires_engine_lease(config: &VenueConfig) -> bool {
+    matches!(config, VenueConfig::Binance(venue) if venue.requires_live_gate())
+}
+
 /// Connect `config`'s venue and start it, with how long graceful shutdown
 /// should wait for its cancels and the size rules the strategy sizes
-/// reducing orders by (none yet for Crystal).
+/// reducing orders by (none yet for Crystal). A Binance venue behind its live
+/// gate is refused: it needs a lease, which only
+/// [`build_worker_live_venue_with`] takes.
 pub fn build_worker_live_venue(
     config: &VenueConfig,
 ) -> Result<(WorkerLiveExecutionVenue, Duration, OrderSizeRules), RuntimeBuildError> {
@@ -125,7 +152,7 @@ pub fn build_worker_live_venue_with(
             Ok((live, based::based_shutdown_grace(venue), order_rules))
         }
         VenueConfig::Binance(venue) => {
-            let (live, order_rules) = binance::build_binance_live_venue(config)?;
+            let (live, order_rules) = binance::build_binance_live_venue(config, handles)?;
             Ok((live, binance::binance_shutdown_grace(venue), order_rules))
         }
         VenueConfig::Bitget(venue) => {

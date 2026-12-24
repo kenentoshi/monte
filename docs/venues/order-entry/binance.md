@@ -85,7 +85,7 @@ With `live_gate: "required"` (USD-M only), a session opens orders only while eve
 | **Market lock** | Locks the account's symbol in `MONTE_WALLET_LOCK_DIR` (default `/run/monte-wallets`); refuses to start if another instance holds it | A lock file that is gone or replaced, or an order of another instance, revokes the switch: the session cancels its own orders by ID and stops |
 | **Classic account** | On mainnet, refuses a portfolio-margin account | — |
 | **Commissions** | Refuses to start if `/fapi/v1/commissionRate` is above `maker_cost_bps` or `taker_cost_bps` by more than `fee_tolerance_bps` | Checks every fill. What fills paid above the configured costs adds up, cheaper fills do not make up for it, and once it passes the tolerance over the notional traded nothing more is opened until a restart. A commission in a third asset is priced at that asset's close in the minute of the fill |
-| **Dead-man switch** | Arms `POST /fapi/v1/countdownCancelAll` once the book is empty, before the first order | Renews it, as below |
+| **Dead-man switch** | Arms `POST /fapi/v1/countdownCancelAll` once the book is empty, before the first order | Renews it while the strategy's loop is alive, as below |
 | **Market rules** | Reads `exchangeInfo` | Reads it again every minute. A changed filter or rate limit is taken over; until it is, or while it cannot be read, nothing is opened |
 | **Rate limits** | Takes `rateLimits` from `exchangeInfo` | Counts requests, corrected by the counts in Binance's answers |
 
@@ -100,9 +100,13 @@ The switch cancels the symbol's resting orders when its countdown runs out. It d
 | **Under 10 s** | Also cancels every order on the symbol over REST, and over the WS API if that fails |
 | **Ran out** | Does not assume Binance cancelled: runs a [recovery](#failures-and-recovery), and arms the switch again only once no order is open and orders, fills, and position agree |
 
-Closing keeps renewing the switch, and stops it (`countdownTime=0`) only once Binance lists no open order and no order's fate is unknown. If that cannot be shown within 10 s, the switch is left to run out.
+Closing keeps renewing the switch, and stops it (`countdownTime=0`) only once Binance lists no open order and no order's fate is unknown. If that cannot be shown within 10 s, the switch is left to run out. In a bot with [live hooks](../../core-workflow/extension-repo.md#live-hooks), it is also left to run out unless the takeover permitted stopping it (`permit_disarm` on `TakeoverContext::dcp_lease`).
 
-The session's own thread renews the switch, whether or not the strategy's main loop still runs. Until the main loop's heartbeat is wired to it (M4-b), a main loop that hangs while the session thread lives does not stop the renewals, so the switch does not cancel the orders it left resting.
+The session's own thread renews the switch, but only for a strategy loop that is alive. The loop touches a lease (`DcpLease`, the one [Bitget](bitget.md#takeover-by-an-extension) uses) on every pass, at least every 100 ms. Once it has not for 10 s:
+
+- The switch is not renewed, and no order that adds risk goes out, an IOC included.
+- The countdown then takes its course as in the table: with the defaults, the session cancels every order within 30 s of the last touch, and Binance within 40 s.
+- When the loop is back, the switch is renewed, or armed again after a recovery if it ran out, before anything is opened.
 
 ### Rate limits
 
@@ -135,7 +139,7 @@ Shutdown:
 | --- | --- |
 | **Graceful shutdown** | Sends cancel-all for the symbol and waits for every open order to end |
 | **Shutdown grace** | `shutdown_grace_secs` (default `10` s) |
-| **Dead-man switch** | Under the [live gate](#dead-man-switch), stopped only once no order is open or in doubt |
+| **Dead-man switch** | Under the [live gate](#dead-man-switch), stopped only once no order is open or in doubt, and with live hooks only if the takeover permits it |
 | **Fatal / drop sweep** | Final REST cancel-all for the symbol if orders remain open |
 
 ## Failures and Recovery

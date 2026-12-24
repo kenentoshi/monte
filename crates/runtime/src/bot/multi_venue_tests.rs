@@ -1,6 +1,7 @@
 use super::*;
-use super::live::{between_messages, tests::quoting_strategy_runtime};
-use std::sync::{Arc, Mutex};
+use super::live::{between_messages, shut_down, tests::quoting_strategy_runtime};
+use monte_venues::bitget::DcpLease;
+use std::sync::{Arc, Mutex, Weak};
 
 const KURU2: &str = "KURU2.CBBTCUSDC";
 const CRYSTAL: &str = "CRYSTAL.WBTCUSDC";
@@ -8,7 +9,10 @@ const CRYSTAL: &str = "CRYSTAL.WBTCUSDC";
 /// A venue that records each batch it is sent and answers from outside the
 /// loop, as a worker thread does.
 #[derive(Clone, Default)]
-struct FakeVenue(Arc<Mutex<FakeVenueState>>);
+struct FakeVenue(
+    Arc<Mutex<FakeVenueState>>,
+    #[expect(dead_code, reason = "only held, so that `connected` sees it drop")] Option<Arc<()>>,
+);
 
 #[derive(Default)]
 struct FakeVenueState {
@@ -20,6 +24,8 @@ struct FakeVenueState {
     /// Refuse every batch, having sent nothing.
     refuse_batches: bool,
     defers: bool,
+    /// Held by what `slot` made last: gone once the run has closed it.
+    connection: Weak<()>,
 }
 
 impl FakeVenue {
@@ -28,11 +34,18 @@ impl FakeVenue {
     }
 
     fn slot(&self, label: &'static str) -> LiveVenueSlot {
+        let connection = Arc::new(());
+        self.state().connection = Arc::downgrade(&connection);
         LiveVenueSlot::Wrapped {
-            venue: Box::new(self.clone()),
+            venue: Box::new(Self(Arc::clone(&self.0), Some(connection))),
             label: label.to_owned(),
             gas_spent_mon: None,
         }
+    }
+
+    /// Whether the run still holds the venue it was given.
+    fn connected(&self) -> bool {
+        self.state().connection.strong_count() > 0
     }
 
     /// Accept every order submitted so far.
@@ -747,4 +760,349 @@ fn hooks_refuse_kuru2_and_several_venues_before_building_any() {
         .to_string();
         assert!(error.contains(why), "{error}");
     }
+}
+
+/// Hooks that take two venues over, each on its own. The takeover runs `act`.
+type OnDual = Box<dyn FnMut([TakeoverVenue<'_>; 2]) -> TakeoverOutcome + Send>;
+
+struct Dual {
+    act: OnDual,
+    ticks: Arc<Mutex<Vec<LiveStatusSnapshot>>>,
+}
+
+impl LiveExtensionHooks for Dual {
+    fn on_hook_tick(&mut self, ctx: &HookTickContext) -> HookAction {
+        self.ticks.lock().unwrap().push(ctx.snapshot.clone());
+        HookAction::Continue
+    }
+
+    fn on_takeover_flatten(
+        &mut self,
+        _: &mut dyn ExecutionVenue,
+        _: &TakeoverContext,
+    ) -> TakeoverOutcome {
+        unreachable!("two venues are taken over together")
+    }
+
+    fn dual_takeover(&mut self) -> Option<&mut dyn DualTakeover> {
+        Some(self)
+    }
+}
+
+impl DualTakeover for Dual {
+    fn on_dual_takeover(&mut self, venues: [TakeoverVenue<'_>; 2]) -> TakeoverOutcome {
+        (self.act)(venues)
+    }
+}
+
+fn dual(act: impl FnMut([TakeoverVenue<'_>; 2]) -> TakeoverOutcome + Send + 'static) -> Dual {
+    Dual {
+        act: Box::new(act),
+        ticks: Arc::default(),
+    }
+}
+
+/// Two venues trade under hooks only if these declare that they can stop each
+/// on its own. More than two, or KURU2 among them, never do. Refused before
+/// any venue is built, and one venue needs no declaration.
+#[test]
+fn two_hooked_venues_need_a_declared_dual_takeover() {
+    let config = RuntimeConfig::from_json(two_venue_config_json()).unwrap();
+    let kuru2 = config.venues[0].clone();
+    let worker = config.venues[1].clone();
+    let of = |venues: &[&VenueConfig]| {
+        let mut config = config.clone();
+        config.venues = venues.iter().map(|venue| (*venue).clone()).collect();
+        config
+    };
+    let one = of(&[&worker]);
+    let two = of(&[&worker, &worker]);
+    let three = of(&[&worker, &worker, &worker]);
+    let refused = |config: &RuntimeConfig, dual: bool| {
+        check_hooked_venues(config, dual).err().map(|error| error.to_string())
+    };
+    assert!(refused(&two, false).unwrap().contains("runs one venue, not 2"));
+    assert_eq!(refused(&two, true), None);
+    for dual in [false, true] {
+        assert_eq!(refused(&one, dual), None);
+        for with_kuru2 in [of(&[&kuru2]), of(&[&kuru2, &worker]), of(&[&worker, &kuru2])] {
+            let why = refused(&with_kuru2, dual).unwrap();
+            let expected = if dual || with_kuru2.venues.len() == 1 {
+                "cannot stand in front of KURU2"
+            } else {
+                "runs one venue, not 2"
+            };
+            assert!(why.contains(expected), "{why}");
+        }
+    }
+    assert!(refused(&three, false).unwrap().contains("runs one venue, not 3"));
+    assert!(refused(&three, true).unwrap().contains("runs at most two venues, not 3"));
+
+    // The declaration is read from the hooks themselves.
+    let host = HookHost::new(Box::new(dual(|_| unreachable!("nothing runs"))));
+    let start = |config: &RuntimeConfig| {
+        live_runtime(
+            config,
+            RuntimePostTradeSink::disconnected(),
+            0,
+            &monte_signals::SignalRegistry::with_builtins(),
+            false,
+            Some(&host),
+        )
+        .err()
+        .unwrap()
+        .to_string()
+    };
+    assert!(start(&three).contains("runs at most two venues, not 3"));
+    // Past the hooks' check, on to the key this test does not set.
+    let next = start(&two);
+    assert!(!next.contains("this bot's extension"), "{next}");
+}
+
+const FEEDS: [&str; 3] = [KURU2, CRYSTAL, "COINBASE.BTCUSD"];
+
+/// A run of two hooked venues with quotes resting on both.
+struct DualRun {
+    /// In config order.
+    venues: [FakeVenue; 2],
+    quotes: [Vec<InternalOrderId>; 2],
+    leases: [Arc<DcpLease>; 2],
+    host: SharedHooks,
+    runtime: LiveRuntime<MultiLiveVenue>,
+    stats: ShadowLiveStats,
+    comms: strategy_control::StrategyComms,
+}
+
+impl DualRun {
+    fn new(venues: [FakeVenue; 2], hooks: Dual) -> Self {
+        let [first, second] = &venues;
+        let mut runtime =
+            quoting_strategy_runtime(two_venue_config_json(), two_venues(first, second), &FEEDS);
+        let host = HookHost::new(Box::new(hooks));
+        host.start_live();
+        let leases = [(); 2].map(|()| Arc::new(DcpLease::default()));
+        let limits = |min_notional| TakeoverLimits {
+            qty_step: 0.01,
+            min_notional,
+            max_order_quantity: 2.0,
+            max_order_notional: 500.0,
+            tick_size: 0.1,
+        };
+        let handles = |lease: &Arc<DcpLease>| LiveVenueHandles {
+            dcp_lease: Some(Arc::clone(lease)),
+            order_snapshot: None,
+        };
+        let mut extension = LiveExtension::new(
+            SharedHooks::clone(&host),
+            InstrumentId::from(KURU2),
+            handles(&leases[0]),
+            limits(1.0),
+        );
+        extension.add_venue(InstrumentId::from(CRYSTAL), handles(&leases[1]), limits(2.0));
+        runtime.extension = Some(extension);
+        let quotes = [first, second].map(|venue| venue.state().submitted.clone());
+        assert!(quotes.iter().all(|quotes| !quotes.is_empty()), "both venues quote");
+        for venue in &venues {
+            venue.accept_all();
+        }
+        let mut run = Self {
+            venues,
+            quotes,
+            leases,
+            host,
+            runtime,
+            stats: ShadowLiveStats::default(),
+            comms: strategy_control::StrategyComms::offline("Strategy:test"),
+        };
+        run.between().unwrap();
+        run
+    }
+
+    fn between(&mut self) -> Result<Option<String>, CliError> {
+        between_messages(&mut self.runtime, &self.comms, &mut self.stats)
+    }
+}
+
+fn sorted(mut ids: Vec<InternalOrderId>) -> Vec<InternalOrderId> {
+    ids.sort();
+    ids
+}
+
+/// A fatal error on either venue stops the strategy and hands both over. The
+/// other venue's connection is still up: it takes the cancels of its own
+/// orders and answers each, and closes only after the takeover.
+#[test]
+fn a_fatal_error_on_one_venue_leaves_the_others_connection_to_the_takeover() {
+    for dead in [0usize, 1] {
+        let venues = [FakeVenue::default(), FakeVenue::default()];
+        let takeovers = Arc::new(Mutex::new(Vec::new()));
+        let hooks = {
+            let (venues, takeovers) = (venues.clone(), Arc::clone(&takeovers));
+            dual(move |both| {
+                // The run's own handle on a venue, dropped as it closes.
+                let connected = [0, 1].map(|index| venues[index].connected());
+                let sent = [0, 1].map(|index| venues[index].state().batches.len());
+                let mut answered = Vec::new();
+                let mut contexts = Vec::new();
+                for TakeoverVenue {
+                    ctx,
+                    venue,
+                    failure,
+                } in both
+                {
+                    assert_eq!(failure.is_none(), ctx.venue_alive);
+                    if ctx.venue_alive {
+                        for order in &ctx.open_orders {
+                            venue
+                                .cancel(CancelOrderRequest {
+                                    timestamp: 1,
+                                    internal_order_id: order.internal_order_id.clone(),
+                                    venue_order_id: order.venue_order_id.clone(),
+                                    actor_id: monte_core::ActorId::from("takeover"),
+                                    instrument: order.instrument.clone(),
+                                    side: order.side,
+                                })
+                                .unwrap();
+                        }
+                        venue.check_health().unwrap();
+                        answered.extend(venue.poll().into_iter().map(|event| match event {
+                            OrderEvent::CancelAccepted {
+                                internal_order_id, ..
+                            } => internal_order_id,
+                            other => panic!("{other:?}"),
+                        }));
+                    }
+                    contexts.push((ctx, failure));
+                }
+                takeovers
+                    .lock()
+                    .unwrap()
+                    .push((connected, sent, sorted(answered), contexts));
+                TakeoverOutcome {
+                    is_flat: false,
+                    exit_code: ExitCode::FAILURE,
+                    keep_dcp_armed: true,
+                }
+            })
+        };
+        let mut run = DualRun::new(venues, hooks);
+        let alive = 1 - dead;
+        let sent = [0, 1].map(|index| run.venues[index].state().batches.len());
+        run.venues[dead].state().failure = Some(ExecutionError::fatal(
+            monte_execution::FatalKind::ForeignOrder,
+            "not ours",
+        ));
+        let error = run.between().unwrap_err().to_string();
+        assert!(error.contains("not ours"), "{error}");
+
+        let takeovers = takeovers.lock().unwrap();
+        let [(connected, sent_by_then, answered, contexts)] = takeovers.as_slice() else {
+            panic!("{} takeovers", takeovers.len());
+        };
+        assert_eq!(*connected, [true, true], "closed before the takeover");
+        assert_eq!(*sent_by_then, sent, "the strategy sent more after the failure");
+        assert_eq!(*answered, sorted(run.quotes[alive].clone()), "cancels answered");
+        assert!(run.venues[dead].state().canceled.is_empty());
+
+        for (index, (ctx, failure)) in contexts.iter().enumerate() {
+            assert_eq!(ctx.instrument.as_str(), [KURU2, CRYSTAL][index]);
+            assert_eq!(ctx.min_notional, [1.0, 2.0][index]);
+            assert!(Arc::ptr_eq(ctx.dcp_lease.as_ref().unwrap(), &run.leases[index]));
+            let open = ctx.open_orders.iter().map(|order| order.internal_order_id.clone());
+            assert_eq!(sorted(open.collect()), sorted(run.quotes[index].clone()));
+            assert_eq!(ctx.venue_alive, index == alive);
+            assert_eq!(
+                failure.as_ref().map(ExecutionError::message),
+                (index == dead).then_some("not ours")
+            );
+        }
+        // Only the count of the venue that failed is in doubt.
+        assert_eq!(contexts[dead].0.trigger, TakeoverTrigger::PositionUntrusted);
+        assert_eq!(contexts[alive].0.trigger, TakeoverTrigger::VenueFatal);
+        assert!(error.contains("trigger=PositionUntrusted flat=false"), "{error}");
+
+        // Closed once it was done, with both switches left to run out.
+        assert!(run.venues.iter().all(|venue| !venue.connected()));
+        assert!(run.leases.iter().all(|lease| lease.is_revoked()));
+        assert_eq!(run.host.exit_code(&Err(error)), Some(ExitCode::FAILURE));
+    }
+}
+
+/// One stop, such as a signal, ends both, and a clean end leaves the leases to
+/// what the takeover permitted.
+#[test]
+fn a_dual_takeover_that_ends_flat_keeps_what_it_permitted() {
+    let hooks = dual(|both| {
+        for taken in &both {
+            assert!(taken.ctx.venue_alive && taken.failure.is_none());
+            assert_eq!(taken.ctx.trigger, TakeoverTrigger::SettleStop);
+        }
+        both[0].ctx.dcp_lease.as_ref().unwrap().permit_disarm();
+        TakeoverOutcome {
+            is_flat: true,
+            exit_code: ExitCode::SUCCESS,
+            keep_dcp_armed: false,
+        }
+    });
+    let mut run = DualRun::new(Default::default(), hooks);
+    let summary = shut_down(
+        &mut run.runtime,
+        &mut run.stats,
+        "signal",
+        TakeoverTrigger::SettleStop,
+    )
+    .unwrap();
+    assert!(summary.contains("trigger=SettleStop flat=true"), "{summary}");
+    assert_eq!(run.leases.each_ref().map(|lease| lease.can_disarm()), [true, false]);
+    assert!(run.leases.iter().all(|lease| !lease.is_revoked()));
+}
+
+/// A takeover that panics with one venue in hand counts as flat on neither.
+#[test]
+fn a_dual_takeover_that_panics_leaves_both_switches_armed() {
+    let hooks = dual(|both| {
+        for taken in &both {
+            taken.ctx.dcp_lease.as_ref().unwrap().permit_disarm();
+        }
+        panic!("halfway")
+    });
+    let mut run = DualRun::new(Default::default(), hooks);
+    let error = shut_down(
+        &mut run.runtime,
+        &mut run.stats,
+        "signal",
+        TakeoverTrigger::SettleStop,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("flat=false"), "{error}");
+    assert!(run.leases.iter().all(|lease| !lease.can_disarm()));
+}
+
+/// The hooks tick for each venue with its own numbers, and a pass touches both
+/// leases.
+#[test]
+fn a_dual_run_ticks_for_each_venue_and_touches_both_leases() {
+    let hooks = dual(|_| unreachable!("nothing stops it"));
+    let ticks = Arc::clone(&hooks.ticks);
+    let mut run = DualRun::new(Default::default(), hooks);
+    let leases = [(); 2].map(|()| Arc::new(DcpLease::new(Duration::from_millis(100))));
+    let extension = run.runtime.extension.as_mut().unwrap();
+    for (venue, lease) in extension.venues.iter_mut().zip(&leases) {
+        venue.handles.dcp_lease = Some(Arc::clone(lease));
+    }
+    std::thread::sleep(Duration::from_millis(110));
+    assert!(leases.iter().all(|lease| !lease.is_valid(Instant::now())));
+    assert_eq!(run.runtime.run_hooks(7), None);
+    assert!(leases.iter().all(|lease| lease.is_valid(Instant::now())));
+
+    let ticks = ticks.lock().unwrap();
+    let seen: Vec<_> = ticks
+        .iter()
+        .map(|snapshot| (snapshot.instrument.as_str(), snapshot.open_orders))
+        .collect();
+    assert_eq!(
+        seen,
+        [(KURU2, run.quotes[0].len()), (CRYSTAL, run.quotes[1].len())]
+    );
 }

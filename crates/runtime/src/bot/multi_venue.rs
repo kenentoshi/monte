@@ -519,6 +519,13 @@ impl LiveVenue for MultiLiveVenue {
         self.venues.clear();
     }
 
+    fn routed_venues(&mut self) -> Vec<(InstrumentId, &mut dyn ExecutionVenue)> {
+        self.venues
+            .iter_mut()
+            .map(|venue| (venue.instrument.clone(), venue.slot.venue()))
+            .collect()
+    }
+
     /// Every venue's sweep, even after one fails.
     fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
         let mut swept = Vec::new();
@@ -550,11 +557,13 @@ pub(super) fn live_runtime(
     disable_kuru2_reconcile: bool,
     hooks: Option<&SharedHooks>,
 ) -> Result<LiveRuntime<MultiLiveVenue>, CliError> {
-    if hooks.is_some() {
-        check_hooked_venues(config)?;
+    if let Some(host) = hooks {
+        let dual = host.hooks().dual_takeover().is_some();
+        check_hooked_venues(config, dual)?;
     }
     refuse_shared_signers(config)?;
-    let mut hooked = None;
+    let mut hooked: Option<LiveExtension> = None;
+    let mut engine_leases = Vec::new();
     let mut venues = Vec::new();
     let mut starting_positions = BTreeMap::new();
     let mut order_rules = BTreeMap::new();
@@ -596,11 +605,14 @@ pub(super) fn live_runtime(
             | VenueConfig::Univ4(_) => {
                 let handles = match hooks {
                     Some(_) => LiveVenueHandles::for_venue(venue_config),
-                    None => LiveVenueHandles::default(),
+                    None => LiveVenueHandles::for_plain_run(venue_config),
                 };
                 let (venue, grace, rules) = build_worker_live_venue_with(venue_config, &handles)?;
                 let slot = match hooks {
-                    None => LiveVenueSlot::Worker(Box::new(venue)),
+                    None => {
+                        engine_leases.extend(handles.dcp_lease);
+                        LiveVenueSlot::Worker(Box::new(venue))
+                    }
                     Some(host) => {
                         let limits = TakeoverLimits {
                             qty_step: rules.size_units.map_or(0.0, |units| 1.0 / units),
@@ -615,12 +627,19 @@ pub(super) fn live_runtime(
                                 .unwrap_or(f64::INFINITY),
                             tick_size: venue_config.tick_size().unwrap_or(0.0),
                         };
-                        hooked = Some(LiveExtension::new(
-                            SharedHooks::clone(host),
-                            instrument.clone(),
-                            handles,
-                            limits,
-                        ));
+                        match &mut hooked {
+                            Some(extension) => {
+                                extension.add_venue(instrument.clone(), handles, limits);
+                            }
+                            None => {
+                                hooked = Some(LiveExtension::new(
+                                    SharedHooks::clone(host),
+                                    instrument.clone(),
+                                    handles,
+                                    limits,
+                                ));
+                            }
+                        }
                         wrapped_slot(host, &instrument, venue)?
                     }
                 };
@@ -671,12 +690,14 @@ pub(super) fn live_runtime(
         shutdown_grace,
     )?;
     runtime.extension = hooked;
+    runtime.engine_leases = engine_leases;
     Ok(runtime)
 }
 
 /// Refuse hooks for a run they could not take over, before anything is sent
-/// or read: see the `hooks` module.
-fn check_hooked_venues(config: &RuntimeConfig) -> Result<(), CliError> {
+/// or read: see the `hooks` module. `dual` is whether they implement
+/// [`DualTakeover`](super::hooks::DualTakeover).
+fn check_hooked_venues(config: &RuntimeConfig, dual: bool) -> Result<(), CliError> {
     let refuse = |why: &str| {
         Err(CliError::Usage(format!(
             "this bot's extension takes the position over as a live run ends, and {why}"
@@ -685,6 +706,11 @@ fn check_hooked_venues(config: &RuntimeConfig) -> Result<(), CliError> {
     match config.venues.as_slice() {
         [VenueConfig::Kuru2(_)] => refuse("cannot stand in front of KURU2"),
         [_] => Ok(()),
+        [VenueConfig::Kuru2(_), _] | [_, VenueConfig::Kuru2(_)] if dual => {
+            refuse("cannot stand in front of KURU2")
+        }
+        [_, _] if dual => Ok(()),
+        venues if dual => refuse(&format!("runs at most two venues, not {}", venues.len())),
         venues => refuse(&format!("runs one venue, not {}", venues.len())),
     }
 }

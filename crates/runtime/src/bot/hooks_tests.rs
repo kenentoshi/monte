@@ -665,7 +665,8 @@ fn hooks_tick_on_their_own_timer_and_every_pass_touches_the_lease() {
     let mut run = Run::new(false, on_tick, Box::new(|_| FLAT));
     // Shorter than a tick: only a touch on every pass keeps it valid.
     let lease = Arc::new(DcpLease::new(Duration::from_millis(200)));
-    run.runtime.extension.as_mut().unwrap().handles.dcp_lease = Some(Arc::clone(&lease));
+    let extension = run.runtime.extension.as_mut().unwrap();
+    extension.venues[0].handles.dcp_lease = Some(Arc::clone(&lease));
     let started = Instant::now();
     let mut passes = 0;
     let summary = run
@@ -938,4 +939,39 @@ fn a_run_without_hooks_still_shuts_down_gracefully() {
             .iter()
             .all(|order| { order.time_in_force == TimeInForce::Gtc && !order.reduce_only })
     );
+}
+
+/// Without hooks the loop itself keeps the lease a venue's dead-man switch is
+/// refreshed under, on every pass and while it cancels at the end.
+#[test]
+fn a_run_without_hooks_touches_its_venues_leases() {
+    let lease = Arc::new(DcpLease::new(Duration::from_millis(200)));
+    let mut run = Run::flat(true);
+    run.runtime.extension = None;
+    run.runtime.engine_leases = vec![Arc::clone(&lease)];
+    let venue = run.venue.clone();
+    let mut passes = 0;
+    let started = Instant::now();
+    let result = run.drive(
+        &mut Quiet(|| {
+            passes += 1;
+            assert!(lease.is_valid(Instant::now()), "pass {passes} did not touch it");
+            if started.elapsed() > Duration::from_millis(600) {
+                venue.state().failure = Some(ExecutionError::new("enough"));
+            }
+        }),
+        None,
+    );
+    assert!(result.unwrap_err().to_string().contains("enough"));
+
+    std::thread::sleep(Duration::from_millis(210));
+    assert!(!lease.is_valid(Instant::now()));
+    run.venue.state().failure = None;
+    let _ = shut_down(
+        &mut run.runtime,
+        &mut run.stats,
+        "signal",
+        TakeoverTrigger::SettleStop,
+    );
+    assert!(lease.is_valid(Instant::now()), "not touched while cancelling");
 }
