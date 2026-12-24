@@ -18,11 +18,14 @@ use super::{
     BestEffortNatsPublisher, LiveBookRow, LiveEnvelopeFields, LiveEnvelopeHeader,
     LiveMarketDataUpdate,
 };
+use crate::shm;
 use monte_feed::BookContent;
 
 /// Gathers one market's events into live envelopes, one per receive time.
 pub(crate) struct LiveBatcher {
     publisher: BestEffortNatsPublisher,
+    /// The writer of the market's shared memory ring, once published to.
+    ring: Option<shm::SharedWriter>,
     header: LiveEnvelopeHeader,
     instrument_id: monte_core::InstrumentId,
     next_sequence: i64,
@@ -50,6 +53,7 @@ impl LiveBatcher {
         ));
         Self {
             publisher,
+            ring: None,
             header,
             instrument_id,
             next_sequence: 0,
@@ -194,8 +198,13 @@ impl LiveBatcher {
                 &pending.rows,
             ));
         }
-        self.publisher
-            .publish_rows(&self.header, fields, &pending.updates, &pending.rows);
+        self.publisher.publish_rows_with(
+            &mut self.ring,
+            &self.header,
+            fields,
+            &pending.updates,
+            &pending.rows,
+        );
     }
 
     /// The payloads published since the last call, the first of which only

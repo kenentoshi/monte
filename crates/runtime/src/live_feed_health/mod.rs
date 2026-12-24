@@ -197,6 +197,9 @@ struct FeedSequence {
     hold_until_ns: Option<u64>,
     /// Scalar-only feeds can release on the timer alone.
     awaiting_book: bool,
+    /// Set by an overrun, which loses an unknown stretch of the feed: only a
+    /// whole book ends the hold, not the next delta in sequence.
+    requires_full_snapshot: bool,
     /// What the most recently observed envelope may contribute to recovery.
     recovery: BookRecovery,
 }
@@ -234,6 +237,7 @@ impl FeedSequences {
                     last_sequence: sequence,
                     hold_until_ns: None,
                     awaiting_book: false,
+                    requires_full_snapshot: false,
                     recovery: BookRecovery::Ineligible,
                 },
             );
@@ -249,13 +253,19 @@ impl FeedSequences {
         tracked.recovery = BookRecovery::Ineligible;
         let (missing, from_sequence) = match restarted {
             true => (sequence, None),
+            // After an overrun any sequence is the new baseline: the reader
+            // may have moved to a ring that began again.
+            false if sequence <= last_sequence && tracked.requires_full_snapshot => (0, None),
             false if sequence <= last_sequence => return None,
             false => (sequence - last_sequence - 1, Some(last_sequence)),
         };
         tracked.last_sequence = sequence;
         let feed = market_data.feeds.get(instrument)?;
         if missing == 0 {
-            tracked.recovery = BookRecovery::AnyBookUpdate;
+            tracked.recovery = match tracked.requires_full_snapshot {
+                true => BookRecovery::SnapshotOnly,
+                false => BookRecovery::AnyBookUpdate,
+            };
             if restarted {
                 return Some(SequenceEvent::SessionChanged {
                     instrument: instrument.clone(),
@@ -280,6 +290,40 @@ impl FeedSequences {
         })
     }
 
+    /// Hold `instrument` invalid for at least `gap_hold_ns` because this
+    /// process fell behind its ring and lost an unknown number of messages.
+    /// A feed that needs a book then stays held until a whole one arrives,
+    /// however long that takes. Returns whether its validity changed.
+    pub(crate) fn mark_overrun(
+        &mut self,
+        market_data: &mut MarketDataEngine,
+        instrument: &InstrumentId,
+        now_ns: u64,
+        gap_hold_ns: u64,
+    ) -> bool {
+        let needs_book = !market_data
+            .feeds
+            .get(instrument)
+            .is_some_and(monte_feed::Feed::seed_on_scalar);
+        let tracked = self
+            .feeds
+            .entry(instrument.clone())
+            .or_insert_with(|| FeedSequence {
+                session: None,
+                last_sequence: 0,
+                hold_until_ns: None,
+                awaiting_book: false,
+                requires_full_snapshot: false,
+                recovery: BookRecovery::Ineligible,
+            });
+        tracked.hold_until_ns = Some(now_ns.saturating_add(gap_hold_ns));
+        tracked.awaiting_book = needs_book;
+        tracked.requires_full_snapshot = needs_book;
+        tracked.recovery = BookRecovery::Ineligible;
+        self.reseeding.insert(instrument.clone());
+        market_data.set_feed_gapped(instrument, true)
+    }
+
     /// Only updates that survive packet filtering can satisfy a gap hold.
     fn note_packet(&mut self, packet: &MarketDataPacket, envelope: &EnvelopeMeta) {
         let instrument = packet.instrument();
@@ -300,11 +344,13 @@ impl FeedSequences {
                     && update
                         .as_book_snapshot()
                         .is_some_and(|s| !s.bids.is_empty() || !s.asks.is_empty())
+                    && (!tracked.requires_full_snapshot || is_whole_book(update))
             }),
             BookRecovery::AnyBookUpdate => packet.updates_book_for(instrument),
         };
         if qualifies {
             tracked.awaiting_book = false;
+            tracked.requires_full_snapshot = false;
         }
     }
 
@@ -344,15 +390,23 @@ impl FeedSequences {
 
     /// Cancel any active timer hold for `instrument` (used during backlog
     /// recovery, which manages gap release directly).
+    ///
+    /// This drops an overrun's demand for a whole book too. That is safe only
+    /// because backlog recovery, the one caller, keeps its own: it holds the
+    /// feed gapped and waiting until `feed_waits_for_snapshot` says a full
+    /// snapshot has been applied.
     pub(crate) fn clear_hold(&mut self, instrument: &InstrumentId) {
         if let Some(tracked) = self.feeds.get_mut(instrument) {
             tracked.hold_until_ns = None;
             tracked.awaiting_book = false;
+            tracked.requires_full_snapshot = false;
         }
     }
 
     /// Forget sequence history for `instrument` so the next envelope starts a
     /// fresh sequence baseline (used on deliberate backlog resynchronization).
+    /// As with [`Self::clear_hold`], the caller must itself keep the feed
+    /// gapped until a full snapshot: nothing here remembers to.
     pub(crate) fn reset_instrument(&mut self, instrument: &InstrumentId) {
         self.feeds.remove(instrument);
     }
@@ -361,6 +415,15 @@ impl FeedSequences {
     pub(crate) fn mark_reseeding(&mut self, instrument: InstrumentId) {
         self.reseeding.insert(instrument);
     }
+}
+
+/// Whether a book snapshot is all of its recorder's book. A row says so in its
+/// `BookContent`; without one the snapshot is whole. A recorder still syncing
+/// its depths sends snapshots of what it has so far, with no flag set.
+fn is_whole_book(update: &MarketDataUpdate) -> bool {
+    update.header.book_content.as_ref().is_none_or(|content| {
+        (content.is_full_snapshot || content.is_synthetic_image) && !content.is_depth_invalidation
+    })
 }
 
 /// Temporal ordering of an off-chain envelope's packet timestamp relative to

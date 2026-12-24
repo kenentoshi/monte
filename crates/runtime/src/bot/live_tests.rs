@@ -331,6 +331,7 @@ fn consecutive_malformed_envelopes_trigger_shutdown_and_sweep() {
         busy_poll: false,
         pin_cpu: None,
         disable_kuru2_reconcile: false,
+        ..ShadowLiveSettings::default()
     };
     let error = live_loop(&mut runtime, &mut MalformedFeed, &comms, &mut stats, &settings)
         .unwrap_err();
@@ -393,6 +394,7 @@ fn heartbeat_resets_consecutive_malformed_envelope_counter() {
         busy_poll: false,
         pin_cpu: None,
         disable_kuru2_reconcile: false,
+        ..ShadowLiveSettings::default()
     };
     let mut feed = InterruptedMalformedFeed { sent: 0 };
     let summary = live_loop(&mut runtime, &mut feed, &comms, &mut stats, &settings)
@@ -816,6 +818,227 @@ fn a_venue_wake_ends_the_wait_for_market_data() {
         assert!(matches!(read, LiveRead::VenueWoke), "{busy_poll}: {read:?}");
         assert!(start.elapsed() < Duration::from_secs(2), "{busy_poll}");
     }
+}
+
+/// The settings of a run that ends only when its feed does.
+fn until_the_feed_ends() -> ShadowLiveSettings {
+    ShadowLiveSettings {
+        nats_label: "test".to_owned(),
+        nats_addr: "127.0.0.1:4222".to_owned(),
+        ..ShadowLiveSettings::default()
+    }
+}
+
+/// Falling behind a ring cancels every open order before the next read, and
+/// is no message.
+#[test]
+fn an_overrun_cancels_every_order_before_the_next_read() {
+    struct BehindFeed {
+        venue: ThreadedVenue,
+        reads: usize,
+    }
+    impl LiveFeed for BehindFeed {
+        fn has_pending_data(&mut self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        fn next_message(&mut self, _: Duration, _: bool) -> anyhow::Result<LiveRead> {
+            self.reads += 1;
+            if self.reads == 1 {
+                assert!(self.venue.state().canceled.is_empty());
+                return Ok(LiveRead::Overrun(InstrumentId::from("OKX.XAUUSDTP")));
+            }
+            let (mut canceled, mut submitted) = {
+                let state = self.venue.state();
+                (state.canceled.clone(), state.submitted.clone())
+            };
+            canceled.sort();
+            submitted.sort();
+            assert_eq!(canceled, submitted, "nothing rests once the loop knows");
+            anyhow::bail!("the feed is gone")
+        }
+    }
+
+    let venue = ThreadedVenue::default();
+    let mut runtime = quoting_runtime(&venue);
+    let comms = strategy_control::StrategyComms::offline("Strategy:test");
+    let mut stats = ShadowLiveStats::default();
+    acknowledge_submits(&venue, &mut runtime, &comms, &mut stats);
+    let mut feed = BehindFeed {
+        venue: venue.clone(),
+        reads: 0,
+    };
+    let settings = until_the_feed_ends();
+    let error = live_loop(&mut runtime, &mut feed, &comms, &mut stats, &settings).unwrap_err();
+    assert!(error.to_string().contains("the feed is gone"), "{error}");
+    assert_eq!((feed.reads, stats.messages), (2, 0));
+    let okx = InstrumentId::from("OKX.XAUUSDTP");
+    assert!(runtime.runner.engine.market_data.feed_is_gapped(&okx));
+}
+
+/// The live loop on real rings: an envelope a recorder publishes is applied,
+/// falling behind cancels every order, the status says what wakes the loop,
+/// and a venue's wake ends the wait for a frame.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_live_run_reads_shared_memory() {
+    use monte_market_data::live_publish::{
+        LiveBookLevel, LiveEnvelopeMeta, LiveMarketDataUpdate, LiveSide, market_data_subject,
+    };
+    use monte_market_data::shm::{ShmPublisher, ShmPublisherConfig};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Publishes what its next read should give, then reads it.
+    struct RingFeed {
+        transport: LiveFeedTransport,
+        publisher: ShmPublisher,
+        subject: String,
+        sequence: i64,
+        venue: ThreadedVenue,
+        step: usize,
+        orders_before: usize,
+    }
+    impl RingFeed {
+        fn publish(&mut self, update: LiveMarketDataUpdate) {
+            self.sequence += 1;
+            let now = now_timestamp_ns() as i64;
+            let meta = LiveEnvelopeMeta::new("OKX", "XAUUSDTP", self.sequence, "s", now, now);
+            self.publisher
+                .publish_updates(&self.subject, &meta, &[update])
+                .unwrap();
+        }
+    }
+    impl LiveFeed for RingFeed {
+        fn has_pending_data(&mut self) -> anyhow::Result<bool> {
+            self.transport.has_pending_data()
+        }
+        fn next_message(&mut self, timeout: Duration, busy_poll: bool) -> anyhow::Result<LiveRead> {
+            match self.step {
+                0 => self.publish(LiveMarketDataUpdate::BookSnapshot {
+                    bids: vec![LiveBookLevel::new(2400.0, 1.0)],
+                    asks: vec![LiveBookLevel::new(2401.0, 1.0)],
+                }),
+                1 => {
+                    assert!(self.venue.state().canceled.is_empty());
+                    // More than the ring holds, while nothing reads it.
+                    for size in 0..40_000 {
+                        self.publish(LiveMarketDataUpdate::BookDelta {
+                            side: LiveSide::Buy,
+                            price: 2399.0,
+                            qty_before: None,
+                            qty_after: f64::from(size + 1),
+                            level: None,
+                        });
+                    }
+                }
+                _ => {
+                    let state = self.venue.state();
+                    assert_eq!(state.canceled.len(), self.orders_before);
+                    anyhow::bail!("the feed is gone")
+                }
+            }
+            self.step += 1;
+            loop {
+                match self.transport.next_message(timeout, busy_poll)? {
+                    LiveRead::Idle | LiveRead::VenueWoke => {}
+                    read => return Ok(read),
+                }
+            }
+        }
+        fn frame(&self) -> Option<ShmRawFrame<'_>> {
+            self.transport.frame()
+        }
+    }
+
+    live_wake::install().unwrap();
+    for busy_poll in [false, true] {
+        let namespace = format!("runtime-test-{}-{busy_poll}", std::process::id());
+        let subject = market_data_subject("OKX", "XAUUSDTP", "default");
+        let settings = ShadowLiveSettings {
+            market_data_url: Some(format!("shm://{namespace}")),
+            busy_poll,
+            ..until_the_feed_ends()
+        };
+        let mut config =
+            ShmPublisherConfig::from_url(settings.market_data_url.as_deref().unwrap()).unwrap();
+        config.ring_bytes = 1 << 20;
+        let publisher = ShmPublisher::open(config).unwrap();
+        let mut transport =
+            LiveFeedTransport::connect(&settings, "test", std::slice::from_ref(&subject)).unwrap();
+
+        // Nothing is published yet: only the venue can end this wait. Other
+        // tests in this binary may take the wake, so it is given repeatedly.
+        let done = AtomicBool::new(false);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    live_wake::wake();
+                }
+            });
+            let read = transport.next_message(Duration::from_secs(10), busy_poll);
+            done.store(true, Ordering::Release);
+            assert!(matches!(read, Ok(LiveRead::VenueWoke)), "{busy_poll}: {read:?}");
+        });
+        assert!(start.elapsed() < Duration::from_secs(2), "{busy_poll}");
+
+        let venue = ThreadedVenue::default();
+        let mut runtime = quoting_runtime(&venue);
+        let mut comms = strategy_control::StrategyComms::offline("Strategy:test");
+        comms.context.shm_wake_mode = transport.shm_wake_mode();
+        let mut stats = ShadowLiveStats::default();
+        let orders = acknowledge_submits(&venue, &mut runtime, &comms, &mut stats);
+        let mut feed = RingFeed {
+            transport,
+            publisher,
+            subject,
+            sequence: 0,
+            venue: venue.clone(),
+            step: 0,
+            orders_before: orders.len(),
+        };
+        let error = live_loop(&mut runtime, &mut feed, &comms, &mut stats, &settings).unwrap_err();
+        assert!(error.to_string().contains("the feed is gone"), "{error}");
+        assert_eq!((stats.messages, stats.bad_envelopes), (1, 0));
+        let okx = InstrumentId::from("OKX.XAUUSDTP");
+        assert!(runtime.runner.engine.market_data.feed_is_gapped(&okx));
+
+        let status = serde_json::to_value(next_status_snapshot(
+            &runtime.runner.engine,
+            None,
+            &mut 0,
+            &comms,
+            now_timestamp_ns(),
+            runtime.status_diagnostics(),
+            &runtime.fill_markouts,
+        ))
+        .unwrap();
+        let wake_mode = status["shm_wake_mode"].as_str().unwrap();
+        assert!(["BusyPoll", "FutexWaitv", "TimedPoll200us"].contains(&wake_mode));
+        assert_eq!(wake_mode == "BusyPoll", busy_poll);
+        let degraded = status["shm_wake_degraded"] == true;
+        assert_eq!(degraded, wake_mode == "TimedPoll200us");
+        drop(feed);
+        std::fs::remove_dir_all(format!("/dev/shm/monte-md-{namespace}")).unwrap();
+    }
+}
+
+/// A run over NATS says nothing of shared memory in its status.
+#[test]
+fn a_status_over_nats_is_as_it_was() {
+    let runtime = quoting_runtime(&ThreadedVenue::default());
+    let status = serde_json::to_value(next_status_snapshot(
+        &runtime.runner.engine,
+        None,
+        &mut 0,
+        &strategy_control::StrategyComms::offline("Strategy:test"),
+        now_timestamp_ns(),
+        runtime.status_diagnostics(),
+        &runtime.fill_markouts,
+    ))
+    .unwrap();
+    let mut fields = status.as_object().unwrap().keys();
+    assert!(fields.all(|field| !field.starts_with("shm_")), "{status}");
 }
 
 /// A runtime on `venue` for the strategy in `config_json`, trading in
