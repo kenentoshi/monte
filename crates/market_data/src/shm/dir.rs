@@ -149,16 +149,12 @@ impl NamespaceDir {
         c_name(path).expect("neither part holds a NUL byte")
     }
 
-    /// Opens the directory again if it was removed or replaced since. Returns
-    /// whether it was.
-    pub fn refresh(&mut self) -> Result<bool> {
-        if stat_at(self.root.as_fd(), &self.name)? == Some(self.id) {
-            return Ok(false);
+    /// Opens the directory again if it was removed or replaced since.
+    pub fn refresh(&mut self) -> Result<()> {
+        if stat_at(self.root.as_fd(), &self.name)? != Some(self.id) {
+            (self.dir, self.id) = open_namespace(self.root.as_fd(), self.root_dev, &self.name)?;
         }
-        let (dir, id) = open_namespace(self.root.as_fd(), self.root_dev, &self.name)?;
-        self.dir = dir;
-        self.id = id;
-        Ok(true)
+        Ok(())
     }
 
     pub fn stat(&self, name: &CStr) -> io::Result<Option<FileId>> {
@@ -181,11 +177,14 @@ impl NamespaceDir {
         Ok((FileId::of(&stat), usize::try_from(stat.st_size)?))
     }
 
-    /// Opens a ring file to read.
-    pub fn open_ring(&self, name: &CStr) -> Result<(OwnedFd, FileId, usize)> {
-        let fd = open_at(self.dir.as_fd(), name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    /// Opens a ring file to read, or gives `None` if there is none.
+    pub fn open_ring(&self, name: &CStr) -> Result<Option<(OwnedFd, FileId, usize)>> {
+        let fd = match open_at(self.dir.as_fd(), name, libc::O_RDONLY | libc::O_NONBLOCK) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            opened => opened?,
+        };
         let (id, len) = self.check_file(fd.as_fd())?;
-        Ok((fd, id, len))
+        Ok(Some((fd, id, len)))
     }
 
     /// Takes the exclusive lock at `name`, held until the file is closed, or
@@ -309,11 +308,10 @@ impl Drop for TmpFile<'_> {
 fn open_namespace(root: BorrowedFd<'_>, root_dev: u64, name: &CStr) -> Result<(OwnedFd, FileId)> {
     let shown = name.to_string_lossy();
     // SAFETY: `name` ends in NUL.
-    match check(unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o750) }) {
-        Err(error) if error.raw_os_error() != Some(libc::EEXIST) => {
-            return Err(error).with_context(|| format!("cannot make the directory {shown}"));
-        }
-        _ => {}
+    if let Err(error) = check(unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o750) })
+        && error.raw_os_error() != Some(libc::EEXIST)
+    {
+        return Err(error).with_context(|| format!("cannot make the directory {shown}"));
     }
     let dir = open_at(root, name, libc::O_RDONLY | libc::O_DIRECTORY)
         .with_context(|| format!("cannot open the directory {shown}"))?;

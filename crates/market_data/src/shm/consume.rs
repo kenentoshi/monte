@@ -9,7 +9,7 @@
 //! that is fresh and otherwise from its newest, reporting the gap.
 use super::codec::{self, RingIdentity};
 use super::dir::{FileId, NamespaceDir, SHM_ROOT, start_ticks, stat_at};
-use super::futex;
+use super::futex::{self, WaitWord};
 use super::layout::{MappedRing, RingMemory};
 use super::protocol::{FrameKind, ReadStep, max_frame_bytes};
 use super::wake_bridge::WakeBridge;
@@ -33,6 +33,10 @@ const UNWOKEN_SLEEP: Duration = Duration::from_micros(200);
 /// How many times a spinning reader looks at the rings between looks at the
 /// clock.
 const SPINS_PER_CLOCK: u32 = 1024;
+/// How many frames in a row a reader that finds them waiting takes between
+/// looks at the clock: few, since it may do much with each, and looks no name
+/// up meanwhile.
+const FRAMES_PER_CLOCK: u32 = 8;
 /// A new ring is read from its start only if its first frame is this recent.
 const FRESH_NS: u64 = 2_000_000_000;
 /// How often a subject logs that something is wrong with its ring.
@@ -98,13 +102,6 @@ struct Subject {
     probes: u64,
 }
 
-/// What reading one subject gave.
-enum Step {
-    /// An envelope, in the first bytes of the scratch buffer.
-    Frame(usize),
-    Overrun,
-}
-
 impl Subject {
     fn has_data(&self) -> bool {
         self.successor.is_some() || self.reading.as_ref().is_some_and(Reading::has_data)
@@ -136,10 +133,8 @@ impl Subject {
                 return false;
             }
         };
-        let newest = match (&self.successor, &self.reading) {
-            (Some(successor), _) => Some(successor.id),
-            (None, reading) => reading.as_ref().map(|reading| reading.id),
-        };
+        let reading = self.reading.as_ref().map(|reading| reading.id);
+        let newest = self.successor.as_ref().map(|next| next.id).or(reading);
         let Some(id) = found else {
             return self.lost_name(now);
         };
@@ -227,16 +222,8 @@ impl Subject {
     /// just been removed.
     fn open_ring(&self, dir: &mut NamespaceDir) -> Result<Option<(MappedRing, FileId)>> {
         dir.refresh()?;
-        let (fd, id, len) = match dir.open_ring(&self.ring_name) {
-            Ok(opened) => opened,
-            Err(error)
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+        let Some((fd, id, len)) = dir.open_ring(&self.ring_name)? else {
+            return Ok(None);
         };
         let memory = RingMemory::map(fd.as_fd(), len, false).context("cannot map the ring")?;
         let ring = MappedRing::attach(memory)?;
@@ -292,7 +279,10 @@ impl Subject {
         missing
     }
 
-    fn read(&mut self, scratch: &mut Vec<u8>) -> Result<Option<Step>> {
+    /// Reads the next envelope into `scratch`, for the consumer to give as
+    /// one of its subject `index`.
+    fn read(&mut self, index: usize, scratch: &mut Vec<u8>) -> Result<Option<Woken>> {
+        let overrun = Ok(Some(Woken::Overrun { subject: index }));
         loop {
             if let Some(successor) = self.successor.take_if(|successor| {
                 self.reading
@@ -300,7 +290,7 @@ impl Subject {
                     .is_none_or(|reading| reading.read_pos >= successor.drain_to)
             }) {
                 if self.move_on(successor, scratch) {
-                    return Ok(Some(Step::Overrun));
+                    return overrun;
                 }
                 continue;
             }
@@ -315,7 +305,7 @@ impl Subject {
                 ReadStep::Empty => return Ok(None),
                 ReadStep::Overrun => {
                     reading.skip_to_tail();
-                    return Ok(Some(Step::Overrun));
+                    return overrun;
                 }
                 ReadStep::Corruption(reason) => {
                     bail!(
@@ -335,7 +325,7 @@ impl Subject {
                         FrameKind::Data => codec::publisher_sequence(&scratch[..payload_len]),
                         FrameKind::DroppedOversize | FrameKind::DroppedEncodeError => {
                             reading.skip_to_tail();
-                            return Ok(Some(Step::Overrun));
+                            return overrun;
                         }
                     };
                     if let Some(sequence) = sequence
@@ -343,13 +333,16 @@ impl Subject {
                         && sequence != first
                     {
                         // The frame stays, to be read after the gap is told.
-                        return Ok(Some(Step::Overrun));
+                        return overrun;
                     }
                     reading.read_pos = next_pos;
                     reading.expected_seq = Some(frame_seq + 1);
                     if kind == FrameKind::Data {
                         reading.last_sequence = sequence.or(reading.last_sequence);
-                        return Ok(Some(Step::Frame(payload_len)));
+                        return Ok(Some(Woken::Frame {
+                            subject: index,
+                            len: payload_len,
+                        }));
                     }
                 }
             }
@@ -400,6 +393,10 @@ pub struct ShmConsumer {
     held: Option<(usize, usize)>,
     /// The wake sequences noted before a sleep, by subject.
     seen: Vec<u32>,
+    /// What the reader itself sleeps on. Made anew for each sleep.
+    wait_words: Vec<WaitWord>,
+    /// Frames taken since the last look at the clock.
+    unclocked: u32,
     busy_poll: bool,
     spin: Duration,
     /// Whether some ring's writer wakes nobody.
@@ -461,6 +458,8 @@ impl ShmConsumer {
             bridge,
             dir,
             seen: Vec::with_capacity(subjects.len()),
+            wait_words: Vec::with_capacity(subjects.len()),
+            unclocked: 0,
             subjects,
             first: 0,
             next_probe_at: now,
@@ -571,9 +570,7 @@ impl ShmConsumer {
             _ => None,
         };
         match woken {
-            Woken::Frame { .. } => {
-                ShmRead::Frame(self.frame().expect("the frame came from its ring"))
-            }
+            Woken::Frame { .. } => ShmRead::Frame(self.frame().expect("its ring is still read")),
             Woken::Overrun { subject } => {
                 let subject = &self.subjects[subject];
                 let reading = subject.reading.as_ref();
@@ -595,6 +592,14 @@ impl ShmConsumer {
         shutdown: &AtomicBool,
     ) -> Result<Woken> {
         self.held = None;
+        if self.unclocked < FRAMES_PER_CLOCK
+            && !shutdown.load(Ordering::Acquire)
+            && let Some(read) = self.read_any()?
+        {
+            self.unclocked += 1;
+            return Ok(read);
+        }
+        self.unclocked = 0;
         let start = Instant::now();
         let deadline = timeout.and_then(|timeout| start.checked_add(timeout));
         self.probe_due(start);
@@ -611,58 +616,46 @@ impl ShmConsumer {
             if woken || is_woken.is_some_and(|is_woken| is_woken()) {
                 return Ok(Woken::Timeout);
             }
-            if self.busy_poll || spin_until.is_some() {
-                looks = looks.wrapping_add(1);
-                if looks != 1 && !looks.is_multiple_of(SPINS_PER_CLOCK) {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                let now = Instant::now();
-                if deadline.is_some_and(|deadline| now >= deadline) {
-                    return Ok(Woken::Timeout);
-                }
-                self.probe_due(now);
-                self.probe_closed(now);
-                if let (None, Some(fd)) = (is_woken, live_wake_fd) {
-                    woken = is_readable(fd)?;
-                }
-                spin_until = spin_until.filter(|until| now < *until);
+            let spinning = self.busy_poll || spin_until.is_some();
+            looks = looks.wrapping_add(1);
+            if spinning && looks != 1 && !looks.is_multiple_of(SPINS_PER_CLOCK) {
+                std::hint::spin_loop();
                 continue;
             }
-            let now = Instant::now();
+            let now = if looks == 1 { start } else { Instant::now() };
             if deadline.is_some_and(|deadline| now >= deadline) {
                 return Ok(Woken::Timeout);
             }
-            woken = self.sleep(live_wake_fd, deadline, now)?;
-            self.probe_due(Instant::now());
+            self.probe_due(now);
+            if !spinning {
+                woken = self.sleep(live_wake_fd, deadline, now)?;
+                continue;
+            }
+            self.probe_closed(now);
+            if let (None, Some(fd)) = (is_woken, live_wake_fd) {
+                woken = is_readable(fd)?;
+            }
+            spin_until = spin_until.filter(|until| now < *until);
         }
     }
 
     /// Reads the next frame there is, of the subjects in turn.
     fn read_any(&mut self) -> Result<Option<Woken>> {
         let count = self.subjects.len();
-        for offset in 0..count {
-            let index = (self.first + offset) % count;
+        for index in (self.first..count).chain(0..self.first) {
             let subject = &mut self.subjects[index];
             if !subject.has_data() {
                 continue;
             }
             let moving = subject.successor.is_some();
-            let step = subject.read(&mut self.scratch);
+            let read = subject.read(index, &mut self.scratch);
             if moving {
                 self.rings_changed();
             }
-            let Some(step) = step? else {
-                continue;
-            };
-            self.first = (index + 1) % count;
-            return Ok(Some(match step {
-                Step::Frame(len) => Woken::Frame {
-                    subject: index,
-                    len,
-                },
-                Step::Overrun => Woken::Overrun { subject: index },
-            }));
+            if let Some(read) = read? {
+                self.first = (index + 1) % count;
+                return Ok(Some(read));
+            }
         }
         Ok(None)
     }
@@ -748,7 +741,7 @@ impl ShmConsumer {
         now: Instant,
     ) -> Result<bool> {
         // Before the last look for frames: a frame that comes after the look
-        // has changed the sequence by the time the bridge waits on it.
+        // has changed the sequence by the time anything waits on it.
         self.seen.clear();
         self.seen.extend(self.subjects.iter().map(|subject| {
             subject
@@ -789,11 +782,19 @@ impl ShmConsumer {
             futex::poll(&mut fds, timeout).context("cannot wait for market data")?;
             return Ok(fds[0].revents != 0);
         };
-        let rings = self.subjects.iter().zip(&self.seen);
-        bridge.arm(rings.filter_map(|(subject, seen)| {
+        let subjects = self.subjects.iter().zip(&self.seen);
+        let rings = subjects.filter_map(|(subject, seen)| {
             let reading = subject.reading.as_ref()?;
             Some((&reading.ring, *seen))
-        }));
+        });
+        if live_wake_fd.is_none() {
+            let words = rings.map(|(ring, seen)| WaitWord::shared(ring.wake_seq(), seen));
+            self.wait_words.clear();
+            self.wait_words.extend(words);
+            bridge.wait_here(&self.wait_words, timeout);
+            return Ok(false);
+        }
+        bridge.arm(rings);
         let mut fds = [futex::poll_in(bridge.wake_fd()), live];
         let slept = futex::poll(&mut fds, timeout);
         bridge.disarm();

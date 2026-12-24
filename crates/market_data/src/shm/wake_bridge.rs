@@ -16,6 +16,9 @@
 //! Every arming has a generation. A bridge that finds another when it goes to
 //! pass a wake on was too slow, and passes nothing: a wake meant for an
 //! earlier sleep never ends a later one.
+//!
+//! A reader with no file descriptor to wait for needs no bridge: it waits on
+//! the futexes itself, for the sequences it noted in step 1.
 use super::futex::{self, WaitWord};
 use super::layout::MappedRing;
 use anyhow::{Context, Result};
@@ -24,6 +27,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// A ring, and the wake sequence it had when last looked at.
 type Waited = (Arc<MappedRing>, u32);
@@ -74,13 +78,24 @@ impl Control {
         unsafe { libc::write(self.wake_fd.as_raw_fd(), (&raw const one).cast(), 8) };
     }
 
-    fn wait(&self, words: &[WaitWord]) -> io::Result<usize> {
+    fn wait(&self, words: &[WaitWord], timeout: Option<Duration>) -> io::Result<usize> {
         #[cfg(test)]
         match self.fail_wait.load(Ordering::SeqCst) {
             0 => {}
             errno => return Err(io::Error::from_raw_os_error(errno)),
         }
-        futex::wait_any(words)
+        match timeout {
+            None => futex::wait_any(words),
+            Some(timeout) => futex::wait_any_timeout(words, timeout),
+        }
+    }
+
+    fn fail(&self, error: &io::Error) {
+        eprintln!(
+            "market data rings: cannot wait for a wake ({error}); looking for frames every \
+             200 us instead"
+        );
+        self.failed.store(true, Ordering::Release);
     }
 
     fn run(&self) {
@@ -109,17 +124,13 @@ impl Control {
                     .map(|(ring, seen)| WaitWord::shared(ring.wake_seq(), *seen)),
             );
             words.push(WaitWord::private(&self.kicks, kicks));
-            let woken = match self.wait(&words) {
+            let woken = match self.wait(&words, None) {
                 Ok(index) => index < rings.len(),
                 Err(error) => match error.raw_os_error() {
                     Some(libc::EAGAIN) => self.kicks.load(Ordering::Acquire) == kicks,
                     Some(libc::EINTR) => false,
                     _ => {
-                        eprintln!(
-                            "market data rings: cannot wait for a wake ({error}); looking for \
-                             frames every 200 us instead"
-                        );
-                        self.failed.store(true, Ordering::Release);
+                        self.fail(&error);
                         self.signal();
                         return;
                     }
@@ -206,6 +217,19 @@ impl WakeBridge {
         command.wait_set.clear();
     }
 
+    /// Sleeps in the calling thread, for up to `timeout`, until one of `words`
+    /// is woken or no longer holds what it should.
+    pub fn wait_here(&self, words: &[WaitWord], timeout: Duration) {
+        if let Err(error) = self.control.wait(words, Some(timeout))
+            && !matches!(
+                error.raw_os_error(),
+                Some(libc::EAGAIN | libc::EINTR | libc::ETIMEDOUT)
+            )
+        {
+            self.control.fail(&error);
+        }
+    }
+
     /// Makes the bridge let go of the rings it last waited on.
     pub fn release_rings(&self) {
         self.control.kick();
@@ -220,11 +244,7 @@ impl WakeBridge {
 
 impl Drop for WakeBridge {
     fn drop(&mut self) {
-        let mut command = self.control.lock();
-        command.shutdown = true;
-        command.armed = false;
-        command.wait_set.clear();
-        drop(command);
+        self.control.lock().shutdown = true;
         self.control.kick();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

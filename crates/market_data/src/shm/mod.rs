@@ -205,14 +205,10 @@ impl ShmConsumerConfig {
     /// The consumer of the namespace in `url`, which spins for
     /// `MONTE_SHM_SPIN_US` microseconds, 0 if unset, before it sleeps.
     pub fn from_url(url: &str, busy_poll: bool) -> Result<Self> {
-        let spin_us = std::env::var("MONTE_SHM_SPIN_US").ok();
-        let hybrid_spin_us = match spin_us
-            .as_deref()
-            .map(str::trim)
-            .filter(|us| !us.is_empty())
-        {
-            None => 0,
-            Some(us) => us
+        let spin_us = std::env::var("MONTE_SHM_SPIN_US").unwrap_or_default();
+        let hybrid_spin_us = match spin_us.trim() {
+            "" => 0,
+            us => us
                 .parse()
                 .with_context(|| format!("invalid MONTE_SHM_SPIN_US {us:?}"))?,
         };

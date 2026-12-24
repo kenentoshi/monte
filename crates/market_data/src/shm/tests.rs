@@ -1,5 +1,6 @@
 //! Tests of a writer and a reader over real ring files in `/dev/shm`, each in
 //! a namespace of its own.
+use super::codec::ENVELOPE_HEADER_BYTES;
 use super::dir::SHM_ROOT;
 use super::layout::HEADER_BYTES;
 use super::publish::NoRing;
@@ -168,6 +169,9 @@ impl Got {
 struct Reader {
     consumer: ShmConsumer,
     stop: AtomicBool,
+    /// A descriptor of the caller's own to wait for too, which has the bridge
+    /// thread wait on the rings instead of the reader itself.
+    live: Option<OwnedFd>,
 }
 
 impl Reader {
@@ -176,11 +180,13 @@ impl Reader {
         Ok(Self {
             consumer: ShmConsumer::open_in(Path::new(SHM_ROOT), config, &subjects, can_wait_any)?,
             stop: AtomicBool::new(false),
+            live: None,
         })
     }
 
     fn try_next(&mut self, timeout: Duration) -> Result<Got> {
-        let read = self.consumer.next_frame_simple(Some(timeout), &self.stop)?;
+        let live = self.live.as_ref().map(AsRawFd::as_raw_fd);
+        let read = self.consumer.next_frame(live, Some(timeout), &self.stop)?;
         let now = now_unix_nanos();
         Ok(match read {
             ShmRead::Frame(frame) => {
@@ -223,6 +229,15 @@ impl Reader {
         );
         envelope
     }
+}
+
+/// A descriptor that is readable once written to.
+fn eventfd() -> OwnedFd {
+    // SAFETY: returns a new descriptor or -1.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    assert_ne!(fd, -1);
+    // SAFETY: just made, and owned by nobody else.
+    unsafe { OwnedFd::from_raw_fd(fd) }
 }
 
 /// Prints and returns the median of `lags`.
@@ -298,20 +313,31 @@ fn reads_at_once(reader: &mut Reader, publisher: ShmPublisher, what: &str) {
 
 #[test]
 fn a_frame_between_the_last_look_and_the_sleep_wakes_the_reader() {
-    let namespace = Namespace::new();
-    let publisher = namespace.publisher();
-    send(&publisher, A, "s", 0).unwrap();
-    let mut reader = namespace.consumer(false, &[A]);
-    reader.expect("s", 0);
-    assert_eq!(reader.consumer.wake_mode(), ShmWakeMode::FutexWaitv);
-    reads_at_once(&mut reader, publisher, "woken by the bridge");
+    for (live, what) in [
+        (None, "woken itself"),
+        (Some(eventfd()), "woken by the bridge"),
+    ] {
+        let namespace = Namespace::new();
+        let publisher = namespace.publisher();
+        send(&publisher, A, "s", 0).unwrap();
+        let mut reader = namespace.consumer(false, &[A]);
+        reader.live = live;
+        reader.expect("s", 0);
+        assert_eq!(reader.consumer.wake_mode(), ShmWakeMode::FutexWaitv);
+        reads_at_once(&mut reader, publisher, what);
+    }
 }
 
 /// The kernel has no `futex_waitv`, or stops waiting: the reader looks for
 /// frames itself, without spinning.
 #[test]
 fn a_reader_the_kernel_cannot_wake_looks_every_200_us() {
-    for from_the_start in [true, false] {
+    for (from_the_start, live) in [
+        (true, None),
+        (false, None),
+        (true, Some(eventfd())),
+        (false, Some(eventfd())),
+    ] {
         let namespace = Namespace::new();
         let publisher = namespace.publisher();
         send(&publisher, A, "s", 0).unwrap();
@@ -321,6 +347,7 @@ fn a_reader_the_kernel_cannot_wake_looks_every_200_us() {
             hybrid_spin_us: 0,
         };
         let mut reader = Reader::open(config, &[A], !from_the_start).unwrap();
+        reader.live = live;
         reader.expect("s", 0);
         if !from_the_start {
             assert_eq!(reader.consumer.wake_mode(), ShmWakeMode::FutexWaitv);
@@ -358,17 +385,20 @@ fn a_writer_that_wakes_nobody_is_read_every_200_us_until_it_wakes_again() {
 
 #[test]
 fn an_idle_reader_the_writer_wakes_sleeps_the_whole_time() {
-    let namespace = Namespace::new();
-    let publisher = namespace.publisher();
-    send(&publisher, A, "s", 0).unwrap();
-    let mut reader = namespace.consumer(false, &[A]);
-    reader.expect("s", 0);
-    let (slept, probed) = (reader.consumer.sleeps, reader.consumer.probes(0));
-    assert_eq!(reader.next(1000 * MS), Got::Timeout);
-    let slept = reader.consumer.sleeps - slept;
-    let probed = reader.consumer.probes(0) - probed;
-    println!("an idle second: {slept} sleeps, {probed} lookups");
-    assert!(slept <= 45 && probed <= 23);
+    for live in [None, Some(eventfd())] {
+        let namespace = Namespace::new();
+        let publisher = namespace.publisher();
+        send(&publisher, A, "s", 0).unwrap();
+        let mut reader = namespace.consumer(false, &[A]);
+        reader.live = live;
+        reader.expect("s", 0);
+        let (slept, probed) = (reader.consumer.sleeps, reader.consumer.probes(0));
+        assert_eq!(reader.next(1000 * MS), Got::Timeout);
+        let slept = reader.consumer.sleeps - slept;
+        let probed = reader.consumer.probes(0) - probed;
+        println!("an idle second: {slept} sleeps, {probed} lookups");
+        assert!(slept <= 45 && probed <= 23);
+    }
 }
 
 /// A closed ring that keeps its name, as when its writer is killed while
@@ -431,13 +461,16 @@ fn one_reader_waits_on_127_rings_and_no_more() {
             send(&publisher, subject, "s", sequence).unwrap();
         }
     }));
-    let lags = (1..=100).map(|sequence| {
-        wanted.set(Some(sequence));
-        reader.next(1000 * MS).envelope().lag
-    });
-    let lags = lags.collect();
-    assert_eq!(reader.consumer.wake_mode(), ShmWakeMode::FutexWaitv);
-    assert!(median("the first and last of 127 rings", lags) < 5 * MS);
+    for (live, sequences) in [(None, 1..=100), (Some(eventfd()), 101..=200)] {
+        reader.live = live;
+        let lags = sequences.map(|sequence| {
+            wanted.set(Some(sequence));
+            reader.next(1000 * MS).envelope().lag
+        });
+        let lags = lags.collect();
+        assert_eq!(reader.consumer.wake_mode(), ShmWakeMode::FutexWaitv);
+        assert!(median("the first and last of 127 rings", lags) < 5 * MS);
+    }
 }
 
 /// How the writer of ring A gives way to the next.
@@ -454,9 +487,13 @@ enum TakeOver {
     DirectoryRemoved,
 }
 
+/// How a reader waits: whether it busy-polls, and whether it sleeps through
+/// the bridge.
+const WAITS: [(bool, bool); 3] = [(false, false), (false, true), (true, false)];
+
 /// Ring B's writer sends more than 1,000 frames a second, so the reader never
 /// sleeps for long. Ring A's must still be found.
-fn a_new_ring_is_found_beside_a_busy_one(how: TakeOver, busy_poll: bool) {
+fn a_new_ring_is_found_beside_a_busy_one(how: TakeOver, busy_poll: bool, bridged: bool) {
     let namespace = Namespace::with_children();
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -481,6 +518,7 @@ fn a_new_ring_is_found_beside_a_busy_one(how: TakeOver, busy_poll: bool) {
         });
 
         let mut reader = namespace.consumer(busy_poll, &[A, B]);
+        reader.live = bridged.then(eventfd);
         let mut seen: Vec<Envelope> = Vec::new();
         let mut from_b = 0;
         while !writer.is_finished() {
@@ -513,8 +551,8 @@ fn a_new_ring_is_found_beside_a_busy_one(how: TakeOver, busy_poll: bool) {
         );
         let worst = seen.iter().max_by_key(|envelope| envelope.lag).unwrap();
         println!(
-            "{how:?}, busy_poll {busy_poll}: {} frames of A and {from_b} of B at {rate:.0}/s, \
-             longest wait {:?} at {} {}",
+            "{how:?}, busy_poll {busy_poll}, bridged {bridged}: {} frames of A and {from_b} of B \
+             at {rate:.0}/s, longest wait {:?} at {} {}",
             seen.len(),
             worst.lag,
             worst.session,
@@ -584,43 +622,43 @@ fn write_and_give_way(namespace: &Namespace, how: TakeOver) -> (&'static str, u6
 
 #[test]
 fn a_restarted_writer_is_found_beside_a_busy_ring() {
-    for busy_poll in [false, true] {
-        a_new_ring_is_found_beside_a_busy_one(TakeOver::Restart, busy_poll);
+    for (busy_poll, bridged) in WAITS {
+        a_new_ring_is_found_beside_a_busy_one(TakeOver::Restart, busy_poll, bridged);
     }
 }
 
 #[test]
 fn a_killed_writers_successor_is_found_beside_a_busy_ring() {
-    for busy_poll in [false, true] {
-        a_new_ring_is_found_beside_a_busy_one(TakeOver::Killed, busy_poll);
+    for (busy_poll, bridged) in WAITS {
+        a_new_ring_is_found_beside_a_busy_one(TakeOver::Killed, busy_poll, bridged);
     }
 }
 
 #[test]
 fn a_slow_rotation_is_followed_beside_a_busy_ring() {
-    for busy_poll in [false, true] {
-        a_new_ring_is_found_beside_a_busy_one(TakeOver::SlowRotation, busy_poll);
+    for (busy_poll, bridged) in WAITS {
+        a_new_ring_is_found_beside_a_busy_one(TakeOver::SlowRotation, busy_poll, bridged);
     }
 }
 
 #[test]
 fn a_writer_killed_while_rotating_is_followed_beside_a_busy_ring() {
-    for busy_poll in [false, true] {
-        a_new_ring_is_found_beside_a_busy_one(TakeOver::KilledRotating, busy_poll);
+    for (busy_poll, bridged) in WAITS {
+        a_new_ring_is_found_beside_a_busy_one(TakeOver::KilledRotating, busy_poll, bridged);
     }
 }
 
 #[test]
 fn a_writer_whose_files_are_removed_makes_new_ones_and_loses_nothing() {
-    for busy_poll in [false, true] {
-        a_new_ring_is_found_beside_a_busy_one(TakeOver::FilesRemoved, busy_poll);
+    for (busy_poll, bridged) in WAITS {
+        a_new_ring_is_found_beside_a_busy_one(TakeOver::FilesRemoved, busy_poll, bridged);
     }
 }
 
 #[test]
 fn a_writer_whose_directory_is_removed_makes_it_again_and_loses_nothing() {
-    for busy_poll in [false, true] {
-        a_new_ring_is_found_beside_a_busy_one(TakeOver::DirectoryRemoved, busy_poll);
+    for (busy_poll, bridged) in WAITS {
+        a_new_ring_is_found_beside_a_busy_one(TakeOver::DirectoryRemoved, busy_poll, bridged);
     }
 }
 
@@ -984,11 +1022,7 @@ fn the_callers_own_descriptor_ends_the_wait() {
             if publisher.is_some() {
                 reader.expect("s", 0);
             }
-            // SAFETY: returns a new descriptor or -1.
-            let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-            assert_ne!(fd, -1);
-            // SAFETY: just made, and owned by nobody else.
-            let event = unsafe { OwnedFd::from_raw_fd(fd) };
+            let event = eventfd();
             let woken = AtomicBool::new(false);
             std::thread::scope(|scope| {
                 let waker = scope.spawn(|| {
@@ -1200,6 +1234,11 @@ fn rows_read_from_a_ring_are_those_the_batcher_sends_to_nats() {
     }
     batcher.flush();
     let batched = next_envelope(&mut reader);
+    // The two counts, then the rows and updates.
+    let after_header = |reader: &Reader| {
+        reader.consumer.frame().unwrap().payload[ENVELOPE_HEADER_BYTES - 6..].to_vec()
+    };
+    let batched_bytes = after_header(&reader);
     let sent = batcher.take_sent().pop().unwrap();
     let over_nats = parse_market_data_envelope(&sent).unwrap().unwrap();
     parity::assert_same(&batched, &over_nats);
@@ -1210,6 +1249,7 @@ fn rows_read_from_a_ring_are_those_the_batcher_sends_to_nats() {
     publisher.publish_rows(A, &meta, &rows()).unwrap();
     let in_rows = next_envelope(&mut reader);
     assert_eq!(in_rows.packet, batched.packet);
+    assert_eq!(after_header(&reader), batched_bytes);
     assert_eq!(in_rows.packet.unwrap().updates().len(), 5);
 }
 

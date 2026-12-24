@@ -21,7 +21,7 @@ pub(crate) struct ShmSubjectWriter(Infallible);
 impl ShmSubjectWriter {
     pub fn publish(
         &self,
-        _market: &Arc<RingMeta>,
+        _market: Option<&Arc<RingMeta>>,
         _fields: &FrameFields,
         _updates: &[LiveMarketDataUpdate],
         _rows: &[LiveBookRow],

@@ -30,6 +30,7 @@ pub(super) const WRITER_CLOSED_CLEAN: u32 = 2;
 const MAGIC: [u8; 8] = *b"MNTESHM1";
 const VERSION: u32 = 1;
 const META_AT: usize = 192;
+const MARKET_NAME: &str = "a ring's market name";
 const MAX_META_BYTES: usize = HEADER_BYTES - META_AT;
 
 const VERSION_AT: usize = 8;
@@ -101,16 +102,16 @@ impl RingMeta {
             &self.instrument,
             &self.channel,
         ] {
-            put_text(&mut out, text)?;
+            put_text(&mut out, MARKET_NAME, text)?;
         }
         match &self.market_type {
             Some(market_type) => {
                 out.push(1);
-                put_text(&mut out, market_type)?;
+                put_text(&mut out, MARKET_NAME, market_type)?;
             }
             None => out.push(0),
         }
-        put_text(&mut out, &self.publisher_session_id)?;
+        put_text(&mut out, MARKET_NAME, &self.publisher_session_id)?;
         ensure!(
             out.len() <= MAX_META_BYTES,
             "a ring's market takes {} bytes, more than {MAX_META_BYTES}",
@@ -138,8 +139,9 @@ impl RingMeta {
     }
 }
 
-fn put_text(out: &mut Vec<u8>, text: &str) -> Result<()> {
-    let len = u16::try_from(text.len()).context("a ring's market name is too long")?;
+/// Puts the text called `name` in errors, after its length.
+pub(super) fn put_text(out: &mut Vec<u8>, name: &str, text: &str) -> Result<()> {
+    let len = u16::try_from(text.len()).with_context(|| format!("{name} is too long"))?;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(text.as_bytes());
     Ok(())
@@ -324,7 +326,13 @@ pub(super) struct MappedRing {
 impl MappedRing {
     /// Lays a new ring out over zeroed, writable memory.
     pub fn create(memory: RingMemory, header: RingHeader, meta: RingMeta) -> Result<Self> {
-        check_ring_bytes_for(&memory, header.data_cap)?;
+        check_ring_bytes(header.data_cap)?;
+        ensure!(
+            memory.len == HEADER_BYTES + header.data_cap,
+            "a ring of {} bytes does not fit {} bytes of memory",
+            header.data_cap,
+            memory.len
+        );
         let page = encode_control_page(&header, &meta)?;
         // SAFETY: `memory` is at least a control page long, writable, and not
         // yet shared with anyone.
@@ -430,16 +438,6 @@ impl MappedRing {
     pub fn wakes(&self) -> bool {
         self.header.flags & RING_FLAG_WAKE_FUTEX != 0
     }
-}
-
-fn check_ring_bytes_for(memory: &RingMemory, data_cap: usize) -> Result<()> {
-    check_ring_bytes(data_cap)?;
-    ensure!(
-        memory.len == HEADER_BYTES + data_cap,
-        "a ring of {data_cap} bytes does not fit {} bytes of memory",
-        memory.len
-    );
-    Ok(())
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! The writing side: one ring per subject, replaced whenever its market or
 //! publisher session changes or somebody removes its file.
-use super::codec::{self, FrameFields};
+use super::codec::{self, ContentRow, FrameFields};
 use super::dir::{FileId, NamespaceDir, SHM_ROOT, start_ticks, stat_at};
 use super::futex;
 use super::layout::{
@@ -10,14 +10,14 @@ use super::layout::{
 use super::protocol::{FRAME_HEADER_BYTES, FrameKind, max_frame_bytes};
 use super::{ShmPublisherConfig, ShmWakeConfig, check_subject, now_unix_nanos};
 use crate::live_publish::{
-    LiveBookRow, LiveEnvelopeFields, LiveEnvelopeMeta, LiveMarketDataUpdate, LivePublishRow,
+    LiveEnvelopeFields, LiveEnvelopeMeta, LiveMarketDataUpdate, LivePublishRow,
 };
 use anyhow::{Context, Result, anyhow};
 use monte_core::InstrumentId;
-use std::borrow::Borrow;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::fmt;
+use std::iter;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -140,26 +140,16 @@ impl ShmPublisher {
         rows: &[LivePublishRow],
     ) -> Result<()> {
         const BOUNDARY: &LiveMarketDataUpdate = &LiveMarketDataUpdate::RowBoundary;
-        let is_delta = |update: Option<&LiveMarketDataUpdate>| {
-            matches!(update, Some(LiveMarketDataUpdate::BookDelta { .. }))
-        };
-        let mut updates = Vec::with_capacity(rows.iter().map(|row| row.updates.len() + 1).sum());
-        let mut contents = Vec::new();
-        for row in rows {
-            if is_delta(updates.last().copied()) && is_delta(row.updates.first()) {
-                updates.push(BOUNDARY);
-            }
-            let from = updates.len();
-            updates.extend(&row.updates);
-            if let Some(content) = row.content.as_ref().filter(|_| !row.updates.is_empty()) {
-                contents.push(LiveBookRow {
-                    from,
-                    to: updates.len(),
-                    content: content.clone(),
-                });
-            }
-        }
-        self.publish(subject, meta, &updates, &contents)
+        let updates = separated(rows)
+            .flat_map(|(apart, row)| apart.then_some(BOUNDARY).into_iter().chain(&row.updates));
+        let mut to = 0;
+        let contents = separated(rows).filter_map(move |(apart, row)| {
+            let from = to + usize::from(apart);
+            to = from + row.updates.len();
+            let content = row.content.as_ref()?;
+            Some(ContentRow { from, to, content })
+        });
+        self.publish(subject, meta, updates, contents)
     }
 
     /// Publishes one envelope.
@@ -169,24 +159,25 @@ impl ShmPublisher {
         meta: &LiveEnvelopeMeta,
         updates: &[LiveMarketDataUpdate],
     ) -> Result<()> {
-        self.publish(subject, meta, updates, &[])
+        self.publish(subject, meta, updates, iter::empty::<ContentRow<'_>>())
     }
 
-    fn publish<U: Borrow<LiveMarketDataUpdate>>(
+    fn publish<'a>(
         &self,
         subject: &str,
         meta: &LiveEnvelopeMeta,
-        updates: &[U],
-        rows: &[LiveBookRow],
+        updates: impl IntoIterator<Item = &'a LiveMarketDataUpdate>,
+        rows: impl IntoIterator<Item: Into<ContentRow<'a>>>,
     ) -> Result<()> {
+        let fields = LiveEnvelopeFields::from(meta).frame_fields();
         let writer = self.writer(subject)?;
         let mut writer = lock_writer(&writer);
-        let market = match &writer.open {
-            Some(open) if open.market.covers(meta) => Arc::clone(&open.market),
-            _ => Arc::new(RingMeta::new(subject, meta)),
+        let open = writer.open.as_ref();
+        let market = match open.is_some_and(|open| open.market.covers(meta)) {
+            true => None,
+            false => Some(Arc::new(RingMeta::new(subject, meta))),
         };
-        let fields = LiveEnvelopeFields::from(meta).frame_fields();
-        writer.publish(&market, &fields, updates, rows)?;
+        writer.publish(market.as_ref(), &fields, updates, rows)?;
         Ok(())
     }
 
@@ -222,6 +213,19 @@ impl ShmPublisher {
 
 pub(crate) fn lock_writer(writer: &SharedWriter) -> MutexGuard<'_, ShmSubjectWriter> {
     writer.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The rows that have updates, each with whether a boundary goes before it:
+/// between two rows' book deltas, which would else be one level batch.
+fn separated(rows: &[LivePublishRow]) -> impl Iterator<Item = (bool, &LivePublishRow)> {
+    let is_delta = |update| matches!(update, Some(&LiveMarketDataUpdate::BookDelta { .. }));
+    let mut after_delta = false;
+    let rows = rows.iter().filter(|row| !row.updates.is_empty());
+    rows.map(move |row| {
+        let apart = after_delta && is_delta(row.updates.first());
+        after_delta = is_delta(row.updates.last());
+        (apart, row)
+    })
 }
 
 /// A ring being written.
@@ -291,19 +295,19 @@ impl ShmSubjectWriter {
         })
     }
 
-    /// Publishes one envelope of `market`. An envelope that cannot be encoded
-    /// or is too long leaves a frame that says one is missing, so readers know.
-    pub fn publish<U: Borrow<LiveMarketDataUpdate>>(
+    /// Publishes one envelope of `market`, or of the open ring's if `None`. An
+    /// envelope that cannot be encoded or is too long leaves a frame that says
+    /// one is missing, so readers know.
+    pub fn publish<'a>(
         &mut self,
-        market: &Arc<RingMeta>,
+        market: Option<&Arc<RingMeta>>,
         fields: &FrameFields,
-        updates: &[U],
-        rows: &[LiveBookRow],
+        updates: impl IntoIterator<Item = &'a LiveMarketDataUpdate>,
+        rows: impl IntoIterator<Item: Into<ContentRow<'a>>>,
     ) -> Result<(), NoRing> {
         self.ready(market, Instant::now())?;
         let open = self.open.as_mut().expect("`ready` opened a ring");
         let longest = max_frame_bytes(open.ring.header.data_cap) - FRAME_HEADER_BYTES;
-        self.payload.clear();
         let encoded = codec::encode(&mut self.payload, &open.instrument, fields, updates, rows);
         let len = self.payload.len();
         let (kind, dropped) = match encoded {
@@ -346,7 +350,7 @@ impl ShmSubjectWriter {
     }
 
     /// Makes sure the open ring is `market`'s and is where readers find it.
-    fn ready(&mut self, market: &Arc<RingMeta>, now: Instant) -> Result<(), NoRing> {
+    fn ready(&mut self, market: Option<&Arc<RingMeta>>, now: Instant) -> Result<(), NoRing> {
         if let Some(open) = &mut self.open {
             let mut in_place = true;
             if now >= open.next_check_at || open.frames_until_check == 0 {
@@ -359,7 +363,8 @@ impl ShmSubjectWriter {
                 in_place = is_at(&self.ring_path, Some(open.id))
                     && is_at(&self.lock_path, self.lock.as_ref().map(|(_, id)| *id));
             }
-            let same_market = Arc::ptr_eq(&open.market, market) || open.market == *market;
+            let same_market = market
+                .is_none_or(|market| Arc::ptr_eq(&open.market, market) || open.market == *market);
             if in_place && same_market {
                 return Ok(());
             }
@@ -378,6 +383,8 @@ impl ShmSubjectWriter {
         {
             return Err(failure.error.clone());
         }
+        let market = market.or(self.open.as_ref().map(|open| &open.market));
+        let market = Arc::clone(market.expect("only an open ring's market goes unsaid"));
         match self.make_ring(market, now) {
             Ok(open) => {
                 self.failure = None;
@@ -434,7 +441,7 @@ impl ShmSubjectWriter {
         error
     }
 
-    fn make_ring(&mut self, market: &Arc<RingMeta>, now: Instant) -> Result<OpenRing, NoRing> {
+    fn make_ring(&mut self, market: Arc<RingMeta>, now: Instant) -> Result<OpenRing, NoRing> {
         let mut dir = self.shared.dir();
         dir.refresh()?;
         let lock_file = dir.stat(&self.lock_name).map_err(anyhow::Error::from)?;
@@ -468,13 +475,13 @@ impl ShmSubjectWriter {
                 ShmWakeConfig::None => 0,
             },
         };
-        let ring = MappedRing::create(memory, header, RingMeta::clone(market))?;
+        let ring = MappedRing::create(memory, header, RingMeta::clone(&market))?;
         let id = tmp.rename(&self.ring_name)?;
         Ok(OpenRing {
             ring,
             id,
-            instrument: codec::ring_instrument(market),
-            market: Arc::clone(market),
+            instrument: codec::ring_instrument(&market),
+            market,
             tail: 0,
             next_frame_seq: 0,
             next_check_at: now + CHECK_INTERVAL,

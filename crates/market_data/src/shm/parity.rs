@@ -703,7 +703,14 @@ mod tests {
         let fields = LiveEnvelopeFields::new(0, EVENT, RECEIVED).frame_fields();
         let encode = |update: LiveMarketDataUpdate| {
             let mut frame = Vec::new();
-            codec::encode(&mut frame, &identity.instrument, &fields, &[update], &[])
+            let no_rows: &[LiveBookRow] = &[];
+            codec::encode(
+                &mut frame,
+                &identity.instrument,
+                &fields,
+                &[update],
+                no_rows,
+            )
         };
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert!(encode(delta(bad, 1.0)).is_err());
