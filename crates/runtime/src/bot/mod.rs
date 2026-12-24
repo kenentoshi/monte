@@ -81,8 +81,9 @@ use feed_silence::{
 #[cfg(test)]
 use crate::build_strategy_engine_with_prod_strategy_id;
 pub use hooks::{
-    HOOK_TICK_INTERVAL, HookAction, HookTickContext, LiveExtensionHooks, LiveStatusSnapshot,
-    OpenOrderRef, ShutdownOutcome, TakeoverContext, TakeoverOutcome, TakeoverTrigger,
+    DualTakeover, HOOK_TICK_INTERVAL, HookAction, HookTickContext, LiveExtensionHooks,
+    LiveStatusSnapshot, OpenOrderRef, ShutdownOutcome, TakeoverContext, TakeoverOutcome,
+    TakeoverTrigger, TakeoverVenue,
 };
 use hooks::{HookHost, SharedHooks, with_hooks};
 #[cfg(test)]
