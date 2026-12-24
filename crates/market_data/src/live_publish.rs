@@ -184,7 +184,7 @@ fn publish_to_ring(
         Some(writer) => writer,
         None => ring.insert(shm.writer(&header.subject)?),
     };
-    shm::lock_writer(writer).publish(&header.ring, &fields.frame_fields(), updates, rows)
+    shm::lock_writer(writer).publish(Some(&header.ring), &fields.frame_fields(), updates, rows)
 }
 
 /// The rings that `MARKET_DATA_SHM_URL` names, if it is set, of

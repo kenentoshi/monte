@@ -4,6 +4,7 @@
 //! calls. A ring's wake word is shared between processes; the bridge thread's
 //! own control word is private to this one.
 use std::io;
+use std::ptr;
 use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 
@@ -48,20 +49,42 @@ impl WaitWord {
 ///
 /// The words must stay mapped until this returns.
 pub(super) fn wait_any(words: &[WaitWord]) -> io::Result<usize> {
+    wait_any_until(words, ptr::null())
+}
+
+/// [`wait_any`] for up to `timeout`, then failing with `ETIMEDOUT`.
+pub(super) fn wait_any_timeout(words: &[WaitWord], timeout: Duration) -> io::Result<usize> {
+    let mut until = timespec(Duration::ZERO);
+    // SAFETY: the kernel fills `until`, a live timespec. It has this clock.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut until) };
+    let now = Duration::new(until.tv_sec as u64, until.tv_nsec as u32);
+    until = timespec(now.saturating_add(timeout));
+    wait_any_until(words, &raw const until)
+}
+
+/// Waits until `until` on the monotonic clock, or for good if it is null.
+fn wait_any_until(words: &[WaitWord], until: *const libc::timespec) -> io::Result<usize> {
     // SAFETY: `words` is a live array of the kernel's struct; the kernel only
-    // reads it and the words it points at, and reports a bad address as an
-    // error.
+    // reads it, the words it points at, and `until`, and reports a bad address
+    // as an error.
     let result = unsafe {
         libc::syscall(
             libc::SYS_futex_waitv,
             words.as_ptr(),
             words.len() as libc::c_uint,
             0 as libc::c_uint,
-            std::ptr::null::<libc::timespec>(),
+            until,
             libc::CLOCK_MONOTONIC,
         )
     };
     usize::try_from(result).map_err(|_| io::Error::last_os_error())
+}
+
+fn timespec(span: Duration) -> libc::timespec {
+    libc::timespec {
+        tv_sec: span.as_secs().min(i64::MAX as u64) as libc::time_t,
+        tv_nsec: span.subsec_nanos() as libc::c_long,
+    }
 }
 
 /// Whether the kernel has `futex_waitv` (Linux 5.16).
@@ -83,7 +106,7 @@ fn futex(word: &AtomicU32, operation: libc::c_int, value: u32) {
             word.as_ptr(),
             operation,
             value,
-            std::ptr::null::<libc::timespec>(),
+            ptr::null::<libc::timespec>(),
         )
     };
 }
@@ -106,10 +129,7 @@ pub(super) fn wait_private(word: &AtomicU32, expected: u32) {
 /// Waits up to `timeout`, at nanosecond resolution, for one of `fds`. A signal
 /// ends the wait like the timeout does.
 pub(super) fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
-    let timeout = libc::timespec {
-        tv_sec: timeout.as_secs().min(i64::MAX as u64) as libc::time_t,
-        tv_nsec: timeout.subsec_nanos() as libc::c_long,
-    };
+    let timeout = timespec(timeout);
     // SAFETY: `fds` is a live slice of pollfd for the call, and `timeout` a
     // live timespec; no signal mask is passed.
     let ready = unsafe {
@@ -117,7 +137,7 @@ pub(super) fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()
             fds.as_mut_ptr(),
             fds.len() as libc::nfds_t,
             &raw const timeout,
-            std::ptr::null(),
+            ptr::null(),
         )
     };
     if ready >= 0 {

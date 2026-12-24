@@ -11,10 +11,10 @@
 //! updates, each a tag, a byte of flags, and the fields its flags allow.
 //! Nothing is ever cut to fit: a count or length too large for its field is an
 //! error, and the writer then sends a frame that says an envelope is missing.
-use super::layout::RingMeta;
+use super::layout::{RingMeta, put_text};
 use crate::instrument_metadata::InstrumentMetadataCatalog;
 use crate::live_consume::{EnvelopeMeta, ParsedEnvelope};
-use crate::live_publish::{LiveBookLevel, LiveBookRow, LiveMarketDataUpdate, LiveSide};
+use crate::live_publish::{LiveBookRow, LiveMarketDataUpdate, LiveSide};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{
@@ -27,11 +27,14 @@ use monte_feed::{
     OwnerBand, ScalarUpdate, TradeUpdate,
 };
 use smallvec::SmallVec;
-use std::borrow::Borrow;
 
 /// The bytes before the content rows.
 pub(super) const ENVELOPE_HEADER_BYTES: usize = 56;
 const PUBLISHED_TS_AT: usize = 32;
+const ROW_COUNT_AT: usize = 50;
+const UPDATE_COUNT_AT: usize = 52;
+/// A level without an order count: its price, then its quantity.
+const LEVEL_BYTES: usize = 16;
 
 const HAS_SOURCE_SEQ: u16 = 1;
 
@@ -80,47 +83,64 @@ pub(crate) struct FrameFields {
     pub source_sequence: Option<i64>,
 }
 
-/// Appends an envelope to `out`, which the caller clears, for
-/// [`stamp_published`] to put a time on. On an error, what was appended is not
-/// an envelope.
-pub(super) fn encode<U: Borrow<LiveMarketDataUpdate>>(
+/// A [`LiveBookRow`] whose content is somebody else's.
+pub(crate) struct ContentRow<'a> {
+    pub from: usize,
+    pub to: usize,
+    pub content: &'a BookContent,
+}
+
+impl<'a> From<&'a LiveBookRow> for ContentRow<'a> {
+    fn from(row: &'a LiveBookRow) -> Self {
+        Self {
+            from: row.from,
+            to: row.to,
+            content: &row.content,
+        }
+    }
+}
+
+/// Makes `out` an envelope, for [`stamp_published`] to put a time on. On an
+/// error, what it holds is not one.
+pub(super) fn encode<'a>(
     out: &mut Vec<u8>,
     ring_instrument: &InstrumentId,
     fields: &FrameFields,
-    updates: &[U],
-    rows: &[LiveBookRow],
+    updates: impl IntoIterator<Item = &'a LiveMarketDataUpdate>,
+    rows: impl IntoIterator<Item: Into<ContentRow<'a>>>,
 ) -> Result<()> {
-    let row_count = u16::try_from(rows.len()).context("too many book content rows")?;
-    let update_count = u32::try_from(updates.len()).context("too many updates")?;
-    let env_flags = if fields.source_sequence.is_some() {
-        HAS_SOURCE_SEQ
-    } else {
-        0
-    };
-    out.reserve(ENVELOPE_HEADER_BYTES + updates.len() * 32);
-    put_u64(out, fields.publisher_sequence);
-    put_u64(out, fields.event_ts_ns);
-    put_u64(out, fields.received_ts_ns);
-    put_u64(out, fields.normalized_ts_ns);
-    put_u64(out, 0);
+    out.clear();
+    for value in [
+        fields.publisher_sequence,
+        fields.event_ts_ns,
+        fields.received_ts_ns,
+        fields.normalized_ts_ns,
+        0,
+    ] {
+        put_u64(out, value);
+    }
+    let env_flags = u16::from(fields.source_sequence.is_some()) * HAS_SOURCE_SEQ;
     out.extend_from_slice(&fields.source_sequence.unwrap_or(0).to_le_bytes());
     out.extend_from_slice(&env_flags.to_le_bytes());
-    out.extend_from_slice(&row_count.to_le_bytes());
-    put_u32(out, update_count);
+    // The two counts, once known.
+    out.extend_from_slice(&[0; 6]);
+    let mut row_count = 0_u16;
     for row in rows {
-        put_u32(
-            out,
-            u32::try_from(row.from).context("a book row starts too late")?,
-        );
-        put_u32(
-            out,
-            u32::try_from(row.to).context("a book row ends too late")?,
-        );
-        put_content(out, &row.content)?;
+        let row: ContentRow<'_> = row.into();
+        row_count = row_count
+            .checked_add(1)
+            .context("too many book content rows")?;
+        put_len(out, row.from, "a book row starts too late")?;
+        put_len(out, row.to, "a book row ends too late")?;
+        put_content(out, row.content)?;
     }
+    let mut update_count = 0_u32;
     for update in updates {
-        put_update(out, ring_instrument, update.borrow())?;
+        update_count = update_count.checked_add(1).context("too many updates")?;
+        put_update(out, ring_instrument, update)?;
     }
+    out[ROW_COUNT_AT..UPDATE_COUNT_AT].copy_from_slice(&row_count.to_le_bytes());
+    out[UPDATE_COUNT_AT..ENVELOPE_HEADER_BYTES].copy_from_slice(&update_count.to_le_bytes());
     Ok(())
 }
 
@@ -132,17 +152,17 @@ pub(super) fn stamp_published(payload: &mut [u8], published_ts_ns: u64) {
 
 /// When a payload was published, if it is long enough to say.
 pub(super) fn published_ts_ns(payload: &[u8]) -> Option<u64> {
-    let header = payload.get(..ENVELOPE_HEADER_BYTES)?;
-    let bytes = header[PUBLISHED_TS_AT..PUBLISHED_TS_AT + 8].try_into();
-    Some(u64::from_le_bytes(bytes.expect("eight bytes")))
+    header_u64(payload, PUBLISHED_TS_AT)
 }
 
 /// The envelope sequence a payload holds, if it is long enough to say.
 pub(super) fn publisher_sequence(payload: &[u8]) -> Option<u64> {
-    let header = payload.get(..ENVELOPE_HEADER_BYTES)?;
-    Some(u64::from_le_bytes(
-        header[..8].try_into().expect("eight bytes"),
-    ))
+    header_u64(payload, 0)
+}
+
+fn header_u64(payload: &[u8], at: usize) -> Option<u64> {
+    let (header, _) = payload.split_first_chunk::<ENVELOPE_HEADER_BYTES>()?;
+    header[at..].first_chunk().copied().map(u64::from_le_bytes)
 }
 
 fn put_u32(out: &mut Vec<u8>, value: u32) {
@@ -153,16 +173,20 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn put_finite(out: &mut Vec<u8>, name: &str, value: f64) -> Result<()> {
-    ensure!(value.is_finite(), "{name} must be finite, not {value}");
-    put_u64(out, value.to_bits());
+fn put_u64_if(out: &mut Vec<u8>, value: Option<u64>) {
+    if let Some(value) = value {
+        put_u64(out, value);
+    }
+}
+
+fn put_len(out: &mut Vec<u8>, len: usize, too_long: &'static str) -> Result<()> {
+    put_u32(out, u32::try_from(len).context(too_long)?);
     Ok(())
 }
 
-fn put_text(out: &mut Vec<u8>, name: &str, text: &str) -> Result<()> {
-    let len = u16::try_from(text.len()).with_context(|| format!("{name} is too long"))?;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
+fn put_finite(out: &mut Vec<u8>, name: &str, value: f64) -> Result<()> {
+    ensure!(value.is_finite(), "{name} must be finite, not {value}");
+    put_u64(out, value.to_bits());
     Ok(())
 }
 
@@ -203,25 +227,31 @@ fn put_content(out: &mut Vec<u8>, content: &BookContent) -> Result<()> {
     Ok(())
 }
 
-fn put_level_counts(out: &mut Vec<u8>, bids: usize, asks: usize) -> Result<()> {
-    put_u32(out, u32::try_from(bids).context("too many bids")?);
-    put_u32(out, u32::try_from(asks).context("too many asks")?);
-    Ok(())
-}
-
-fn put_level(
+/// Puts both sides' levels, each of which `parts` gives as its price,
+/// quantity, and order count.
+fn put_levels<L>(
     out: &mut Vec<u8>,
-    price: f64,
-    quantity: f64,
+    bids: &[L],
+    asks: &[L],
     has_counts: bool,
-    order_count: Option<u32>,
+    parts: impl Fn(&L) -> (f64, f64, Option<u32>),
 ) -> Result<()> {
-    put_finite(out, "a level's price", price)?;
-    put_finite(out, "a level's quantity", quantity)?;
-    if has_counts {
-        out.push(u8::from(order_count.is_some()));
-        if let Some(order_count) = order_count {
-            put_u32(out, order_count);
+    put_len(out, bids.len(), "too many bids")?;
+    put_len(out, asks.len(), "too many asks")?;
+    out.reserve((bids.len() + asks.len()) * LEVEL_BYTES);
+    for (price, quantity, order_count) in bids.iter().chain(asks).map(parts) {
+        if !(price.is_finite() && quantity.is_finite()) {
+            put_finite(out, "a level's price", price)?;
+            put_finite(out, "a level's quantity", quantity)?;
+        }
+        // Both at once: a whole book has thousands of levels.
+        let level = u128::from(quantity.to_bits()) << 64 | u128::from(price.to_bits());
+        out.extend_from_slice(&level.to_le_bytes());
+        if has_counts {
+            out.push(u8::from(order_count.is_some()));
+            if let Some(order_count) = order_count {
+                put_u32(out, order_count);
+            }
         }
     }
     Ok(())
@@ -253,9 +283,7 @@ fn put_update(
             if let Some(qty_before) = qty_before {
                 put_finite(out, "a delta's earlier quantity", *qty_before)?;
             }
-            if let Some(level) = level {
-                put_u64(out, *level);
-            }
+            put_u64_if(out, *level);
         }
         LiveMarketDataUpdate::BookSnapshot { bids, asks } => {
             let has_counts = bids
@@ -264,15 +292,9 @@ fn put_update(
                 .any(|level| level.order_count.is_some());
             out.push(TAG_BOOK_SNAPSHOT);
             out.push(flag(has_counts, SNAPSHOT_HAS_ORDER_COUNTS));
-            put_level_counts(out, bids.len(), asks.len())?;
-            for LiveBookLevel {
-                price,
-                quantity,
-                order_count,
-            } in bids.iter().chain(asks)
-            {
-                put_level(out, *price, *quantity, has_counts, *order_count)?;
-            }
+            put_levels(out, bids, asks, has_counts, |level| {
+                (level.price, level.quantity, level.order_count)
+            })?;
         }
         LiveMarketDataUpdate::Trade {
             side,
@@ -301,9 +323,7 @@ fn put_update(
             out.push(TAG_SCALAR);
             out.push(flag(value.is_some(), SCALAR_HAS_VALUE));
             put_text(out, "a scalar's key", key)?;
-            if let Some(value) = value {
-                put_u64(out, value.to_bits());
-            }
+            put_u64_if(out, value.map(f64::to_bits));
         }
         // A consumer drops the message and keeps only that it ends a run of
         // deltas.
@@ -320,50 +340,36 @@ fn put_whole(
     ring_instrument: &InstrumentId,
     update: &MarketDataUpdate,
 ) -> Result<()> {
-    if plain_header(&update.header, ring_instrument) {
-        match &update.payload {
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::Binance(trade))
-                if plain_trade(&update.header, &trade.trade_update) =>
-            {
+    let header = &update.header;
+    if plain_header(header, ring_instrument) {
+        let trade = match &update.payload {
+            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::Binance(trade)) => {
                 let said = tristate(trade.buyer_is_maker) << FIRST_TRISTATE_SHIFT;
-                put_typed_trade(
-                    out,
-                    TAG_BINANCE_TRADE,
-                    said,
-                    &update.header,
-                    &trade.trade_update,
-                );
-                return Ok(());
+                Some((TAG_BINANCE_TRADE, said, &trade.trade_update))
             }
-            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::Bybit(trade))
-                if plain_trade(&update.header, &trade.trade_update) =>
-            {
+            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::Bybit(trade)) => {
                 let said = tristate(trade.block_trade) << FIRST_TRISTATE_SHIFT
                     | tristate(trade.rpi) << SECOND_TRISTATE_SHIFT;
-                put_typed_trade(
-                    out,
-                    TAG_BYBIT_TRADE,
-                    said,
-                    &update.header,
-                    &trade.trade_update,
-                );
-                return Ok(());
+                Some((TAG_BYBIT_TRADE, said, &trade.trade_update))
             }
-            MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snapshot))
-                if plain_snapshot(&update.header, snapshot) =>
-            {
-                return put_recorder_snapshot(out, &update.header, snapshot);
+            MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snapshot)) => {
+                if let Some(has_counts) = plain_snapshot(header, snapshot) {
+                    return put_recorder_snapshot(out, header, snapshot, has_counts);
+                }
+                None
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some((tag, said, trade)) = trade
+            && plain_trade(header, trade)
+        {
+            put_typed_trade(out, tag, said, header, trade);
+            return Ok(());
         }
     }
     let json = serde_json::to_vec(update).context("cannot serialize a whole update")?;
-    out.push(TAG_UPDATE_JSON);
-    out.push(0);
-    put_u32(
-        out,
-        u32::try_from(json.len()).context("a whole update is too long")?,
-    );
+    out.extend_from_slice(&[TAG_UPDATE_JSON, 0]);
+    put_len(out, json.len(), "a whole update is too long")?;
     out.extend_from_slice(&json);
     Ok(())
 }
@@ -388,19 +394,26 @@ fn plain_trade(header: &MarketUpdateHeader, trade: &TradeUpdate) -> bool {
         && trade.size.is_finite()
 }
 
-fn plain_snapshot(header: &MarketUpdateHeader, snapshot: &BookSnapshot) -> bool {
-    recorder_event(&header.source_event_type).is_some()
-        && snapshot.timestamp == header.timestamp_ns
-        && snapshot.instrument == header.instrument
-        && snapshot.curves.is_none()
-        && snapshot.bids.iter().chain(&snapshot.asks).all(|level| {
-            let quantity = level.quantity();
-            level.price.is_finite()
-                && quantity.is_finite()
-                && *level
-                    == FeedBookLevel::aggregate(level.price, quantity)
-                        .with_order_count(level.order_count)
-        })
+/// Whether any level of the snapshot has an order count, or `None` if the
+/// typed tag cannot give the snapshot back.
+fn plain_snapshot(header: &MarketUpdateHeader, snapshot: &BookSnapshot) -> Option<bool> {
+    recorder_event(&header.source_event_type)?;
+    if snapshot.timestamp != header.timestamp_ns
+        || snapshot.instrument != header.instrument
+        || snapshot.curves.is_some()
+    {
+        return None;
+    }
+    let mut levels = snapshot.bids.iter().chain(&snapshot.asks);
+    levels.try_fold(false, |has_counts, level| {
+        let quantity = level.quantity();
+        let plain = level.price.is_finite()
+            && quantity.is_finite()
+            && *level
+                == FeedBookLevel::aggregate(level.price, quantity)
+                    .with_order_count(level.order_count);
+        plain.then_some(has_counts | level.order_count.is_some())
+    })
 }
 
 /// Which of the two snapshot events this is: `false` for the venue's, `true`
@@ -430,21 +443,16 @@ fn put_typed_trade(
     put_u64(out, header.timestamp_ns);
     put_u64(out, trade.price.to_bits());
     put_u64(out, trade.size.to_bits());
-    if let Some(venue_ts_ns) = header.venue_timestamp_ns {
-        put_u64(out, venue_ts_ns);
-    }
-    if let Some(venue_ts_ns) = trade.venue_timestamp_ns {
-        put_u64(out, venue_ts_ns);
-    }
+    put_u64_if(out, header.venue_timestamp_ns);
+    put_u64_if(out, trade.venue_timestamp_ns);
 }
 
 fn put_recorder_snapshot(
     out: &mut Vec<u8>,
     header: &MarketUpdateHeader,
     snapshot: &BookSnapshot,
+    has_counts: bool,
 ) -> Result<()> {
-    let levels = || snapshot.bids.iter().chain(&snapshot.asks);
-    let has_counts = levels().any(|level| level.order_count.is_some());
     out.push(TAG_RECORDER_SNAPSHOT);
     out.push(
         flag(has_counts, SNAPSHOT_HAS_ORDER_COUNTS)
@@ -456,34 +464,21 @@ fn put_recorder_snapshot(
             | flag(header.book_content.is_some(), SNAPSHOT_HAS_CONTENT),
     );
     put_u64(out, header.timestamp_ns);
-    if let Some(venue_ts_ns) = header.venue_timestamp_ns {
-        put_u64(out, venue_ts_ns);
-    }
+    put_u64_if(out, header.venue_timestamp_ns);
     if let Some(content) = &header.book_content {
         put_content(out, content)?;
     }
-    put_level_counts(out, snapshot.bids.len(), snapshot.asks.len())?;
-    for level in levels() {
-        put_level(
-            out,
-            level.price,
-            level.quantity(),
-            has_counts,
-            level.order_count,
-        )?;
-    }
-    Ok(())
+    put_levels(out, &snapshot.bids, &snapshot.asks, has_counts, |level| {
+        (level.price, level.quantity(), level.order_count)
+    })
 }
 
 /// What every envelope of a ring shares, worked out once when a reader opens
 /// the ring.
 pub(super) struct RingIdentity {
     pub instrument: InstrumentId,
-    exchange: String,
-    feed_id: String,
-    channel: String,
-    market_type: Option<String>,
-    publisher_session_id: String,
+    /// Every envelope's, less its sequence and times.
+    meta: EnvelopeMeta,
     /// Or why it is not known, which fails every envelope with an update, as
     /// it does over NATS.
     quantity_multiplier: std::result::Result<f64, String>,
@@ -499,15 +494,23 @@ impl RingIdentity {
             .and_then(|catalog| catalog.quantity_multiplier(instrument.as_str()))
             .map_err(|error| format!("{error:#}"));
         Self {
-            exchange: meta.exchange.to_ascii_uppercase(),
-            feed_id: format!(
-                "{}.{}",
-                crate::live_publish::envelope_instrument_id(&meta.exchange, &meta.instrument),
-                meta.channel
-            ),
-            channel: meta.channel.clone(),
-            market_type: meta.market_type.clone(),
-            publisher_session_id: meta.publisher_session_id.clone(),
+            meta: EnvelopeMeta {
+                feed_id: format!(
+                    "{}.{}",
+                    crate::live_publish::envelope_instrument_id(&meta.exchange, &meta.instrument),
+                    meta.channel
+                ),
+                exchange: meta.exchange.to_ascii_uppercase(),
+                instrument: instrument.clone(),
+                channel: meta.channel.clone(),
+                market_type: meta.market_type.clone(),
+                publisher_sequence: None,
+                publisher_session_id: Some(meta.publisher_session_id.clone()),
+                event_ts_ns: None,
+                received_ts_ns: None,
+                normalized_ts_ns: None,
+                published_ts_ns: None,
+            },
             quantity_multiplier,
             seq_gated: source.trades_lead_the_book_by_sequence(),
             is_onchain: source.is_onchain(),
@@ -525,6 +528,15 @@ pub(super) fn ring_instrument(meta: &RingMeta) -> InstrumentId {
 
 /// Reads the envelope in a frame of the ring `identity` describes.
 pub(super) fn decode(payload: &[u8], identity: &RingIdentity) -> Result<ParsedEnvelope> {
+    decode_with(payload, identity, |_| {})
+}
+
+/// [`decode`], calling `each_tag` with the tag of every update.
+fn decode_with(
+    payload: &[u8],
+    identity: &RingIdentity,
+    mut each_tag: impl FnMut(u8),
+) -> Result<ParsedEnvelope> {
     let mut input = Input(payload);
     let publisher_sequence = input.u64()?;
     let event_ts_ns = input.u64()?;
@@ -558,24 +570,21 @@ pub(super) fn decode(payload: &[u8], identity: &RingIdentity) -> Result<ParsedEn
         run: Vec::new(),
         updates: Vec::new(),
     };
-    for index in 0..update_count {
-        builder.take(index as usize, input.update(identity)?, input.0.len());
+    for index in 0..update_count as usize {
+        let [tag, flags] = input.array()?;
+        each_tag(tag);
+        builder.take(index, tag, flags, &mut input)?;
     }
     builder.flush_run(update_count as usize);
     ensure!(input.0.is_empty(), "a market data frame has trailing bytes");
 
     let meta = EnvelopeMeta {
-        feed_id: identity.feed_id.clone(),
-        exchange: identity.exchange.clone(),
-        instrument: identity.instrument.clone(),
-        channel: identity.channel.clone(),
-        market_type: identity.market_type.clone(),
         publisher_sequence: Some(publisher_sequence),
-        publisher_session_id: Some(identity.publisher_session_id.clone()),
         event_ts_ns: Some(event_ts_ns),
         received_ts_ns: Some(received_ts_ns),
         normalized_ts_ns: Some(normalized_ts_ns),
         published_ts_ns: Some(published_ts_ns),
+        ..identity.meta.clone()
     };
     let updates = builder.updates;
     let Some(first) = updates.first() else {
@@ -601,37 +610,6 @@ pub(super) fn decode(payload: &[u8], identity: &RingIdentity) -> Result<ParsedEn
 /// `(from, to, content)`, whose content the update it describes takes.
 type ContentRows = SmallVec<[(u32, u32, Option<Box<BookContent>>); 4]>;
 
-/// One decoded update, before the envelope's own times are put on it.
-enum Item {
-    Delta {
-        side: Side,
-        price: f64,
-        qty_before: Option<f64>,
-        qty_after: f64,
-        level: Option<u64>,
-    },
-    Snapshot {
-        bids: Vec<FeedBookLevel>,
-        asks: Vec<FeedBookLevel>,
-    },
-    Trade {
-        side: Side,
-        price: f64,
-        quantity: f64,
-        trade_id: Option<u64>,
-        /// The core sequence in an Atlas trade ID.
-        core_sequence: Option<u64>,
-        venue_ts_ns: Option<Timestamp>,
-    },
-    Scalar {
-        key: String,
-        value: Option<f64>,
-    },
-    /// Ends a run of deltas and is nothing itself.
-    Boundary,
-    Whole(Box<MarketDataUpdate>),
-}
-
 /// Builds the updates of one envelope the way `live_consume` does: a run of
 /// deltas is one level batch, and anything else ends the run.
 struct Builder<'a> {
@@ -645,84 +623,89 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Takes the update at `index`, with `bytes_left` of the frame after it.
-    fn take(&mut self, index: usize, item: Item, bytes_left: usize) {
-        let timestamp_ns = self.timestamp_ns;
-        let instrument = &self.identity.instrument;
-        let mut update = match item {
-            Item::Delta {
-                side,
-                price,
-                qty_before,
-                qty_after,
-                level,
-            } => {
-                let mut update = BookUpdate::new(
-                    timestamp_ns,
-                    side,
-                    price,
-                    qty_before.unwrap_or(0.0),
-                    qty_after,
-                );
-                if let Some(level) = level {
+    /// Reads the update at `index`, past its tag and flags, from `input`.
+    fn take(&mut self, index: usize, tag: u8, flags: u8, input: &mut Input<'_>) -> Result<()> {
+        let identity = self.identity;
+        let (timestamp_ns, instrument) = (self.timestamp_ns, &identity.instrument);
+        let has = |flag: u8| flags & flag != 0;
+        let side = if has(SELL) { Side::Sell } else { Side::Buy };
+        let mut update = match tag {
+            TAG_BOOK_DELTA => {
+                let (price, qty_after) = (input.f64()?, input.f64()?);
+                let qty_before = input.f64_if(has(DELTA_HAS_QTY_BEFORE))?.unwrap_or(0.0);
+                let mut update = BookUpdate::new(timestamp_ns, side, price, qty_before, qty_after);
+                if let Some(level) = input.u64_if(has(DELTA_HAS_LEVEL))? {
                     update = update.with_level(level as usize);
                 }
                 if self.run.is_empty() {
                     // The shortest delta takes 18 bytes.
-                    self.run.reserve_exact(1 + (bytes_left / 18).min(256));
+                    self.run.reserve(1 + (input.0.len() / 18).min(256));
                 }
                 self.run.push(update);
-                return;
+                return Ok(());
             }
-            Item::Boundary => return self.flush_run(index),
-            Item::Snapshot { bids, asks } => {
-                let mut update = MarketDataUpdate::book_snapshot(BookSnapshot::new(
-                    timestamp_ns,
-                    instrument.clone(),
-                    bids,
-                    asks,
-                ));
+            // Ends a run of deltas and is nothing itself.
+            TAG_STATUS | TAG_ROW_BOUNDARY => {
+                self.flush_run(index);
+                return Ok(());
+            }
+            TAG_BOOK_SNAPSHOT => {
+                let (bids, asks) = input.sides(has(SNAPSHOT_HAS_ORDER_COUNTS))?;
+                let snapshot = BookSnapshot::new(timestamp_ns, instrument.clone(), bids, asks);
+                let mut update = MarketDataUpdate::book_snapshot(snapshot);
                 update.header.book_content = self.content(index, index + 1);
-                if self.identity.seq_gated {
-                    update.header.source_sequence = self.source_sequence;
-                    update.header.venue_timestamp_ns = self.venue_ts_ns;
-                }
+                self.stamp(&mut update.header, None);
                 update
             }
-            Item::Trade {
-                side,
-                price,
-                quantity,
-                trade_id,
-                core_sequence,
-                venue_ts_ns,
-            } => {
-                let mut update = MarketDataUpdate::trade_update(
-                    instrument.clone(),
-                    TradeUpdate::new(timestamp_ns, side, price, quantity)
-                        .with_venue_time(venue_ts_ns)
-                        .with_trade_id(trade_id),
-                );
-                if self.identity.seq_gated {
-                    update.header.source_sequence = core_sequence.or(self.source_sequence);
-                    update.header.venue_timestamp_ns = self.venue_ts_ns;
+            TAG_TRADE => {
+                let (price, quantity) = (input.f64()?, input.f64()?);
+                let (mut trade_id, mut core_sequence) = (None, None);
+                if has(TRADE_HAS_ID) {
+                    let id = input.text()?;
+                    trade_id = id.parse().ok();
+                    if identity.seq_gated {
+                        core_sequence = crate::atlas::parse_trade_core_seq(id);
+                    }
                 }
+                // A time before 1970 reads as one far too late, and is none.
+                let venue_ts_ms = input.u64_if(has(TRADE_HAS_VENUE_MS))?;
+                let trade = TradeUpdate::new(timestamp_ns, side, price, quantity)
+                    .with_venue_time(venue_ts_ms.and_then(|ms| ms.checked_mul(1_000_000)))
+                    .with_trade_id(trade_id);
+                let mut update = MarketDataUpdate::trade_update(instrument.clone(), trade);
+                self.stamp(&mut update.header, core_sequence);
                 update
             }
-            Item::Scalar { key, value } => MarketDataUpdate::scalar_update(ScalarUpdate::new(
-                timestamp_ns,
-                instrument.clone(),
-                key,
-                value,
-            )),
-            Item::Whole(update) => *update,
+            TAG_SCALAR => {
+                let key = input.text()?.to_owned();
+                let value = input.f64_if(has(SCALAR_HAS_VALUE))?;
+                let scalar = ScalarUpdate::new(timestamp_ns, instrument.clone(), key, value);
+                MarketDataUpdate::scalar_update(scalar)
+            }
+            TAG_BINANCE_TRADE | TAG_BYBIT_TRADE => input.typed_trade(tag, flags, side, identity)?,
+            TAG_RECORDER_SNAPSHOT => input.recorder_snapshot(flags, identity)?,
+            TAG_UPDATE_JSON => {
+                let len = input.u32()? as usize;
+                serde_json::from_slice(input.bytes(len)?).context("invalid MarketDataUpdate")?
+            }
+            other => bail!("unknown update tag {other}"),
         };
         self.flush_run(index);
-        if self.identity.is_onchain {
+        if identity.is_onchain {
             // An on-chain recorder stamps whole updates with block time.
             update.set_timestamp(timestamp_ns);
         }
         self.updates.push(update);
+        Ok(())
+    }
+
+    /// Puts the envelope's sequence, unless the update has its own, and venue
+    /// time on an update of a venue that needs them.
+    fn stamp(&self, header: &mut MarketUpdateHeader, sequence: Option<u64>) {
+        if self.identity.seq_gated {
+            header.source_sequence = sequence.or(self.source_sequence);
+            header.venue_timestamp_ns = self.venue_ts_ns;
+        }
     }
 
     /// Ends the run of deltas before the update at `end`.
@@ -736,10 +719,7 @@ impl Builder<'_> {
             MultiLevelBookUpdate::new(self.timestamp_ns, std::mem::take(&mut self.run)),
         );
         update.header.book_content = content;
-        if self.identity.seq_gated {
-            update.header.source_sequence = self.source_sequence;
-            update.header.venue_timestamp_ns = self.venue_ts_ns;
-        }
+        self.stamp(&mut update.header, None);
         self.updates.push(update);
     }
 
@@ -754,6 +734,8 @@ impl Builder<'_> {
         row.2.take_if(|_| row.1 as usize == to)
     }
 }
+
+const NOT_FINITE: &str = "a market data frame holds a number that is not finite";
 
 /// The rest of a payload.
 struct Input<'a>(&'a [u8]);
@@ -796,10 +778,7 @@ impl Input<'_> {
 
     fn f64(&mut self) -> Result<f64> {
         let value = f64::from_bits(self.u64()?);
-        ensure!(
-            value.is_finite(),
-            "a market data frame holds a number that is not finite"
-        );
+        ensure!(value.is_finite(), NOT_FINITE);
         Ok(value)
     }
 
@@ -811,6 +790,10 @@ impl Input<'_> {
 
     fn u64_if(&mut self, present: bool) -> Result<Option<u64>> {
         present.then(|| self.u64()).transpose()
+    }
+
+    fn f64_if(&mut self, present: bool) -> Result<Option<f64>> {
+        present.then(|| self.f64()).transpose()
     }
 
     fn content(&mut self) -> Result<BookContent> {
@@ -856,93 +839,33 @@ impl Input<'_> {
     }
 
     fn levels(&mut self, count: usize, has_counts: bool) -> Result<Vec<FeedBookLevel>> {
-        // Checked before allocating: a level takes at least 16 bytes.
+        // Checked before allocating.
         ensure!(
-            count <= self.0.len() / 16,
+            count <= self.0.len() / LEVEL_BYTES,
             "a market data frame is cut short"
         );
+        if !has_counts {
+            let (levels, _) = self.bytes(count * LEVEL_BYTES)?.as_chunks::<LEVEL_BYTES>();
+            let mut finite = true;
+            let levels = levels.iter().map(|level| {
+                let level = u128::from_le_bytes(*level);
+                let price = f64::from_bits(level as u64);
+                let quantity = f64::from_bits((level >> 64) as u64);
+                finite &= price.is_finite() && quantity.is_finite();
+                FeedBookLevel::aggregate(price, quantity)
+            });
+            let levels = levels.collect();
+            ensure!(finite, NOT_FINITE);
+            return Ok(levels);
+        }
         let mut levels = Vec::with_capacity(count);
         for _ in 0..count {
             let (price, quantity) = (self.f64()?, self.f64()?);
-            let order_count = match has_counts && self.u8()? != 0 {
-                true => Some(self.u32()?),
-                false => None,
-            };
+            let counted = self.u8()? != 0;
+            let order_count = counted.then(|| self.u32()).transpose()?;
             levels.push(FeedBookLevel::aggregate(price, quantity).with_order_count(order_count));
         }
         Ok(levels)
-    }
-
-    fn update(&mut self, identity: &RingIdentity) -> Result<Item> {
-        let [tag, flags] = self.array()?;
-        let side = if flags & SELL != 0 {
-            Side::Sell
-        } else {
-            Side::Buy
-        };
-        Ok(match tag {
-            TAG_BOOK_DELTA => Item::Delta {
-                side,
-                price: self.f64()?,
-                qty_after: self.f64()?,
-                qty_before: (flags & DELTA_HAS_QTY_BEFORE != 0)
-                    .then(|| self.f64())
-                    .transpose()?,
-                level: self.u64_if(flags & DELTA_HAS_LEVEL != 0)?,
-            },
-            TAG_BOOK_SNAPSHOT => {
-                let (bids, asks) = self.sides(flags & SNAPSHOT_HAS_ORDER_COUNTS != 0)?;
-                Item::Snapshot { bids, asks }
-            }
-            TAG_TRADE => {
-                let (price, quantity) = (self.f64()?, self.f64()?);
-                let (trade_id, core_sequence) = if flags & TRADE_HAS_ID != 0 {
-                    let id = self.text()?;
-                    let core_sequence = identity
-                        .seq_gated
-                        .then(|| crate::atlas::parse_trade_core_seq(id))
-                        .flatten();
-                    (id.parse().ok(), core_sequence)
-                } else {
-                    (None, None)
-                };
-                let venue_ts_ns = if flags & TRADE_HAS_VENUE_MS != 0 {
-                    u64::try_from(self.i64()?)
-                        .ok()
-                        .and_then(|ms| ms.checked_mul(1_000_000))
-                } else {
-                    None
-                };
-                Item::Trade {
-                    side,
-                    price,
-                    quantity,
-                    trade_id,
-                    core_sequence,
-                    venue_ts_ns,
-                }
-            }
-            TAG_SCALAR => Item::Scalar {
-                key: self.text()?.to_owned(),
-                value: (flags & SCALAR_HAS_VALUE != 0)
-                    .then(|| self.f64())
-                    .transpose()?,
-            },
-            TAG_STATUS | TAG_ROW_BOUNDARY => Item::Boundary,
-            TAG_BINANCE_TRADE | TAG_BYBIT_TRADE => {
-                Item::Whole(Box::new(self.typed_trade(tag, flags, side, identity)?))
-            }
-            TAG_RECORDER_SNAPSHOT => {
-                Item::Whole(Box::new(self.recorder_snapshot(flags, identity)?))
-            }
-            TAG_UPDATE_JSON => {
-                let len = self.u32()? as usize;
-                let update =
-                    serde_json::from_slice(self.bytes(len)?).context("invalid MarketDataUpdate")?;
-                Item::Whole(update)
-            }
-            other => bail!("unknown update tag {other}"),
-        })
     }
 
     fn typed_trade(
@@ -1018,16 +941,7 @@ impl Input<'_> {
 /// The tag of each update in a payload.
 #[cfg(test)]
 pub(super) fn update_tags(payload: &[u8], identity: &RingIdentity) -> Result<Vec<u8>> {
-    let mut input = Input(&payload[ENVELOPE_HEADER_BYTES..]);
-    let row_count = u16::from_le_bytes([payload[50], payload[51]]);
-    for _ in 0..row_count {
-        input.u64()?;
-        input.content()?;
-    }
     let mut tags = Vec::new();
-    while let Some(&tag) = input.0.first() {
-        tags.push(tag);
-        input.update(identity)?;
-    }
+    decode_with(payload, identity, |tag| tags.push(tag))?;
     Ok(tags)
 }
