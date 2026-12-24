@@ -1,4 +1,5 @@
 use crate::instrument_list::ListedMarket;
+use crate::shm;
 use monte_core::Side;
 use monte_engine::MarketDataUpdate;
 use monte_feed::BookContent;
@@ -22,13 +23,31 @@ const DEFAULT_CHANNEL: &str = "default";
 /// that would overflow it, or that comes while NATS is disconnected, is
 /// dropped. A connection thread connects and reconnects, answers the
 /// server's pings, and retries the backlog while the publisher is idle.
+///
+/// With `MARKET_DATA_SHM_URL` set, each envelope also goes to a shared memory
+/// ring (see [`crate::shm`]), before NATS or without it. Rings are not best
+/// effort: where nothing else carries the envelopes, a subject whose ring
+/// cannot be made ends the process.
 #[derive(Clone)]
 pub struct BestEffortNatsPublisher {
     inner: Option<Arc<nats::NatsPublisher>>,
+    shm: Option<Arc<shm::ShmPublisher>>,
 }
 
 impl BestEffortNatsPublisher {
+    /// The publisher the environment asks for. An invalid shared memory
+    /// setting ends the process with status 78 (`EX_CONFIG`), so a service
+    /// manager does not keep restarting it.
     pub fn from_env(name: &str) -> Self {
+        let mut publisher = Self::nats_from_env(name);
+        publisher.shm = shm_from_env().unwrap_or_else(|error| {
+            eprintln!("cannot publish live market data to shared memory: {error:#}");
+            std::process::exit(78);
+        });
+        publisher
+    }
+
+    fn nats_from_env(name: &str) -> Self {
         let Some(url) = env_var_any(&["MARKET_DATA_NATS_URL", "NATS_URL", "NATS_ADDR"]) else {
             return Self::disabled();
         };
@@ -53,18 +72,31 @@ impl BestEffortNatsPublisher {
     fn connect(addr: String, name: &str, backlog_limit: usize) -> Self {
         Self {
             inner: nats::NatsPublisher::connect(addr, name, backlog_limit),
+            shm: None,
         }
     }
 
     pub fn disabled() -> Self {
-        Self { inner: None }
+        Self {
+            inner: None,
+            shm: None,
+        }
+    }
+
+    /// Publishes to `shm` only.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn to_shm(shm: Arc<shm::ShmPublisher>) -> Self {
+        Self {
+            inner: None,
+            shm: Some(shm),
+        }
     }
 
     /// Publish one envelope, serializing its whole header. A recorder
     /// publishing a market's envelopes in a stream should build the market's
     /// [`LiveEnvelopeHeader`] once and use [`Self::publish`].
     pub fn publish_envelope(&self, meta: LiveEnvelopeMeta, updates: Vec<LiveMarketDataUpdate>) {
-        if self.inner.is_some() {
+        if self.inner.is_some() || self.shm.is_some() {
             self.publish(
                 &LiveEnvelopeHeader::new(&meta),
                 LiveEnvelopeFields::from(&meta),
@@ -93,6 +125,39 @@ impl BestEffortNatsPublisher {
         updates: &[LiveMarketDataUpdate],
         rows: &[LiveBookRow],
     ) {
+        self.publish_rows_with(&mut None, header, fields, updates, rows);
+    }
+
+    /// [`Self::publish_rows`] for a caller that publishes one header's
+    /// envelopes, and keeps its ring's writer in `ring` from one to the next.
+    pub(crate) fn publish_rows_with(
+        &self,
+        ring: &mut Option<shm::SharedWriter>,
+        header: &LiveEnvelopeHeader,
+        fields: LiveEnvelopeFields,
+        updates: &[LiveMarketDataUpdate],
+        rows: &[LiveBookRow],
+    ) {
+        #[cfg(test)]
+        shm::parity::check_published(
+            &header.ring,
+            &fields.frame_fields(),
+            updates,
+            rows,
+            || encode_rows(header, &fields, updates, rows),
+        );
+        if let Some(shm) = &self.shm
+            && let Err(error) = publish_to_ring(shm, ring, header, &fields, updates, rows)
+            && self.inner.is_none()
+        {
+            // The writer has logged it. NATS would carry the subject; without
+            // it, consumers are better served by a recorder that starts over.
+            eprintln!(
+                "stopping: {} is published nowhere else: {error}",
+                header.subject
+            );
+            std::process::exit(error.exit_code());
+        }
         let Some(inner) = &self.inner else {
             return;
         };
@@ -107,6 +172,37 @@ impl BestEffortNatsPublisher {
     }
 }
 
+fn publish_to_ring(
+    shm: &shm::ShmPublisher,
+    ring: &mut Option<shm::SharedWriter>,
+    header: &LiveEnvelopeHeader,
+    fields: &LiveEnvelopeFields,
+    updates: &[LiveMarketDataUpdate],
+    rows: &[LiveBookRow],
+) -> Result<(), shm::NoRing> {
+    let writer = match ring {
+        Some(writer) => writer,
+        None => ring.insert(shm.writer(&header.subject)?),
+    };
+    shm::lock_writer(writer).publish(&header.ring, &fields.frame_fields(), updates, rows)
+}
+
+/// The rings that `MARKET_DATA_SHM_URL` names, if it is set, of
+/// `MARKET_DATA_SHM_RING_BYTES` each, waking readers as `MARKET_DATA_SHM_WAKE`
+/// says.
+fn shm_from_env() -> anyhow::Result<Option<Arc<shm::ShmPublisher>>> {
+    let var = |name| env_var_any(&[name]);
+    let Some(url) = var("MARKET_DATA_SHM_URL") else {
+        return Ok(None);
+    };
+    let config = shm::ShmPublisherConfig::from_settings(
+        &url,
+        var("MARKET_DATA_SHM_RING_BYTES").as_deref(),
+        var("MARKET_DATA_SHM_WAKE").as_deref(),
+    )?;
+    Ok(Some(Arc::new(shm::ShmPublisher::open(config)?)))
+}
+
 /// The parts of a market's envelopes that never change, with the subject
 /// they go to, serialized once: the exchange, instrument, market type,
 /// channel, and publisher session of a [`LiveEnvelopeMeta`].
@@ -116,6 +212,8 @@ pub struct LiveEnvelopeHeader {
     wire: wire::Header,
     /// The market as the publisher's instrument list names it.
     market: Arc<ListedMarket>,
+    /// The market as its shared memory ring names it.
+    ring: Arc<shm::RingMeta>,
 }
 
 impl LiveEnvelopeHeader {
@@ -141,6 +239,7 @@ impl LiveEnvelopeHeader {
                 exchange: meta.exchange.clone(),
                 instrument: meta.instrument.clone(),
             }),
+            ring: Arc::new(shm::RingMeta::new(&subject, meta)),
             subject,
             wire: wire::Header::new(meta),
         }
@@ -167,6 +266,24 @@ impl LiveEnvelopeFields {
     pub fn with_source_sequence(mut self, source_sequence: Option<i64>) -> Self {
         self.0.source_sequence = source_sequence;
         self
+    }
+
+    /// The same, for a shared memory frame.
+    pub(crate) fn frame_fields(&self) -> shm::FrameFields {
+        let wire::Fields {
+            publisher_sequence,
+            event_ts_ns,
+            received_ts_ns,
+            normalized_ts_ns,
+            source_sequence,
+        } = self.0;
+        shm::FrameFields {
+            publisher_sequence,
+            event_ts_ns,
+            received_ts_ns,
+            normalized_ts_ns,
+            source_sequence,
+        }
     }
 }
 
@@ -273,6 +390,15 @@ pub(crate) struct LiveBookRow {
     pub(crate) from: usize,
     pub(crate) to: usize,
     pub(crate) content: BookContent,
+}
+
+/// One archive row's updates, in an envelope that holds several: see
+/// [`crate::shm::ShmPublisher::publish_rows`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LivePublishRow {
+    pub updates: Vec<LiveMarketDataUpdate>,
+    /// For a book row, which depth supplied each of its prices when, if known.
+    pub content: Option<BookContent>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
