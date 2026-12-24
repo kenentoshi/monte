@@ -302,8 +302,8 @@ Name each activity by what it does, and qualify it with **replay** or
 - **Position**: a strategy's signed position in one instrument, in that
   instrument's base units. Say **instrument position** where it could be
   misread. Positions are never summed across instruments, which can trade in
-  different units; to combine them, use a **global position** or a **position
-  value**. There is no strategy-wide position.
+  different units; to combine them, use a **global position**, a **net
+  exposure**, or a **position value**. There is no strategy-wide position.
   - In code: `ActorContext.instrument_position`,
     `StrategyRuntime::position_for_instrument`, and per-instrument `instr_stats`
     in simulation results. Post-trade CSVs still call it `position_instr` and
@@ -326,6 +326,17 @@ Name each activity by what it does, and qualify it with **replay** or
 - **Global position**: positions in several instruments converted into an
   equivalent position by a global position projector, which states the
   conversion explicitly.
+- **Net exposure**: for a strategy that hedges one instrument (the primary) on
+  another (the hedge), the two positions converted into the base currency they
+  share and summed.
+  - In code: `NetExposure`, `NetExposureSnapshot`, `HedgeBinding`.
+- **Effective position**: the position a Quoter quotes around: the net exposure
+  in a strategy that hedges, else the instrument position.
+  - In code: `ActorContext.effective_position`.
+- **Reducible position**: how much of the primary's position can be closed
+  without opening net exposure: the smaller of it and the net exposure, and `0`
+  when their signs differ. Without a hedge, the instrument position.
+  - In code: `ActorContext.reducible_position`.
 - **Position value**: positions marked to their PnL mark signals and summed in
   the quote currency. This is what PnL uses.
 - **Strategy process**: the `monte_bot` process running one strategy.

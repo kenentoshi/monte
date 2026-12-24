@@ -125,7 +125,7 @@ impl Quoter {
             side,
             &self.params,
             ctx.mode,
-            ctx.instrument_position,
+            ctx.effective_position,
             ctx.global_position,
             0.0,
         )
@@ -151,7 +151,7 @@ impl Actor for Quoter {
         }
 
         let mut intents = Vec::new();
-        let edges = skewed_edges(&self.params, ctx.instrument_position, ctx.global_position);
+        let edges = skewed_edges(&self.params, ctx.effective_position, ctx.global_position);
         self.quote_side(ctx, Side::Buy, edges.buy_edge_bps, &mut intents);
         self.quote_side(ctx, Side::Sell, edges.sell_edge_bps, &mut intents);
         intents
@@ -260,7 +260,7 @@ impl Quoter {
                 side,
                 self.params.quantity,
                 ctx.mode,
-                ctx.instrument_position,
+                ctx.reducible_position,
                 &ctx.order_rules,
             ),
             price,
@@ -475,8 +475,8 @@ impl Quoter {
     ) {
         let side = resting.side;
         let reduces_position = match side {
-            Side::Buy => ctx.instrument_position < 0.0,
-            Side::Sell => ctx.instrument_position > 0.0,
+            Side::Buy => ctx.effective_position < 0.0,
+            Side::Sell => ctx.effective_position > 0.0,
         };
         let input = RepriceInput {
             side,

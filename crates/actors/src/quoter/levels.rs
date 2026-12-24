@@ -166,7 +166,7 @@ impl Quoter {
     /// The ladder, innermost level first. In `Normal` mode every level rests
     /// `self.params.quantity`. In `ReducePosition`, levels allocate the
     /// reducible position from the innermost level outward so the total across
-    /// all placed levels never exceeds `|instrument_position|`, stopping once
+    /// all placed levels never exceeds `|reducible_position|`, stopping once
     /// the remaining quantity is below the venue's size grid or minimum order
     /// size/value.
     fn desired_levels(
@@ -180,7 +180,7 @@ impl Quoter {
             side,
             self.params.quantity,
             ctx.mode,
-            ctx.instrument_position,
+            ctx.reducible_position,
             &ctx.order_rules,
         );
         if base_quantity <= 0.0 {
@@ -197,7 +197,7 @@ impl Quoter {
             .unwrap_or(submit_index);
 
         if ctx.mode == StrategyMode::ReducePosition {
-            let total_reducible = ctx.instrument_position.abs();
+            let total_reducible = ctx.reducible_position.abs();
             let dust_tolerance = total_reducible * 1e-12;
             let mut placed = 0.0;
             let mut levels = Vec::with_capacity(self.num_levels);
