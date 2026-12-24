@@ -1,5 +1,6 @@
 use super::*;
 use monte_config::OnchainBlocks;
+use monte_core::book_content::BookContent;
 use monte_engine::BookSnapshot;
 use monte_feed::FeedBookLevel;
 use monte_market_data::live_consume::parse_market_data_envelope;
@@ -769,4 +770,211 @@ fn out_of_order_guard_preserves_unseed_markers_and_deltas_and_checks_seeded_stat
             ..
         }
     ));
+}
+
+/// A book snapshot whose archive row says `content` about it.
+fn row_snapshot(instrument: &str, ts_ns: u64, content: Option<BookContent>) -> MarketDataPacket {
+    let mut update = MarketDataUpdate::book_snapshot(BookSnapshot::new(
+        ts_ns,
+        InstrumentId::from(instrument),
+        vec![FeedBookLevel::aggregate(10.0, 5.0)],
+        vec![FeedBookLevel::aggregate(11.0, 5.0)],
+    ));
+    update.header.book_content = content.map(Box::new);
+    MarketDataPacket::single(update)
+}
+
+/// Only a whole book ends the hold after an overrun: what was lost is
+/// unknown, so neither the next delta in sequence nor part of a book will do.
+#[test]
+fn an_overrun_holds_the_feed_until_a_whole_book_arrives() {
+    use monte_core::Side;
+    use monte_feed::{BookUpdate, TradeUpdate};
+
+    const OKX: &str = "OKX.ETHUSDT";
+    let inst = InstrumentId::from(OKX);
+    let flags = |full, image, invalidation| {
+        Some(BookContent {
+            is_full_snapshot: full,
+            is_synthetic_image: image,
+            is_depth_invalidation: invalidation,
+            ..BookContent::default()
+        })
+    };
+    type Packet = Box<dyn Fn(u64) -> Option<MarketDataPacket>>;
+    let cases: Vec<(&str, bool, Packet)> = vec![
+        ("an envelope with no updates", false, Box::new(|_| None)),
+        (
+            "a trade",
+            false,
+            Box::new(|ts| {
+                let trade = TradeUpdate::new(ts, Side::Buy, 11.0, 1.0);
+                Some(MarketDataPacket::single(MarketDataUpdate::trade_update(OKX, trade)))
+            }),
+        ),
+        (
+            "a delta",
+            false,
+            Box::new(|ts| {
+                let delta = BookUpdate::new(ts, Side::Buy, 10.0, 5.0, 7.0);
+                Some(MarketDataPacket::single(MarketDataUpdate::book_update(OKX, delta)))
+            }),
+        ),
+        (
+            "an empty snapshot",
+            false,
+            Box::new(|ts| {
+                let empty = BookSnapshot::new(
+                    ts,
+                    InstrumentId::from(OKX),
+                    Vec::<FeedBookLevel>::new(),
+                    Vec::<FeedBookLevel>::new(),
+                );
+                Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(empty)))
+            }),
+        ),
+        (
+            "a snapshot while the recorder is still syncing its depths",
+            false,
+            Box::new(move |ts| Some(row_snapshot(OKX, ts, flags(false, false, false)))),
+        ),
+        (
+            "what is left after a depth lost its place",
+            false,
+            Box::new(move |ts| Some(row_snapshot(OKX, ts, flags(false, false, true)))),
+        ),
+        (
+            "an image without a depth that lost its place",
+            false,
+            Box::new(move |ts| Some(row_snapshot(OKX, ts, flags(true, true, true)))),
+        ),
+        (
+            "a depth's own whole book",
+            true,
+            Box::new(move |ts| Some(row_snapshot(OKX, ts, flags(true, false, false)))),
+        ),
+        (
+            "the recorder's periodic image",
+            true,
+            Box::new(move |ts| Some(row_snapshot(OKX, ts, flags(false, true, false)))),
+        ),
+        (
+            "a snapshot of a recorder that says nothing about it",
+            true,
+            Box::new(|ts| Some(row_snapshot(OKX, ts, None))),
+        ),
+    ];
+    for (label, is_whole, packet) in cases {
+        let mut md = MarketDataEngine::from_signal_configs(
+            &[],
+            [inst.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let policy = FeedAgePolicy::new(3_600 * SECOND, BTreeMap::new());
+        let mut health = LiveFeedHealth::new(policy, &BTreeMap::new(), 2 * SECOND);
+        let base = 1_000 * SECOND;
+        let deliver = |health: &mut LiveFeedHealth, md: &mut _, seq, ts, packet| {
+            deliver_envelope(health, md, make_meta(OKX, ts, seq, "s"), packet, ts);
+        };
+        deliver(&mut health, &mut md, 7, base, Some(row_snapshot(OKX, base, None)));
+        assert!(md.feed_is_valid(&inst));
+
+        let lost_at = base + SECOND;
+        assert!(health.sequences.mark_overrun(&mut md, &inst, lost_at, 2 * SECOND));
+        assert!(!md.feed_is_valid(&inst) && md.feed_is_gapped(&inst), "{label}");
+        // The next envelope read is in sequence, as after a lap that lost
+        // only frames which carried no sequence of their own.
+        let ts = lost_at + SECOND / 2;
+        deliver(&mut health, &mut md, 8, ts, packet(ts));
+        // A whole book ends the wait, not the hold's least length.
+        assert!(health.release_expired_holds(&mut md, lost_at + 2 * SECOND - 1).is_empty());
+        assert!(md.feed_is_gapped(&inst), "{label}");
+        let released = health.release_expired_holds(&mut md, lost_at + 1_000 * SECOND);
+        assert_eq!(released.len(), usize::from(is_whole), "{label}");
+        assert_eq!(md.feed_is_gapped(&inst), !is_whole, "{label}");
+        if is_whole {
+            continue;
+        }
+        // Nor do later deltas, however many follow in sequence.
+        let ts = lost_at + 1_001 * SECOND;
+        for seq in 9..30 {
+            let delta = BookUpdate::new(ts + seq, Side::Buy, 10.0, 5.0, 7.0);
+            let delta = MarketDataPacket::single(MarketDataUpdate::book_update(OKX, delta));
+            deliver(&mut health, &mut md, seq, ts + seq, Some(delta));
+        }
+        assert!(health.release_expired_holds(&mut md, ts + SECOND).is_empty(), "{label}");
+        // A book from a ring that began again, so with a lower sequence, does.
+        let ts = ts + 2 * SECOND;
+        deliver(&mut health, &mut md, 3, ts, Some(row_snapshot(OKX, ts, None)));
+        assert_eq!(health.release_expired_holds(&mut md, ts).len(), 1, "{label}");
+        assert!(md.feed_is_valid(&inst), "{label}");
+    }
+}
+
+/// A feed of scalars alone never sends a book, so its hold ends on the timer.
+#[test]
+fn an_overrun_waits_for_a_book_only_where_one_can_come() {
+    let inst = InstrumentId::from("EXT_MODEL.MONUSDC");
+    let scalar = json!({
+        "id": "ExternalScalar:fair", "type": "ExternalScalar",
+        "instrument": inst.as_str(), "key": "fair"
+    });
+    let midpoint = json!({"id": "Midpoint:mid", "type": "Midpoint", "instrument": inst.as_str()});
+    for (signals, waits_for_book) in [(json!([scalar]), false), (json!([scalar, midpoint]), true)] {
+        let signals: Vec<monte_config::SignalConfig> = serde_json::from_value(signals).unwrap();
+        let mut md = MarketDataEngine::from_signal_configs(
+            &signals,
+            [inst.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let mut health =
+            LiveFeedHealth::new(FeedAgePolicy::default(), &BTreeMap::new(), 2 * SECOND);
+        let now = 1_000 * SECOND;
+        // Even before the feed's first envelope.
+        health.sequences.mark_overrun(&mut md, &inst, now, 2 * SECOND);
+        health.release_expired_holds(&mut md, now + 2 * SECOND - 1);
+        assert!(md.feed_is_gapped(&inst));
+        health.release_expired_holds(&mut md, now + 2 * SECOND);
+        assert_eq!(md.feed_is_gapped(&inst), waits_for_book);
+    }
+}
+
+/// A recorder that restarted is told apart by its session, on this transport
+/// as over NATS: its feed is seeded again and is not held.
+#[test]
+fn a_session_that_begins_at_zero_reseeds_without_a_hold_even_after_an_overrun() {
+    let inst = InstrumentId::from("OKX.ETHUSDT");
+    for overrun in [false, true] {
+        let mut md = MarketDataEngine::from_signal_configs(
+            &[],
+            [inst.clone()],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let mut health =
+            LiveFeedHealth::new(FeedAgePolicy::default(), &BTreeMap::new(), 2 * SECOND);
+        let base = 1_000 * SECOND;
+        let seed = row_snapshot(inst.as_str(), base, None);
+        let meta = make_meta(inst.as_str(), base, 1_000, "a");
+        deliver_envelope(&mut health, &mut md, meta, Some(seed), base);
+        assert!(md.feed_is_valid(&inst));
+        if overrun {
+            health.sequences.mark_overrun(&mut md, &inst, base, 2 * SECOND);
+        }
+
+        let ts = base + SECOND;
+        let meta = make_meta(inst.as_str(), ts, 0, "b");
+        let event = health.sequences.observe(&mut md, &meta, ts, 2 * SECOND);
+        assert!(
+            matches!(&event, Some(SequenceEvent::SessionChanged { previous_session, session, .. })
+                if previous_session.as_deref() == Some("a") && session.as_deref() == Some("b")),
+            "{event:?}"
+        );
+        assert!(health.sequences.reseeding.contains(&inst));
+        // The new session does not end an overrun's hold; its book does.
+        assert_eq!(md.feed_is_valid(&inst), !overrun);
+        assert_eq!(md.feed_is_gapped(&inst), overrun);
+    }
 }

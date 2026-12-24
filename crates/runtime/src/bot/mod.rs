@@ -21,6 +21,9 @@ use monte_market_data::live_consume::{
 };
 #[cfg(test)]
 use monte_market_data::nats_auth::{parse_nats_url, redact_nats_url};
+use monte_market_data::shm::{
+    ShmConsumer, ShmConsumerConfig, ShmRawFrame, ShmRead, ShmWakeMode, is_shm_url,
+};
 use monte_post_trade::{ActionRecord, ActionTriggerType};
 #[cfg(test)]
 use monte_post_trade::ActionType;
@@ -57,6 +60,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 mod envelope_timing;
@@ -88,7 +92,7 @@ pub use hooks::{
 use hooks::{HookHost, SharedHooks, with_hooks};
 #[cfg(test)]
 use kuru_live::KuruLiveSafetyVenue;
-use live::run_live;
+use live::{LiveFeed, run_live};
 #[cfg(test)]
 use live::{CancelRejectPolicy, live_error_after_shutdown_result};
 
@@ -424,13 +428,14 @@ fn run_shadow_live(
     println!("{startup_line}");
     println!(
         "shadow-live connecting to {} subscribed to {}",
-        settings.nats_label,
+        settings.market_data_label(),
         subjects.join(",")
     );
-    let mut client = NatsClient::connect(&settings.nats_addr, "monte-shadow-bot", &subjects)
+    let mut feed = LiveFeedTransport::connect(&settings, "monte-shadow-bot", &subjects)
         .map_err(|error| CliError::Shadow(format!("{error:#}")))?;
     let mut stats = ShadowLiveStats::default();
-    let comms = start_strategy_comms(config, prod_strategy_id, &settings, &output, true)?;
+    let mut comms = start_strategy_comms(config, prod_strategy_id, &settings, &output, true)?;
+    comms.context.shm_wake_mode = feed.shm_wake_mode();
     runtime.strategy_log.attach(&comms);
     runtime
         .strategy_log
@@ -440,7 +445,7 @@ fn run_shadow_live(
     // However the loop ends, the strategy log's tail is only worth having if it
     // goes out before the process does.
     pin_loop_thread(settings.pin_cpu)?;
-    let result = run_shadow_live_loop(&mut runtime, &comms, &mut client, &settings, &mut stats);
+    let result = run_shadow_live_loop(&mut runtime, &comms, &mut feed, &settings, &mut stats);
     runtime.strategy_log.flush();
     result
 }
@@ -448,7 +453,7 @@ fn run_shadow_live(
 fn run_shadow_live_loop(
     runtime: &mut ShadowRuntime,
     comms: &strategy_control::StrategyComms,
-    client: &mut NatsClient,
+    feed: &mut impl LiveFeed,
     settings: &ShadowLiveSettings,
     stats: &mut ShadowLiveStats,
 ) -> Result<String, CliError> {
@@ -462,7 +467,7 @@ fn run_shadow_live_loop(
         // waiting: packets always go first.
         let now = now_timestamp_ns();
         if live_event_due(runtime.next_timed_event_ns(), now)
-            && !client
+            && !feed
                 .has_pending_data()
                 .map_err(|error| CliError::Shadow(format!("{error:#}")))?
         {
@@ -476,15 +481,33 @@ fn run_shadow_live_loop(
         }
         let timeout = live_poll_timeout(runtime.next_wakeup_ns(), now);
         stats.busy.finish(&mut stats.busy_timings);
-        let LiveRead::Message(message) = next_live_message(client, timeout, settings.busy_poll)
-            .map_err(|error| CliError::Shadow(format!("{error:#}")))?
-        else {
-            stats.busy.begin(
-                Instant::now(),
-                envelope_timing::BusyCause::Timeout,
-                &mut stats.busy_timings,
-            );
-            continue;
+        let read = feed
+            .next_message(timeout, settings.busy_poll)
+            .map_err(|error| CliError::Shadow(format!("{error:#}")))?;
+        let message = match read {
+            LiveRead::Message(message) => LiveMessage::Nats(message),
+            LiveRead::Frame => LiveMessage::Shm(feed.frame().expect("the feed read a frame")),
+            LiveRead::Overrun(instrument) => {
+                let now = now_timestamp_ns();
+                stats.busy.begin(
+                    Instant::now(),
+                    envelope_timing::BusyCause::Envelope(instrument.clone()),
+                    &mut stats.busy_timings,
+                );
+                let cycles = runtime.on_feed_overrun(&instrument, now)?;
+                stats.record_market_cycles(&cycles);
+                drain_shadow_venue(runtime, stats)?;
+                runtime.publish_status_if_due(comms, now_timestamp_ns());
+                continue;
+            }
+            LiveRead::VenueWoke | LiveRead::Idle => {
+                stats.busy.begin(
+                    Instant::now(),
+                    envelope_timing::BusyCause::Timeout,
+                    &mut stats.busy_timings,
+                );
+                continue;
+            }
         };
         let packet_receive_ts = now_timestamp_ns();
         let received_at = Instant::now();
@@ -495,7 +518,7 @@ fn run_shadow_live_loop(
         );
         stats.messages += 1;
 
-        match parse_market_data_envelope(&message.payload) {
+        match message.parse() {
             Ok(Some(envelope)) => {
                 stats.record_meta(&envelope.meta);
                 stats
@@ -527,7 +550,7 @@ fn run_shadow_live_loop(
                 stats.bad_envelopes += 1;
                 eprintln!(
                     "failed to parse market data envelope on {}: {error:#}",
-                    message.subject
+                    message.subject()
                 );
             }
         }
@@ -623,10 +646,141 @@ const MESSAGE_START_WAIT: Duration = Duration::from_millis(1);
 #[derive(Debug)]
 enum LiveRead {
     Message(NatsMessage),
+    /// An envelope from shared memory, which [`LiveFeed::frame`] gives.
+    Frame,
+    /// This process fell behind the instrument's ring and lost messages.
+    Overrun(InstrumentId),
     /// A venue thread queued something for the loop (see `live_wake`).
     VenueWoke,
     /// `timeout` passed with neither.
     Idle,
+}
+
+/// An envelope as a live loop received it, not parsed yet.
+enum LiveMessage<'a> {
+    Nats(NatsMessage),
+    Shm(ShmRawFrame<'a>),
+}
+
+impl LiveMessage<'_> {
+    fn subject(&self) -> &str {
+        match self {
+            Self::Nats(message) => &message.subject,
+            Self::Shm(frame) => frame.subject(),
+        }
+    }
+
+    /// The envelope, or `None` for a heartbeat.
+    fn parse(&self) -> anyhow::Result<Option<ParsedEnvelope>> {
+        match self {
+            Self::Nats(message) => parse_market_data_envelope(&message.payload),
+            Self::Shm(frame) => frame.decode().map(Some),
+        }
+    }
+}
+
+/// Where a live run's market data comes from.
+enum LiveFeedTransport {
+    Nats(NatsClient),
+    Shm(ShmFeed),
+}
+
+impl LiveFeedTransport {
+    fn connect(
+        settings: &ShadowLiveSettings,
+        client_name: &str,
+        subjects: &[String],
+    ) -> anyhow::Result<Self> {
+        match settings.market_data_url.as_deref() {
+            Some(url) if is_shm_url(url) => {
+                let config = ShmConsumerConfig::from_url(url, settings.busy_poll)?;
+                let consumer = ShmConsumer::open(config, subjects)?;
+                Ok(Self::Shm(ShmFeed {
+                    wake_mode: Arc::new(Mutex::new(consumer.wake_mode())),
+                    last_wake_mode: consumer.wake_mode(),
+                    consumer,
+                }))
+            }
+            nats_addr => {
+                let nats_addr = nats_addr.unwrap_or(&settings.nats_addr);
+                NatsClient::connect(nats_addr, client_name, subjects).map(Self::Nats)
+            }
+        }
+    }
+
+    fn shm_wake_mode(&self) -> Option<strategy_control::SharedWakeMode> {
+        match self {
+            Self::Nats(_) => None,
+            Self::Shm(feed) => Some(Arc::clone(&feed.wake_mode)),
+        }
+    }
+}
+
+impl LiveFeed for LiveFeedTransport {
+    fn has_pending_data(&mut self) -> anyhow::Result<bool> {
+        match self {
+            Self::Nats(client) => client.has_pending_data(),
+            Self::Shm(feed) => Ok(feed.consumer.has_pending_data()),
+        }
+    }
+
+    fn next_message(&mut self, timeout: Duration, busy_poll: bool) -> anyhow::Result<LiveRead> {
+        match self {
+            Self::Nats(client) => next_live_message(client, timeout, busy_poll),
+            Self::Shm(feed) => feed.next_message(timeout),
+        }
+    }
+
+    fn frame(&self) -> Option<ShmRawFrame<'_>> {
+        match self {
+            Self::Nats(_) => None,
+            Self::Shm(feed) => feed.consumer.frame(),
+        }
+    }
+}
+
+/// Market data from the rings of recorders on this machine.
+struct ShmFeed {
+    consumer: ShmConsumer,
+    /// For the status; `last_wake_mode` is what it holds.
+    wake_mode: strategy_control::SharedWakeMode,
+    last_wake_mode: ShmWakeMode,
+}
+
+impl ShmFeed {
+    /// Whether the consumer spins was settled when it opened.
+    fn next_message(&mut self, timeout: Duration) -> anyhow::Result<LiveRead> {
+        let wake = live_wake::installed();
+        #[cfg(target_os = "linux")]
+        let wake_fd = wake.map(LiveWake::fd);
+        #[cfg(not(target_os = "linux"))]
+        let wake_fd = None;
+        let venue_woke = || wake.is_some_and(LiveWake::is_pending);
+        let read = match self.consumer.next_frame_or_woken(
+            wake_fd,
+            &venue_woke,
+            Some(timeout),
+            &SHUTDOWN_REQUESTED,
+        )? {
+            ShmRead::Frame(_) => LiveRead::Frame,
+            ShmRead::Overrun {
+                instrument: Some(instrument),
+                ..
+            } => LiveRead::Overrun(instrument),
+            ShmRead::Overrun { subject, .. } => {
+                anyhow::bail!("lost messages of {subject}, whose instrument is unknown")
+            }
+            ShmRead::Timeout if venue_woke() => LiveRead::VenueWoke,
+            // The loop looks at the shutdown request before it waits again.
+            ShmRead::Timeout | ShmRead::Shutdown => LiveRead::Idle,
+        };
+        let wake_mode = self.consumer.wake_mode();
+        if wake_mode != self.last_wake_mode {
+            self.last_wake_mode = wake_mode;
+            *self.wake_mode.lock().unwrap_or_else(PoisonError::into_inner) = wake_mode;
+        }
+        Ok(read)
+    }
 }
 
 /// Default duration to spin on the NATS socket and venue wake flag before
@@ -806,15 +960,26 @@ fn start_strategy_comms(
     output: &RunOutput,
     start_wallet_monitors: bool,
 ) -> Result<strategy_control::StrategyComms, CliError> {
-    let mut comms = strategy_control::StrategyComms::start(
-        settings.nats_addr.clone(),
-        strategy_id_for_config(config)?,
-        prod_strategy_id,
-        output.session_id.clone(),
-        settings.strategy_status_subject.clone(),
-        settings.strategy_control_subject.clone(),
-        output.strategy_log(),
-    );
+    let strategy_id = strategy_id_for_config(config)?;
+    let session_id = output.session_id.clone();
+    let mut comms = if settings.disable_nats_comms {
+        strategy_control::StrategyComms::local_log_only(
+            strategy_id,
+            prod_strategy_id,
+            session_id,
+            output.strategy_log(),
+        )
+    } else {
+        strategy_control::StrategyComms::start(
+            settings.nats_addr.clone(),
+            strategy_id,
+            prod_strategy_id,
+            session_id,
+            settings.strategy_status_subject.clone(),
+            settings.strategy_control_subject.clone(),
+            output.strategy_log(),
+        )
+    };
     if start_wallet_monitors {
         comms.context.wallet_monitors = config
             .venues
@@ -1040,6 +1205,37 @@ impl ShadowRuntime {
             .or(trigger);
         }
         let Some(trigger) = trigger else {
+            return Ok(Vec::new());
+        };
+        let cycles = vec![
+            self.runner
+                .cancel_all_for_invalid_feed(now, trigger)
+                .map_err(|error| CliError::Shadow(format!("{error:?}")))?,
+        ];
+        self.record_market_cycles(&cycles);
+        Ok(cycles)
+    }
+
+    /// Take the news that this process fell behind `instrument`'s ring: what
+    /// was lost is unknown, so its feed is held as after a sequence gap, but
+    /// until a whole book arrives, and every open order is cancelled now.
+    fn on_feed_overrun(
+        &mut self,
+        instrument: &InstrumentId,
+        now: u64,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        let now = self.runner.engine.market_data.set_live_now_ns(now);
+        self.runner.engine.on_book_gap(instrument);
+        let hold =
+            self.feed_sequences
+                .mark_overrun(&mut self.runner.engine.market_data, instrument, now);
+        let Some(trigger) = report_feed_hold(
+            &hold,
+            "shadow-live",
+            &mut self.strategy_log,
+            &mut self.status_dirty,
+            now,
+        ) else {
             return Ok(Vec::new());
         };
         let cycles = vec![
@@ -1333,6 +1529,7 @@ impl ShadowRuntime {
         );
         publish_status_snapshot(comms, snapshot, &mut self.last_status_publish);
         self.status_dirty = false;
+        comms.report_nats_outage(&mut self.strategy_log, timestamp);
     }
 
     fn publish_status_if_due(&mut self, comms: &strategy_control::StrategyComms, timestamp: u64) {
@@ -1885,6 +2082,7 @@ mod tests {
             busy_poll: false,
             pin_cpu: None,
             disable_kuru2_reconcile: false,
+            ..ShadowLiveSettings::default()
         }
     }
 
@@ -2676,6 +2874,92 @@ mod tests {
         );
         assert!(!runtime.feed_sequences.release_cycle_due);
         assert_eq!(runtime.runner.engine.next_deadline_ns(), None);
+    }
+
+    /// Falling behind a ring cancels every open order at once, and the
+    /// strategy quotes again only after a whole book, not on the next delta.
+    #[test]
+    fn a_shadow_run_behind_a_ring_quotes_again_after_a_whole_book() {
+        use monte_engine::MarketDataUpdate;
+
+        /// Behind once, then gone.
+        struct BehindFeed(bool);
+        impl LiveFeed for BehindFeed {
+            fn has_pending_data(&mut self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            fn next_message(&mut self, _: Duration, _: bool) -> anyhow::Result<LiveRead> {
+                anyhow::ensure!(!std::mem::replace(&mut self.0, true), "the feed is gone");
+                Ok(LiveRead::Overrun(InstrumentId::from("OKX.XAUUSDTP")))
+            }
+        }
+
+        let mut config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        config
+            .strategy
+            .pnl_monitor_params
+            .pnl_mark_resume_delay_seconds = Some(0.0);
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let mut runtime = ShadowRuntime::from_config(&config, sink, 0).unwrap();
+        runtime.runner.engine.strategy.state.mode = StrategyMode::Normal;
+        let okx = InstrumentId::from("OKX.XAUUSDTP");
+        let snapshot = |instrument: &str, sequence: u64, ts: u64| ParsedEnvelope {
+            meta: envelope_meta(instrument, Some(sequence), "session-1"),
+            packet: Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+                monte_engine::BookSnapshot::new(
+                    ts,
+                    instrument,
+                    vec![monte_feed::FeedBookLevel::aggregate(2400.0, 1.0)],
+                    vec![monte_feed::FeedBookLevel::aggregate(2401.0, 1.0)],
+                ),
+            ))),
+        };
+        let start_ns = now_timestamp_ns();
+        for instrument in ["OKX.XAUUSDTP", "BINANCE.XAUTUSDTP", "KURU2.XAUT0USDC"] {
+            runtime
+                .on_envelope(snapshot(instrument, 1, start_ns), start_ns)
+                .unwrap();
+        }
+        runtime.poll_venue().unwrap();
+        let open = |runtime: &ShadowRuntime| {
+            let orders = runtime.runner.engine.order_manager.orders();
+            orders.values().filter(|order| order.is_open()).count()
+        };
+        assert!(open(&runtime) > 0, "a seeded strategy quotes");
+
+        let comms = strategy_control::StrategyComms::offline("Strategy:test");
+        let mut stats = ShadowLiveStats::default();
+        let settings = default_live_settings();
+        let error = run_shadow_live_loop(
+            &mut runtime,
+            &comms,
+            &mut BehindFeed(false),
+            &settings,
+            &mut stats,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("the feed is gone"), "{error}");
+        assert_eq!(stats.messages, 0, "an overrun is no message");
+        assert_eq!(open(&runtime), 0, "every order is cancelled");
+        assert!(runtime.runner.engine.market_data.feed_is_gapped(&okx));
+
+        // A delta in sequence does not end the hold, however long it lasts.
+        let late_ns = now_timestamp_ns() + 2 * FEED_GAP_HOLD_NS;
+        let delta = ParsedEnvelope {
+            meta: envelope_meta("OKX.XAUUSDTP", Some(2), "session-1"),
+            packet: Some(MarketDataPacket::book_update(
+                "OKX.XAUUSDTP",
+                monte_feed::BookUpdate::new(late_ns, monte_core::Side::Buy, 2400.0, 1.0, 2.0),
+            )),
+        };
+        let cycles = runtime.on_envelope(delta, late_ns).unwrap();
+        assert_eq!(submits(&cycles), 0);
+        assert!(!runtime.release_expired_feed_holds(late_ns));
+
+        let whole = snapshot("OKX.XAUUSDTP", 3, late_ns + 1);
+        runtime.on_envelope(whole, late_ns + 1).unwrap();
+        assert!(runtime.release_expired_feed_holds(late_ns + 1));
+        assert!(!runtime.runner.engine.market_data.feed_is_gapped(&okx));
     }
 
     #[test]

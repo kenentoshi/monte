@@ -129,10 +129,10 @@ pub(super) fn run_live<V: LiveVenue>(
     println!(
         "live venue={} connecting to {} subscribed to {}",
         runtime.runner.venue.venue_label(),
-        settings.nats_label,
+        settings.market_data_label(),
         subjects.join(",")
     );
-    let mut client = NatsClient::connect(&settings.nats_addr, "monte-live-bot", &subjects)
+    let mut feed = LiveFeedTransport::connect(&settings, "monte-live-bot", &subjects)
         .map_err(|error| {
             let error = CliError::Live(format!("{error:#}"));
             let trigger = TakeoverTrigger::FeedOrNatsFatal;
@@ -146,7 +146,7 @@ pub(super) fn run_live<V: LiveVenue>(
              loop's wake ({error})"
         );
     }
-    let comms = start_strategy_comms(
+    let mut comms = start_strategy_comms(
         config,
         prod_strategy_id,
         &settings,
@@ -156,13 +156,19 @@ pub(super) fn run_live<V: LiveVenue>(
     .map_err(|error| {
         stop_before_loop(&mut runtime, "startup_error", TakeoverTrigger::IoFaultRetreat, error)
     })?;
-    drive_live(&mut runtime, &mut client, &comms, &settings, &startup_line)
+    comms.context.shm_wake_mode = feed.shm_wake_mode();
+    drive_live(&mut runtime, &mut feed, &comms, &settings, &startup_line)
 }
 
 pub(super) trait LiveFeed {
     fn has_pending_data(&mut self) -> anyhow::Result<bool>;
 
     fn next_message(&mut self, timeout: Duration, busy_poll: bool) -> anyhow::Result<LiveRead>;
+
+    /// The envelope behind the last [`LiveRead::Frame`], until the next read.
+    fn frame(&self) -> Option<ShmRawFrame<'_>> {
+        None
+    }
 }
 
 impl LiveFeed for NatsClient {
@@ -287,7 +293,26 @@ fn live_loop<V: LiveVenue>(
         let timeout = runtime.before_hook_tick(live_poll_timeout(runtime.next_wakeup_ns(), now));
         stats.busy.finish(&mut stats.busy_timings);
         let message = match feed.next_message(timeout, settings.busy_poll) {
-            Ok(LiveRead::Message(message)) => message,
+            Ok(LiveRead::Message(message)) => LiveMessage::Nats(message),
+            Ok(LiveRead::Frame) => LiveMessage::Shm(feed.frame().expect("the feed read a frame")),
+            Ok(LiveRead::Overrun(instrument)) => {
+                let now = now_timestamp_ns();
+                stats.busy.begin(
+                    Instant::now(),
+                    envelope_timing::BusyCause::Envelope(instrument.clone()),
+                    &mut stats.busy_timings,
+                );
+                let cycles = match runtime.on_feed_overrun(&instrument, now) {
+                    Ok(cycles) => cycles,
+                    Err(error) => {
+                        return Err(stop_after_fault(runtime, stats, "market_data_error", error));
+                    }
+                };
+                if let Some(summary) = after_strategy_cycles(runtime, comms, stats, &cycles)? {
+                    return Ok(summary);
+                }
+                continue;
+            }
             Ok(LiveRead::VenueWoke) => {
                 stats.busy.begin(
                     Instant::now(),
@@ -318,7 +343,7 @@ fn live_loop<V: LiveVenue>(
         );
         stats.messages += 1;
 
-        match parse_market_data_envelope(&message.payload) {
+        match message.parse() {
             Ok(Some(envelope)) => {
                 let instrument = envelope.meta.instrument.clone();
                 let recovery = match runtime.backlog_delivery_gate(&envelope, packet_receive_ts) {
@@ -378,7 +403,7 @@ fn live_loop<V: LiveVenue>(
                 consecutive_bad_envelopes += 1;
                 eprintln!(
                     "failed to parse market data envelope on {}: {error:#}",
-                    message.subject
+                    message.subject()
                 );
                 if consecutive_bad_envelopes >= MAX_CONSECUTIVE_BAD_ENVELOPES {
                     return Err(stop_after_feed_error(
@@ -386,7 +411,7 @@ fn live_loop<V: LiveVenue>(
                         stats,
                         anyhow::anyhow!(
                             "{consecutive_bad_envelopes} consecutive malformed market data envelopes on {}: {error:#}",
-                            message.subject
+                            message.subject()
                         ),
                     ));
                 }
@@ -1337,6 +1362,37 @@ impl<V: LiveVenue> LiveRuntime<V> {
         Ok(cycles)
     }
 
+    /// Take the news that this process fell behind `instrument`'s ring: what
+    /// was lost is unknown, so its feed is held as after a sequence gap, but
+    /// until a whole book arrives, and every open order is cancelled now.
+    pub(super) fn on_feed_overrun(
+        &mut self,
+        instrument: &InstrumentId,
+        now: u64,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        let now = self.runner.engine.market_data.set_live_now_ns(now);
+        self.runner.engine.on_book_gap(instrument);
+        let hold =
+            self.feed_sequences
+                .mark_overrun(&mut self.runner.engine.market_data, instrument, now);
+        let Some(trigger) = report_feed_hold(
+            &hold,
+            "live",
+            &mut self.strategy_log,
+            &mut self.status_dirty,
+            now,
+        ) else {
+            return Ok(Vec::new());
+        };
+        let cycles = vec![
+            self.runner
+                .cancel_all_for_invalid_feed(now, trigger)
+                .map_err(|error| CliError::Live(format!("{error:?}")))?,
+        ];
+        self.record_market_cycles(&cycles);
+        Ok(cycles)
+    }
+
     /// Take one envelope: account for its publisher sequence, then apply the
     /// packet it carries, if any. The sequence belongs to the envelope rather
     /// than to the packet, and an envelope whose updates normalize to nothing
@@ -1688,6 +1744,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         );
         publish_status_snapshot(comms, snapshot, &mut self.last_status_publish);
         self.status_dirty = false;
+        comms.report_nats_outage(&mut self.strategy_log, timestamp);
     }
 
     fn publish_status_if_due(&mut self, comms: &strategy_control::StrategyComms, timestamp: u64) {

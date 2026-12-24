@@ -256,6 +256,7 @@ impl Run {
             busy_poll: false,
             pin_cpu: None,
             disable_kuru2_reconcile: false,
+            ..ShadowLiveSettings::default()
         };
         live_loop(
             &mut self.runtime,

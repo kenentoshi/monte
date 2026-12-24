@@ -231,6 +231,26 @@ impl FeedSequences {
         })
     }
 
+    /// Hold `instrument` because this process fell behind its ring.
+    pub(super) fn mark_overrun(
+        &mut self,
+        market_data: &mut MarketDataEngine,
+        instrument: &InstrumentId,
+        now_ns: u64,
+    ) -> FeedHold {
+        self.inner
+            .mark_overrun(market_data, instrument, now_ns, FEED_GAP_HOLD_NS);
+        FeedHold {
+            message: format!(
+                "feed {instrument} fell behind its ring and lost messages; cancelling open \
+                 orders and holding for at least {}s, until a whole book arrives",
+                FEED_GAP_HOLD_NS / 1_000_000_000
+            ),
+            holds: true,
+            trigger: ActionTriggerType::FeedGap,
+        }
+    }
+
     pub(super) fn next_hold_expiry_ns(&self) -> Option<u64> {
         self.inner.next_hold_expiry_ns()
     }

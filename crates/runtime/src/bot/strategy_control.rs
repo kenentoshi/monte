@@ -2,10 +2,12 @@ use monte_core::strategy_subjects::{
     default_control_subject, default_log_subject, default_status_subject, subject_token,
 };
 use monte_market_data::live_consume::{NatsClient, PermissionDenials, PermissionsViolation};
+use monte_market_data::shm::ShmWakeMode;
 use monte_strategy::{StrategyEngine, StrategyMetrics, StrategyMode};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,10 +43,49 @@ const TELEMETRY_ANSWER_SERVER_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const TELEMETRY_ANSWER_SERVER_INTERVAL: Duration = Duration::from_millis(50);
 
+/// How long telemetry may be without its NATS server before the run says so.
+const NATS_OUTAGE_WARNING: Duration = Duration::from_secs(30);
+
+/// How the market data rings wake the loop, for the status to show. The loop
+/// sets it, and it changes as recorders come and go.
+pub(crate) type SharedWakeMode = Arc<Mutex<ShmWakeMode>>;
+
+/// Whether telemetry has its NATS server, as its thread last saw. With market
+/// data from shared memory the strategy trades on through an outage, unseen
+/// and out of the viewer's control.
+#[derive(Clone, Debug, Default)]
+struct NatsLink(Arc<Mutex<NatsOutage>>);
+
+#[derive(Debug, Default)]
+struct NatsOutage {
+    since: Option<Instant>,
+    reported: bool,
+}
+
+impl NatsLink {
+    fn set_connected(&self, connected: bool) {
+        let mut outage = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if connected {
+            *outage = NatsOutage::default();
+        } else {
+            outage.since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// How long the server has been gone, once per outage longer than
+    /// `limit`.
+    fn take_long_outage(&self, limit: Duration) -> Option<Duration> {
+        let mut outage = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let lasted = outage.since?.elapsed();
+        (lasted > limit && !std::mem::replace(&mut outage.reported, true)).then_some(lasted)
+    }
+}
+
 pub(crate) struct StrategyComms {
     pub(crate) telemetry: StrategyTelemetryHandle,
     pub(crate) control_rx: Receiver<PendingControlCommand>,
     pub(crate) context: StrategyStatusContext,
+    nats: NatsLink,
 }
 
 #[derive(Clone)]
@@ -107,7 +148,9 @@ impl StrategyComms {
             status_subject,
             control_subject,
             wallet_monitors: Vec::new(),
+            shm_wake_mode: None,
         };
+        let nats = NatsLink::default();
         let log_subject = default_log_subject(&context.strategy_id);
 
         let (telemetry_tx, telemetry_rx) = mpsc::sync_channel(TELEMETRY_QUEUE_CAPACITY);
@@ -116,6 +159,7 @@ impl StrategyComms {
         {
             let addr = nats_addr.clone();
             let subject = context.status_subject.clone();
+            let nats = nats.clone();
             thread::Builder::new()
                 .name("strategy-status-publisher".to_owned())
                 .spawn(move || {
@@ -125,6 +169,7 @@ impl StrategyComms {
                         log_subject,
                         log_file::open_or_report(&log_path),
                         telemetry_rx,
+                        &nats,
                     )
                 })
                 .expect("strategy telemetry thread must spawn");
@@ -146,6 +191,52 @@ impl StrategyComms {
             },
             control_rx,
             context,
+            nats,
+        }
+    }
+
+    /// Comms that never touch NATS: the strategy log goes to its file, status
+    /// goes nowhere, and no command ever arrives.
+    pub(crate) fn local_log_only(
+        strategy_id: impl Into<String>,
+        prod_strategy_id: u64,
+        session_id: String,
+        log_path: PathBuf,
+    ) -> Self {
+        let strategy_id = strategy_id.into();
+        let (sender, telemetry_rx) = mpsc::sync_channel(TELEMETRY_QUEUE_CAPACITY);
+        let (_, control_rx) = mpsc::sync_channel(CONTROL_QUEUE_CAPACITY);
+        thread::Builder::new()
+            .name("strategy-log-writer".to_owned())
+            .spawn(move || local_log_loop(log_file::open_or_report(&log_path), telemetry_rx))
+            .expect("strategy log thread must spawn");
+        Self {
+            telemetry: StrategyTelemetryHandle { sender },
+            control_rx,
+            context: StrategyStatusContext {
+                status_subject: default_status_subject(&strategy_id),
+                control_subject: default_control_subject(&strategy_id),
+                strategy_id,
+                prod_strategy_id,
+                session_id,
+                wallet_monitors: Vec::new(),
+                shm_wake_mode: None,
+            },
+            nats: NatsLink::default(),
+        }
+    }
+
+    /// Say, once per outage, that telemetry has long been without its NATS
+    /// server.
+    pub(crate) fn report_nats_outage(&self, log: &mut StrategyLog, now_ns: u64) {
+        if let Some(lasted) = self.nats.take_long_outage(NATS_OUTAGE_WARNING) {
+            let message = format!(
+                "strategy telemetry has had no NATS connection for {}s: the strategy runs on, \
+                 but its status is not published and control commands may not arrive",
+                lasted.as_secs()
+            );
+            eprintln!("WARN: {message}");
+            log.warn(now_ns, message);
         }
     }
 
@@ -165,7 +256,9 @@ impl StrategyComms {
                 status_subject: default_status_subject(strategy_id),
                 control_subject: default_control_subject(strategy_id),
                 wallet_monitors: Vec::new(),
+                shm_wake_mode: None,
             },
+            nats: NatsLink::default(),
         }
     }
 
@@ -266,8 +359,10 @@ fn telemetry_loop(
     log_subject: String,
     mut log_file: Option<log_file::StrategyLogFile>,
     rx: Receiver<TelemetryMessage>,
+    link: &NatsLink,
 ) {
     let mut client: Option<NatsClient> = None;
+    link.set_connected(false);
     let mut answered_at = Instant::now();
     // A status or log subject the identity may not publish on is logged once
     // and then on powers of two; the server keeps the connection.
@@ -283,6 +378,7 @@ fn telemetry_loop(
             {
                 eprintln!("strategy telemetry publisher: {error:#}");
                 client = None;
+                link.set_connected(false);
             }
         }
         let message = match rx.recv_timeout(TELEMETRY_ANSWER_SERVER_INTERVAL) {
@@ -313,6 +409,7 @@ fn telemetry_loop(
         };
         if client.is_none() {
             client = connect_publisher(&nats_addr);
+            link.set_connected(client.is_some());
         }
         let Some(nats) = client.as_mut() else {
             thread::sleep(TELEMETRY_RECONNECT_DELAY);
@@ -321,6 +418,25 @@ fn telemetry_loop(
         if let Err(error) = nats.publish(subject, &payload) {
             eprintln!("strategy telemetry publish failed: {error:#}");
             client = None;
+            link.set_connected(false);
+        }
+    }
+    flush_log_file(&mut log_file);
+}
+
+/// [`telemetry_loop`] for a run with no NATS: only the log file.
+fn local_log_loop(
+    mut log_file: Option<log_file::StrategyLogFile>,
+    rx: Receiver<TelemetryMessage>,
+) {
+    for message in rx {
+        match message {
+            TelemetryMessage::Status(_) => {}
+            TelemetryMessage::Log(batch) => write_log_file(&mut log_file, &batch),
+            TelemetryMessage::Flush(ack) => {
+                flush_log_file(&mut log_file);
+                let _ = ack.try_send(());
+            }
         }
     }
     flush_log_file(&mut log_file);
@@ -870,6 +986,7 @@ mod tests {
                 "strategy.test.log".to_owned(),
                 Some(log_file),
                 rx,
+                &NatsLink::default(),
             )
         });
 
@@ -896,6 +1013,79 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// With `--disable-nats-comms` the file is the only copy, nothing waits on
+    /// a server, and no command ever comes.
+    #[test]
+    fn comms_without_nats_write_the_log_file_and_take_no_commands() {
+        let dir = std::env::temp_dir().join(format!(
+            "monte-local-comms-{}-{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let path = dir.join("s1.jsonl");
+        let comms =
+            StrategyComms::local_log_only("Strategy:test", 0, "s1".to_owned(), path.clone());
+        let mut log = StrategyLog::disabled();
+        log.attach(&comms);
+        log.warn(200, "said once");
+        log.flush();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body.lines().count(), 1);
+        assert!(body.contains("said once"), "{body}");
+        assert!(matches!(
+            comms.control_rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        // Nothing was ever connected, so nothing is out.
+        assert_eq!(comms.nats.take_long_outage(Duration::ZERO), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The loop hears of a NATS outage once, when it has lasted, and again
+    /// only for another one.
+    #[test]
+    fn a_long_nats_outage_is_reported_once() {
+        let link = NatsLink::default();
+        assert_eq!(link.take_long_outage(Duration::ZERO), None);
+        for _ in 0..2 {
+            link.set_connected(false);
+            thread::sleep(Duration::from_millis(2));
+            // Another failed attempt is the same outage.
+            link.set_connected(false);
+            assert_eq!(link.take_long_outage(NATS_OUTAGE_WARNING), None);
+            let lasted = link.take_long_outage(Duration::from_millis(1)).unwrap();
+            assert!(lasted >= Duration::from_millis(2));
+            assert_eq!(link.take_long_outage(Duration::from_millis(1)), None);
+            link.set_connected(true);
+            assert_eq!(link.take_long_outage(Duration::ZERO), None);
+        }
+    }
+
+    /// The strategy's own log says so too, in the file that needs no server.
+    #[test]
+    fn a_nats_outage_past_30_s_is_a_warning_in_the_strategy_log() {
+        let mut comms = StrategyComms::offline("Strategy:test");
+        let (sender, telemetry) = mpsc::sync_channel(4);
+        comms.telemetry = StrategyTelemetryHandle { sender };
+        let mut log = StrategyLog::disabled();
+        log.attach(&comms);
+        let since = |ago| Instant::now().checked_sub(ago);
+        comms.nats.0.lock().unwrap().since = since(Duration::from_secs(20));
+        comms.report_nats_outage(&mut log, 1);
+        assert!(telemetry.try_recv().is_err());
+        comms.nats.0.lock().unwrap().since = since(Duration::from_secs(31));
+        comms.report_nats_outage(&mut log, 2);
+        comms.report_nats_outage(&mut log, 3);
+        let Ok(TelemetryMessage::Log(batch)) = telemetry.try_recv() else {
+            panic!("the outage is logged");
+        };
+        assert_eq!(batch.entries[0].timestamp_ns, 2);
+        assert_eq!(batch.entries[0].kind, StrategyLogKind::Warn);
+        let message = batch.entries[0].message.as_deref().unwrap();
+        assert!(message.contains("no NATS connection for 31s"), "{message}");
+        assert!(telemetry.try_recv().is_err());
+    }
+
     /// The telemetry connection only publishes, so it answers the server's
     /// pings itself, including while it has nothing to send. The server
     /// closes a connection that leaves two unanswered.
@@ -914,6 +1104,7 @@ mod tests {
                 "strategy.test.log".to_owned(),
                 None,
                 rx,
+                &NatsLink::default(),
             )
         });
         // The first batch makes the loop connect.

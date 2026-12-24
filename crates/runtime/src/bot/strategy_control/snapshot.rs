@@ -3,11 +3,14 @@ pub(crate) use monte_core::strategy_telemetry::{
     StrategyFeedSnapshot, StrategyOrderSnapshot, StrategyPositionSnapshot,
 };
 use monte_execution::{LiveOrder, OrderStatus};
+use monte_market_data::shm::ShmWakeMode;
 use monte_signals::{SignalSnapshot, SignalValue};
 use monte_strategy::{StrategyEngine, StrategyMetrics, StrategyMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::sync::PoisonError;
 
+use super::SharedWakeMode;
 use super::markouts::{FillMarkouts, StrategyMarkoutSnapshot};
 
 #[derive(Clone, Debug)]
@@ -19,6 +22,8 @@ pub(crate) struct StrategyStatusContext {
     pub(crate) control_subject: String,
     /// One per venue, in config order.
     pub(crate) wallet_monitors: Vec<crate::wallet_telemetry::WalletMonitor>,
+    /// Only with market data from shared memory.
+    pub(crate) shm_wake_mode: Option<SharedWakeMode>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -84,6 +89,12 @@ pub(crate) struct StrategyStatusSnapshot {
     pub(crate) active_orders: Vec<StrategyOrderSnapshot>,
     #[serde(default)]
     pub(crate) recently_filled_orders: Vec<StrategyOrderSnapshot>,
+    /// How shared memory market data wakes the loop; absent over NATS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shm_wake_mode: Option<ShmWakeMode>,
+    /// The loop looks for frames every 200 us because nothing wakes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) shm_wake_degraded: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,6 +123,10 @@ pub(crate) fn build_status_snapshot(
         .iter()
         .map(|monitor| monitor.snapshot(engine))
         .collect();
+    let shm_wake_mode = context
+        .shm_wake_mode
+        .as_ref()
+        .map(|mode| *mode.lock().unwrap_or_else(PoisonError::into_inner));
     StrategyStatusSnapshot {
         schema_version: 1,
         message_type: "strategy_status".to_owned(),
@@ -161,6 +176,11 @@ pub(crate) fn build_status_snapshot(
             })
             .map(order_snapshot)
             .collect(),
+        shm_wake_mode,
+        shm_wake_degraded: matches!(
+            shm_wake_mode,
+            Some(ShmWakeMode::TimedPoll200us | ShmWakeMode::WriterNoWake200us)
+        ),
     }
 }
 
