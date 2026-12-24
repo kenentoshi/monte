@@ -316,7 +316,7 @@ Actor config:
   [Actors](../actors/README.md#shared-parameters).
 - Quoter only: `iterations_widen` and `prop_maintain` (required), and optional
   `prop_skew_entry_widen`, `prop_improve`,
-  `price_change_mode`, `post_only`, `num_levels`, `level_spacing`,
+  `price_change_mode`, `post_only`, `num_levels`, `level_spacing`, `ladder`,
   `bid_valuation`, `ask_valuation`; see [Actors](../actors/quoter.md).
 - Aggressor only: optional `iterations_max_with_inflights`; see
   [Actors](../actors/aggressor.md).

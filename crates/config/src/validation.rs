@@ -1,8 +1,8 @@
 use crate::{
     ActorConfig, ActorFields, ArchiveSource, FeedConfig, FeedSettings,
-    GlobalPositionProjectorConfig, LookaheadConfig, PnlMarkSignalConfig, PnlMonitorParams,
-    PostTradeConfig, PriceChangeMode, QuoterConfig, SamplerConfig, SignalConfig, StrategyConfig,
-    VenueConfig,
+    GlobalPositionProjectorConfig, LadderError, LookaheadConfig, PnlMarkSignalConfig,
+    PnlMonitorParams, PostTradeConfig, PriceChangeMode, QuoterConfig, SamplerConfig, SignalConfig,
+    StrategyConfig, VenueConfig, ladder_errors, quoters_sharing_a_ladder_instrument,
 };
 use monte_core::venue_capabilities::{ModifySupport, venue_capabilities};
 use monte_core::{InstrumentId, SignalId, StrategyId};
@@ -484,8 +484,16 @@ pub(crate) fn validate_actors(
                 errors,
             );
             validate_quoter_levels(quoter, &owner, errors);
+            errors.extend(
+                ladder_errors(quoter, signal_ids)
+                    .into_iter()
+                    .map(|error| ladder_error(&owner, error)),
+            );
             validate_quoter_venue_rules(quoter, actor.instrument(), &path, errors);
         }
+    }
+    for (index, error) in quoters_sharing_a_ladder_instrument(actors) {
+        errors.push(ladder_error(actors[index].id().as_str(), error));
     }
 }
 
@@ -1723,7 +1731,7 @@ fn validate_string_param(
 /// The strategy build also checks `level_spacing` against the tick size,
 /// which a strategy config does not carry.
 fn validate_quoter_levels(quoter: &QuoterConfig, owner: &str, errors: &mut Vec<ValidationError>) {
-    if quoter.num_levels < 1 {
+    if quoter.level_count() < 1 {
         errors.push(ValidationError::new(
             format!("{owner}.num_levels"),
             "must be a positive integer",
@@ -1739,7 +1747,7 @@ fn validate_quoter_levels(quoter: &QuoterConfig, owner: &str, errors: &mut Vec<V
         ));
         return;
     }
-    if quoter.num_levels > 1 {
+    if quoter.level_count() > 1 {
         if quoter.level_spacing.is_none() {
             errors.push(ValidationError::new(
                 format!("{owner}.level_spacing"),
@@ -1753,6 +1761,10 @@ fn validate_quoter_levels(quoter: &QuoterConfig, owner: &str, errors: &mut Vec<V
             ));
         }
     }
+}
+
+fn ladder_error(owner: &str, error: LadderError) -> ValidationError {
+    ValidationError::new(format!("{owner}.{}", error.field), error.message)
 }
 
 pub(crate) fn validate_required_string_option(

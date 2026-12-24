@@ -11,7 +11,7 @@ pub use quoter::reprice::{
     ChaseInRoute, OrderPurpose, RepriceInput, RepriceKind, RepriceRoute, RepriceRouting,
     SizeDownRoute, classify_reprice, route,
 };
-pub use quoter::{Quoter, QuoterPriceChangeMode};
+pub use quoter::{LevelSpec, PullTriggers, Quoter, QuoterPriceChangeMode};
 
 use monte_core::queue_position::QueueEstimate;
 use monte_core::{ActorId, BookEvent, InstrumentId, InternalOrderId, Side, Timestamp};
@@ -150,6 +150,9 @@ pub struct ActorContext<'a> {
     pub bid_fair_value: Option<SignalSnapshot>,
     /// The Quoter's `ask_valuation`, if it has one; see `bid_fair_value`.
     pub ask_fair_value: Option<SignalSnapshot>,
+    /// The value of each ladder level's own `valuation`, by level: `None`
+    /// where the level has none. Empty when no level has one.
+    pub level_fair_values: Vec<Option<SignalSnapshot>>,
     pub book: Cow<'a, BookEvent>,
     pub tick_size: f64,
     /// The venue's size rules, which a reducing order is sized by.
@@ -200,6 +203,18 @@ impl ActorContext<'_> {
             Some(snapshot) if snapshot.is_valid => snapshot.value.as_f64(),
             Some(_) => None,
         }
+    }
+
+    /// The value of a ladder level's own `valuation`. `None` while it is
+    /// missing, invalid, or not a price.
+    pub(crate) fn level_fair_value_number(&self, level: usize) -> Option<f64> {
+        self.level_fair_values
+            .get(level)?
+            .as_ref()
+            .filter(|snapshot| snapshot.is_valid)?
+            .value
+            .as_f64()
+            .filter(|value| value.is_finite() && *value > 0.0)
     }
 }
 
@@ -3024,6 +3039,7 @@ mod tests {
             },
             bid_fair_value: None,
             ask_fair_value: None,
+            level_fair_values: Vec::new(),
             book: Cow::Owned(BookEvent::new(
                 "KURU1.MONUSDC",
                 vec![BookLevel::new(99.0, 1000.0)],
