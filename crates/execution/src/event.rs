@@ -61,7 +61,9 @@ pub enum OrderEvent {
     /// counts it (`VenueCapabilities::reports_amend_capacity`): the total the
     /// modify asked for, less every fill the order had by the time the modify
     /// applied. It comes after the new order's `Accepted`. It only ever takes
-    /// from the order; one with nothing left has ended.
+    /// from the order; one with nothing left has ended. The venue's time of it,
+    /// when it has one, is when the modify took effect in the book: an adapter
+    /// that learned of the modify first, and of that time later, sends it again.
     AmendCapacity {
         timestamp: Timestamp,
         internal_order_id: InternalOrderId,

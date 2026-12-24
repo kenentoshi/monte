@@ -4,6 +4,7 @@
 use super::MarketDefinition;
 use super::orders::{BitgetOrders, MAX_IN_FLIGHT, NOT_FOUND_GRACE_MS, Now, OrderRead};
 use super::units::OrderUnits;
+use crate::worker::VenueEvent;
 use monte_actors::OrderIntent;
 use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
 use monte_execution::{
@@ -13,6 +14,7 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+mod amend;
 mod lanes;
 mod pacing;
 
@@ -33,13 +35,17 @@ pub(super) fn definition() -> MarketDefinition {
 /// An event in brief: what it is, and what matters of it.
 pub(super) fn brief(event: &OrderEvent) -> String {
     let why = |reason: &RejectReason| format!("{reason:?}").split('(').next().unwrap().to_owned();
+    // Steps times their size leave a last digit off.
+    let rounded = |quantity: f64| (quantity * 1e9).round() / 1e9;
     match event {
         OrderEvent::Accepted { .. } => "accepted".to_owned(),
         OrderEvent::Rejected { reason, .. } => format!("rejected {}", why(reason)),
         OrderEvent::CancelAccepted { .. } => "cancelled".to_owned(),
         OrderEvent::CancelRejected { reason, .. } => format!("uncancelled {}", why(reason)),
         OrderEvent::Expired { .. } => "expired".to_owned(),
-        OrderEvent::AmendCapacity { remaining, .. } => format!("capacity {remaining}"),
+        OrderEvent::AmendCapacity { remaining, .. } => {
+            format!("capacity {}", rounded(*remaining))
+        }
         OrderEvent::Filled {
             side,
             price,
@@ -50,6 +56,7 @@ pub(super) fn brief(event: &OrderEvent) -> String {
             ..
         } => {
             let left = if *left_book { "whole" } else { "part" };
+            let quantity = rounded(*quantity);
             format!("{side:?} {quantity} at {price} fee {fee_quote} {liquidity:?} {left}")
         }
     }
@@ -86,7 +93,8 @@ pub(super) fn push(topic: &str, row: Value) -> Value {
 pub(super) fn order(cloid: &str, status: &str, filled: &str, at: u64) -> Value {
     json!({
         "category": "usdt-futures", "symbol": SYMBOL, "orderId": format!("oid-{cloid}"),
-        "clientOid": cloid, "orderStatus": status, "qty": "0.02", "cumExecQty": filled,
+        "clientOid": cloid, "orderStatus": status, "price": "1000", "qty": "0.02",
+        "cumExecQty": filled,
         "cancelReason": if status == "cancelled" { "normal_cancel" } else { "" },
         "delegateType": "normal", "feeDetail": [],
         "createdTime": T.to_string(), "updatedTime": (T + at).to_string()
@@ -112,7 +120,10 @@ struct Harness {
     mono_ms: u64,
     /// Every event so far, by order.
     events: Vec<(InternalOrderId, String)>,
-    /// The last order submitted, and its `clientOid`.
+    /// The venue's time of each.
+    venue_times: Vec<Option<u64>>,
+    /// The last order submitted, or that a modify asked for, and its
+    /// `clientOid`.
     id: InternalOrderId,
     cloid: String,
     /// Frames written and not answered yet.
@@ -129,6 +140,7 @@ impl Harness {
             manager: OrderManager::new("Strategy:test"),
             mono_ms: 1_000,
             events: Vec::new(),
+            venue_times: Vec::new(),
             id: InternalOrderId::from(""),
             cloid: String::new(),
             sent: Vec::new(),
@@ -144,13 +156,16 @@ impl Harness {
 
     /// Hand the order manager what the last input led to.
     fn settle<T, E: ToString>(&mut self, result: Result<T, E>) -> Result<T, String> {
-        for event in self.orders.take_events() {
-            let event = event.event;
+        for VenueEvent {
+            event, venue_ts, ..
+        } in self.orders.take_events()
+        {
             let entry = (event.internal_order_id().clone(), brief(&event));
-            if let Err(error) = self.manager.apply_order_event(event) {
+            if let Err(error) = self.manager.apply_timed_order_event(event, venue_ts) {
                 panic!("order manager refused {entry:?}: {error:?}");
             }
             self.events.push(entry);
+            self.venue_times.push(venue_ts);
         }
         result.map_err(|error| error.to_string())
     }
@@ -166,20 +181,28 @@ impl Harness {
                     self.orders.submit(request, now);
                     self.cloid = self.orders.by_internal[&self.id].clone();
                 }
+                OrderRequest::Replace(request) => {
+                    self.id = request.submit.internal_order_id.clone();
+                    self.orders.replace(request, now);
+                }
                 request => self.orders.cancel(request.internal_order_id(), now),
             }
         }
     }
 
     fn submit(&mut self, tif: &str, side: Side) {
-        let (actor_id, quantity) = (ActorId::from("Quoter:q"), 0.02);
+        self.place(tif, side, 1000.0, 0.02);
+    }
+
+    fn place(&mut self, tif: &str, side: Side, price: f64, quantity: f64) {
+        let actor_id = ActorId::from("Quoter:q");
         let instrument = InstrumentId::from(INSTRUMENT);
         self.request(match tif {
             "ioc" => OrderIntent::SubmitIoc {
                 actor_id,
                 instrument,
                 side,
-                limit_price: 1000.0,
+                limit_price: price,
                 quantity,
                 reduce_only: false,
             },
@@ -187,7 +210,7 @@ impl Harness {
                 actor_id,
                 instrument,
                 side,
-                price: 1000.0,
+                price,
                 quantity,
                 post_only: tif == "post_only",
             },

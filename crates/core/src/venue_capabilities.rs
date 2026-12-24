@@ -73,7 +73,7 @@ pub struct AmendCapability {
     pub quantity: AmendQuantity,
     /// Whether an order that has partly filled can be amended.
     pub partial_fill_amend: bool,
-    /// Whether an amend can change the order's reduce-only flag.
+    /// Whether a reduce-only order can be amended.
     pub reduce_only_amend: bool,
     pub applied_by: AmendConfirm,
     /// Whether the order rests on unchanged when its amend is refused. Always
@@ -201,6 +201,15 @@ impl VenueCapabilities {
         self.client_order_ids
             && self.modify != ModifySupport::Unsupported
             && self.modify_pipelining != ModifyPipelining::None
+    }
+
+    /// Whether the old and the new order of a modify are one order at the
+    /// venue, so that at most one of them rests and the new one takes over the
+    /// old one's place: where modifies are pipelined, and where the adapter
+    /// reports what a modify in place leaves of the order's total.
+    pub fn modifies_share_order(&self) -> bool {
+        self.pipelines_modifies()
+            || (self.modify != ModifySupport::Unsupported && self.reports_amend_capacity)
     }
 }
 
@@ -440,16 +449,15 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         },
         // Bitget UTA v3, checked on mainnet: a cancel by `clientOid` may precede
         // the placement's ack; no cancel-all (`batch-cancel` frames of up to 20
-        // instead). The adapter sends no modify yet, so `modify` stays
-        // `Unsupported` until it does, and `amend` and
-        // `reports_amend_capacity` have no effect until then. They describe
-        // `modify-order`, measured on mainnet: a smaller quantity at the same
-        // price kept the queue in every sample, all of orders not yet filled;
-        // `qty` is the order's total; an accepted request that would cross
-        // still leaves the order as it was, so only the order's own price and
-        // quantity show that it applied. A price change is unmeasured.
+        // instead). `modify-order`, measured on mainnet: a smaller quantity at
+        // the same price kept the queue in every sample, all of orders not yet
+        // filled; `qty` is the order's total; an accepted request that would
+        // cross still leaves the order as it was, so only the order's own price
+        // and quantity show that it applied. A price change is unmeasured. The
+        // adapter sends no modify of a reduce-only order, nor one that moves the
+        // price away from the other side: it cancels the order instead.
         "BITGET" => VenueCapabilities {
-            modify: ModifySupport::Unsupported,
+            modify: ModifySupport::Supported,
             reduce_only: true,
             amend: AmendCapability {
                 size_down: QueueOnAmend::KeepsQueue,
@@ -812,7 +820,7 @@ mod tests {
             (
                 "BITGET",
                 true,
-                ModifySupport::Unsupported,
+                ModifySupport::Supported,
                 true,
                 ModifyPipelining::None,
                 false,
@@ -1035,7 +1043,17 @@ mod tests {
         assert!(venue_capabilities("LIGHTER").cancels_before_ack());
         assert!(!venue_capabilities("KRAKEN").allows_modify(true));
         assert!(venue_capabilities("KRAKEN").cancels_before_ack());
-        assert!(!venue_capabilities("BITGET").allows_modify(true));
+        assert!(venue_capabilities("BITGET").allows_modify(true));
+        assert!(!venue_capabilities("BITGET").pipelines_modifies());
+        for (venue, shared) in [
+            ("BITGET", true),
+            ("HYPERLIQUID", true),
+            ("KURU2", false),
+            ("OKX", false),
+            ("BYBIT", false),
+        ] {
+            assert_eq!(venue_capabilities(venue).modifies_share_order(), shared);
+        }
         assert!(venue_capabilities("BITGET").cancels_before_ack());
         assert!(venue_capabilities("HYPERLIQUID").allows_modify(true));
         assert!(venue_capabilities("HYPERLIQUID").pipelines_modifies());

@@ -48,12 +48,13 @@ impl OrderUnits {
             .map_err(|error| format!("Bitget {}: {error}", self.symbol))
     }
 
-    /// An order's price as wire text, and its size in steps and as wire text.
+    /// An order's price in ticks and as wire text, and its size in steps and as
+    /// wire text.
     pub(crate) fn check_order(
         &self,
         price: f64,
         quantity: f64,
-    ) -> Result<(String, u64, String), RejectReason> {
+    ) -> Result<(u64, String, u64, String), RejectReason> {
         let text = |error: String| format!("Bitget {}: {error}", self.symbol);
         let (ticks, price_text) = self
             .tick
@@ -71,7 +72,24 @@ impl OrderUnits {
             let error = format!("{quantity} at {price} is worth less than minOrderAmount");
             return Err(RejectReason::BelowMinimumValue(text(error)));
         }
-        Ok((price_text, steps, qty_text))
+        Ok((ticks, price_text, steps, qty_text))
+    }
+
+    pub(crate) fn price_text(&self, ticks: u64) -> String {
+        self.tick.format_units(ticks)
+    }
+
+    pub(crate) fn qty_text(&self, steps: u64) -> String {
+        self.step.format_units(steps)
+    }
+
+    pub(crate) fn ticks_to_price(&self, ticks: u64) -> f64 {
+        ticks as f64 * self.tick.value()
+    }
+
+    /// An exact wire price in ticks; one off the grid is an error.
+    pub(crate) fn parse_ticks(&self, text: &str) -> Result<u64, String> {
+        self.tick.parse_units(text)
     }
 
     pub(crate) fn steps_to_base(&self, steps: i128) -> f64 {
@@ -103,13 +121,18 @@ mod tests {
         btc.min_size = Some("0.0002".to_owned());
         let [eth, btc] = [definition(), btc].map(|d| OrderUnits::from_definition(&d).unwrap());
         for (units, price, quantity, want) in [
-            (&eth, 1410.46, 0.03, r#"Ok(("1410.46", 3, "0.03"))"#),
+            (&eth, 1410.46, 0.03, r#"Ok((141046, "1410.46", 3, "0.03"))"#),
             (&eth, 1410.465, 0.03, "Err(InvalidPrice("),
             (&eth, 0.0, 0.03, "Err(InvalidPrice("),
             (&eth, 1410.46, 0.015, "Err(InvalidSize("),
             (&btc, 25_000.0, 0.0001, "Err(InvalidSize("),
             // Worth 5 exactly, and a tick less.
-            (&btc, 25_000.0, 0.0002, r#"Ok(("25000", 2, "0.0002"))"#),
+            (
+                &btc,
+                25_000.0,
+                0.0002,
+                r#"Ok((250000, "25000", 2, "0.0002"))"#,
+            ),
             (&btc, 24_999.9, 0.0002, "Err(BelowMinimumValue("),
         ] {
             let checked = format!("{:?}", units.check_order(price, quantity));

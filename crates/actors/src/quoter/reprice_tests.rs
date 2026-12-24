@@ -436,7 +436,7 @@ fn a_quoter_amends_an_allowlisted_chase_by_order_id() {
 /// The adapter sends no modify, so the settings cannot ask for one.
 #[test]
 fn a_quoter_never_amends_on_a_venue_without_modifies() {
-    let quoter = quoter("BITGET.BTCUSDTP").with_reprice_routing(EVERY_AMEND);
+    let quoter = quoter("BYBIT.BTCUSDTP").with_reprice_routing(EVERY_AMEND);
     let chase = resting(Side::Buy, 99.0, 1000.0);
     assert_eq!(intents(&quoter, &chase), [cancel(&quoter, &chase)]);
     let smaller = resting(Side::Buy, 99.98, 1500.0);

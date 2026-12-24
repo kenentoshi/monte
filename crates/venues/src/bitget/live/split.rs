@@ -3,14 +3,15 @@
 //! that one carried:
 //!
 //! - **push** subscribes to `order` and `fill` and sends nothing but pings;
-//! - **primary** carries the placements that are not reduce-only;
+//! - **primary** carries the placements that are not reduce-only, and modifies;
 //! - **urgent** carries cancels and reduce-only placements, and never, whatever
 //!   becomes of the others, a placement that is not reduce-only.
 //!
 //! While the urgent connection is down or suspect the primary one carries its
 //! requests too. While the primary one is, placements that are not reduce-only
-//! are refused as not sent, those queued included: none may go out at an old
-//! price once it is back, nor take the position through zero.
+//! and modifies are refused as not sent, those queued included: none may go out
+//! at an old price once it is back, nor take the position through zero. A modify
+//! written on it before is never sent again: the order is read back.
 //!
 //! A request unanswered for too long makes its connection *suspect*. A ping
 //! then tells a dead connection, replaced on its own, from a slow exchange,

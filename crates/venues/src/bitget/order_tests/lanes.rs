@@ -6,7 +6,7 @@ use crate::bitget::orders::{LaneConnError, SubmitRoute, TradeLane};
 use TradeLane::{Primary, Urgent};
 use std::collections::VecDeque;
 
-const ANY: SubmitRoute = SubmitRoute::Ordinary {
+pub(super) const ANY: SubmitRoute = SubmitRoute::Ordinary {
     allow_opening: true,
 };
 const TOWARD_ZERO: SubmitRoute = SubmitRoute::Ordinary {
@@ -15,20 +15,20 @@ const TOWARD_ZERO: SubmitRoute = SubmitRoute::Ordinary {
 
 impl Harness {
     /// The next placement `route` takes: which order it is, and its frame.
-    fn place_on(&mut self, route: SubmitRoute) -> Option<(String, Value)> {
+    pub(super) fn place_on(&mut self, route: SubmitRoute) -> Option<(String, Value)> {
         let frame = self.orders.build_submit_on(route, self.now())?;
         let text = serde_json::from_str(&frame.text).unwrap();
         Some((frame.ids[0].as_str().to_owned(), text))
     }
 
     /// The ready cancels as one frame, to be written on `lane`.
-    fn cancel_on(&mut self, lane: TradeLane) -> Option<Value> {
+    pub(super) fn cancel_on(&mut self, lane: TradeLane) -> Option<Value> {
         let ready = self.orders.ready_cancels();
         let frame = (ready > 0).then(|| self.orders.build_cancel_on(lane, ready, self.now()))?;
         frame.map(|frame| serde_json::from_str(&frame.text).unwrap())
     }
 
-    fn lose(&mut self, lane: TradeLane) {
+    pub(super) fn lose(&mut self, lane: TradeLane) {
         self.orders.lose_lane(lane, self.now());
     }
 
@@ -44,7 +44,7 @@ impl Harness {
         self.sent.push(again.expect("a cancel queued again"));
     }
 
-    fn due(&mut self) -> Vec<String> {
+    pub(super) fn due(&mut self) -> Vec<String> {
         self.orders.take_due_reads(self.now(), 100)
     }
 }

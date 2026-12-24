@@ -3299,7 +3299,7 @@ fn a_modify_order_touches_only_the_order_it_names() {
     // (venue, the intent's post-only flag): no modify at all, one only for
     // post-only orders, and a flag that is not the order's.
     for (instrument, post_only) in [
-        ("BITGET.PERP.BTCUSDT", true),
+        ("BYBIT.PERP.BTCUSDT", true),
         ("KURU2.MONUSDC", false),
         ("OKX.PERP.BTCUSDT", false),
     ] {

@@ -238,7 +238,8 @@ requote stacks another order.
 | Binance | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`); USD-M perps: `order.modify` (same order ID and cloid). On both, a post-only replacement that would cross cancels the parent and rests nothing. See [Binance Order Entry](../venues/order-entry/binance.md#orders). |
 | Hyperliquid | One `batchModify` keeps the cloid and gets a new `oid`. A post-only new order that would cross is refused after the old order is cancelled. See [Hyperliquid Live](../venues/order-entry/hyperliquid.md#orders). |
 | OKX | One in-place `batch-amend-orders` (`cxlOnFail: false`), keeping the same `ordId` and `clOrdId`. A refused amend leaves the parent resting. See [OKX Order Entry](../venues/order-entry/okx.md#orders). |
-| Kuru, HelloTrade, Lighter, Kraken, Bitget, Bybit, Coinbase | No native modify: rejected by strategy validation, live and in simulation. |
+| Bitget | One in-place `modify-order` (`autoCancel: "no"`), keeping the same `orderId` and `clientOid`. The answer does not tell the outcome: the order's price and size do. A refused modify leaves the parent resting; one that moves the price away from the other side goes as a cancel, and nothing new rests. See [Bitget Order Entry](../venues/order-entry/bitget.md#native-modify). |
+| Kuru, HelloTrade, Lighter, Kraken, Bybit, Coinbase | No native modify: rejected by strategy validation, live and in simulation. |
 | Shadow | Local cancel and submit acknowledgements. |
 
 A venue with a native modify reports the outcome as one event per order

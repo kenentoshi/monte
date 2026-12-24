@@ -304,3 +304,112 @@ fn the_answer_to_a_modify_gives_no_time_of_entry() {
     rig.row(1_011, 99.4, 13.0);
     assert_eq!(rig.upper(), Some(3.0));
 }
+
+/// The bid modified in place by what a venue that keeps the order and reports
+/// what is left of it says: `dated` by the row that first showed it modified.
+fn apply_in_place(
+    rig: &mut Rig,
+    parent: &InternalOrderId,
+    child: &InternalOrderId,
+    dated: Option<u64>,
+) {
+    let applied = Replacement {
+        parent: parent.clone(),
+        child: child.clone(),
+    }
+    .accepted(1_200 * MS, VenueOrderId::from("venue-1"), None);
+    for event in applied {
+        rig.event(event, dated);
+    }
+    rig.event(capacity(child, 10.0), dated);
+}
+
+fn capacity(id: &InternalOrderId, remaining: f64) -> OrderEvent {
+    OrderEvent::AmendCapacity {
+        timestamp: 1_200 * MS,
+        internal_order_id: id.clone(),
+        remaining,
+    }
+}
+
+/// T-62: the row that first shows the modify applied says when the order
+/// entered its new place. Only a book from then on bounds the queue there, and
+/// what is reported later moves nothing.
+#[test]
+fn the_row_that_shows_a_modify_applied_gives_the_time_of_entry() {
+    let mut rig = Rig::five_ahead(CEX);
+    let (root, child) = (rig.id.clone(), rig.modify(99.6));
+    apply_in_place(&mut rig, &root, &child, Some(1_005));
+    rig.row(1_004, 99.6, 13.0);
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (Some(QueueQuality::AwaitingBook), None)
+    );
+    rig.row(1_006, 99.6, 13.0);
+    assert_eq!(rig.upper(), Some(3.0));
+
+    rig.event(capacity(&child, 10.0), Some(1_050));
+    rig.row(1_007, 99.6, 12.0);
+    assert_eq!(rig.upper(), Some(2.0));
+}
+
+/// T-62: a fill that tells of the modify does not say when it applied, so the
+/// estimate waits for the row that does.
+#[test]
+fn a_modify_applied_at_an_unknown_time_awaits_the_row_that_dates_it() {
+    let mut rig = Rig::five_ahead(CEX);
+    let (root, child) = (rig.id.clone(), rig.modify(99.6));
+    apply_in_place(&mut rig, &root, &child, None);
+    rig.row(1_006, 99.6, 13.0);
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (Some(QueueQuality::AwaitingBook), None)
+    );
+    rig.event(capacity(&child, 10.0), Some(1_005));
+    rig.row(1_007, 99.6, 13.0);
+    assert_eq!(rig.upper(), Some(3.0));
+}
+
+/// T-62: the order is one at the venue, so two modifies in turn keep its one
+/// estimate, under the ID it was placed as; a refused one gives back the place
+/// it had, and its time of entry.
+#[test]
+fn modifies_in_turn_keep_one_estimate_and_a_refused_one_restores_it() {
+    let mut rig = Rig::five_ahead(CEX);
+    let (root, second) = (rig.id.clone(), rig.modify(99.6));
+    apply_in_place(&mut rig, &root, &second, Some(1_005));
+    rig.row(1_006, 99.6, 13.0);
+    let third = rig.modify(99.7);
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (Some(QueueQuality::AwaitingBook), None)
+    );
+    let refused = Replacement {
+        parent: second.clone(),
+        child: third,
+    }
+    .rejected(
+        1_300 * MS,
+        RejectReason::VenueError("busy".to_owned()),
+        None,
+    );
+    for event in refused {
+        rig.event(event, Some(1_010));
+    }
+    rig.row(1_011, 99.6, 13.0);
+    assert_eq!(rig.upper(), Some(3.0));
+
+    let fourth = rig.modify(99.8);
+    apply_in_place(&mut rig, &second, &fourth, Some(1_015));
+    rig.row(1_016, 99.8, 11.0);
+    assert_eq!(rig.upper(), Some(1.0));
+    rig.event(
+        OrderEvent::Expired {
+            timestamp: 1_400 * MS,
+            internal_order_id: fourth,
+            transaction_hash: None,
+        },
+        Some(1_020),
+    );
+    assert_eq!(rig.quality(), None);
+}

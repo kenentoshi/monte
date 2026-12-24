@@ -4,10 +4,12 @@
 
 use super::*;
 use crate::bitget::live_tests::Fake;
-use crate::bitget::order_tests::{INSTRUMENT, SYMBOL, brief};
+use crate::bitget::order_tests::{INSTRUMENT, SYMBOL, brief, order, push};
 use futures_util::StreamExt;
 use monte_core::{ActorId, OrderType, Side, TimeInForce};
-use monte_execution::{ExecutionVenue, SubmitOrderRequest};
+use monte_execution::{
+    CancelOrderRequest, ExecutionVenue, ReplaceOrderRequest, SubmitOrderRequest,
+};
 use std::os::fd::AsRawFd;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Error as WsError;
@@ -65,7 +67,31 @@ impl Session {
     }
 
     fn submit(&mut self, id: &str, reduce_only: bool) {
-        let request = SubmitOrderRequest {
+        self.handle_command(WorkerCommand::Submit(Self::request(id, reduce_only)));
+    }
+
+    /// Ask for `id` to become `child`, a dollar higher.
+    fn modify(&mut self, id: &str, child: &str) {
+        let submit = SubmitOrderRequest {
+            price: 1001.0,
+            ..Self::request(child, false)
+        };
+        let cancel = CancelOrderRequest {
+            timestamp: submit.timestamp,
+            internal_order_id: InternalOrderId::from(id),
+            venue_order_id: None,
+            actor_id: submit.actor_id.clone(),
+            instrument: submit.instrument.clone(),
+            side: submit.side,
+        };
+        self.handle_command(WorkerCommand::Replace(ReplaceOrderRequest {
+            cancel,
+            submit,
+        }));
+    }
+
+    fn request(id: &str, reduce_only: bool) -> SubmitOrderRequest {
+        SubmitOrderRequest {
             timestamp: 1_000,
             internal_order_id: InternalOrderId::from(id),
             actor_id: ActorId::from("Quoter:q"),
@@ -79,8 +105,7 @@ impl Session {
             reference_price: None,
             reduce_only,
             priority_fee_rate: None,
-        };
-        self.handle_command(WorkerCommand::Submit(request));
+        }
     }
 
     fn cancel(&mut self, id: &str) {
@@ -374,6 +399,64 @@ fn a_sustained_overload_drops_openings_and_delays_nothing_else() {
     for event in &events {
         let dropped = event.strip_suffix(" rejected LocalPacerDropped");
         assert!(dropped.is_some_and(|id| id.starts_with("open")), "{event}");
+    }
+}
+
+/// With the cap taken up, a modify of an order that has rested for long is held
+/// back its own 50 ms before it is dropped, and the order rests on; one that
+/// reduces the position waits for its slot, however long that takes.
+#[test]
+fn a_modify_is_dropped_after_its_own_wait_and_only_if_it_opens() {
+    for reduces in [false, true] {
+        let mut venue = with_session_on(tiered(10, 2, 3), async move |session, mut venue| {
+            session.submit("rest", false);
+            session.flush().await.unwrap();
+            let cloid = session.orders.by_internal[&InternalOrderId::from("rest")].clone();
+            let row = push("order", order(&cloid, "live", "0", 0));
+            session.on_text(&row.to_string()).unwrap();
+            sleep(SECOND_PAST).await;
+            // All the cap leaves openings, then all it leaves the others.
+            for (count, reduce_only) in [(5, false), (3, true)] {
+                for id in 0..count {
+                    session.submit(&format!("{reduce_only}{id}"), reduce_only);
+                }
+                session.flush().await.unwrap();
+            }
+            assert_eq!(session.unsent(), 0);
+            let child = InternalOrderId::from("child");
+            if reduces {
+                session.orders.position_steps = -2;
+            }
+            let asked = Instant::now();
+            session.modify("rest", "child");
+            session.flush().await.unwrap();
+            session.drop_overdue_openings().unwrap();
+            while session.orders.is_queued(&child) && asked.elapsed() < Duration::from_millis(200) {
+                sleep(Duration::from_millis(5)).await;
+                session.drop_overdue_openings().unwrap();
+            }
+            let waited = asked.elapsed();
+            assert!(waited >= Duration::from_millis(50), "{waited:?}");
+            assert_eq!(session.orders.is_queued(&child), reduces);
+            assert_eq!(session.orders.pacing.dropped_openings, u64::from(!reduces));
+            assert_eq!(session.orders.open_orders().count(), 9);
+            sleep(SECOND_PAST).await;
+            session.flush().await.unwrap();
+            assert!(!session.orders.has_queued_work());
+            let sent = venue.requests(9 + usize::from(reduces)).await;
+            let modifies = sent.iter().filter(|sent| *sent == "modify-order 1");
+            assert_eq!(modifies.count(), usize::from(reduces));
+        });
+        let dropped = [
+            "rest uncancelled BatchRolledBack",
+            "child rejected LocalPacerDropped",
+        ];
+        let dropped = if reduces { &[][..] } else { &dropped };
+        assert_eq!(
+            events(&mut venue),
+            [&["rest accepted"], dropped].concat(),
+            "{reduces}"
+        );
     }
 }
 

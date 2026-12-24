@@ -11,7 +11,7 @@ Bitget USDT-settled linear perpetuals traded from a unified trading account (UTA
 | **Auth & gas** | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` (HMAC-SHA256 + Base64) · no gas |
 | **Order types** | `gtc`, `post_only`, `ioc` (market orders and `Ioc` + `post_only` refused locally; `post_only` not required) |
 | **Client order IDs** | Yes (`clientOid`, at most 29 ASCII characters; pre-ack cancels supported) |
-| **Native modify** | No (Quoters use `cancel_and_submit`, `cancel_then_submit`, or `submit_then_cancel`) |
+| **Native modify** | Yes (`modify-order`, in place; see [Native modify](#native-modify)); not for a `reduce_only` order |
 | **Fills & fees** | `order` and `fill` WS channels, deduplicated by `execId`; fees reported per fill (fee config keys refused) |
 | **Position & margin** | Unified account, `one_way_mode`, `crossed` margin, `leverage` required |
 | **Startup** | Cancels own contract over REST; an order resting on any other market stops startup before anything changes |
@@ -32,7 +32,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 
 | Aspect | Behavior |
 | --- | --- |
-| **Order of requests** | Cancels first, then position-reducing placements, then openings; at most **64** await answers at once |
+| **Order of requests** | Cancels first, then position-reducing placements, then openings, a modify going like a placement of its side; at most **64** await answers at once |
 | **Pre-ack cancels** | A cancel before the placement is written removes it locally. One that overtakes the placement is refused `25204` ("Order does not exist") and sent again once, after the placement's answer |
 | **Batching** | Placements one per frame; cancels in `batch-cancel` frames of up to **20** while the `batch_cancel_per_sec` cap allows, otherwise one `cancel-order` frame each |
 | **`batch-cancel` answers** | A line an order: `0`, or a code such as `25204` for one already gone. An `error` frame naming the request (as mainnet answers orders all gone) has each of its orders cancelled again on its own |
@@ -40,6 +40,27 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Rate cap** | Optional `orders_per_second` over any rolling second; 30% of it is kept for cancels and position-reducing placements, or what [`class_reserve`](#class-reserves) says |
 | **Acceptance** | A `gtc` order is accepted on its `trade` answer; `post_only` and `ioc` orders wait for their `order` push, so a crossing `post_only` order is rejected (`PostOnlyWouldCross`) without a spurious `Accepted` |
 | **Grids** | Prices are multiples of the contract's tick; sizes multiples of `qty_step`, at least `min_size`, and worth at least `min_notional`. Anything else is refused, never rounded |
+
+## Native modify
+
+A modify is one `modify-order` request by `clientOid`, with the new price and `qty`. Bitget changes the order in place: `clientOid` and `orderId` stay, and `qty` is the order's total size, so the worker sends what was filled plus what is to rest. It always sends `autoCancel: "no"`: with `"yes"`, a price that would cross cancels the order as well.
+
+**The answer is not the outcome.** Bitget answers `0` and then refuses a `post_only` price that would cross, the order resting on as it was. The outcome is read from the order:
+
+| Sign | Meaning |
+| --- | --- |
+| **An `order` push or an `order-info` read with the new price and `qty`** | Applied. The old order is cancelled and the new one accepted in one step, with `AmendCapacity` for what is left of the total; the row's `updatedTime` is when the order entered its new place in the queue |
+| **A fill the old price or size does not allow** | Applied, at a time not known yet: the new order is accepted first and gets the fill. The next `order` row gives the time |
+| **An error that says the request did not run**, a rate limit included | Refused: the old order rests on |
+| **Two `order-info` reads, begun at least 500 ms apart and after the answer** (or 5 s after an unanswered request), **with the old price and `qty`** | Refused, as `PostOnlyWouldCross` for a `post_only` order. A newer `updatedTime` alone says nothing, since a partial fill moves it too |
+| **No push 2 s after the answer, no answer in 5 s, a lost connection, or an unknown error** | Not known: the order is read back until one of the above. Placements and modifies on its side are refused as `NotSent` meanwhile |
+
+- Fills count for the old order until the modify is seen to apply, and for the new one after, whenever they traded.
+- **A price moved away from the other side is not sent** (a bid lowered, an ask raised): a late fill at the old price would be one the new order could not have had. The order is cancelled and the new one refused as `ReplacedOrderGone`, so the Quoter places it again.
+- Nor is a modify whose total is filled by the time it would go: the rest of the order is cancelled.
+- An order has one modify in flight at most, and a modify is never sent twice, whatever becomes of its connection.
+- A modify our own rate cap holds back for [`open_max_wait_ms`](#class-reserves), counted from when it was asked for, is dropped: the old order rests on at its price and size, and the new one is refused as `LocalPacerDropped`. One on the side that brings the position to zero is never dropped.
+- A cancel does not wait for the modify's outcome. The order's last price and `qty` tell whether the new order ever rested; a last row without them is read over REST.
 
 ## Fills and Fees
 
@@ -77,10 +98,11 @@ A graceful shutdown cancels over the WS, waits up to 2 s for the answers, and sw
 | **Lost WS, or no `"pong"` 10 s after a `"ping"`** | Recoverable | Rejects unsent requests as `NotSent`, reconnects, sweeps, settles every order from `order-info` + `fills`, verifies the position, and re-arms the dead-man switch |
 | **Unanswered request or missing push** (5 s for an answer, 2 s for a push) | Recoverable | The watchdog reads the order, backing off 250 ms to 2 s; still unresolved after 15 s, recovery |
 | **`25204` for an order just sent** | Recoverable | Not believed for 5 s after the placement was sent; then recovery, which calls an order never accepted not sent and an accepted one fatal |
+| **A modify held refused is seen applied**, or an order rests at terms never asked for | Recoverable | Logged as an alert; recovery cancels the order |
 | **Failed dead-man switch refresh** | Recoverable | Triggers recovery; fatal if the switch cannot be armed again |
 | **Liquidation or ADL** (a non-`normal` `delegateType`, or a liquidation `tradeSide`) | Fatal (`Liquidation`) | Cancel our own orders only and stop |
 | **Foreign market or unknown `clientOid`** | Fatal (`ForeignOrder`) | Cancel our own orders only and stop |
-| **Position mismatch** (Bitget answers another position than the fills add up to) | Fatal (`PositionMismatch`) | Cancel our own orders only and stop |
+| **Position mismatch** (Bitget answers another position than the fills add up to, or a fill fits neither order of a modify) | Fatal (`PositionMismatch`) | Cancel our own orders only and stop |
 | **Recovery timeout**, a position that cannot be read included | Fatal (`Transport`) | Sweep and stop |
 | **Overfill, a fee in another coin, or a fill without its fee on REST** | Fatal (`Other`) | Sweep and stop |
 
@@ -129,7 +151,7 @@ Bitget pacer_alert event=cancel_queue_wait max_ms=<n> limit_ms=500
 | Connection | Carries |
 | --- | --- |
 | **push** | The `order` and `fill` subscriptions; it sends nothing but pings |
-| **primary** | Placements that are not `reduce_only`, at most **40** of them awaiting answers: the other 24 of the 64 places are kept for urgent requests |
+| **primary** | Placements that are not `reduce_only` and modifies, at most **40** of them awaiting answers: the other 24 of the 64 places are kept for urgent requests |
 | **urgent** | Cancels and `reduce_only` placements, never another placement |
 
 `reduce_only` alone decides, not the side that brings the position to zero, which any fill can change. That side still goes first among the primary connection's placements, and the `orders_per_second` cap and the dead-man switch count and hold back the same requests as over one connection.
@@ -139,6 +161,7 @@ Bitget pacer_alert event=cancel_queue_wait max_ms=<n> limit_ms=500
 | **Urgent connection lost** | Its unanswered cancels go again on the primary one in the same turn, as do new ones until it is replaced. A cancel sent again and refused as `25204` is no sign of a fill: the order is read back instead |
 | **Primary connection lost** | Placements that are not `reduce_only` are refused as `NotSent`, those queued included, until it is replaced; cancels and `reduce_only` orders go on |
 | **A placement on a lost connection** | Never sent again: it is read back, and if Bitget does not know it 5 s after it was sent, recovery runs |
+| **A modify on a lost connection** | Never sent again, answered or not: the order is read back, as for any [modify not known to have applied](#native-modify) |
 | **No answer for 1.5 s (urgent) or 3 s (primary)** | The connection is suspect and gets a ping. Urgent cancels go again on the primary one at once, and placements that are not `reduce_only` are refused while the primary one is suspect. A `"pong"` within 1 s clears it: Bitget is slow, and is waited for. Without one the connection is lost |
 | **Lost connection** | Replaced on its own: up to 3 s an attempt, for 15 s |
 | **Push connection lost, both trading connections down, one not replaced in 15 s, or more than 3 losses of one (4 of both) in a minute** | Recovery, as over one connection; all three are opened again |
@@ -243,4 +266,5 @@ From the first enqueue to both cancellation events, two singles took 155.7 ms at
 ::: details Live checks
 - **Checked live on a test sub-account** (far-from-market orders, and 0.01 ETHUSDT taker and maker fills): the answer shapes of every request; `25204` for what does not exist, and for a cancel sent right after its placement; the `order` push before the `fill` push; the signs of taker and maker fees; a position row; a crossing `post_only` order; the dead-man switch cancelling on two contracts, and disarming.
 - **From documentation only:** liquidation markers.
+- **Not checked live:** the rate limit of `modify-order`, counted here like a placement, and its answer when `qty` is no more than what is filled, which is read back whatever it says.
 :::
