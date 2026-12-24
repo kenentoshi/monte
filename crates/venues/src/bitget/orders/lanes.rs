@@ -4,11 +4,11 @@
 //!
 //! Whether an order is reduce-only never changes, so it alone decides a
 //! placement's connection. The side that brings the position to zero does
-//! change, with every fill, and only orders the queue.
+//! change, with every fill, and only orders the queue. A modify, which no
+//! reduce-only order takes, goes out like a placement on the primary
+//! connection, so none overtakes its order's placement.
 
 use super::{BitgetOrders, CancelState, Frame, InFlight, InFlightEntry, MAX_IN_FLIGHT, Now, Order};
-use crate::worker::Stamp;
-use monte_execution::RejectReason;
 use std::fmt;
 
 /// Request frames only cancels and reduce-only placements may have in flight.
@@ -25,7 +25,7 @@ const READS_AT_ONCE: usize = 4;
 /// them as on `Primary`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TradeLane {
-    /// Placements that are not reduce-only.
+    /// Placements that are not reduce-only, and modifies.
     Primary,
     /// Cancels and reduce-only placements.
     Urgent,
@@ -57,6 +57,7 @@ impl InFlight {
         match self {
             Self::Place(cloid) | Self::Cancel(cloid) => std::slice::from_ref(cloid),
             Self::BatchCancel(cloids) => cloids,
+            Self::Modify { client_oid, .. } => std::slice::from_ref(client_oid),
         }
     }
 }
@@ -90,7 +91,7 @@ impl BitgetOrders {
         Some(self.next_ordinary_toward_zero().is_some())
     }
 
-    /// The next queued placement `route` takes, as a `place-order` frame.
+    /// The next queued placement or modify `route` takes, as a frame.
     pub(crate) fn build_submit_on(&mut self, route: SubmitRoute, now: Now) -> Option<Frame> {
         let (at, lane) = match route {
             SubmitRoute::ReduceOnly(lane) => (self.next_reduce_only()?, lane),
@@ -103,7 +104,7 @@ impl BitgetOrders {
         self.build_submit_at(at, lane, now)
     }
 
-    /// Placements that are not reduce-only awaiting their answer.
+    /// Placements that are not reduce-only, and modifies, awaiting their answer.
     pub(crate) fn primary_places_in_flight(&self) -> usize {
         let requests = self.in_flight.values();
         requests.filter(|request| request.is_primary_place).count()
@@ -114,8 +115,9 @@ impl BitgetOrders {
         requests.filter(|request| request.lane == lane).count()
     }
 
-    /// Refuse every queued placement that is not reduce-only: its connection
-    /// cannot take it, and by the time one can its price is old.
+    /// Refuse every queued placement that is not reduce-only, and every queued
+    /// modify: their connection cannot take them, and by the time one can their
+    /// prices are old.
     pub(crate) fn reject_queued_ordinary(&mut self, why: &str, now: Now) {
         self.now = now;
         let is_ordinary = |cloid: &&String| {
@@ -129,8 +131,7 @@ impl BitgetOrders {
             .cloned()
             .collect();
         for cloid in ordinary {
-            let reason = RejectReason::NotSent(why.to_owned());
-            self.reject(&cloid, reason, Stamp::Local(now.wall), None);
+            self.refuse_queued(&cloid, why);
         }
     }
 
@@ -168,21 +169,29 @@ impl BitgetOrders {
     }
 
     /// `lane` is gone, and with it the answers to what is in flight on it. Its
-    /// cancels go again on the other one. A placement is never sent twice: it
-    /// stays unconfirmed until a push or a read tells, the oldest being read
-    /// back now and the others by the watchdog, once five seconds old.
+    /// cancels go again on the other one. A placement or a modify is never sent
+    /// twice: it stays unconfirmed until a push or a read tells, the oldest
+    /// being read back now and the others by the watchdog, a placement once five
+    /// seconds old. A modify answered on it but not seen to apply is in doubt
+    /// as well.
     pub(crate) fn lose_lane(&mut self, lane: TradeLane, now: Now) {
         self.now = now;
         self.take_back_cancels(lane);
-        let mut placed: Vec<(u64, String)> = Vec::new();
+        let mut unconfirmed: Vec<(u64, String)> = Vec::new();
         self.in_flight.retain(|_, request| match &request.kind {
-            InFlight::Place(cloid) if request.lane == lane => {
-                placed.push((request.sent_mono_ms, cloid.clone()));
+            InFlight::Place(cloid)
+            | InFlight::Modify {
+                client_oid: cloid, ..
+            } if request.lane == lane => {
+                unconfirmed.push((request.sent_mono_ms, cloid.clone()));
                 false
             }
             _ => true,
         });
-        self.read_back_oldest(placed);
+        if lane == TradeLane::Primary {
+            self.doubt_lost_amends();
+        }
+        self.read_back_oldest(unconfirmed);
     }
 
     /// Read back the [`READS_AT_ONCE`] of `orders` sent first.
@@ -199,7 +208,8 @@ impl BitgetOrders {
     fn take_back_cancels(&mut self, lane: TradeLane) {
         let mut cancels: Vec<(u64, InFlightEntry)> = Vec::new();
         let is_cancel = |_: &String, request: &mut InFlightEntry| {
-            request.lane == lane && !matches!(request.kind, InFlight::Place(_))
+            let is_cancel = matches!(request.kind, InFlight::Cancel(_) | InFlight::BatchCancel(_));
+            request.lane == lane && is_cancel
         };
         for (id, request) in self.in_flight.extract_if(is_cancel) {
             cancels.push((id.parse().unwrap_or(u64::MAX), request));

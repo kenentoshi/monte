@@ -11,6 +11,9 @@
 //! holds it cancelling and with `Expired` otherwise, so no ending is an invalid
 //! transition. Ended orders are kept a while to recognise late or duplicate
 //! pushes; scans walk [`BitgetOrders::active`], never the ended ones kept.
+//!
+//! A modify keeps the order's `clientOid` and changes which internal order it
+//! stands for: see [`amend`].
 
 /// Return a fatal error: the session stops and sweeps its orders.
 macro_rules! bail {
@@ -34,6 +37,7 @@ macro_rules! bail_account {
 /// `Err` is fatal.
 type Checked<T = ()> = Result<T, ExecutionError>;
 
+mod amend;
 mod lanes;
 mod updates;
 
@@ -41,6 +45,7 @@ pub(crate) use lanes::{MAX_PRIMARY_PLACE_IN_FLIGHT, SubmitRoute, TradeLane};
 pub use updates::is_order_not_found_code;
 pub(crate) use updates::{CodeKind, LaneConnError, OrderRead, code_kind, scalar};
 
+use self::amend::{AmendInFlight, AmendRow, QueuedAmend};
 use super::live::pacer::RequestClass;
 use super::order_snapshot::{OrderSnapshot, TrackedOrder};
 use super::pacing_stats::PacingStats;
@@ -112,8 +117,9 @@ struct Cancel {
     state: CancelState,
     /// When it was last queued.
     queued_at_ms: u64,
-    /// The strategy's cancel has not been timed yet (its first send does).
-    untimed: bool,
+    /// The strategy's cancel that has not been timed yet (its first send
+    /// does), by the order it named.
+    untimed: Option<InternalOrderId>,
     /// Sent before the placement was answered.
     early: bool,
     early_retried: bool,
@@ -133,6 +139,8 @@ struct Cancel {
 struct Watch {
     due_ms: Option<u64>,
     in_flight: bool,
+    /// When the read in flight was started.
+    started_ms: Option<u64>,
     /// The order itself is in doubt, not just its fills.
     doubtful: bool,
     attempt: usize,
@@ -142,7 +150,10 @@ struct Watch {
 }
 
 pub(super) struct Order {
+    /// The order it stands for now: a modify that applies changes it.
     internal_order_id: InternalOrderId,
+    /// The one it was placed as.
+    root: InternalOrderId,
     order_id: Option<String>,
     side: Side,
     price: f64,
@@ -151,7 +162,10 @@ pub(super) struct Order {
     reduce_only: bool,
     /// What `place-order` sends of it, until it is sent.
     placement: String,
+    /// The price and total size Bitget has it at, as far as is known.
+    price_ticks: u64,
     quantity_steps: u64,
+    /// When its placement was queued.
     queued_at_ms: u64,
     /// `None` until the placement is written.
     sent_at_ms: Option<u64>,
@@ -164,6 +178,9 @@ pub(super) struct Order {
     cancel: Cancel,
     /// The order manager holds the order cancelling.
     om_cancel_pending: bool,
+    /// The cancel asked for named the order this one replaced, so the manager
+    /// does not hold this one cancelling.
+    cancel_named_parent: bool,
     /// Since when it holds it in `PendingFill`, after `OrderAlreadyFilled`.
     om_pending_fill_ms: Option<u64>,
     filled_steps: u64,
@@ -179,12 +196,31 @@ pub(super) struct Order {
     terminal: bool,
     /// Bitget's time of the ending, when it gave one.
     ended_updated_ms: Option<u64>,
+    /// The latest of Bitget's times for a state of it.
+    row_updated_ms: Option<u64>,
     watch: Watch,
+    /// A modify taken and not written yet.
+    queued_amend: Option<QueuedAmend>,
+    /// The last modify written, kept once it is resolved.
+    amend: Option<AmendInFlight>,
+    /// The new order of a modify that never applied, refused as the order ends.
+    child_gone: Option<InternalOrderId>,
+    /// The order manager was told it ended: a modify left it nothing to fill.
+    om_settled: bool,
 }
 
 impl Order {
     fn unsent(&self) -> bool {
         self.sent_at_ms.is_none() && !self.terminal
+    }
+
+    /// Since when its placement, or else its modify, waits to be written: a
+    /// modify from when it was asked for, however long the order has rested.
+    fn waits_since_ms(&self) -> Option<u64> {
+        if self.unsent() {
+            return Some(self.queued_at_ms);
+        }
+        self.queued_amend.as_ref().map(|amend| amend.queued_at_ms)
     }
 
     /// Filled steps, those of fills still short of their fee included.
@@ -217,6 +253,10 @@ pub(super) enum InFlight {
     Place(String),
     Cancel(String),
     BatchCancel(Vec<String>),
+    Modify {
+        request_id: String,
+        client_oid: String,
+    },
 }
 
 /// A request frame written and not answered yet.
@@ -224,7 +264,7 @@ pub(super) struct InFlightEntry {
     pub(super) kind: InFlight,
     /// The connection it was written on.
     lane: TradeLane,
-    /// A placement that is not reduce-only.
+    /// A placement that is not reduce-only, or a modify.
     is_primary_place: bool,
     sent_mono_ms: u64,
     /// Its connection was found silent, and checked, while this waited: it is
@@ -253,6 +293,7 @@ pub(crate) struct BitgetOrders {
     /// flight: the session loop's scans are as long as this, not as `orders`.
     pub(super) active: Vec<String>,
     pub(super) by_internal: HashMap<InternalOrderId, String>,
+    /// Orders with a placement or a modify to write.
     queued_submits: VecDeque<String>,
     queued_cancels: VecDeque<String>,
     pub(super) in_flight: HashMap<String, InFlightEntry>,
@@ -267,6 +308,10 @@ pub(crate) struct BitgetOrders {
     pub(crate) early_cancel_overtakes: u64,
     /// What the pacing did to the queued requests.
     pub(crate) pacing: PacingStats,
+    /// How often the connection modifies go out on was lost.
+    conn_epoch: u32,
+    /// Orders whose modify's outcome was unknown when last looked at.
+    doubted_amends: Vec<String>,
 }
 
 impl BitgetOrders {
@@ -291,6 +336,8 @@ impl BitgetOrders {
             events: Vec::new(),
             early_cancel_overtakes: 0,
             pacing: PacingStats::default(),
+            conn_epoch: 0,
+            doubted_amends: Vec::new(),
         }
     }
 
@@ -320,7 +367,9 @@ impl BitgetOrders {
 
     /// What is known of every order not ended, and every fill counted, for
     /// whoever takes the position over. `epoch` is the moment [`Now::mono_ms`]
-    /// counts from; the snapshot carries real times, never those counts.
+    /// counts from; the snapshot carries real times, never those counts. The new
+    /// order of a modify not seen to apply is listed as never sent: Bitget has
+    /// one order, under the entry of the order modified.
     pub(crate) fn snapshot(&self, epoch: Instant) -> OrderSnapshot {
         let tracked = |(cloid, order): (&String, &Order)| TrackedOrder {
             internal_order_id: order.internal_order_id.clone(),
@@ -330,8 +379,12 @@ impl BitgetOrders {
             sent_at: order.sent_at_ms.map(|ms| epoch + Duration::from_millis(ms)),
             filled_qty: self.units.steps_to_base(i128::from(order.filled_steps)),
         };
+        let children = self.open_orders().filter_map(|(_, order)| {
+            let child = order.pending_child()?;
+            Some(TrackedOrder::never_sent(child.clone()))
+        });
         OrderSnapshot {
-            orders: self.open_orders().map(tracked).collect(),
+            orders: self.open_orders().map(tracked).chain(children).collect(),
             seen_exec_ids: self.seen_exec_ids.clone(),
         }
     }
@@ -342,10 +395,16 @@ impl BitgetOrders {
 
     /// Whether a request for `id` still waits to be written.
     pub(crate) fn is_queued(&self, id: &InternalOrderId) -> bool {
-        self.by_internal
-            .get(id)
-            .and_then(|cloid| self.orders.get(cloid))
-            .is_some_and(|order| order.unsent() || (order.cancel.untimed && order.cancel_ready()))
+        let cancels = |order: &Order| order.cancel.untimed.as_ref() == Some(id);
+        let cloid = self.by_internal.get(id);
+        let Some(order) = cloid.and_then(|cloid| self.orders.get(cloid)) else {
+            // The new order of a modify taken back, whose cancel still goes out.
+            return self.queued_cancel_orders().any(cancels);
+        };
+        let is_child = |amend: &QueuedAmend| amend.child == *id;
+        order.unsent()
+            || order.queued_amend.as_ref().is_some_and(is_child)
+            || (cancels(order) && order.cancel_ready())
     }
 
     /// A placement may still reach the book after an empty REST sweep.
@@ -363,6 +422,7 @@ impl BitgetOrders {
                 && order.awaiting_end_ms.is_none()
                 && order.ending.is_none()
                 && order.unpriced.is_empty()
+                && !order.is_amending()
                 && !order.watch.in_flight
         };
         self.in_flight.is_empty()
@@ -400,8 +460,12 @@ impl BitgetOrders {
                 return invalid(format!("Bitget adapter does not support {kind:?} {tif:?}"));
             }
         };
+        if self.is_side_doubted(request.side) {
+            let reason = "a Bitget modify on the same side is being read back".to_owned();
+            return Err(RejectReason::NotSent(reason));
+        }
         let checked = self.units.check_order(request.price, request.quantity);
-        let (price, quantity_steps, qty) = checked?;
+        let (price_ticks, price, quantity_steps, qty) = checked?;
         let cloid = format!("bg_{:016x}_{}", self.run_id, self.next_sequence);
         let side = match request.side {
             Side::Buy => "buy",
@@ -421,12 +485,14 @@ impl BitgetOrders {
         self.next_sequence += 1;
         let order = Order {
             internal_order_id: id.clone(),
+            root: id.clone(),
             order_id: None,
             side: request.side,
             price: request.price,
             tif,
             reduce_only: request.reduce_only,
             placement,
+            price_ticks,
             quantity_steps,
             queued_at_ms: self.now.mono_ms,
             sent_at_ms: None,
@@ -436,6 +502,7 @@ impl BitgetOrders {
             awaiting_end_ms: None,
             cancel: Cancel::default(),
             om_cancel_pending: false,
+            cancel_named_parent: false,
             om_pending_fill_ms: None,
             filled_steps: 0,
             exec_ids: Vec::new(),
@@ -445,7 +512,12 @@ impl BitgetOrders {
             ending: None,
             terminal: false,
             ended_updated_ms: None,
+            row_updated_ms: None,
             watch: Watch::default(),
+            queued_amend: None,
+            amend: None,
+            child_gone: None,
+            om_settled: false,
         };
         self.by_internal.insert(id, cloid.clone());
         self.orders.insert(cloid.clone(), order);
@@ -474,10 +546,16 @@ impl BitgetOrders {
             self.events.push(cancel_accepted(at, id));
             return;
         }
+        // A modify not written yet is not sent for an order about to go.
+        self.drop_queued_amend(&cloid, None);
+        let Some(order) = self.orders.get_mut(&cloid) else {
+            return;
+        };
+        order.note_cancel(id);
         let covered = order.om_cancel_pending || order.ending.is_some();
         order.om_cancel_pending = true;
         if !covered {
-            order.cancel.untimed = true;
+            order.cancel.untimed = Some(id.clone());
             order.cancel.state = CancelState::Queued;
             order.cancel.queued_at_ms = now.mono_ms;
             self.queued_cancels.push_back(cloid);
@@ -558,20 +636,23 @@ impl BitgetOrders {
         })
     }
 
-    /// The oldest queued placement that does not.
-    fn oldest_opening(&self) -> Option<(&String, &Order)> {
-        let queued = self.queued_submits.iter();
-        let mut queued = queued.filter_map(|cloid| Some((cloid, self.orders.get(cloid)?)));
-        queued.find(|(_, order)| !self.reduces(order))
+    /// The oldest queued placement or modify that does not, and since when it
+    /// has waited.
+    fn oldest_opening(&self) -> Option<(&String, u64)> {
+        self.queued_submits.iter().find_map(|cloid| {
+            let order = self.orders.get(cloid)?;
+            let since_ms = order.waits_since_ms()?;
+            (!self.reduces(order)).then_some((cloid, since_ms))
+        })
     }
 
     /// Since when it has waited.
     pub(crate) fn oldest_opening_ms(&self) -> Option<u64> {
-        self.oldest_opening().map(|(_, order)| order.queued_at_ms)
+        self.oldest_opening().map(|(_, since_ms)| since_ms)
     }
 
     /// Give it up, held back by our own rate limit for `waited`: known never
-    /// to have been sent.
+    /// to have been sent. The order of a modify rests on as it was.
     pub(crate) fn drop_oldest_opening(&mut self, waited: Duration, now: Now) {
         self.now = now;
         let Some((cloid, _)) = self.oldest_opening() else {
@@ -580,8 +661,7 @@ impl BitgetOrders {
         let cloid = cloid.clone();
         let waited = waited.as_millis();
         let text = format!("dropped after waiting {waited} ms on our own Bitget order rate cap");
-        let reason = RejectReason::LocalPacerDropped(text);
-        self.reject(&cloid, reason, Stamp::Local(now.wall), None);
+        self.refuse_unwritten(&cloid, RejectReason::LocalPacerDropped(text));
         self.pacing.dropped_openings += 1;
     }
 
@@ -607,6 +687,7 @@ impl BitgetOrders {
             InFlight::Place(_) => "place-order",
             InFlight::Cancel(_) => "cancel-order",
             InFlight::BatchCancel(_) => "batch-cancel",
+            InFlight::Modify { .. } => "modify-order",
         };
         let id = self.next_request;
         self.next_request += 1;
@@ -645,9 +726,7 @@ impl BitgetOrders {
             order.cancel.state = CancelState::Sent(now.mono_ms);
             order.cancel.early = order.placing && !order.accepted;
             order.cancel.single = false;
-            if std::mem::take(&mut order.cancel.untimed) {
-                requests.push(order.internal_order_id.clone());
-            }
+            requests.extend(order.cancel.untimed.take());
             let (comma, symbol) = (if args.is_empty() { "" } else { "," }, &self.units.symbol);
             let _ = write!(
                 args,
@@ -677,10 +756,14 @@ impl BitgetOrders {
         self.build_submit_at(at, TradeLane::Primary, now)
     }
 
-    /// The queued placement at `at` as a frame to be written on `lane`.
+    /// The queued placement or modify at `at` as a frame to be written on
+    /// `lane`.
     fn build_submit_at(&mut self, at: usize, lane: TradeLane, now: Now) -> Option<Frame> {
         let cloid = self.queued_submits.remove(at)?;
         let order = self.orders.get_mut(&cloid)?;
+        if !order.unsent() {
+            return self.build_amend(cloid, lane, now);
+        }
         order.placing = true;
         order.sent_at_ms = Some(now.mono_ms);
         let ids = vec![order.internal_order_id.clone()];
@@ -699,11 +782,13 @@ impl BitgetOrders {
     pub(crate) fn cancel_all_frames(&mut self, now: Now) -> Vec<Frame> {
         self.now = now;
         for cloid in self.active.clone() {
+            self.drop_queued_amend(&cloid, None);
             if let Some(order) = self.orders.get_mut(&cloid)
                 && !order.unsent()
                 && !order.cancelling()
             {
                 order.om_cancel_pending = true;
+                order.note_cancel_of_all();
                 self.requeue_cancel(&cloid, false);
             }
         }
@@ -715,8 +800,7 @@ impl BitgetOrders {
     pub(crate) fn clear_on_disconnect(&mut self, now: Now) {
         self.now = now;
         for cloid in std::mem::take(&mut self.queued_submits) {
-            let reason = RejectReason::NotSent("Bitget connection lost".to_owned());
-            self.reject(&cloid, reason, Stamp::Local(now.wall), None);
+            self.refuse_queued(&cloid, "Bitget connection lost");
         }
         self.queued_cancels.clear();
         self.in_flight.clear();
@@ -725,6 +809,22 @@ impl BitgetOrders {
                 order.cancel = Cancel::default();
                 order.watch = Watch::default();
             }
+        }
+        self.doubt_lost_amends();
+    }
+
+    /// Refuse the queued placement or modify of `cloid` as not sent.
+    fn refuse_queued(&mut self, cloid: &str, why: &str) {
+        self.refuse_unwritten(cloid, RejectReason::NotSent(why.to_owned()));
+    }
+
+    /// Refuse the queued placement or modify of `cloid`, never written. A
+    /// modify's order rests on.
+    fn refuse_unwritten(&mut self, cloid: &str, reason: RejectReason) {
+        if self.orders.get(cloid).is_some_and(Order::unsent) {
+            self.reject(cloid, reason, Stamp::Local(self.now.wall), None);
+        } else {
+            self.drop_queued_amend(cloid, Some(reason));
         }
     }
 
@@ -763,8 +863,9 @@ impl BitgetOrders {
         if order.filled_steps < reported {
             return Ok(());
         }
-        if order.filled_steps < order.quantity_steps {
-            self.events.push(if order.om_cancel_pending {
+        if order.filled_steps < order.quantity_steps && !order.om_settled {
+            let cancelling = order.om_cancel_pending && !order.cancel_named_parent;
+            self.events.push(if cancelling {
                 cancel_accepted(at, id)
             } else {
                 at.event(OrderEvent::Expired {
@@ -773,6 +874,10 @@ impl BitgetOrders {
                     transaction_hash: None,
                 })
             });
+        }
+        if let Some(child) = &order.child_gone {
+            self.events
+                .push(rejected(at, child, RejectReason::ReplacedOrderGone));
         }
         let updated = order.ended_updated_ms;
         self.end_order(cloid, updated);
@@ -794,9 +899,14 @@ impl BitgetOrders {
         let Some(order) = self.orders.get_mut(cloid) else {
             return;
         };
-        if order.unsent() {
+        if order.unsent() || order.queued_amend.is_some() {
             self.queued_submits.retain(|queued| queued != cloid);
         }
+        let children = [order.child_gone.take(), order.pending_child().cloned()];
+        for child in children.into_iter().flatten() {
+            self.by_internal.remove(&child);
+        }
+        order.queued_amend = None;
         order.terminal = true;
         order.placing = false;
         order.ending = None;
@@ -819,6 +929,7 @@ impl BitgetOrders {
                 of.retain(|of| !cancels || of != cloid);
                 !of.is_empty()
             }
+            InFlight::Modify { client_oid, .. } => !(placement && cancels) || client_oid != cloid,
         });
     }
 

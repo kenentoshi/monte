@@ -9,9 +9,9 @@
 //! holding its order open, until a push or a read carries it.
 
 use super::{
-    BACKOFF_MS, BitgetOrders, CancelState, Checked, ESCALATE_MS, InFlight, MAX_READ_FAILURES,
-    NOT_FOUND_GRACE_MS, Now, PUSH_TIMEOUT_MS, SENT_TIMEOUT_MS, Tif, WS_CATEGORY, Watch,
-    cancel_rejected,
+    AmendRow, BACKOFF_MS, BitgetOrders, CancelState, Checked, ESCALATE_MS, InFlight,
+    MAX_READ_FAILURES, NOT_FOUND_GRACE_MS, Now, PUSH_TIMEOUT_MS, SENT_TIMEOUT_MS, Tif, WS_CATEGORY,
+    Watch, cancel_rejected,
 };
 use crate::worker::Stamp;
 use monte_core::{Side, VenueOrderId};
@@ -84,7 +84,7 @@ rows! {
     ReplyArg { client_oid order_id code msg c_time }
     /// Pushed on `order`, or returned by `order-info`.
     OrderRow {
-        category symbol order_id client_oid order_status cum_exec_qty cancel_reason
+        category symbol order_id client_oid order_status price qty cum_exec_qty cancel_reason
         delegate_type created_time updated_time
     }
     /// Pushed on `fill`, or returned by `fills`.
@@ -199,7 +199,7 @@ impl Watch {
         self.since_ms.get_or_insert(now.mono_ms);
     }
 
-    fn back_off(&mut self, now: Now) {
+    pub(super) fn back_off(&mut self, now: Now) {
         let delay = BACKOFF_MS[self.attempt.min(BACKOFF_MS.len() - 1)];
         self.attempt += 1;
         self.due_ms = Some(now.mono_ms + delay);
@@ -269,6 +269,22 @@ impl BitgetOrders {
             }
             (Some(InFlight::Cancel(cloid)), refusal) => {
                 self.on_cancel_answer(&cloid, refusal, at);
+            }
+            (
+                Some(InFlight::Modify {
+                    request_id,
+                    client_oid,
+                }),
+                refusal,
+            ) => {
+                let line = line(&client_oid).or(lines.first());
+                let line = line.map(|line| (line.code.text(), line.msg.text()));
+                let refusal = refusal.or(line.filter(|line| refused(line.0)));
+                let refusal = refusal.map(|refusal| match code_kind(refusal.0) {
+                    CodeKind::Refused | CodeKind::RateLimited => Some(classify(refusal)),
+                    CodeKind::NotFound | CodeKind::Unknown => None,
+                });
+                self.on_amend_answer(&request_id, &client_oid, refusal, at);
             }
             // Refused as a whole: cancel each order on its own.
             (Some(InFlight::BatchCancel(cloids)), Some(_)) if lines.is_empty() => {
@@ -361,6 +377,7 @@ impl BitgetOrders {
         let Some(order) = self.orders.get_mut(cloid) else {
             return;
         };
+        let is_amending = order.is_amending();
         let id = &order.internal_order_id;
         let cancel = &mut order.cancel;
         let early = std::mem::take(&mut cancel.early);
@@ -390,6 +407,8 @@ impl BitgetOrders {
             CodeKind::NotFound if cancel.recovery_retry => {
                 order.watch.look_up(self.now, true);
             }
+            // Which of the modify's two orders it filled as is not known yet.
+            CodeKind::NotFound if is_amending => order.watch.look_up(self.now, true),
             CodeKind::NotFound if order.accepted => {
                 if order.om_pending_fill_ms.is_none() {
                     order.om_pending_fill_ms = Some(self.now.mono_ms);
@@ -410,8 +429,10 @@ impl BitgetOrders {
                 cancel.retry_due_ms = Some(self.now.mono_ms + delay);
                 cancel.retries += 1;
             }
+            _ if is_amending => self.refuse_cancel_of_child(cloid, classify(refusal), at),
             _ => {
                 order.om_cancel_pending = false;
+                order.cancel_named_parent = false;
                 self.events.push(cancel_rejected(at, id, classify(refusal)));
             }
         }
@@ -428,6 +449,22 @@ impl BitgetOrders {
             );
         }
         Ok(())
+    }
+
+    /// The price in ticks and the total size in steps a row gives, `None`
+    /// without either. Ones off the grid match no order of ours.
+    fn row_terms(&self, row: &OrderRow<'_>) -> Option<(u64, u64)> {
+        let (price, qty) = (row.price.text(), row.qty.text());
+        if price.is_empty() || qty.is_empty() {
+            return None;
+        }
+        let ticks = self.units.parse_ticks(price);
+        Some(
+            ticks
+                .ok()
+                .zip(self.units.parse_steps(qty).ok())
+                .unwrap_or_default(),
+        )
     }
 
     /// Apply one order state row; `true` if Bitget has the order on its book.
@@ -481,6 +518,27 @@ impl BitgetOrders {
         if filled > order.reported_steps {
             order.reported_ms = self.now.mono_ms;
         }
+        let seen = AmendRow {
+            terms: self.row_terms(row),
+            updated_ms: updated,
+            active,
+            filled_steps: filled,
+            from_rest: origin == Origin::Rest,
+        };
+        if !active {
+            // A modify not written yet comes too late.
+            let order = self.orders.get_mut(cloid);
+            if let Some(order) = order.filter(|order| order.queued_amend.is_some()) {
+                order.om_cancel_pending = true;
+                self.drop_queued_amend(cloid, None);
+            }
+        }
+        if !self.on_amend_row(cloid, seen) {
+            return Ok(false);
+        }
+        let Some(order) = self.orders.get_mut(cloid) else {
+            return Ok(false);
+        };
         if active {
             order.reported_steps = order.reported_steps.max(filled);
             let recancel = origin == Origin::Rest
@@ -490,6 +548,7 @@ impl BitgetOrders {
             if recancel {
                 self.requeue_cancel(cloid, false);
             }
+            self.recheck_queued_amend(cloid);
             return Ok(true);
         }
         let at = Stamp::from_ms(updated, self.now.wall);
@@ -533,8 +592,8 @@ impl BitgetOrders {
                 "Bitget fill {exec_id} is of an order this strategy did not place: {cloid:?}"
             );
         };
-        let id = order.internal_order_id.clone();
         if order.terminal {
+            let id = &order.internal_order_id;
             bail!("Bitget fill {exec_id} of order {id} ({cloid}) came after it ended");
         }
         let quantity = row.exec_qty.text();
@@ -566,15 +625,24 @@ impl BitgetOrders {
         let signed = match (row.side.text(), order.side) {
             ("buy", Side::Buy) => i128::from(steps),
             ("sell", Side::Sell) => -i128::from(steps),
-            (side, own) => bail!("Bitget fill {exec_id} has side {side:?}; order {id} is {own:?}"),
+            (side, own) => {
+                let id = &order.internal_order_id;
+                bail!("Bitget fill {exec_id} has side {side:?}; order {id} is {own:?}");
+            }
         };
+        self.attribute_fill(cloid, exec_id, steps, price)?;
+        let Some(order) = self.orders.get_mut(cloid) else {
+            return Ok(());
+        };
+        let id = order.internal_order_id.clone();
+        let limit_steps = order.fill_limit_steps();
         order.filled_steps += steps;
-        if order.filled_steps > order.quantity_steps {
+        if order.filled_steps > limit_steps {
             bail!("Bitget fill {exec_id} takes order {id} past its size");
         }
         order.unpriced.retain(|fill| fill.0 != exec_id);
         order.exec_ids.push(exec_id.to_owned());
-        let left_book = order.filled_steps == order.quantity_steps;
+        let left_book = order.filled_steps == limit_steps;
         let side = order.side;
         self.seen_exec_ids.insert(exec_id.to_owned());
         self.position_steps += signed;
@@ -595,6 +663,7 @@ impl BitgetOrders {
             transaction_hash: None,
             left_book,
         }));
+        self.recheck_amend(cloid);
         self.try_finish(cloid)
     }
 
@@ -612,11 +681,19 @@ impl BitgetOrders {
         });
         // Taken while scanned: nothing below adds to it.
         let active = std::mem::take(&mut self.active);
+        self.forget_settled_amends();
         for cloid in &active {
             let order = self.orders.get_mut(cloid);
             let Some(order) = order.filter(|order| !order.terminal) else {
                 continue;
             };
+            if order.is_amend_overdue(now) {
+                self.doubt_amend(cloid);
+            }
+            let Some(order) = self.orders.get_mut(cloid) else {
+                continue;
+            };
+            let amend_doubted_ms = order.amend_doubted_ms();
             let placement_lost = order.placing && past(order.sent_at_ms, SENT_TIMEOUT_MS);
             let (cancel_lost, cancel_silent) = match order.cancel.state {
                 CancelState::Sent(at_ms) => (past(Some(at_ms), SENT_TIMEOUT_MS), false),
@@ -627,7 +704,11 @@ impl BitgetOrders {
             let unpriced_ms = order.unpriced.first().map(|fill| fill.2);
             let unpushed = (!order.accepted && past(order.acked_at_ms, PUSH_TIMEOUT_MS))
                 || (order.ending.is_none() && past(order.awaiting_end_ms, PUSH_TIMEOUT_MS));
-            let doubtful = placement_lost || cancel_lost || cancel_silent || unpushed;
+            let doubtful = placement_lost
+                || cancel_lost
+                || cancel_silent
+                || unpushed
+                || amend_doubted_ms.is_some();
             let missing = order.reported_steps > order.counted_steps();
             let wanted = doubtful
                 || unpriced_ms.is_some()
@@ -635,6 +716,7 @@ impl BitgetOrders {
             let unresolved = order.placing
                 || (!order.accepted && order.acked_at_ms.is_some())
                 || order.om_cancel_pending
+                || order.is_amending()
                 || order.ending.is_some();
             let watch = &mut order.watch;
             if wanted {
@@ -646,7 +728,13 @@ impl BitgetOrders {
             } else if watch.is_idle() && !unresolved {
                 *watch = Watch::default();
             }
-            let clocks = [watch.since_ms, order.om_pending_fill_ms, unpriced_ms];
+            let pending_fill_ms = order.om_pending_fill_ms;
+            let clocks = [
+                watch.since_ms,
+                pending_fill_ms,
+                unpriced_ms,
+                amend_doubted_ms,
+            ];
             let stuck = clocks.into_iter().any(|since| past(since, ESCALATE_MS));
             if cancel_lost || cancel_silent {
                 // Only an outstanding request blocks a retry on REST confirmation.
@@ -677,6 +765,7 @@ impl BitgetOrders {
             {
                 order.watch.due_ms = None;
                 order.watch.in_flight = true;
+                order.watch.started_ms = Some(now.mono_ms);
                 due.push(cloid.clone());
             }
         }

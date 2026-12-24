@@ -14,7 +14,7 @@ How each venue's order entry behaves: how orders reach the venue, what it accept
 | [ATLAS](atlas.md) | Off-chain (Zero) | Perpetual | Signed tx over WS (`/seq/ws`) | No | No | None | [Yes](../market-data/atlas.md) |
 | [Based (Atlas)](based.md) | Off-chain (Zero) | Perpetual (spot wired) | Signed REST + `listenKey` WS | Perp only | Yes | `countdownCancelAll` (30 s / 15 s) | [Yes](../market-data/based.md) |
 | [Binance](binance.md) | CEX | Spot, perpetual | WS API + User Data Stream | Spot `cancelReplace`; USD-M `modify` | Yes (per symbol) | USD-M, with `live_gate` (per symbol, 30 s) | [Yes](../market-data/binance.md) |
-| [Bitget](bitget.md) | CEX | Perpetual (USDT-settled, unified account) | Private WS v3 + REST | No | No (`batch-cancel` in chunks of 20) | `countdown-cancel-all` (30 s / 15 s, account-wide) | [Yes](../market-data/bitget.md) |
+| [Bitget](bitget.md) | CEX | Perpetual (USDT-settled, unified account) | Private WS v3 + REST | In-place `modify-order` | No (`batch-cancel` in chunks of 20) | `countdown-cancel-all` (30 s / 15 s, account-wide) | [Yes](../market-data/bitget.md) |
 | [Bybit](bybit.md) | CEX | Spot, perpetual | V5 Trade WS + Private WS | No | Yes (per symbol) | None | [Yes](../market-data/bybit.md) |
 | [Coinbase](coinbase.md) | CEX | Spot | REST (CDP JWT) + `user` WS | No | No (`batch_cancel`) | None | [Yes](../market-data/coinbase.md) |
 | [Extended](extended.md) | Off-chain (Arc) | Spot, perpetual | SNIP-12 signed REST + account WS | `cancelId` replace | Yes (`massCancel`) | `deadmanswitch` (30 s) | [Yes](../market-data/extended.md) |
@@ -52,7 +52,7 @@ New to trading terms? See the [Trading & Market-Making Primer](../../trading-pri
 | [ATLAS](atlas.md) | `atlas-oe`, trading WS + account WS | Instruction key bound by the owner (no gas); account collateral | No | None (rejected at startup) | None |
 | [Based (Atlas)](based.md) | `based-oe`, signed REST + `listenKey` WS | `BASED_API_KEY` + `BASED_API_SECRET` (HMAC or Ed25519 PEM, no gas); Atlas USDT margin balance | No | Perp: `PUT /fapi/v1/order` (refused modify keeps parent); Spot: none (rejected at startup) | None |
 | [Binance](binance.md) | `binance-oe`, WS API (+ USD-M listenKey) | `BINANCE_API_KEY` + secret (HMAC or Ed25519, no gas); Spot or USD-M wallet | No | Spot `cancelReplace` (`STOP_ON_FAILURE`); USD-M `order.modify` (same IDs); crossing post-only cancels parent on both | None |
-| [Bitget](bitget.md) | `bitget-oe`, Private WS v3 + REST | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` (no gas); unified trading account | No | None (rejected at startup) | None |
+| [Bitget](bitget.md) | `bitget-oe`, Private WS v3 + REST | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` (no gas); unified trading account | No | In-place `modify-order` (`autoCancel: "no"`, one in flight per order); refused keeps parent | None |
 | [Bybit](bybit.md) | `bybit-oe`, V5 Trade WS + Private WS | `BYBIT_API_KEY` + `BYBIT_API_SECRET` (no gas); UTA balances | No | None (rejected at startup) | None |
 | [Coinbase](coinbase.md) | `coinbase-oe`, REST + `user` WS | CDP API key name + private key (no gas); portfolio spot balances | No | None (rejected at startup) | None |
 | [Extended](extended.md) | `extended-oe`, SNIP-12 REST + account WS | `EXTENDED_API_KEY` + Stark key (`STRATEGY_PRIVATE_KEY`, no gas); USDC collateral / spot balances | No | New signed order with `cancelId`; matching-engine reject cancels parent (local/REST reject keeps parent) | None |

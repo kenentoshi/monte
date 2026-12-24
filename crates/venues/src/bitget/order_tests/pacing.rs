@@ -33,7 +33,7 @@ impl Harness {
     }
 
     /// The cancels as they leave one by one, each `ms` after the last.
-    fn cancels_leave(&mut self, ms: u64) -> Vec<String> {
+    pub(super) fn cancels_leave(&mut self, ms: u64) -> Vec<String> {
         let mut ids = Vec::new();
         while self.orders.ready_cancels() > 0 {
             let frame = self.orders.build_cancel(1, self.now()).unwrap();

@@ -12,7 +12,7 @@
   `iterations_max` that side stops.
 - **`price_change_mode` sequences a reprice** (default `cancel_and_submit`).
   `modify` needs a venue with a native modify (Crystal, Hyperliquid,
-  OKX, Binance), or KURU2 with `post_only`, and a single level.
+  OKX, Binance, Bitget), or KURU2 with `post_only`, and a single level.
 - **`num_levels > 1` rests a ladder** spaced by `level_spacing`. The band
   applies to the innermost order; while it holds, the ladder holds.
 - **`ladder` sets each level on its own**: offset, size, band, and optionally
@@ -151,7 +151,7 @@ entry side, but wider:
 | `modify` | One request cancels the old order and submits the new price and size as a new order. Until the venue answers, the old order cannot be canceled or modified again. | Atomic single request with no double-fill gap, saving venue rate-limit budget and on-chain gas where supported. |
 
 `modify` needs a venue with a native modify: Crystal, Hyperliquid,
-OKX, and Binance. On KURU2 it needs `post_only: true`: the venue then sends each modify as one
+OKX, Binance, and Bitget. On KURU2 it needs `post_only: true`: the venue then sends each modify as one
 in-place `replaceBySlotPacked`, one transaction where a cancel-then-submit
 reprice costs two. Strategy validation, live and in simulation, rejects a
 `modify` Quoter on any other venue, from the venue capability table; see

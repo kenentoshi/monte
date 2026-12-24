@@ -617,7 +617,9 @@ impl OrderManager {
             }
             event => event,
         };
-        if changed {
+        // One that takes nothing can still say when the modify applied.
+        let is_dated = venue_ts.is_some() && matches!(event, OrderEvent::AmendCapacity { .. });
+        if changed || is_dated {
             self.queue_on_event(&event, venue_ts);
         }
         Ok(changed.then_some(event))
@@ -729,7 +731,7 @@ impl OrderManager {
         let internal_order_id = self.next_internal_order_id(&draft.actor_id, draft.side);
         let modify_root = parent_internal_order_id
             .as_ref()
-            .filter(|_| venue_capabilities_for_instrument(&draft.instrument).pipelines_modifies())
+            .filter(|_| venue_capabilities_for_instrument(&draft.instrument).modifies_share_order())
             .map(|parent| {
                 self.orders[parent]
                     .modify_root

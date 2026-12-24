@@ -60,7 +60,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use monte_core::endpoint_url::{EndpointTransport, check_endpoint_url};
 use monte_core::{InstrumentId, InternalOrderId, Timestamp};
-use monte_execution::{ExecutionError, RejectReason};
+use monte_execution::ExecutionError;
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -713,12 +713,7 @@ impl<T: Transport> Session<T> {
                     self.orders.cancel(&request.internal_order_id, now);
                 }
             }
-            // `ModifySupport::Unsupported`: the parent keeps resting.
-            WorkerCommand::Replace(_) => {
-                let reason = "Bitget adapter does not modify orders".to_owned();
-                let events = command.rejected(now.wall, RejectReason::InvalidOrder(reason));
-                self.output.emit_all(events);
-            }
+            WorkerCommand::Replace(request) => self.orders.replace(request, now),
         }
         let _ = self.report(Ok(()));
     }

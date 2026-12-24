@@ -166,6 +166,11 @@ impl OrderManager {
             OrderEvent::Rejected { .. } if order.modify_root.is_some() && !superseded => {
                 queue.on_amend_rejected(root);
             }
+            OrderEvent::AmendCapacity { .. } if !superseded => {
+                if let Some(venue_ms) = venue_ms {
+                    queue.on_amend_effective(root, venue_ms);
+                }
+            }
             _ => {}
         }
         if order.is_open() {

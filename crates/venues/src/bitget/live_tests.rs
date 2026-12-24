@@ -229,6 +229,19 @@ impl State {
                 self.orders.push(row.clone());
                 vec![answer(frame, "0"), push("order", row)]
             }
+            "modify-order" => {
+                let to = &frame["args"][0];
+                let mut rows = self.orders.iter_mut();
+                let row = rows.find(|row| row["clientOid"] == to["clientOid"]);
+                match row.filter(|row| row["orderStatus"] == "live") {
+                    Some(row) => {
+                        (row["price"], row["qty"]) = (to["price"].clone(), to["qty"].clone());
+                        row["updatedTime"] = json!((T + 5).to_string());
+                        vec![answer(frame, "0"), push("order", row.clone())]
+                    }
+                    None => vec![answer(frame, "25204")],
+                }
+            }
             _ => {
                 let ids: Vec<_> = args.map(|arg| &arg["clientOid"]).collect();
                 let lines = self.cancel("clientOid", &ids);
@@ -236,7 +249,12 @@ impl State {
                 let mut answers = vec![answer(frame, code)];
                 for line in lines {
                     let cloid = line["clientOid"].as_str().unwrap();
-                    answers.push(push("order", order(cloid, "cancelled", "0", 500)));
+                    let was = self.orders.iter().find(|row| row["clientOid"] == cloid);
+                    let mut row = order(cloid, "cancelled", "0", 500);
+                    for key in ["price", "qty"] {
+                        row[key] = was.unwrap()[key].clone();
+                    }
+                    answers.push(push("order", row));
                 }
                 answers
             }
@@ -705,7 +723,8 @@ fn the_dead_man_switch_must_arm_unless_it_is_off() {
     assert_eq!(fake.state().called(COUNTDOWN), 1, "only at first");
 }
 
-/// A modify is refused, the parent resting on until it is cancelled.
+/// A modify is timed by the order it asks for, which takes the place of the one
+/// it names.
 #[test]
 fn every_request_is_timed_sent_or_not() {
     let fake = Fake::start(|_| {});
@@ -713,14 +732,20 @@ fn every_request_is_timed_sent_or_not() {
     live.submit("bad", 1000.005);
     live.wait("bad rejected InvalidPrice");
     live.place("ok");
-    let (cancel, submit) = (cancel_request("ok"), submit_request("child", 999.0));
+    let (cancel, submit) = (cancel_request("ok"), submit_request("child", 1001.0));
     let replace = ReplaceOrderRequest { cancel, submit };
     live.venue.replace(replace).unwrap();
-    live.wait("child rejected InvalidOrder");
-    live.cancel(&["ok"]);
+    live.wait("ok cancelled");
+    live.wait("child accepted");
+    live.cancel(&["child"]);
     let mut timings = crate::worker::wait_for_timings(&mut live.venue, 4);
     timings.sort();
-    let sent = [("bad", false), ("child", false), ("ok", true), ("ok", true)];
+    let sent = [
+        ("bad", false),
+        ("child", true),
+        ("child", true),
+        ("ok", true),
+    ];
     assert_eq!(timings, sent.map(|(id, sent)| (id.to_owned(), sent)));
 }
 

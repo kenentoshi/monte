@@ -59,8 +59,9 @@ pub struct LiveOrder {
     /// The order this one replaces: a modify cancels the parent and submits
     /// this order in one venue request.
     pub parent_internal_order_id: Option<InternalOrderId>,
-    /// Original submit for modifies that share one client order ID. This
-    /// survives gaps in the open orders when replies arrive out of order.
+    /// Original submit for modifies that change one order at the venue
+    /// (`VenueCapabilities::modifies_share_order`). This survives gaps in the
+    /// open orders when replies arrive out of order.
     pub modify_root: Option<InternalOrderId>,
     /// The order replacing this one, while a modify of it is outstanding. A
     /// rejected cancel clears it: that modify failed and left this one resting.
