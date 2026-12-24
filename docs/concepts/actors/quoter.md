@@ -15,6 +15,8 @@
   OKX, Binance), or KURU2 with `post_only`, and a single level.
 - **`num_levels > 1` rests a ladder** spaced by `level_spacing`. The band
   applies to the innermost order; while it holds, the ladder holds.
+- **`ladder` sets each level on its own**: offset, size, band, and optionally
+  the Signal it is priced off.
 - **`bid_valuation` and `ask_valuation` price one side off its own Signal**
   instead of `valuation`, so a side can move ahead of fair value in a fast
   move while the other stays put.
@@ -30,6 +32,7 @@ Related: [Aggressor](aggressor.md), [Global Position](global-position.md).
 - [Widening](#widening)
 - [Price change modes](#price-change-modes)
 - [Levels](#levels)
+- [Levels set one by one](#levels-set-one-by-one)
 - [Per-side valuations](#per-side-valuations)
 
 ## Submit vs maintenance edges
@@ -118,6 +121,7 @@ On top of the [shared parameters](README.md#shared-parameters):
 | `post_only` | `False` | Mark limit orders [post-only](../../trading-primer.md#7-quant-jargon-cheat-sheet) (rest passively as maker; reject instead of crossing the spread) at venues that support it. |
 | `num_levels` | `1` | Orders rested per side. |
 | `level_spacing` | tick size | Price grid for every order and distance between levels. A multiple of the tick size; required when `num_levels > 1`. |
+| `ladder` | none | Levels with their own offset, size, and band, in place of `num_levels` and `level_spacing`. JSON configs only. See [Levels set one by one](#levels-set-one-by-one). |
 | `bid_valuation` | none | Signal the bid is priced and maintained against instead of `valuation`. See [Per-side valuations](#per-side-valuations). |
 | `ask_valuation` | none | Signal the ask is priced and maintained against instead of `valuation`. |
 
@@ -237,6 +241,53 @@ depth_quoter = Quoter(
     level_spacing=0.00001,
 )
 ```
+
+## Levels set one by one
+
+`ladder` lists the levels of both sides, innermost first, where `num_levels`
+makes them all alike:
+
+```json
+"ladder": [
+  {"offset_bps": 0, "qty_mult": 1, "retreat_bps": 1, "improve_bps": 0.5},
+  {"offset_bps": 2.5, "qty_mult": 2, "retreat_bps": 0.8, "improve_bps": 2},
+  {"offset_bps": 9, "qty_mult": 4, "retreat_bps": 0.5, "improve_bps": 5,
+   "pull_on": ["inner_filled"], "valuation": "Midpoint:slow"}
+]
+```
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `offset_bps` | required | Edge on top of the side's edge, which carries the skew and widening. At least `0`, and more than the level inside it. |
+| `qty_mult` | required | The level's size, as a multiple of `quantity`. The product must be a size the venue takes. |
+| `retreat_bps` | required | Edge the level's order may lose before it is repriced wider. At least `0`, and no more than the level inside it. |
+| `improve_bps` | required | Extra edge the level's order may have before it is repriced tighter. At least `0`. |
+| `pull_on` | `[]` | Any of `inner_filled`, `self_fill`, and `regime`. Recorded only: the Quoter does not act on it. |
+| `valuation` | none | Signal the level is priced and maintained against instead of the side's. |
+
+- **Each level is maintained by its own band**, in bps, so `prop_maintain` and
+  `prop_improve` do nothing here. Repricing one level leaves the others.
+- **Levels are placed from the inside out, each at least a tick outside the
+  last.** Two levels can meet on a coarse tick, or when their valuations
+  differ; the outer one then rests nothing until there is room.
+- **An order is matched to a level by its price**, so after a move an order may
+  serve the next level in or out and keep its place in the queue, even if it is
+  smaller than that level's size. One larger than the level's size is repriced.
+  A level that filled is sent again at its own price.
+- **Moving wider always cancels first.** Nothing goes out in its place until
+  the cancel is confirmed, whatever `price_change_mode` says; the mode
+  sequences the other reprices.
+- **A level whose own valuation is missing or invalid opens nothing**, and the
+  other levels carry on. On the side that reduces the position it still rests
+  what the levels inside it leave to close, priced off the side's valuation.
+- **`ReducePosition`** allocates the reducible position from the innermost
+  level outward, so the orders never add up to more than it.
+- **Refused with a ladder:** `num_levels` or `level_spacing`, even at their
+  defaults; `price_change_mode` `submit_then_cancel` or `modify`; and a second
+  Quoter on the same instrument.
+
+The Python `Quoter` does not take `ladder`; write it in the strategy's JSON
+config.
 
 ## Per-side valuations
 

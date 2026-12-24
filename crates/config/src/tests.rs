@@ -985,7 +985,7 @@ fn each_actor_type_rejects_keys_it_does_not_take() {
         panic!("expected a Quoter");
     };
     assert_eq!(config.price_change_mode, PriceChangeMode::CancelAndSubmit);
-    assert_eq!(config.num_levels, 1);
+    assert_eq!(config.level_count(), 1);
     assert!(!config.post_only);
     assert!(
         parse(r#", "typo": 1"#)

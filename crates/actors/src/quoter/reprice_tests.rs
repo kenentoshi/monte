@@ -9,11 +9,11 @@ use std::borrow::Cow;
 
 /// Every setting that could let an amend through, on a venue that allows all
 /// of them.
-const EVERY_AMEND: RepriceRouting = RepriceRouting {
+pub(super) const EVERY_AMEND: RepriceRouting = RepriceRouting {
     size_down: SizeDownRoute::AmendIfKeepsQueue,
     chase_in: ChaseInRoute::AmendAllowlisted,
 };
-const KEEPS_QUEUE: AmendCapability = AmendCapability {
+pub(super) const KEEPS_QUEUE: AmendCapability = AmendCapability {
     size_down: QueueOnAmend::KeepsQueue,
     price_change: QueueOnAmend::LosesQueue,
     quantity: AmendQuantity::TotalIncludingFilled,
@@ -339,6 +339,7 @@ fn intents(quoter: &Quoter, order: &RestingOrder) -> Vec<OrderIntent> {
         },
         bid_fair_value: None,
         ask_fair_value: None,
+        level_fair_values: Vec::new(),
         book: Cow::Owned(BookEvent::new(
             instrument,
             vec![BookLevel::new(99.0, 1000.0)],

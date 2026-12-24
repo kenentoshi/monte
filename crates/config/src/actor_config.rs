@@ -2,6 +2,7 @@
 //! does not take, so a misspelt key fails to load instead of leaving its
 //! setting at the default.
 
+use crate::quoter_ladder::LevelConfig;
 use monte_core::{ActorId, InstrumentId, SignalId};
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer};
@@ -209,11 +210,17 @@ actor_config! {
         pub price_change_mode: PriceChangeMode,
         #[serde(default)]
         pub post_only: bool,
-        #[serde(default = "one_level")]
-        pub num_levels: u64,
+        /// Defaults to 1; see [`QuoterConfig::level_count`]. `None` when not
+        /// given, which a `ladder` needs it to be.
+        #[serde(default, deserialize_with = "given")]
+        pub num_levels: Option<u64>,
         /// Required when `num_levels` is more than 1.
         #[serde(default)]
         pub level_spacing: Option<f64>,
+        /// Levels with their own offsets, sizes, and bands, innermost first,
+        /// in place of `num_levels` and `level_spacing`.
+        #[serde(default)]
+        pub ladder: Option<Vec<LevelConfig>>,
     }
 }
 
@@ -222,8 +229,19 @@ actor_config! {
     AggressorConfig {}
 }
 
-fn one_level() -> u64 {
-    1
+/// A value that may be left out but not given as `null`.
+fn given<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(Some)
+}
+
+impl QuoterConfig {
+    /// `num_levels`, or 1 when it is not given.
+    pub fn level_count(&self) -> u64 {
+        self.num_levels.unwrap_or(1)
+    }
 }
 
 impl ActorConfig {

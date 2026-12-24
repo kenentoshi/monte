@@ -1,3 +1,6 @@
+mod ladder;
+#[cfg(test)]
+mod ladder_tests;
 mod levels;
 pub(crate) mod reprice;
 #[cfg(test)]
@@ -6,6 +9,7 @@ mod reprice_tests;
 use monte_core::venue_capabilities::{AmendCapability, venue_capabilities_for_instrument};
 use monte_core::{ActorId, Side};
 
+pub use self::ladder::{LevelSpec, PullTriggers};
 use self::levels::side_orders;
 use self::reprice::{
     OrderPurpose, RepriceInput, RepriceKind, RepriceRoute, RepriceRouting, classify_reprice, route,
@@ -37,6 +41,7 @@ pub struct Quoter {
     post_only: bool,
     num_levels: usize,
     level_spacing: Option<f64>,
+    ladder: Option<Vec<LevelSpec>>,
     reprice_routing: Option<(RepriceRouting, AmendCapability)>,
 }
 
@@ -88,6 +93,7 @@ impl Quoter {
             post_only,
             num_levels: 1,
             level_spacing: None,
+            ladder: None,
             reprice_routing: None,
         }
     }
@@ -102,11 +108,20 @@ impl Quoter {
         self
     }
 
+    /// Quote the levels of `ladder`, innermost first, in place of
+    /// [`Self::with_levels`]. The strategy build checks the levels, and that
+    /// the price change mode is `CancelThenSubmit` or `CancelAndSubmit`.
+    pub fn with_ladder(mut self, ladder: Vec<LevelSpec>) -> Self {
+        self.ladder = Some(ladder);
+        self
+    }
+
     /// Choose between keeping, cancelling, and amending the resting order by
     /// which way each reprice moves it, in place of the price change mode.
     /// Without this the price change mode decides alone. It applies to a
-    /// single level: more than one is kept in step by submits and cancels,
-    /// never by a modify.
+    /// single level and to each level of a ladder; the levels of
+    /// [`Self::with_levels`] are kept in step by submits and cancels, never
+    /// by a modify.
     ///
     /// Nothing is amended on a venue whose adapter sends no modify.
     pub fn with_reprice_routing(mut self, routing: RepriceRouting) -> Self {
@@ -189,6 +204,9 @@ impl Actor for Quoter {
     }
 
     fn on_order_event(&self, ctx: &ActorContext, event: &ActorOrderEvent) -> Vec<OrderIntent> {
+        if self.ladder.is_some() {
+            return self.on_ladder_order_event(ctx, event);
+        }
         if self.num_levels > 1 {
             return self.on_levels_order_event(ctx, event);
         }
@@ -239,6 +257,10 @@ impl Quoter {
                 return;
             }
         };
+        if let Some(ladder) = &self.ladder {
+            self.sync_ladder(ctx, side, ladder, fair_value, edge_bps, intents);
+            return;
+        }
         let raw_price = match side {
             Side::Buy => fair_value * (1.0 - edge_bps / 10_000.0),
             Side::Sell => fair_value * (1.0 + edge_bps / 10_000.0),
@@ -474,6 +496,35 @@ impl Quoter {
         intents: &mut Vec<OrderIntent>,
     ) {
         let side = resting.side;
+        let (kind, reprice_route) = self.reprice_route(
+            ctx,
+            resting,
+            desired_price,
+            desired_quantity,
+            routing,
+            capability,
+        );
+        match reprice_route {
+            RepriceRoute::Keep => {}
+            RepriceRoute::CancelThenHold => self.cancel_side(ctx, side, intents),
+            RepriceRoute::Amend => {
+                self.amend_order(resting, kind, desired_price, desired_quantity, intents);
+            }
+        }
+    }
+
+    /// Which way the new quote moves `resting`, and what to do about it. A
+    /// post-only order is never amended to a price that crosses the book.
+    fn reprice_route(
+        &self,
+        ctx: &ActorContext,
+        resting: &RestingOrder,
+        desired_price: f64,
+        desired_quantity: f64,
+        routing: &RepriceRouting,
+        capability: &AmendCapability,
+    ) -> (RepriceKind, RepriceRoute) {
+        let side = resting.side;
         let reduces_position = match side {
             Side::Buy => ctx.effective_position < 0.0,
             Side::Sell => ctx.effective_position > 0.0,
@@ -500,31 +551,43 @@ impl Quoter {
             resting.filled_quantity
         };
         let kind = classify_reprice(&input);
-        match route(kind, &input, routing, capability, filled) {
-            RepriceRoute::Keep => {}
-            RepriceRoute::CancelThenHold => self.cancel_side(ctx, side, intents),
+        let reprice_route = match route(kind, &input, routing, capability, filled) {
             RepriceRoute::Amend
                 if self.post_only && post_only_price_crosses_book(ctx, side, desired_price) =>
             {
-                self.cancel_side(ctx, side, intents);
+                RepriceRoute::CancelThenHold
             }
-            // Only an order the venue has acknowledged can be amended by its
-            // ID; the next cycle looks again.
-            RepriceRoute::Amend if resting.status != ActorOrderStatus::Resting => {}
-            RepriceRoute::Amend => intents.push(OrderIntent::ModifyOrder {
-                actor_id: self.params.id.clone(),
-                instrument: self.params.instrument.clone(),
-                internal_order_id: resting.internal_order_id.clone(),
-                // A smaller quantity keeps its place only at the exact price.
-                price: if kind == RepriceKind::SizeDown {
-                    resting.price
-                } else {
-                    desired_price
-                },
-                quantity: desired_quantity,
-                post_only: self.post_only,
-            }),
+            other => other,
+        };
+        (kind, reprice_route)
+    }
+
+    fn amend_order(
+        &self,
+        resting: &RestingOrder,
+        kind: RepriceKind,
+        desired_price: f64,
+        desired_quantity: f64,
+        intents: &mut Vec<OrderIntent>,
+    ) {
+        // Only an order the venue has acknowledged can be amended by its ID;
+        // the next cycle looks again.
+        if resting.status != ActorOrderStatus::Resting {
+            return;
         }
+        intents.push(OrderIntent::ModifyOrder {
+            actor_id: self.params.id.clone(),
+            instrument: self.params.instrument.clone(),
+            internal_order_id: resting.internal_order_id.clone(),
+            // A smaller quantity keeps its place only at the exact price.
+            price: if kind == RepriceKind::SizeDown {
+                resting.price
+            } else {
+                desired_price
+            },
+            quantity: desired_quantity,
+            post_only: self.post_only,
+        });
     }
 
     fn cancel_stale_orders(

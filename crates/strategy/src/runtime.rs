@@ -4,13 +4,14 @@ use crate::{
     SubmitRejectPolicyConfig,
 };
 use monte_actors::{
-    Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, InFlightIoc, ModifyGroup,
-    NetExposureSnapshot, OrderIntent, OrderSizeRules, QuoterPriceChangeMode, RestingOrder,
-    StrategyMode, preferred_resting_order,
+    Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, InFlightIoc, LevelSpec, ModifyGroup,
+    NetExposureSnapshot, OrderIntent, OrderSizeRules, PullTriggers, QuoterPriceChangeMode,
+    RestingOrder, StrategyMode, preferred_resting_order,
 };
 use monte_config::{
-    ActorConfig, ActorFields, GlobalPositionProjectorConfig, IterationConfig, PnlMonitorParams,
-    PriceChangeMode, QuoterConfig, StrategyConfig,
+    ActorConfig, ActorFields, GlobalPositionProjectorConfig, IterationConfig, LadderError,
+    LevelConfig, PnlMonitorParams, PriceChangeMode, PullTrigger, QuoterConfig, StrategyConfig,
+    ladder_errors, quoters_sharing_a_ladder_instrument,
 };
 use monte_core::{ActorId, BookEvent, InstrumentId, InternalOrderId, Side, SignalId, StrategyId};
 use monte_execution::{CancelOrderIdentifier, OrderManager};
@@ -26,6 +27,9 @@ pub struct ActorSlot {
     /// A Quoter's per-side valuations; see `ActorContext::bid_fair_value`.
     pub bid_valuation: Option<SignalId>,
     pub ask_valuation: Option<SignalId>,
+    /// Each ladder level's own valuation, by level; empty when none has one.
+    /// See `ActorContext::level_fair_values`.
+    pub level_valuations: Vec<Option<SignalId>>,
     pub instrument: InstrumentId,
     pub tick_size: f64,
     pub order_rules: OrderSizeRules,
@@ -56,6 +60,7 @@ impl ActorSlot {
             valuation: valuation.into(),
             bid_valuation: None,
             ask_valuation: None,
+            level_valuations: Vec::new(),
             instrument: instrument.into(),
             tick_size,
             order_rules: OrderSizeRules::default(),
@@ -89,16 +94,24 @@ impl ActorSlot {
         self
     }
 
-    /// Every signal the Actor prices against: `valuation`, then any per-side
-    /// valuations.
-    pub fn valuations(&self) -> impl Iterator<Item = &SignalId> {
-        std::iter::once(&self.valuation)
-            .chain(self.bid_valuation.iter())
-            .chain(self.ask_valuation.iter())
+    pub fn with_level_valuations(mut self, level_valuations: Vec<Option<SignalId>>) -> Self {
+        self.level_valuations = level_valuations;
+        self
     }
 
-    fn side_valuations(&self) -> impl Iterator<Item = &SignalId> {
-        self.bid_valuation.iter().chain(self.ask_valuation.iter())
+    /// Every signal the Actor prices against: `valuation`, then any per-side
+    /// and per-level valuations.
+    pub fn valuations(&self) -> impl Iterator<Item = &SignalId> {
+        std::iter::once(&self.valuation).chain(self.partial_valuations())
+    }
+
+    /// The valuations that price only part of what the Actor quotes: a side,
+    /// or a level of its ladder.
+    fn partial_valuations(&self) -> impl Iterator<Item = &SignalId> {
+        self.bid_valuation
+            .iter()
+            .chain(self.ask_valuation.iter())
+            .chain(self.level_valuations.iter().flatten())
     }
 
     pub fn with_order_rules(mut self, order_rules: OrderSizeRules) -> Self {
@@ -388,6 +401,12 @@ impl StrategyRuntime {
             .as_ref()
             .map(|hedge| BoundHedge::build(hedge, config, options))
             .transpose()?;
+        if let Some((index, error)) = quoters_sharing_a_ladder_instrument(&config.actors)
+            .into_iter()
+            .next()
+        {
+            return Err(ladder_error(config.actors[index].id().as_str(), error));
+        }
         for actor in &config.actors {
             runtime.add_actor(build_actor_slot(
                 actor,
@@ -572,13 +591,14 @@ impl StrategyRuntime {
                     || first_books.contains(&slot.instrument)
                     || signal_value_dirty_for(signal_notifications, &slot.valuation)
                     || slot
-                        .side_valuations()
+                        .partial_valuations()
                         .any(|signal_id| signal_changed_for(signal_notifications, signal_id));
-                // A per-side valuation turning invalid cancels only its side,
-                // which `on_signal_update` does, so its validity changes are
-                // handled there too. When the main valuation transitions
-                // `invalid -> valid` without changing value, wake the Actor
-                // via `on_signal_update` so it resumes quoting or trading.
+                // A per-side or per-level valuation turning invalid cancels
+                // only its side or level, which `on_signal_update` does, so
+                // its validity changes are handled there too. When the main
+                // valuation transitions `invalid -> valid` without changing
+                // value, wake the Actor via `on_signal_update` so it resumes
+                // quoting or trading.
                 if value_or_side_changed || (validity_changed && ctx.fair_value.is_valid) {
                     intents.extend(slot.actor.on_signal_update(ctx));
                 }
@@ -782,9 +802,9 @@ impl StrategyRuntime {
                 },
                 None => continue,
             };
-            // A configured side valuation with no snapshot is invalid, so
-            // that side cancels rather than falling back to `valuation`.
-            let side_fair_value = |signal_id: &Option<SignalId>| {
+            // A configured side or level valuation with no snapshot is
+            // invalid, so it is not taken for one that was never configured.
+            let own_fair_value = |signal_id: &Option<SignalId>| {
                 signal_id.as_ref().map(|signal_id| {
                     snapshot_for(signal_id).unwrap_or(SignalSnapshot {
                         value: monte_signals::SignalValue::Number(f64::NAN),
@@ -818,8 +838,9 @@ impl StrategyRuntime {
                 global_position: self.global_position_for_slot(slot),
                 mode: self.state.mode,
                 fair_value,
-                bid_fair_value: side_fair_value(&slot.bid_valuation),
-                ask_fair_value: side_fair_value(&slot.ask_valuation),
+                bid_fair_value: own_fair_value(&slot.bid_valuation),
+                ask_fair_value: own_fair_value(&slot.ask_valuation),
+                level_fair_values: slot.level_valuations.iter().map(own_fair_value).collect(),
                 book,
                 tick_size: slot.tick_size,
                 order_rules: slot.order_rules,
@@ -1242,28 +1263,47 @@ fn build_actor_slot(
         });
     }
 
-    let order_quantity = params.quantity;
+    let ladder = match config.as_quoter() {
+        Some(quoter) => quoter_ladder(quoter, signal_ids, &order_rules)?,
+        None => None,
+    };
+    let level_valuations = ladder
+        .as_ref()
+        .filter(|ladder| ladder.iter().any(|level| level.valuation.is_some()))
+        .map(|ladder| ladder.iter().map(|level| level.valuation.clone()).collect())
+        .unwrap_or_default();
+    // The smallest order configured is the first to fall under the minimum.
+    let order_quantity = ladder.iter().flatten().fold(
+        if ladder.is_some() {
+            f64::INFINITY
+        } else {
+            params.quantity
+        },
+        |smallest, level| smallest.min(params.quantity * level.qty_mult),
+    );
     let actor: Box<dyn Actor> = match config {
         ActorConfig::Quoter(quoter) => {
             let price_change_mode = quoter_price_change_mode(quoter.price_change_mode);
             let (num_levels, level_spacing) =
                 quoter_levels(quoter, &owner, price_change_mode, tick_size)?;
-            Box::new(
-                monte_actors::Quoter::with_price_change_mode_prop_improve_and_post_only(
-                    params,
-                    finite(quoter.prop_maintain, &owner, "prop_maintain")?,
-                    finite(quoter.prop_improve, &owner, "prop_improve")?,
-                    price_change_mode,
-                    quoter.post_only,
-                )
-                .with_levels(num_levels, level_spacing),
-            )
+            let quoter = monte_actors::Quoter::with_price_change_mode_prop_improve_and_post_only(
+                params,
+                finite(quoter.prop_maintain, &owner, "prop_maintain")?,
+                finite(quoter.prop_improve, &owner, "prop_improve")?,
+                price_change_mode,
+                quoter.post_only,
+            );
+            Box::new(match ladder {
+                Some(ladder) => quoter.with_ladder(ladder),
+                None => quoter.with_levels(num_levels, level_spacing),
+            })
         }
         ActorConfig::Aggressor(_) => Box::new(monte_actors::Aggressor::new(params)),
     };
 
     let mut slot = ActorSlot::new(actor, valuation, instrument, tick_size)
         .with_side_valuations(bid_valuation, ask_valuation)
+        .with_level_valuations(level_valuations)
         .with_actor_type(config.type_name())
         .with_order_rules(order_rules)
         .with_order_quantity(order_quantity);
@@ -1591,10 +1631,10 @@ fn quoter_levels(
         field,
         message: message.to_owned(),
     };
-    if quoter.num_levels < 1 {
+    if quoter.level_count() < 1 {
         return Err(invalid("num_levels", "must be a positive integer"));
     }
-    let num_levels = quoter.num_levels as usize;
+    let num_levels = quoter.level_count() as usize;
     let level_spacing = match quoter.level_spacing {
         None => None,
         Some(spacing) if spacing.is_finite() && spacing > 0.0 => Some(spacing),
@@ -1624,6 +1664,60 @@ fn quoter_levels(
         }
     }
     Ok((num_levels, level_spacing))
+}
+
+/// A Quoter's `ladder`, if it has one, checked as config validation does and
+/// against the venue's size rules, which a strategy config does not carry.
+fn quoter_ladder(
+    quoter: &QuoterConfig,
+    signal_ids: &BTreeSet<SignalId>,
+    order_rules: &OrderSizeRules,
+) -> Result<Option<Vec<LevelSpec>>, StrategyBuildError> {
+    let owner = quoter.id.as_str();
+    if let Some(error) = ladder_errors(quoter, signal_ids).into_iter().next() {
+        return Err(ladder_error(owner, error));
+    }
+    let Some(ladder) = &quoter.ladder else {
+        return Ok(None);
+    };
+    for (index, level) in ladder.iter().enumerate() {
+        // As for `quantity`: a configured size is never rounded.
+        let quantity = quoter.quantity * level.qty_mult;
+        if quantity < order_rules.min_quantity || !order_rules.is_on_grid(quantity) {
+            return Err(StrategyBuildError::InvalidField {
+                owner: owner.to_owned(),
+                field: "ladder",
+                message: format!(
+                    "[{index}].qty_mult makes an order of {quantity}, which {} does not take",
+                    quoter.instrument
+                ),
+            });
+        }
+    }
+    Ok(Some(ladder.iter().map(level_spec).collect()))
+}
+
+fn level_spec(level: &LevelConfig) -> LevelSpec {
+    LevelSpec {
+        offset_bps: level.offset_bps,
+        qty_mult: level.qty_mult,
+        retreat_bps: level.retreat_bps,
+        improve_bps: level.improve_bps,
+        pull_on: PullTriggers {
+            inner_filled: level.pull_on.contains(&PullTrigger::InnerFilled),
+            self_fill: level.pull_on.contains(&PullTrigger::SelfFill),
+            regime: level.pull_on.contains(&PullTrigger::Regime),
+        },
+        valuation: level.valuation.clone(),
+    }
+}
+
+fn ladder_error(owner: &str, error: LadderError) -> StrategyBuildError {
+    StrategyBuildError::InvalidField {
+        owner: owner.to_owned(),
+        field: error.field,
+        message: error.message,
+    }
 }
 
 fn signal_value_dirty_for(
@@ -1657,3 +1751,7 @@ fn side_reduces_position(side: Side, position: f64) -> bool {
         Side::Sell => position > 0.0,
     }
 }
+
+#[cfg(test)]
+#[path = "quoter_ladder_tests.rs"]
+mod quoter_ladder_tests;
