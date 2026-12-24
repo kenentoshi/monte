@@ -1,9 +1,11 @@
 mod aggressor;
 mod helpers;
+mod net_exposure;
 mod order_rules;
 mod quoter;
 
 pub use aggressor::Aggressor;
+pub use net_exposure::{ExposureQuality, NetExposureSnapshot, PositionRange, SidedQty, UnknownWhy};
 pub use order_rules::OrderSizeRules;
 pub use quoter::reprice::{
     ChaseInRoute, OrderPurpose, RepriceInput, RepriceKind, RepriceRoute, RepriceRouting,
@@ -128,6 +130,18 @@ pub struct InFlightIoc {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActorContext<'a> {
     pub instrument_position: f64,
+    /// Both legs of the strategy's hedge, for an Actor on either of them;
+    /// `None` in a strategy that does not hedge.
+    pub net_exposure: Option<NetExposureSnapshot>,
+    /// The position to quote around, in this instrument's units: the net
+    /// exposure where there is one, else `instrument_position`. A primary
+    /// position the hedge offsets is not one to work off.
+    pub effective_position: f64,
+    /// How much of the primary position can be closed without opening net
+    /// exposure, in this instrument's units: the smaller of it and the net
+    /// exposure, and 0 when their signs differ. Without a hedge it is
+    /// `instrument_position`.
+    pub reducible_position: f64,
     pub global_position: Option<f64>,
     pub mode: StrategyMode,
     pub fair_value: SignalSnapshot,
@@ -2999,6 +3013,9 @@ mod tests {
     ) -> ActorContext<'static> {
         ActorContext {
             instrument_position,
+            net_exposure: None,
+            effective_position: instrument_position,
+            reducible_position: instrument_position,
             global_position: None,
             mode,
             fair_value: SignalSnapshot {

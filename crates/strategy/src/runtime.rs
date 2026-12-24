@@ -1,10 +1,12 @@
+use crate::net_exposure::{BoundHedge, HedgeOptions, Leg};
 use crate::{
     DEFAULT_PNL_VALUATION_RESUME_DELAY_SECONDS, DrawdownParams, StrategyBuildError, StrategyState,
     SubmitRejectPolicyConfig,
 };
 use monte_actors::{
-    Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, InFlightIoc, ModifyGroup, OrderIntent,
-    OrderSizeRules, QuoterPriceChangeMode, RestingOrder, StrategyMode, preferred_resting_order,
+    Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, InFlightIoc, ModifyGroup,
+    NetExposureSnapshot, OrderIntent, OrderSizeRules, QuoterPriceChangeMode, RestingOrder,
+    StrategyMode, preferred_resting_order,
 };
 use monte_config::{
     ActorConfig, ActorFields, GlobalPositionProjectorConfig, IterationConfig, PnlMonitorParams,
@@ -199,6 +201,7 @@ pub struct StrategyRuntime {
     /// Sides (`[buy, sell]`) of each Actor and instrument the submit-reject
     /// policy blocks, which the engine sets before each cycle's Actors run.
     pub(crate) submit_muted_sides: BTreeMap<(ActorId, InstrumentId), [bool; 2]>,
+    hedge: Option<BoundHedge>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -222,6 +225,9 @@ pub struct RuntimeBuildOptions {
     /// books a simulation replays never show its orders. When set, signals
     /// that exclude our orders are handed them before each cycle.
     pub feeds_show_own_orders: bool,
+    /// Set for a strategy that hedges one instrument on another. Its owner
+    /// feeds the ledger; the strategy only reads it.
+    pub net_exposure: Option<HedgeOptions>,
 }
 
 impl RuntimeBuildOptions {
@@ -237,7 +243,13 @@ impl RuntimeBuildOptions {
             submit_reject_policy: Some(SubmitRejectPolicyConfig::minimal_live()),
             starting_positions: BTreeMap::new(),
             feeds_show_own_orders: false,
+            net_exposure: None,
         }
+    }
+
+    pub fn with_net_exposure(mut self, net_exposure: HedgeOptions) -> Self {
+        self.net_exposure = Some(net_exposure);
+        self
     }
 
     pub fn with_feeds_show_own_orders(mut self, feeds_show_own_orders: bool) -> Self {
@@ -341,6 +353,7 @@ impl StrategyRuntime {
             own_venue_book_orders: None,
             submit_muted_venues: BTreeSet::new(),
             submit_muted_sides: BTreeMap::new(),
+            hedge: None,
         }
     }
 
@@ -370,6 +383,11 @@ impl StrategyRuntime {
         runtime.global_position_projectors = global_position_projectors;
         runtime.max_order_price_deviation_bps = config.max_order_price_deviation_bps.clone();
         runtime.feeds_show_own_orders = options.feeds_show_own_orders;
+        runtime.hedge = options
+            .net_exposure
+            .as_ref()
+            .map(|hedge| BoundHedge::build(hedge, config, options))
+            .transpose()?;
         for actor in &config.actors {
             runtime.add_actor(build_actor_slot(
                 actor,
@@ -686,7 +704,11 @@ impl StrategyRuntime {
                         matches!(event.event, ActorOrderEventKind::CancelRejected { .. })
                             && (allows_only_cancels
                                 || (ctx.mode == StrategyMode::ReducePosition
-                                    && !side_reduces_position(event.side, ctx.instrument_position)))
+                                    && !self.reduces_risk(
+                                        &slot.instrument,
+                                        event.side,
+                                        ctx.net_exposure.as_ref(),
+                                    )))
                     });
                 if reevaluate {
                     let earlier = intents.len();
@@ -740,6 +762,8 @@ impl StrategyRuntime {
         // (for example, orders accepted before public book depth arrives).
         // `gate_intent` ensures only cancel intents can pass in these modes.
         let cancel_only = self.state.mode.allows_only_cancels();
+        // Every Actor and every gate of the phase sees the same moment.
+        let net_exposure = self.net_exposure();
         for slot in &self.actors {
             let book = match books.get(&slot.instrument) {
                 Some(book) => Cow::Borrowed(book),
@@ -768,8 +792,29 @@ impl StrategyRuntime {
                     })
                 })
             };
+            let instrument_position = self.position_for_instrument(&slot.instrument);
+            // The snapshot is in the base currency the legs share, and an
+            // Actor sizes orders in units of its instrument.
+            let leg_exposure =
+                self.hedge
+                    .as_ref()
+                    .zip(net_exposure)
+                    .and_then(|(hedge, net_exposure)| {
+                        let leg = hedge.binding.leg_of(&slot.instrument)?;
+                        Some((net_exposure, hedge.binding.unit(leg)))
+                    });
+            let (effective_position, reducible_position) = match leg_exposure {
+                Some((net_exposure, unit)) => (
+                    net_exposure.effective_position() / unit,
+                    net_exposure.reducible_position() / unit,
+                ),
+                None => (instrument_position, instrument_position),
+            };
             let ctx = ActorContext {
-                instrument_position: self.position_for_instrument(&slot.instrument),
+                instrument_position,
+                net_exposure: leg_exposure.map(|(net_exposure, _)| net_exposure),
+                effective_position,
+                reducible_position,
                 global_position: self.global_position_for_slot(slot),
                 mode: self.state.mode,
                 fair_value,
@@ -792,7 +837,9 @@ impl StrategyRuntime {
             };
 
             for intent in actor_intents(slot, &ctx) {
-                let Some(intent) = self.gate_intent(intent, Some(&ctx.book)) else {
+                let Some(intent) =
+                    self.gate_intent_at(intent, Some(&ctx.book), net_exposure.as_ref())
+                else {
                     continue;
                 };
                 if let Some(intent) =
@@ -826,6 +873,49 @@ impl StrategyRuntime {
         intent: OrderIntent,
         book: Option<&BookEvent>,
     ) -> Option<OrderIntent> {
+        self.gate_intent_at(intent, book, self.net_exposure().as_ref())
+    }
+
+    /// Both legs of the hedge as they are now, if the strategy has one.
+    pub fn net_exposure(&self) -> Option<NetExposureSnapshot> {
+        self.hedge.as_ref().map(|hedge| hedge.source.snapshot())
+    }
+
+    /// Whether an order on `side` of `instrument` takes risk off, which is
+    /// all `ReducePosition` lets through. `net_exposure` is this cycle's.
+    ///
+    /// For the primary leg it has to bring both the instrument position and
+    /// the net exposure nearer 0: selling a long the hedge offsets closes a
+    /// position and opens a net short. For the hedge only the net exposure
+    /// counts, since hedging is what builds the hedge's position up.
+    fn reduces_risk(
+        &self,
+        instrument: &InstrumentId,
+        side: Side,
+        net_exposure: Option<&NetExposureSnapshot>,
+    ) -> bool {
+        let leg = self
+            .hedge
+            .as_ref()
+            .and_then(|hedge| hedge.binding.leg_of(instrument));
+        let (Some(leg), Some(net_exposure)) = (leg, net_exposure) else {
+            return side_reduces_position(side, self.position_for_instrument(instrument));
+        };
+        let reduces_net = side_reduces_position(side, net_exposure.certain_delta());
+        match leg {
+            Leg::Primary => {
+                reduces_net && side_reduces_position(side, net_exposure.certain_primary())
+            }
+            Leg::Hedge => reduces_net,
+        }
+    }
+
+    fn gate_intent_at(
+        &self,
+        intent: OrderIntent,
+        book: Option<&BookEvent>,
+        net_exposure: Option<&NetExposureSnapshot>,
+    ) -> Option<OrderIntent> {
         let intent = match self.state.mode {
             StrategyMode::Normal => intent,
             StrategyMode::NormalPaused
@@ -857,7 +947,7 @@ impl StrategyRuntime {
                     side,
                     ..
                 } => {
-                    if side_reduces_position(side, self.position_for_instrument(instrument)) {
+                    if self.reduces_risk(instrument, side, net_exposure) {
                         intent
                     } else {
                         return None;
@@ -869,7 +959,7 @@ impl StrategyRuntime {
                     ..
                 } => {
                     let reduces = self.resting_order(internal_order_id).is_some_and(|order| {
-                        side_reduces_position(order.side, self.position_for_instrument(instrument))
+                        self.reduces_risk(instrument, order.side, net_exposure)
                     });
                     if reduces {
                         intent

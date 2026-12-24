@@ -152,7 +152,7 @@ Set in [`pnl_monitor_params`](config.md#actor-signal-and-pnl-monitor-configs):
 | Mode | Orders |
 | --- | --- |
 | `Normal` | May increase or reduce risk. |
-| `ReducePosition` | Only risk-reducing: sells when long, buys when short. Sized down so it does not overshoot through flat. Moves to `Stopped` once flat. |
+| `ReducePosition` | Only risk-reducing: sells when long, buys when short. Sized down so it does not overshoot through flat. Moves to `Stopped` once flat. Where one instrument hedges another, risk is the [net exposure](../../glossary.md#strategies-and-actors): an offset position is not worked off. |
 | `NormalPaused`, `ReducePositionPaused` | Cancels working orders; places none. For transient PnL mark invalidity. |
 | `NormalOutsideTradingHours`, `ReducePositionOutsideTradingHours` | Cancels working orders; places none. Outside the Strategy's [trading hours](config.md#trading-hours). |
 | `Stopped` | Cancels only: no new passive orders, no IOC orders, resting orders canceled. |

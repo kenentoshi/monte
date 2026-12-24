@@ -328,6 +328,9 @@ fn intents(quoter: &Quoter, order: &RestingOrder) -> Vec<OrderIntent> {
     let instrument = quoter.params.instrument.clone();
     let context = ActorContext {
         instrument_position: 0.0,
+        net_exposure: None,
+        effective_position: 0.0,
+        reducible_position: 0.0,
         global_position: None,
         mode: StrategyMode::Normal,
         fair_value: SignalSnapshot {
