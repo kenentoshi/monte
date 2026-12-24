@@ -34,6 +34,15 @@ pub struct BitgetVenueConfig {
     /// 30% of it kept for cancels and position-reducing placements. Set it to
     /// the account's real Bitget limit, not lower as a throttle.
     pub orders_per_second: Option<u32>,
+    /// What of `orders_per_second` is kept for each class of request from the
+    /// less urgent ones, in place of that 30%. The three must sum to less than
+    /// `orders_per_second`.
+    pub class_reserve: Option<BitgetClassReserveConfig>,
+    /// Drop an opening placement `orders_per_second` has held back this long,
+    /// at least 50 ms, instead of sending it at an old price. Needs
+    /// `orders_per_second` and `class_reserve`. Unset, none is ever dropped;
+    /// cancels and position-reducing placements never are.
+    pub open_max_wait_ms: Option<u64>,
     /// `single` (the default) trades over one private websocket;
     /// `split_three_lane` over three: one for the `order` and `fill` pushes,
     /// one for placements that are not reduce-only, and one for cancels and
@@ -53,6 +62,38 @@ pub struct BitgetVenueConfig {
     pub max_order_quantity: Option<f64>,
     pub max_order_quote_notional: Option<f64>,
 }
+
+/// See [`BitgetVenueConfig::class_reserve`]. Each number is of orders a second.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BitgetClassReserveConfig {
+    /// Kept for cancels from everything else.
+    pub cancel: u32,
+    /// Kept for placements that hedge from those that reduce or open.
+    pub hedge: u32,
+    /// Kept for placements that reduce the position from those that open.
+    pub reduce: u32,
+}
+
+impl BitgetClassReserveConfig {
+    /// Whether `cancel` lets every resting order go at once: both sides of
+    /// `levels` price levels on each of the `instruments` one account trades.
+    /// The venue config knows neither number, so whoever does has to ask.
+    pub fn check_cancels_cover(&self, instruments: u32, levels: u32) -> Result<(), String> {
+        let resting = u64::from(instruments) * u64::from(levels) * 2;
+        if u64::from(self.cancel) >= resting {
+            return Ok(());
+        }
+        Err(format!(
+            "class_reserve.cancel is {}, under the {resting} orders of {instruments} instruments \
+             with {levels} levels a side",
+            self.cancel
+        ))
+    }
+}
+
+/// The least [`BitgetVenueConfig::open_max_wait_ms`].
+const MIN_OPEN_MAX_WAIT_MS: u64 = 50;
 
 /// See [`BitgetVenueConfig::dead_man_switch`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -114,6 +155,27 @@ pub(crate) fn validate_bitget_venue(venue: &BitgetVenueConfig, errors: &mut Vec<
     {
         let message = "must be within 2..=600; 1 would leave none for openings past the reserve";
         refuse("venue.orders_per_second", message);
+    }
+    if let Some(reserve) = venue.class_reserve {
+        let kept = [reserve.cancel, reserve.hedge, reserve.reduce];
+        let kept = kept.into_iter().map(u64::from).sum::<u64>();
+        match venue.orders_per_second {
+            None => refuse("venue.class_reserve", "needs venue.orders_per_second"),
+            Some(rate) if kept >= u64::from(rate) => {
+                let message = format!("sums to {kept}, not under the {rate} orders_per_second");
+                refuse("venue.class_reserve", &message);
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(wait) = venue.open_max_wait_ms {
+        if wait < MIN_OPEN_MAX_WAIT_MS {
+            refuse("venue.open_max_wait_ms", "must be at least 50");
+        }
+        if venue.orders_per_second.is_none() || venue.class_reserve.is_none() {
+            let message = "needs venue.orders_per_second and venue.class_reserve";
+            refuse("venue.open_max_wait_ms", message);
+        }
     }
     let http = (&venue.rest_url, "venue.rest_url", EndpointTransport::Http);
     let ws = EndpointTransport::WebSocket;
@@ -189,6 +251,7 @@ mod tests {
         assert_eq!(venue.dead_man_switch, BitgetDeadManSwitchConfig::Required);
         assert_eq!(venue.private_ws_mode, BitgetPrivateWsModeConfig::Single);
         assert!(!venue.set_leverage_at_startup && venue.orders_per_second.is_none());
+        assert!(venue.class_reserve.is_none() && venue.open_max_wait_ms.is_none());
         assert_eq!(venue.api_key_env(), "BITGET_API_KEY");
         let config = VenueConfig::Bitget(venue);
         assert_eq!(config.venue_type(), "Bitget");
@@ -197,7 +260,8 @@ mod tests {
 
         let (venue, errors) = bitget(json!({
             "set_leverage_at_startup": true, "dead_man_switch": "off", "batch_cancel_per_sec": 2,
-            "orders_per_second": 600, "private_ws_mode": "split_three_lane", "rest_url": "http://127.0.0.1:8080",
+            "orders_per_second": 600, "class_reserve": {"cancel": 18, "hedge": 0, "reduce": 10},
+            "open_max_wait_ms": 50, "private_ws_mode": "split_three_lane", "rest_url": "http://127.0.0.1:8080",
             "websocket_url": "wss://example.invalid/v3/ws/private", "api_key_env": "BG_KEY",
             "api_secret_env": "BG_SECRET", "api_passphrase_env": "BG_PASS",
             "shutdown_grace_secs": 10, "max_order_quantity": 1.5, "max_order_quote_notional": 5000
@@ -210,6 +274,8 @@ mod tests {
         for unknown in [
             r#"{"type": "Bitget", "colour": 1}"#,
             r#"{"type": "Bitget", "private_ws_mode": "split"}"#,
+            r#"{"type": "Bitget", "class_reserve": {"cancel": 1, "hedge": 0}}"#,
+            r#"{"type": "Bitget", "class_reserve": {"cancel": 1, "hedge": 0, "reduce": 1, "open": 1}}"#,
         ] {
             assert!(serde_json::from_str::<VenueConfig>(unknown).is_err());
         }
@@ -240,6 +306,64 @@ mod tests {
                 assert!(errors.contains(&path), "{field} {value}: {errors:?}");
             }
         }
+    }
+
+    /// The reserves must leave something for openings, and an opening may only
+    /// be dropped, after 50 ms at least, where both the cap and the reserves
+    /// are set.
+    #[test]
+    fn reserves_and_the_longest_wait_are_checked_against_the_cap() {
+        let paths = |rate: Value, kept: [u32; 3], wait: Value| {
+            let [cancel, hedge, reduce] = kept;
+            let reserve = json!({"cancel": cancel, "hedge": hedge, "reduce": reduce});
+            let (_, errors) = bitget(json!({
+                "orders_per_second": rate, "class_reserve": reserve, "open_max_wait_ms": wait
+            }));
+            errors
+        };
+        let (reserve, wait) = ("venue.class_reserve", "venue.open_max_wait_ms");
+        let ok: [&str; 0] = [];
+        assert_eq!(paths(json!(29), [18, 0, 10], json!(null)), ok);
+        assert_eq!(paths(json!(29), [18, 0, 10], json!(50)), ok);
+        for (kept, rate) in [([18, 0, 10], 28), ([18, 0, 10], 27), ([0, 28, 0], 28)] {
+            assert_eq!(paths(json!(rate), kept, json!(50)), [reserve], "{kept:?}");
+        }
+        // Past what the three numbers' own type holds.
+        assert_eq!(paths(json!(600), [u32::MAX, 1, 0], json!(null)), [reserve]);
+        assert_eq!(paths(json!(null), [1, 0, 1], json!(null)), [reserve]);
+        assert_eq!(paths(json!(null), [1, 0, 1], json!(50)), [reserve, wait]);
+        for short in [0, 1, 49] {
+            assert_eq!(
+                paths(json!(29), [18, 0, 10], json!(short)),
+                [wait],
+                "{short}"
+            );
+        }
+        for changes in [
+            json!({"open_max_wait_ms": 50}),
+            json!({"open_max_wait_ms": 50, "orders_per_second": 29}),
+        ] {
+            assert_eq!(bitget(changes).1, [wait]);
+        }
+    }
+
+    /// T-31: 3 instruments with 3 levels a side rest 18 orders.
+    #[test]
+    fn the_cancel_reserve_must_cover_every_resting_order() {
+        let check = |cancel, instruments, levels| {
+            let (hedge, reduce) = (0, 10);
+            let reserve = BitgetClassReserveConfig {
+                cancel,
+                hedge,
+                reduce,
+            };
+            reserve.check_cancels_cover(instruments, levels)
+        };
+        let refused = check(15, 3, 3).unwrap_err();
+        assert!(refused.contains("is 15, under the 18 orders"), "{refused}");
+        assert!(check(17, 3, 3).is_err() && check(18, 3, 3).is_ok());
+        assert!(check(1, 1, 1).is_err() && check(2, 1, 1).is_ok());
+        assert!(check(u32::MAX, u32::MAX, 2).is_err());
     }
 
     #[test]

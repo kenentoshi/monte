@@ -330,21 +330,21 @@ four kinds:
 | Kind | Meaning | Reasons |
 | --- | --- | --- |
 | Local check | Refused before anything was sent. The same order fails the same way every time. | `InvalidPrice`, `InvalidSize`, `BelowMinimumValue`, `InvalidOrder` |
-| Expected | What a moving market does to orders — for example, a post-only order (maker-only limit) arriving after the opposite BBO moved across its price (`PostOnlyWouldCross`). Routine, though a long run of them means the venue or our view of it is wrong. | `PostOnlyWouldCross`, `OrderAlreadyFilled`, `OrderNotLive`, `ReplacedOrderGone`, `BatchRolledBack`, `NoFreeSlot` |
+| Expected | What a moving market does to orders — for example, a post-only order (maker-only limit) arriving after the opposite BBO moved across its price (`PostOnlyWouldCross`). Routine, though a long run of them means the venue or our view of it is wrong. | `PostOnlyWouldCross`, `OrderAlreadyFilled`, `OrderNotLive`, `ReplacedOrderGone`, `BatchRolledBack`, `NoFreeSlot`, `LocalPacerDropped` |
 | Unexpected | The venue refused for another reason. | `Reverted`, `RateLimited`, `VenueError` |
 | Unknown outcome | Not known to have reached the venue. | `NotSent` |
 
 ### Submit rejects
 
 A submit reject, including the new order of a failed modify, goes through
-four rules at once, in simulation and live (all but `RateLimited`; see
-below):
+four rules at once, in simulation and live (all but `RateLimited`
+and `LocalPacerDropped`; see below):
 
 | Rule | Effect | Counts | Reset by |
 | --- | --- | --- | --- |
-| Hold the identical order | The same submit or modify is held back for 5 s; a held modify cancels the side's resting order. | Every submit reject except `ReplacedOrderGone`, `OrderNotLive`, and `RateLimited` | Time |
-| Block the side | 3 rejects on one Actor's side within 10 s block submits on that side for 30 s; Quoters cancel stale resting orders on that side while blocked and re-quote when the block ends. | Every submit reject except `ReplacedOrderGone`, `OrderNotLive`, and `RateLimited` | Time |
-| Run stop, per kind | Rejects of one kind in a row on one Actor's side stop the strategy: **3 local checks, 50 expected, 25 unexpected, or 10 of unknown outcome.** | Every submit reject, each in its kind's own count | Only a submit accepted on that side |
+| Hold the identical order | The same submit or modify is held back for 5 s; a held modify cancels the side's resting order. | Every submit reject except `ReplacedOrderGone`, `OrderNotLive`, `RateLimited`, and `LocalPacerDropped` | Time |
+| Block the side | 3 rejects on one Actor's side within 10 s block submits on that side for 30 s; Quoters cancel stale resting orders on that side while blocked and re-quote when the block ends. | Every submit reject except `ReplacedOrderGone`, `OrderNotLive`, `RateLimited`, and `LocalPacerDropped` | Time |
+| Run stop, per kind | Rejects of one kind in a row on one Actor's side stop the strategy: **3 local checks, 50 expected, 25 unexpected, or 10 of unknown outcome.** | Every submit reject except `RateLimited` and `LocalPacerDropped`, each in its kind's own count | Only a submit accepted on that side |
 | Burst stop | 6 rejects for one Actor and instrument within 10 s stop the strategy. | Local check, unexpected, and unknown-outcome rejects. **Not expected ones.** | Time |
 
 How the rules relate:
@@ -372,6 +372,10 @@ How the rules relate:
 - **`RateLimited`** counts toward none of the rules: the strategy's
   [rate-limit backoff](../architecture/prod-strategy-architecture.md#rate-limits)
   mutes the venue's submits instead.
+- **`LocalPacerDropped`** counts toward none of the rules, nor toward the
+  rate-limit backoff: our own rate limiter gave up an order it had held back
+  too long, which is known never to have been sent (`NotSent` leaves that
+  open). A modify dropped so leaves its parent resting.
 - **A stop sets the mode to `Stopped`.** The strategy cancels its orders and
   sends no new ones; the process keeps running until an operator sets a mode.
 

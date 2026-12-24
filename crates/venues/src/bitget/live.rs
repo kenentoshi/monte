@@ -33,11 +33,12 @@
 #[cfg(test)]
 mod flush_tests;
 pub(super) mod pacer;
+mod pacing;
 mod recovery;
 pub(crate) mod rest;
 pub(super) mod split;
 
-use self::pacer::{BitgetPacer, PacerConfig, PacerDecision};
+use self::pacer::{BitgetPacer, ClassReserve, PacerConfig, PacerDecision, RequestClass};
 use self::rest::{BitgetRest, CATEGORY, RestingBitgetOrders};
 use self::split::{LANE_TIMING, LaneTiming, SplitTransport};
 use super::dcp_lease::{ArmedTerm, DcpLease};
@@ -140,6 +141,8 @@ pub struct BitgetLiveConfig {
     pub dead_man_switch: bool,
     pub batch_cancel_per_sec: u32,
     pub orders_per_second: Option<u32>,
+    pub class_reserve: Option<ClassReserve>,
+    pub open_max_wait: Option<Duration>,
     pub private_ws_mode: BitgetPrivateWsMode,
     /// The engine's lease on the dead-man switch. Without one the switch is
     /// refreshed as long as the worker runs, and disarmed once its closing
@@ -284,6 +287,8 @@ fn start<T: Transport>(
         pacer: BitgetPacer::new(PacerConfig {
             batch_cancel_per_sec: config.batch_cancel_per_sec,
             orders_per_second: config.orders_per_second,
+            class_reserve: config.class_reserve,
+            open_max_wait: config.open_max_wait,
         }),
         armed: ArmedTerm::confirmed_in(term),
         armed_at: (config.dead_man_switch && term.is_some()).then(Instant::now),
@@ -543,6 +548,9 @@ impl<T: Transport> Session<T> {
         if let Some(summary) = T::summary(&self) {
             eprintln!("{summary}");
         }
+        if let Some(summary) = self.orders.pacing.sum_up() {
+            eprintln!("{summary}");
+        }
         let (failed, untrusted) = if let SessionEnd::Fatal { error, .. } = end {
             eprintln!("{VENUE} venue stopping: {error}");
             let untrusted = error.fatal_kind().position_untrusted();
@@ -755,19 +763,12 @@ impl Session {
                 dcp.reset();
             }
             self.flush().await?;
+            self.drop_overdue_openings()?;
             let orders = &self.orders;
             self.untimed.settle(&self.output, |id| orders.is_queued(id));
             self.start_reads();
             let now = Instant::now();
-            let pace = if self.orders.has_queued_work() {
-                let (urgent, clock) = (self.orders.next_is_urgent(), self.epoch.elapsed());
-                // A locked opening waits for the switch, not for a slot.
-                let paced = urgent || !self.openings_locked();
-                let at = paced.then(|| self.pacer.next_at(urgent, clock)).flatten();
-                at.map(|at| at.saturating_sub(clock))
-            } else {
-                None
-            };
+            let pace = self.pace_on_one();
             let rearm = self.rearm_at().filter(|at| *at > now);
             let pong_by = self.transport.live.pong_by;
             tokio::select! {
@@ -807,6 +808,7 @@ impl Session {
                 }
                 _ = watchdog.tick() => {
                     self.orders.tick(self.now());
+                    self.log_pacing();
                     self.rotate().await?;
                 }
                 () = sleep_until(pong_by.unwrap_or(now)), if pong_by.is_some() => {
@@ -815,6 +817,18 @@ impl Session {
                 () = sleep(pace.unwrap_or_default()), if pace.is_some() => {}
             }
         }
+    }
+
+    /// How long until the pacing lets the next request go, or drops one, if
+    /// that is all it waits for.
+    fn pace_on_one(&mut self) -> Option<Duration> {
+        let class = self.orders.next_class()?;
+        let clock = self.epoch.elapsed();
+        // A locked opening waits for the switch, not for a slot.
+        let paced = class != RequestClass::OpenReprice || !self.openings_locked();
+        let at = paced.then(|| self.pacer.next_at(class, clock)).flatten();
+        let goes = at.map(|at| at.saturating_sub(clock));
+        goes.into_iter().chain(self.next_drop_in(clock)).min()
     }
 
     fn on_live(&mut self, text: Result<Option<Utf8Bytes>, String>) -> Result<(), SessionEnd> {
@@ -860,6 +874,7 @@ impl Session {
     /// Write every queued request the pacing allows, in priority order; an
     /// opening placement also waits for the dead-man switch to guard it.
     async fn flush(&mut self) -> Result<(), SessionEnd> {
+        self.rank_cancels();
         while self.flush_batch().await? == MAX_BATCHED_FRAMES {}
         Ok(())
     }
@@ -910,12 +925,12 @@ impl Session {
                     return None;
                 }
                 match self.pacer.place(reduces, clock) {
-                    PacerDecision::Defer { .. } => None,
+                    PacerDecision::Defer { .. } | PacerDecision::Drop { .. } => None,
                     PacerDecision::Allow { .. } => self.orders.build_submit(!reduces, now),
                 }
             }
             ready => match self.pacer.cancel(ready, clock) {
-                PacerDecision::Defer { .. } => None,
+                PacerDecision::Defer { .. } | PacerDecision::Drop { .. } => None,
                 PacerDecision::Allow { orders } => self.orders.build_cancel(orders, now),
             },
         }

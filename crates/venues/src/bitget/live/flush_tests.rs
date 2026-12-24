@@ -22,7 +22,11 @@ impl Venue {
     async fn requests(&mut self, count: usize) -> Vec<String> {
         let mut requests = Vec::new();
         while requests.len() < count {
-            let frame = self.0.next().await.unwrap().unwrap();
+            let next = tokio::time::timeout(Duration::from_secs(10), self.0.next()).await;
+            let frame = next
+                .expect("a request the test waits for")
+                .unwrap()
+                .unwrap();
             let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
             let (topic, args) = (frame["topic"].as_str().unwrap(), &frame["args"]);
             requests.push(match args[0]["reduceOnly"].as_str() {
@@ -100,8 +104,16 @@ fn with_session<F>(test: F) -> WorkerVenue
 where
     F: AsyncFnOnce(&mut Session, Venue) + Send + 'static,
 {
+    with_session_on(|_| {}, test)
+}
+
+/// [`with_session`], with its config changed.
+fn with_session_on<F>(change: impl FnOnce(&mut BitgetLiveConfig), test: F) -> WorkerVenue
+where
+    F: AsyncFnOnce(&mut Session, Venue) + Send + 'static,
+{
     let fake = Fake::start(|_| {});
-    let config = BitgetLiveConfig {
+    let mut config = BitgetLiveConfig {
         instrument: InstrumentId::from(INSTRUMENT),
         symbol: SYMBOL.to_owned(),
         tick_size: 0.01,
@@ -112,10 +124,13 @@ where
         dead_man_switch: false,
         batch_cancel_per_sec: 1_000,
         orders_per_second: None,
+        class_reserve: None,
+        open_max_wait: None,
         private_ws_mode: BitgetPrivateWsMode::Single,
         dcp_lease: None,
         order_snapshot: None,
     };
+    change(&mut config);
     let limits = RecoveryLimits {
         poll: Duration::from_millis(50),
         ..RecoveryLimits::default()
@@ -294,5 +309,188 @@ fn a_frame_the_socket_refuses_ends_the_batch() {
         let end = session.flush().await.unwrap_err();
         assert!(matches!(end, SessionEnd::Disconnected(_)), "{end:?}");
         assert_eq!((session.in_flight(), session.unsent()), (1, 1));
+    });
+}
+
+/// `rate` orders a second, with `cancel` and `reduce` of them kept, and
+/// openings dropped after 50 ms.
+fn tiered(rate: u32, cancel: u32, reduce: u32) -> impl FnOnce(&mut BitgetLiveConfig) {
+    move |config| {
+        config.orders_per_second = Some(rate);
+        config.class_reserve = Some(ClassReserve {
+            cancel,
+            hedge: 0,
+            reduce,
+        });
+        config.open_max_wait = Some(Duration::from_millis(50));
+    }
+}
+
+/// Longer than the pacer's window: whatever was sent before is forgotten.
+const SECOND_PAST: Duration = Duration::from_millis(1_050);
+
+/// T-30: under an opening load far past the cap, kept up over several of its
+/// windows, the openings held back 50 ms are dropped, as never sent, while
+/// every cancel and reducing placement leaves in the turn it was asked for.
+#[test]
+fn a_sustained_overload_drops_openings_and_delays_nothing_else() {
+    let mut venue = with_session_on(tiered(10, 2, 3), async |session, _venue| {
+        for id in 0..5 {
+            session.submit(&format!("rest{id}"), false);
+        }
+        session.flush().await.unwrap();
+        assert_eq!(session.unsent(), 0);
+        sleep(SECOND_PAST).await;
+        let (start, mut turns, mut urgent) = (Instant::now(), 0, 0);
+        while start.elapsed() < Duration::from_millis(3_500) {
+            session.submit(&format!("open{turns}"), false);
+            if start.elapsed() >= Duration::from_millis(400 * (urgent + 1)) {
+                if urgent % 2 == 0 {
+                    session.cancel(&format!("rest{}", urgent / 2));
+                } else {
+                    session.submit(&format!("reduce{urgent}"), true);
+                }
+                urgent += 1;
+            }
+            session.flush().await.unwrap();
+            assert_eq!(session.orders.ready_cancels(), 0, "turn {turns}");
+            assert_ne!(session.orders.next_placement_reduces(), Some(true));
+            let clock = session.epoch.elapsed();
+            session.drop_overdue_openings().unwrap();
+            if let Some(queued) = session.orders.oldest_opening_ms() {
+                let waited = clock.as_millis() as u64 - queued;
+                assert!(waited <= 51, "turn {turns} kept one for {waited} ms");
+            }
+            turns += 1;
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(urgent >= 7, "{urgent}");
+        let (p99, max, cancels) = session.orders.pacing.cancel_queue_wait().unwrap();
+        assert!(p99 <= max && max <= 200 && cancels == 4, "{p99} {max}");
+        assert!(session.orders.pacing.dropped_openings >= 100);
+    });
+    let events = events(&mut venue);
+    assert!(events.len() >= 100, "{}", events.len());
+    for event in &events {
+        let dropped = event.strip_suffix(" rejected LocalPacerDropped");
+        assert!(dropped.is_some_and(|id| id.starts_with("open")), "{event}");
+    }
+}
+
+/// Without the longest wait an opening waits however long the cap holds it,
+/// as it always has, reserves or not.
+#[test]
+fn no_opening_is_dropped_unless_a_longest_wait_is_set() {
+    for reserves in [false, true] {
+        let change = move |config: &mut BitgetLiveConfig| {
+            tiered(10, 2, 3)(config);
+            config.open_max_wait = None;
+            if !reserves {
+                config.class_reserve = None;
+            }
+        };
+        let mut venue = with_session_on(change, async |session, _venue| {
+            for id in 0..12 {
+                session.submit(&format!("o{id}"), false);
+            }
+            session.flush().await.unwrap();
+            let held = session.unsent();
+            sleep(Duration::from_millis(200)).await;
+            session.flush().await.unwrap();
+            session.drop_overdue_openings().unwrap();
+            assert_eq!(session.unsent(), held);
+            sleep(SECOND_PAST).await;
+            session.flush().await.unwrap();
+            assert!(session.unsent() < held);
+        });
+        assert!(events(&mut venue).is_empty());
+    }
+}
+
+/// An opening that waits for the dead-man switch is not the cap's to drop.
+#[test]
+fn an_opening_locked_by_the_dead_man_switch_is_not_dropped() {
+    let mut venue = with_session_on(tiered(10, 2, 3), async |session, _venue| {
+        for id in 0..6 {
+            session.submit(&format!("o{id}"), false);
+        }
+        session.flush().await.unwrap();
+        session.config.dead_man_switch = true;
+        session.armed = ArmedTerm::confirmed_in(None);
+        assert!(session.openings_locked());
+        sleep(Duration::from_millis(60)).await;
+        session.drop_overdue_openings().unwrap();
+        assert_eq!((session.unsent(), session.pace_on_one()), (1, None));
+        session.config.dead_man_switch = false;
+        assert_eq!(session.pace_on_one(), Some(Duration::ZERO));
+        session.drop_overdue_openings().unwrap();
+        assert_eq!(session.unsent(), 0);
+    });
+    assert_eq!(events(&mut venue), ["o5 rejected LocalPacerDropped"]);
+}
+
+/// T-31: with openings taking all the cap leaves them, the emergency cancel of
+/// 18 resting orders leaves in one turn though each takes a frame of its own,
+/// and none is dropped.
+#[test]
+fn an_emergency_cancel_leaves_at_once_under_a_full_opening_load() {
+    let change = |config: &mut BitgetLiveConfig| {
+        tiered(60, 18, 10)(config);
+        config.batch_cancel_per_sec = 1;
+    };
+    let mut venue = with_session_on(change, async |session, mut venue| {
+        for id in 0..20 {
+            session.submit(&format!("rest{id}"), false);
+        }
+        session.flush().await.unwrap();
+        sleep(SECOND_PAST).await;
+        session.orders.in_flight.clear();
+        for id in 0..100 {
+            session.submit(&format!("open{id}"), false);
+        }
+        session.flush().await.unwrap();
+        assert_eq!(session.unsent(), 100 - (60 - 28), "all openings may take");
+        // The second's one batch goes to two cancels; the rest go singly.
+        session.pacer.cancel(2, session.epoch.elapsed());
+        for id in 0..16 {
+            session.cancel(&format!("rest{id}"));
+        }
+        session.flush().await.unwrap();
+        assert_eq!(session.orders.ready_cancels(), 0, "a cancel waits");
+        let sent = venue.requests(20 + 32 + 16).await;
+        assert_eq!(sent[52..], ["cancel-order 1"; 16]);
+        sleep(Duration::from_millis(60)).await;
+        session.drop_overdue_openings().unwrap();
+        assert_eq!(session.unsent(), 0);
+        let (_, max, cancels) = session.orders.pacing.cancel_queue_wait().unwrap();
+        assert!(max <= 200 && cancels == 16, "{max} ms, {cancels}");
+    });
+    let events = events(&mut venue);
+    assert_eq!(events.len(), 68);
+    assert!(events.iter().all(|event| event.starts_with("open")));
+}
+
+/// T-32: five `batch-cancel` frames in a second, then one order a frame, at
+/// once: nothing waits for the next batch.
+#[test]
+fn cancels_past_five_batches_a_second_go_singly_at_once() {
+    let change = |config: &mut BitgetLiveConfig| {
+        config.batch_cancel_per_sec = DEFAULT_BATCH_CANCEL_PER_SEC;
+    };
+    with_session_on(change, async |session, mut venue| {
+        for id in 0..14 {
+            session.submit(&format!("o{id}"), false);
+        }
+        session.flush().await.unwrap();
+        venue.requests(14).await;
+        for pair in 0..7 {
+            session.cancel(&format!("o{}", 2 * pair));
+            session.cancel(&format!("o{}", 2 * pair + 1));
+            session.flush().await.unwrap();
+            assert_eq!(session.orders.ready_cancels(), 0);
+        }
+        let batches = vec!["batch-cancel 2"; 5];
+        let singles = vec!["cancel-order 1"; 4];
+        assert_eq!(venue.requests(9).await, [batches, singles].concat());
     });
 }

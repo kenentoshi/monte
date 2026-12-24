@@ -3531,3 +3531,37 @@ fn an_amend_capacity_that_makes_no_sense_is_refused() {
     assert_eq!(remaining(&kalshi, &child), 1.5);
     assert_eq!(remaining(&bitget, &child), 1.5);
 }
+
+/// A modify our own rate limiter dropped was never sent: only the new order
+/// ends, for a reason that says so, and the parent rests on, to be modified
+/// again.
+#[test]
+fn a_modify_dropped_by_the_local_pacer_keeps_its_parent() {
+    let instrument = "OKX.PERP.BTCUSDT";
+    let mut manager = OrderManager::new("Strategy:test");
+    let requests = manager.apply_intents([submit_bid_on(instrument)], 100);
+    let parent = requests.unwrap()[0].internal_order_id().clone();
+    manager
+        .apply_order_event(OrderEvent::Accepted {
+            timestamp: 110,
+            internal_order_id: parent.clone(),
+            venue_order_id: VenueOrderId::from("venue-parent"),
+            transaction_hash: None,
+        })
+        .unwrap();
+    for attempt in 0..3_u64 {
+        let now = 120 + attempt * 10;
+        let modify = modify_order_on(instrument, &parent, 99.0, 4.0, true);
+        let requests = manager.apply_intents([modify], now).unwrap();
+        let [OrderRequest::Replace(replace)] = requests.as_slice() else {
+            panic!("expected a replace, got {requests:?}");
+        };
+        let child = replace.submit.internal_order_id.clone();
+        let dropped = RejectReason::LocalPacerDropped("held back".to_owned());
+        for event in replace.replacement().rejected(now + 5, dropped, None) {
+            manager.apply_order_event(event).unwrap();
+        }
+        assert_eq!(status(&manager, &parent), OrderStatus::Resting);
+        assert_eq!(status(&manager, &child), OrderStatus::Rejected);
+    }
+}

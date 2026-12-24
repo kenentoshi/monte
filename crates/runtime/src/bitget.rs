@@ -6,7 +6,7 @@ use crate::worker_venue::{LiveVenueHandles, WorkerLiveExecutionVenue, guard};
 use monte_config::{BitgetDeadManSwitchConfig, BitgetPrivateWsModeConfig, BitgetVenueConfig};
 use monte_strategy::OrderSizeRules;
 use monte_venues::bitget::{
-    BitgetCredentials, BitgetLiveConfig, BitgetNetwork, BitgetPrivateWsMode,
+    BitgetCredentials, BitgetLiveConfig, BitgetNetwork, BitgetPrivateWsMode, ClassReserve,
     DEFAULT_BATCH_CANCEL_PER_SEC, api_key_fingerprint, connect_bitget_live_venue,
     fetch_bitget_account_uid,
 };
@@ -61,6 +61,12 @@ pub fn bitget_live_config(
         dead_man_switch: venue.dead_man_switch == BitgetDeadManSwitchConfig::Required,
         batch_cancel_per_sec: batch_cancels.unwrap_or(DEFAULT_BATCH_CANCEL_PER_SEC),
         orders_per_second: venue.orders_per_second,
+        class_reserve: venue.class_reserve.map(|reserve| ClassReserve {
+            cancel: reserve.cancel,
+            hedge: reserve.hedge,
+            reduce: reserve.reduce,
+        }),
+        open_max_wait: venue.open_max_wait_ms.map(Duration::from_millis),
         private_ws_mode: match venue.private_ws_mode {
             BitgetPrivateWsModeConfig::Single => BitgetPrivateWsMode::Single,
             BitgetPrivateWsModeConfig::SplitThreeLane => BitgetPrivateWsMode::SplitThreeLane,
@@ -114,7 +120,8 @@ mod tests {
             let venue = json!({"type": "Bitget", "instrument": "BITGET.ETHUSDTP",
                 "symbol": "ETHUSDT", "tick_size": 0.01, "leverage": 5, "api_key_env": key,
                 "api_secret_env": key, "api_passphrase_env": key, "dead_man_switch": set["dms"],
-                "set_leverage_at_startup": set["set"], "orders_per_second": set["cap"]});
+                "set_leverage_at_startup": set["set"], "orders_per_second": set["cap"],
+                "class_reserve": set["reserve"], "open_max_wait_ms": set["wait"]});
             let VenueConfig::Bitget(venue) = serde_json::from_value(venue).unwrap() else {
                 panic!("expected a Bitget venue");
             };
@@ -131,7 +138,14 @@ mod tests {
             assert_eq!(config.orders_per_second, cap);
             assert_eq!(config.batch_cancel_per_sec, DEFAULT_BATCH_CANCEL_PER_SEC);
             assert_eq!(config.network, BitgetNetwork::new(None, None).unwrap());
+            assert!(config.class_reserve.is_none() && config.open_max_wait.is_none());
         }
+        let reserve = json!({"cancel": 18, "hedge": 1, "reduce": 10});
+        let tiered = json!({"dms": "off", "set": false, "cap": 50, "reserve": reserve, "wait": 75});
+        let config = live("BITGET_RUNTIME_TEST", tiered).unwrap();
+        let reserve = config.class_reserve.unwrap();
+        assert_eq!((reserve.cancel, reserve.hedge, reserve.reduce), (18, 1, 10));
+        assert_eq!(config.open_max_wait, Some(Duration::from_millis(75)));
         let unset = live("BITGET_UNSET", json!({"dms": "off", "set": false}));
         assert!(unset.unwrap_err().to_string().contains("BITGET_UNSET"));
     }

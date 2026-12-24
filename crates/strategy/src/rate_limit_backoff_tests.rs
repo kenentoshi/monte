@@ -66,3 +66,46 @@ fn venues_are_named_by_their_prefix() {
     assert_eq!(venue_of(&"HELLOTRADE.BTCUSDCP".into()), "HELLOTRADE");
     assert_eq!(venue_of(&"KURU2.CBBTCUSDC".into()), "KURU2");
 }
+
+fn order() -> LiveOrder {
+    let mut manager = OrderManager::new("Strategy:s");
+    let submit = OrderIntent::SubmitLimit {
+        actor_id: monte_core::ActorId::from("Quoter:q"),
+        instrument: InstrumentId::from("BITGET.ETHUSDTP"),
+        side: monte_core::Side::Buy,
+        price: 100.0,
+        quantity: 1.0,
+        post_only: true,
+    };
+    let request = manager.apply_intents([submit], T0).unwrap().remove(0);
+    let id = request.internal_order_id().clone();
+    manager.live_order(&id).unwrap().clone()
+}
+
+/// An order our own rate limiter dropped says nothing of the venue's limit:
+/// it starts no backoff, and neither lengthens nor ends one under way.
+#[test]
+fn a_local_pacer_drop_is_no_rate_limit() {
+    let order = order();
+    let rejected = |reason: RejectReason| OrderEvent::Rejected {
+        timestamp: T0,
+        internal_order_id: order.internal_order_id.clone(),
+        reason,
+        transaction_hash: None,
+    };
+    let dropped = rejected(RejectReason::LocalPacerDropped("held back".to_owned()));
+    let refused = rejected(RejectReason::RateLimited("429".to_owned()));
+    let mut backoff = RateLimitBackoff::default();
+    for n in 0..200 {
+        let now = T0 + n * 50 * MS;
+        assert_eq!(backoff.record_event(&dropped, &order, now, false), None);
+    }
+    assert!(backoff.venues.is_empty());
+    backoff.record_event(&refused, &order, T0, false);
+    let before = format!("{:?}", backoff.venues);
+    assert_eq!(
+        backoff.record_event(&dropped, &order, T0 + 5 * SECOND, false),
+        None
+    );
+    assert_eq!(format!("{:?}", backoff.venues), before);
+}

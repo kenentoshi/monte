@@ -3,6 +3,7 @@
 //! to three websocket servers that only keep them.
 
 use super::*;
+use crate::bitget::live::pacer::ClassReserve;
 use crate::bitget::live::{BitgetPrivateWsMode, TIMING, start};
 use crate::bitget::live_tests::Fake;
 use crate::bitget::order_tests::{INSTRUMENT, SYMBOL, brief};
@@ -253,6 +254,8 @@ fn config(fake: &Fake) -> BitgetLiveConfig {
         dead_man_switch: false,
         batch_cancel_per_sec: 1_000,
         orders_per_second: None,
+        class_reserve: None,
+        open_max_wait: None,
         private_ws_mode: BitgetPrivateWsMode::SplitThreeLane,
         dcp_lease: None,
         order_snapshot: None,
@@ -456,7 +459,10 @@ fn nothing_is_taken_for_a_connection_without_room() {
             assert_eq!(session.orders.ready_cancels(), 1);
             assert_eq!(session.orders.in_flight.len(), 0);
             let clock = session.epoch.elapsed();
-            assert_eq!(session.pacer.clone().next_at(true, clock), None);
+            assert_eq!(
+                session.pacer.clone().next_at(RequestClass::Reduce, clock),
+                None
+            );
             let spent = (0..).take_while(|_| {
                 matches!(
                     session.pacer.place(true, clock),
@@ -1011,4 +1017,46 @@ fn openings_wait_for_the_dead_man_switch() {
             assert_eq!((session.unsent(), session.pace(lanes)), (1, None));
         },
     );
+}
+
+/// Openings the cap has held back 50 ms are dropped, and the loop wakes for
+/// it; the cancels and the reduce-only order they waited beside leave at once
+/// on the urgent connection, what the cancels free coming first.
+#[test]
+fn overdue_openings_are_dropped_and_urgent_requests_are_not() {
+    let mut venue = with_lanes(
+        |config| {
+            config.orders_per_second = Some(10);
+            config.batch_cancel_per_sec = 1;
+            config.class_reserve = Some(ClassReserve {
+                cancel: 2,
+                hedge: 0,
+                reduce: 3,
+            });
+            config.open_max_wait = Some(ms(50));
+        },
+        async |session, lanes, mut venue| {
+            session.rest(lanes, &mut venue, 2).await;
+            tokio::time::sleep(ms(1_050)).await;
+            for n in 0..8 {
+                session.open(&format!("open{n}"));
+            }
+            session.flush_lanes(lanes).unwrap();
+            session.drop_overdue_openings().unwrap();
+            assert_eq!(session.unsent(), 3);
+            let pace = session.pace(lanes).expect("a drop to wake for");
+            assert!(pace <= ms(51), "{pace:?}");
+            session.submit("reduce", Side::Sell, true);
+            session.cancel("rest0");
+            session.cancel("rest1");
+            session.flush_lanes(lanes).unwrap();
+            let urgent = frames(&mut venue.urgent, 2).await;
+            assert_eq!(urgent, ["batch-cancel 2", "place-order yes"]);
+            tokio::time::sleep(pace + ms(1)).await;
+            session.drop_overdue_openings().unwrap();
+            assert_eq!((session.unsent(), session.pace(lanes)), (0, None));
+        },
+    );
+    let dropped = [5, 6, 7].map(|n| format!("open{n} rejected LocalPacerDropped"));
+    assert_eq!(events(&mut venue), dropped);
 }

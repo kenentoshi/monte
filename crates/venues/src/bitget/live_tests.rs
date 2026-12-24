@@ -448,6 +448,8 @@ impl Live {
             dead_man_switch: true,
             batch_cancel_per_sec: 5,
             orders_per_second: None,
+            class_reserve: None,
+            open_max_wait: None,
             private_ws_mode: BitgetPrivateWsMode::Single,
             dcp_lease: None,
             order_snapshot: None,
@@ -738,6 +740,45 @@ fn rate_caps_degrade_batches_and_let_openings_go() {
     let mut live = Live::start(&fake, |config, _| config.orders_per_second = Some(2)).unwrap();
     live.place("e");
     live.place("f");
+}
+
+/// T-30: a running session drops an opening the cap holds back after 50 ms and
+/// no sooner, with no other input to wake it; a cancel still goes at once, and
+/// the next opening once the cap has room.
+#[test]
+fn an_opening_held_back_too_long_is_dropped_on_time() {
+    for mode in [
+        BitgetPrivateWsMode::Single,
+        BitgetPrivateWsMode::SplitThreeLane,
+    ] {
+        let fake = Fake::start(|_| {});
+        let mut live = Live::start(&fake, |config, timing| {
+            config.private_ws_mode = mode;
+            config.dead_man_switch = false;
+            config.orders_per_second = Some(10);
+            config.class_reserve = Some(super::ClassReserve {
+                cancel: 2,
+                hedge: 0,
+                reduce: 3,
+            });
+            config.open_max_wait = Some(ms(50));
+            (timing.ping, timing.watchdog) = (ms(3_600_000), ms(3_600_000));
+        })
+        .unwrap();
+        let filled = Instant::now();
+        for id in ["a", "b", "c", "d", "e"] {
+            live.place(id);
+        }
+        let asked = Instant::now();
+        live.submit("late", 1000.0);
+        live.wait("late rejected LocalPacerDropped");
+        assert!(asked.elapsed() >= ms(50), "{:?}", asked.elapsed());
+        assert!(filled.elapsed() < ms(1_000), "{:?}", filled.elapsed());
+        live.cancel(&["a", "b"]);
+        std::thread::sleep(ms(1_050));
+        live.place("next");
+        live.healthy();
+    }
 }
 
 /// The sweep cancels the order (the strategy never asked, so it expires), also
