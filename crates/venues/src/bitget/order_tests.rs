@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 mod lanes;
+mod pacing;
 
 pub(super) const INSTRUMENT: &str = "BITGET.ETHUSDTP";
 pub(super) const SYMBOL: &str = "ETHUSDT";

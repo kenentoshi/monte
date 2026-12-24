@@ -41,7 +41,9 @@ pub(crate) use lanes::{MAX_PRIMARY_PLACE_IN_FLIGHT, SubmitRoute, TradeLane};
 pub use updates::is_order_not_found_code;
 pub(crate) use updates::{CodeKind, LaneConnError, OrderRead, code_kind, scalar};
 
+use super::live::pacer::RequestClass;
 use super::order_snapshot::{OrderSnapshot, TrackedOrder};
+use super::pacing_stats::PacingStats;
 use super::units::OrderUnits;
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{
@@ -108,6 +110,8 @@ enum CancelState {
 #[derive(Default)]
 struct Cancel {
     state: CancelState,
+    /// When it was last queued.
+    queued_at_ms: u64,
     /// The strategy's cancel has not been timed yet (its first send does).
     untimed: bool,
     /// Sent before the placement was answered.
@@ -141,12 +145,14 @@ pub(super) struct Order {
     internal_order_id: InternalOrderId,
     order_id: Option<String>,
     side: Side,
+    price: f64,
     tif: Tif,
     /// Sent as `reduceOnly`: Bitget lets it only reduce the position.
     reduce_only: bool,
     /// What `place-order` sends of it, until it is sent.
     placement: String,
     quantity_steps: u64,
+    queued_at_ms: u64,
     /// `None` until the placement is written.
     sent_at_ms: Option<u64>,
     /// Written, with no answer or push yet.
@@ -259,6 +265,8 @@ pub(crate) struct BitgetOrders {
     events: Vec<VenueEvent>,
     /// How many cancels Bitget refused for having overtaken their placement.
     pub(crate) early_cancel_overtakes: u64,
+    /// What the pacing did to the queued requests.
+    pub(crate) pacing: PacingStats,
 }
 
 impl BitgetOrders {
@@ -282,6 +290,7 @@ impl BitgetOrders {
             ended: VecDeque::new(),
             events: Vec::new(),
             early_cancel_overtakes: 0,
+            pacing: PacingStats::default(),
         }
     }
 
@@ -414,10 +423,12 @@ impl BitgetOrders {
             internal_order_id: id.clone(),
             order_id: None,
             side: request.side,
+            price: request.price,
             tif,
             reduce_only: request.reduce_only,
             placement,
             quantity_steps,
+            queued_at_ms: self.now.mono_ms,
             sent_at_ms: None,
             placing: false,
             acked_at_ms: None,
@@ -468,8 +479,43 @@ impl BitgetOrders {
         if !covered {
             order.cancel.untimed = true;
             order.cancel.state = CancelState::Queued;
+            order.cancel.queued_at_ms = now.mono_ms;
             self.queued_cancels.push_back(cloid);
         }
+    }
+
+    /// Put the queued cancels that matter most first, for when the pacing lets
+    /// only some of them go: those of orders that reduce the position, which a
+    /// protective IOC may be waiting for, in the order they were asked for;
+    /// then those of opening orders, the best priced of each side first, as
+    /// the nearest to the touch.
+    pub(crate) fn rank_cancels(&mut self) {
+        if self.queued_cancels.len() < 2 {
+            return;
+        }
+        let mut ranked = VecDeque::with_capacity(self.queued_cancels.len());
+        let (mut buys, mut sells) = (Vec::new(), Vec::new());
+        for cloid in std::mem::take(&mut self.queued_cancels) {
+            match self.orders.get(&cloid) {
+                None => {}
+                Some(order) if self.reduces(order) => ranked.push_back(cloid),
+                Some(order) => match order.side {
+                    Side::Buy => buys.push((order.price, cloid)),
+                    Side::Sell => sells.push((order.price, cloid)),
+                },
+            }
+        }
+        buys.sort_by(|a, b| b.0.total_cmp(&a.0));
+        sells.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut buys, mut sells) = (buys.into_iter(), sells.into_iter());
+        loop {
+            let level = [buys.next(), sells.next()];
+            if level.iter().all(Option::is_none) {
+                break;
+            }
+            ranked.extend(level.into_iter().flatten().map(|(_, cloid)| cloid));
+        }
+        self.queued_cancels = ranked;
     }
 
     fn queued_cancel_orders(&self) -> impl Iterator<Item = &Order> {
@@ -497,18 +543,55 @@ impl BitgetOrders {
         }
     }
 
-    /// The oldest queued placement that reduces the position: one sent as
-    /// `reduceOnly`, or one on the side that brings the position to zero.
-    fn next_reducing(&self) -> Option<usize> {
-        let reduces = |order: &Order| order.reduce_only || self.is_toward_zero(order);
-        let mut queued = self.queued_submits.iter();
-        queued.position(|cloid| self.orders.get(cloid).is_some_and(reduces))
+    /// Whether `order` reduces the position: one sent as `reduceOnly`, or one
+    /// on the side that brings the position to zero.
+    fn reduces(&self, order: &Order) -> bool {
+        order.reduce_only || self.is_toward_zero(order)
     }
 
-    /// Whether the next request is one a frame cap keeps its reserve for: a
-    /// cancel, or a placement that reduces the position.
-    pub(crate) fn next_is_urgent(&self) -> bool {
-        self.ready_cancels() > 0 || self.next_reducing().is_some()
+    /// The oldest queued placement that reduces the position.
+    fn next_reducing(&self) -> Option<usize> {
+        let mut queued = self.queued_submits.iter();
+        queued.position(|cloid| {
+            let order = self.orders.get(cloid);
+            order.is_some_and(|order| self.reduces(order))
+        })
+    }
+
+    /// The oldest queued placement that does not.
+    fn oldest_opening(&self) -> Option<(&String, &Order)> {
+        let queued = self.queued_submits.iter();
+        let mut queued = queued.filter_map(|cloid| Some((cloid, self.orders.get(cloid)?)));
+        queued.find(|(_, order)| !self.reduces(order))
+    }
+
+    /// Since when it has waited.
+    pub(crate) fn oldest_opening_ms(&self) -> Option<u64> {
+        self.oldest_opening().map(|(_, order)| order.queued_at_ms)
+    }
+
+    /// Give it up, held back by our own rate limit for `waited`: known never
+    /// to have been sent.
+    pub(crate) fn drop_oldest_opening(&mut self, waited: Duration, now: Now) {
+        self.now = now;
+        let Some((cloid, _)) = self.oldest_opening() else {
+            return;
+        };
+        let cloid = cloid.clone();
+        let waited = waited.as_millis();
+        let text = format!("dropped after waiting {waited} ms on our own Bitget order rate cap");
+        let reason = RejectReason::LocalPacerDropped(text);
+        self.reject(&cloid, reason, Stamp::Local(now.wall), None);
+        self.pacing.dropped_openings += 1;
+    }
+
+    /// The class of the next request to write, if any is queued.
+    pub(crate) fn next_class(&self) -> Option<RequestClass> {
+        if self.ready_cancels() > 0 {
+            return Some(RequestClass::EscapeCancel);
+        }
+        self.next_placement_reduces()
+            .map(RequestClass::of_placement)
     }
 
     /// Whether the next placement to write reduces the position, if any is
@@ -557,6 +640,8 @@ impl BitgetOrders {
             let Some(order) = order.filter(|order| order.cancel_ready()) else {
                 continue;
             };
+            let waited_ms = now.mono_ms.saturating_sub(order.cancel.queued_at_ms);
+            self.pacing.cancel_waited(waited_ms);
             order.cancel.state = CancelState::Sent(now.mono_ms);
             order.cancel.early = order.placing && !order.accepted;
             order.cancel.single = false;
@@ -612,6 +697,7 @@ impl BitgetOrders {
 
     /// `batch-cancel` frames naming every open order, for a shutdown.
     pub(crate) fn cancel_all_frames(&mut self, now: Now) -> Vec<Frame> {
+        self.now = now;
         for cloid in self.active.clone() {
             if let Some(order) = self.orders.get_mut(&cloid)
                 && !order.unsent()
@@ -654,6 +740,7 @@ impl BitgetOrders {
         order.cancel.retry_due_ms = None;
         if order.cancel.state != CancelState::Queued {
             order.cancel.state = CancelState::Queued;
+            order.cancel.queued_at_ms = self.now.mono_ms;
             self.queued_cancels.push_back(cloid.to_owned());
         }
     }

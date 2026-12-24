@@ -29,11 +29,12 @@ mod order_snapshot;
 #[cfg(test)]
 mod order_tests;
 mod orders;
+mod pacing_stats;
 pub mod signing;
 mod units;
 
 pub use dcp_lease::{DEFAULT_DCP_LEASE_STALE_MS, DcpLease};
-pub use live::pacer::{BitgetPacer, PacerConfig, PacerDecision};
+pub use live::pacer::{BitgetPacer, ClassReserve, PacerConfig, PacerDecision, RequestClass};
 pub(crate) use live::rest::BitgetRest;
 pub use live::{
     BitgetLiveConfig, BitgetPrivateWsMode, DEFAULT_BATCH_CANCEL_PER_SEC, connect_bitget_live_venue,

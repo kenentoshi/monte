@@ -37,7 +37,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Batching** | Placements one per frame; cancels in `batch-cancel` frames of up to **20** while the `batch_cancel_per_sec` cap allows, otherwise one `cancel-order` frame each |
 | **`batch-cancel` answers** | A line an order: `0`, or a code such as `25204` for one already gone. An `error` frame naming the request (as mainnet answers orders all gone) has each of its orders cancelled again on its own |
 | **Reduce-only** | A `reduce_only` order goes as `reduceOnly: "yes"`, and leaves the queue with the position-reducing placements |
-| **Rate cap** | Optional `orders_per_second` over any rolling second; 30% of it is kept for cancels and position-reducing placements |
+| **Rate cap** | Optional `orders_per_second` over any rolling second; 30% of it is kept for cancels and position-reducing placements, or what [`class_reserve`](#class-reserves) says |
 | **Acceptance** | A `gtc` order is accepted on its `trade` answer; `post_only` and `ioc` orders wait for their `order` push, so a crossing `post_only` order is rejected (`PostOnlyWouldCross`) without a spurious `Accepted` |
 | **Grids** | Prices are multiples of the contract's tick; sizes multiples of `qty_step`, at least `min_size`, and worth at least `min_notional`. Anything else is refused, never rounded |
 
@@ -72,6 +72,7 @@ A graceful shutdown cancels over the WS, waits up to 2 s for the answers, and sw
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **Rate limits** (`429`, `25004`, `40500`, `30006`, `30007`) | Backoff | `RejectReason::RateLimited` → strategy rate-limit backoff; REST sweeps back off within their deadline |
+| **An opening held back by our own `orders_per_second` for `open_max_wait_ms`** | Expected | `RejectReason::LocalPacerDropped`: never sent, and nothing backs off. Cancels and position-reducing placements are never dropped |
 | **Unknown outcome** (`40010`, `40725`, `45001`, `25000`, `25001`, `40910`, `40015`) | Recoverable | The request may or may not have run: the order is read back |
 | **Lost WS, or no `"pong"` 10 s after a `"ping"`** | Recoverable | Rejects unsent requests as `NotSent`, reconnects, sweeps, settles every order from `order-info` + `fills`, verifies the position, and re-arms the dead-man switch |
 | **Unanswered request or missing push** (5 s for an answer, 2 s for a push) | Recoverable | The watchdog reads the order, backing off 250 ms to 2 s; still unresolved after 15 s, recovery |
@@ -98,6 +99,28 @@ A bot with [live hooks](../../core-workflow/extension-repo.md#live-hooks) takes 
 The private REST signer (`bitget::signing`), the frame pacer (`BitgetPacer`, no I/O and no clock of its own, the one the live session paces by), and the codes Bitget answers for an unknown order (`is_order_not_found_code`) are public for it.
 
 Every 23 h the private WS is replaced before Bitget's 24 h limit: the new connection logs in and subscribes while the old one keeps trading, both are read, and orders move once nothing is outstanding (at the latest after 23 h 30 min, through recovery).
+
+## Class Reserves
+
+`class_reserve` splits `orders_per_second` among four classes of request, in place of the 30%. A request goes when the slots free in the last second are more than those reserved for the classes before its own:
+
+| Class | Needs free | Requests |
+| --- | --- | --- |
+| **Cancel** | 1 | Every cancel |
+| **Hedge** | `cancel` + 1 | None yet; an extension pacing by `BitgetPacer` may have some |
+| **Reduce** | `cancel` + `hedge` + 1 | `reduce_only` placements, and those on the side that brings the position to zero |
+| **Open** | `cancel` + `hedge` + `reduce` + 1 | Every other placement |
+
+- `cancel` should cover every order that may rest at once on the account: instruments × levels a side × 2. One venue's config knows neither the levels nor the other instruments, so nothing checks it at startup; `BitgetClassReserveConfig::check_cancels_cover` does for whoever knows both.
+- With `open_max_wait_ms`, an opening the cap still holds back after that long is dropped instead of going out at an old price. The strategy may place it again at once.
+- Queued cancels are ranked: those of orders that reduce the position first, as a protective IOC may be waiting for them, then those of openings, the best priced of each side first. Without `class_reserve` they leave in the order they came.
+
+Every 10 min, and as it stops, the worker logs how long cancels waited from the strategy's request to their frame (`cancel_queue_wait`) and how many openings it dropped, if there were any of either; and, once in that time, a cancel that waited more than 500 ms:
+
+```text
+Bitget pacer_summary cancel_queue_wait_ms_p99=<n> cancel_queue_wait_ms_max=<n> cancels=<n> dropped_openings=<n>
+Bitget pacer_alert event=cancel_queue_wait max_ms=<n> limit_ms=500
+```
 
 ## Three Connections
 
@@ -152,6 +175,8 @@ Example `runtime.json` for an ETH perpetual
 | `dead_man_switch` | `"required"` | `"required"` or `"off"` |
 | `batch_cancel_per_sec` | `5` | `batch-cancel` frames a second at most; mainnet reported a `rateLimit.limit` of `30` on their answers |
 | `orders_per_second` | *(none)* | `2..=600`; set it to the account's real limit, never lower as a throttle |
+| `class_reserve` | *(none)* | `{"cancel": 18, "hedge": 0, "reduce": 10}`: orders a second kept for each [class](#class-reserves); needs `orders_per_second`, and sums to less |
+| `open_max_wait_ms` | *(none)* | At least `50`; needs `orders_per_second` and `class_reserve`. Unset, an opening waits as long as it takes |
 | `private_ws_mode` | `"single"` | `"single"`, or `"split_three_lane"` for [three connections](#three-connections) |
 | `rest_url`, `websocket_url` | mainnet | HTTPS and WSS (plain only to a loopback host), never with user info |
 | `api_key_env`, `api_secret_env`, `api_passphrase_env` | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` | Env vars in `--secrets-env`; the key needs trade permission |

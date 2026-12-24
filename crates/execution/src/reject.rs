@@ -46,6 +46,12 @@ pub enum RejectReason {
     /// No free order slot or client order ID right now, while earlier
     /// orders are still leaving the book.
     NoFreeSlot(String),
+    /// Dropped by our own rate limiter, which held the order back for longer
+    /// than it may wait: known never to have been sent, unlike
+    /// [`Self::NotSent`]. A dropped modify leaves its parent resting. It says
+    /// nothing of the order or the venue, so neither the reject policies nor
+    /// the rate-limit backoff count it.
+    LocalPacerDropped(String),
 
     // The venue refused for another reason.
     /// The transaction reverted, with its decoded reason where there is one.
@@ -95,7 +101,8 @@ impl RejectReason {
             | Self::ModifyOvertaken
             | Self::ModifyFillPending
             | Self::BatchRolledBack
-            | Self::NoFreeSlot(_) => RejectKind::Expected,
+            | Self::NoFreeSlot(_)
+            | Self::LocalPacerDropped(_) => RejectKind::Expected,
             Self::Reverted(_) | Self::RateLimited(_) | Self::VenueError(_) => {
                 RejectKind::Unexpected
             }
@@ -119,6 +126,7 @@ impl RejectReason {
             Self::ModifyFillPending => "modify_fill_pending",
             Self::BatchRolledBack => "batch_rolled_back",
             Self::NoFreeSlot(_) => "no_free_slot",
+            Self::LocalPacerDropped(_) => "local_pacer_dropped",
             Self::Reverted(_) => "reverted",
             Self::RateLimited(_) => "rate_limited",
             Self::VenueError(_) => "venue_error",
@@ -141,6 +149,7 @@ impl RejectReason {
             | Self::PostOnlyWouldCross(message)
             | Self::OrderNotLive(message)
             | Self::NoFreeSlot(message)
+            | Self::LocalPacerDropped(message)
             | Self::RateLimited(message)
             | Self::Reverted(message)
             | Self::VenueError(message)
@@ -224,6 +233,10 @@ mod tests {
             (RejectReason::ReplacedOrderGone, RejectKind::Expected),
             (RejectReason::BatchRolledBack, RejectKind::Expected),
             (RejectReason::NoFreeSlot(text()), RejectKind::Expected),
+            (
+                RejectReason::LocalPacerDropped(text()),
+                RejectKind::Expected,
+            ),
             (RejectReason::Reverted(text()), RejectKind::Unexpected),
             (RejectReason::RateLimited(text()), RejectKind::Unexpected),
             (RejectReason::VenueError(text()), RejectKind::Unexpected),
@@ -248,6 +261,7 @@ mod tests {
             RejectReason::ReplacedOrderGone,
             RejectReason::BatchRolledBack,
             RejectReason::NoFreeSlot(text()),
+            RejectReason::LocalPacerDropped(text()),
             RejectReason::Reverted(text()),
             RejectReason::RateLimited(text()),
             RejectReason::VenueError(text()),
@@ -269,6 +283,7 @@ mod tests {
                 "replaced_order_gone",
                 "batch_rolled_back",
                 "no_free_slot",
+                "local_pacer_dropped",
                 "reverted",
                 "rate_limited",
                 "venue_error",

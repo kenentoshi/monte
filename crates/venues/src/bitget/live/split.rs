@@ -28,7 +28,7 @@ mod tests;
 
 use self::connection::{LaneConn, LaneError, LaneEvent, Settled, open_push, open_trade};
 use self::metrics::{Probe, SplitMetrics};
-use super::pacer::PacerDecision;
+use super::pacer::{PacerDecision, RequestClass};
 use super::{BitgetLiveConfig, BoxFuture, MAX_ROTATION_DEFER, Session, VENUE};
 use crate::bitget::orders::{
     Frame, MAX_IN_FLIGHT, MAX_PRIMARY_PLACE_IN_FLIGHT, SubmitRoute, TradeLane,
@@ -418,6 +418,7 @@ impl Session<SplitTransport> {
             // before a timer keeps it from being looked at.
             self.expire(lanes)?;
             self.flush_lanes(lanes)?;
+            self.drop_overdue_openings()?;
             let orders = &self.orders;
             self.untimed.settle(&self.output, |id| {
                 orders.is_queued(id) || lanes.is_flushing(id)
@@ -449,6 +450,7 @@ impl Session<SplitTransport> {
                 }
                 _ = watchdog.tick() => {
                     self.orders.tick(self.now());
+                    self.log_pacing();
                     self.rotate(lanes)?;
                     let overtakes = self.orders.early_cancel_overtakes;
                     if let Some(summary) = self.transport.metrics.summary_if_due(overtakes) {
@@ -792,6 +794,7 @@ impl Session<SplitTransport> {
             self.orders.reject_queued_ordinary(why, self.now());
             self.report(Ok(()))?;
         }
+        self.rank_cancels();
         let target = lanes.urgent_target();
         for lane in TRADE_LANES {
             let duty = Duty {
@@ -821,7 +824,7 @@ impl Session<SplitTransport> {
             let ready = self.orders.ready_cancels();
             if ready > 0 {
                 return match self.pacer.cancel(ready, clock) {
-                    PacerDecision::Defer { .. } => None,
+                    PacerDecision::Defer { .. } | PacerDecision::Drop { .. } => None,
                     PacerDecision::Allow { orders } => {
                         self.orders.build_cancel_on(lane, orders, now)
                     }
@@ -829,7 +832,7 @@ impl Session<SplitTransport> {
             }
             if self.orders.has_queued_reduce_only() {
                 return match self.pacer.place(true, clock) {
-                    PacerDecision::Defer { .. } => None,
+                    PacerDecision::Defer { .. } | PacerDecision::Drop { .. } => None,
                     PacerDecision::Allow { .. } => {
                         let route = SubmitRoute::ReduceOnly(lane);
                         self.orders.build_submit_on(route, now)
@@ -842,7 +845,7 @@ impl Session<SplitTransport> {
         }
         let reduces = self.ordinary_may_go()?;
         match self.pacer.place(reduces, clock) {
-            PacerDecision::Defer { .. } => None,
+            PacerDecision::Defer { .. } | PacerDecision::Drop { .. } => None,
             PacerDecision::Allow { .. } => {
                 let allow_opening = !reduces;
                 let route = SubmitRoute::Ordinary { allow_opening };
@@ -859,8 +862,8 @@ impl Session<SplitTransport> {
         (has_room && (reduces || !self.openings_locked())).then_some(reduces)
     }
 
-    /// How long until the pacing lets the next request go, if that is all it
-    /// waits for.
+    /// How long until the pacing lets the next request go, or drops one, if
+    /// that is all it waits for.
     fn pace(&mut self, lanes: &Lanes) -> Option<Duration> {
         if !self.orders.has_queued_work() {
             return None;
@@ -870,12 +873,19 @@ impl Session<SplitTransport> {
             let up = lanes.slot(lane).up();
             up.is_some_and(|up| !up.conn.is_blocked())
         };
-        let has_urgent = self.orders.ready_cancels() > 0 || self.orders.has_queued_reduce_only();
-        let urgent = has_urgent && lanes.urgent_target().is_some_and(takes_more);
+        let urgent = if self.orders.ready_cancels() > 0 {
+            Some(RequestClass::EscapeCancel)
+        } else {
+            let reduces = self.orders.has_queued_reduce_only();
+            reduces.then_some(RequestClass::Reduce)
+        };
+        let urgent = urgent.filter(|_| lanes.urgent_target().is_some_and(takes_more));
         let primary = lanes.is_healthy(TradeLane::Primary) && takes_more(TradeLane::Primary);
         let ordinary = primary.then(|| self.ordinary_may_go()).flatten();
-        let waiting = [urgent.then_some(true), ordinary].into_iter().flatten();
-        let at = waiting.filter_map(|reduces| self.pacer.next_at(reduces, clock));
-        at.min().map(|at| at.saturating_sub(clock))
+        let ordinary = ordinary.map(RequestClass::of_placement);
+        let waiting = [urgent, ordinary].into_iter().flatten();
+        let at = waiting.filter_map(|class| self.pacer.next_at(class, clock));
+        let goes = at.min().map(|at| at.saturating_sub(clock));
+        goes.into_iter().chain(self.next_drop_in(clock)).min()
     }
 }

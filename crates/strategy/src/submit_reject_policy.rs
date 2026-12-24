@@ -290,14 +290,19 @@ impl SubmitRejectPolicy {
     /// other than expected ones on the actor. A replace whose parent had
     /// already left the book or was not yet live on the venue holds nothing
     /// back, but counts toward the run of expected rejects. A venue's rate
-    /// limit is left to the rate-limit backoff, which mutes the whole venue.
+    /// limit is left to the rate-limit backoff, which mutes the whole venue,
+    /// and an order our own rate limiter dropped was never sent: neither
+    /// counts for anything here.
     pub fn record_rejected_order(
         &mut self,
         order: &LiveOrder,
         reason: &RejectReason,
         timestamp: Timestamp,
     ) -> SubmitRejectPolicyAction {
-        if matches!(reason, RejectReason::RateLimited(_)) {
+        if matches!(
+            reason,
+            RejectReason::RateLimited(_) | RejectReason::LocalPacerDropped(_)
+        ) {
             return SubmitRejectPolicyAction::default();
         }
         let fingerprint = self.fingerprint_for_order(order);
@@ -747,6 +752,26 @@ mod tests {
             assert!(action.stop_reason.is_none());
         }
         assert!(policy.allows_intent(&submit(Side::Buy, 100.0, 1.0), 60));
+    }
+
+    /// An order our own rate limiter dropped was never sent: however many
+    /// are, on both sides and in one burst, they hold back neither the
+    /// identical order nor the side, never stop the strategy, and add nothing
+    /// to a count other rejects began.
+    #[test]
+    fn local_pacer_drops_hold_back_and_count_nothing() {
+        let dropped = RejectReason::LocalPacerDropped("held back for 50 ms".to_owned());
+        let mut policy = policy();
+        for idx in 0..600 {
+            for side in [Side::Buy, Side::Sell] {
+                let now = idx * 50_000_000;
+                let action =
+                    policy.record_rejected_order(&live_order(side, 100.0, 1.0), &dropped, now);
+                assert!(action.stop_reason.is_none(), "drop {idx}");
+                assert!(policy.allows_intent(&submit(side, 100.0, 1.0), now));
+            }
+        }
+        assert!(policy.consecutive_rejects.is_empty());
     }
 
     /// An accepted submit on the side starts its count again; the other side
