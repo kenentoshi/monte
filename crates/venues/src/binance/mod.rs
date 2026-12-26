@@ -30,6 +30,7 @@ pub(crate) mod units;
 
 pub use dms_lease::{DEFAULT_DMS_COUNTDOWN, DEFAULT_DMS_REFRESH, DmsTiming};
 pub use fee_gate::{FEE_TOLERANCE_BPS, FeeRates};
+pub use limiter::{BinanceLimiter, LimitKind, OrderClass, RateLimit, parse_rate_limits};
 pub use line::{FuturesLine, UsdmEndpoints};
 pub use live::{BinanceLiveConfig, BinanceLiveGate, connect_binance_live_venue};
 
