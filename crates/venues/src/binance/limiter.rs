@@ -25,31 +25,50 @@ const DEFAULT_BAN_MS: u64 = 2 * MINUTE_MS;
 const REDUCE_ONLY_PERCENT: u64 = 95;
 const PASSIVE_PERCENT: u64 = 80;
 
+/// What a rate limit counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LimitKind {
+pub enum LimitKind {
     /// New orders and modifies, per account.
     Orders,
     /// Request weight, per IP.
     Weight,
 }
 
+/// One `exchangeInfo` rate limit. Outside this crate only
+/// [`parse_rate_limits`] makes one, so its interval is never zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RateLimit {
+pub struct RateLimit {
     pub(crate) kind: LimitKind,
     pub(crate) interval_ms: u64,
     pub(crate) limit: u32,
 }
 
+impl RateLimit {
+    pub fn kind(&self) -> LimitKind {
+        self.kind
+    }
+
+    /// The length of the fixed window the limit counts over.
+    pub fn interval_ms(&self) -> u64 {
+        self.interval_ms
+    }
+
+    /// How much one window allows.
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+}
+
 /// What an order is for, as far as the venue can tell, most important first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OrderClass {
+pub enum OrderClass {
     HedgeIoc,
     ReduceOnly,
     Passive,
 }
 
 impl OrderClass {
-    pub(crate) fn of(ioc: bool, reduce_only: bool) -> Self {
+    pub fn of(ioc: bool, reduce_only: bool) -> Self {
         match (ioc, reduce_only) {
             (true, _) => Self::HedgeIoc,
             (false, true) => Self::ReduceOnly,
@@ -85,14 +104,15 @@ impl Window {
     }
 }
 
+/// Counts what was sent against each limit's current window.
 #[derive(Debug)]
-pub(crate) struct BinanceLimiter {
+pub struct BinanceLimiter {
     windows: Vec<Window>,
     held_until_ms: u64,
 }
 
 impl BinanceLimiter {
-    pub(crate) fn new(rules: &[RateLimit]) -> Self {
+    pub fn new(rules: &[RateLimit]) -> Self {
         let mut limiter = Self {
             windows: Vec::new(),
             held_until_ms: 0,
@@ -127,7 +147,7 @@ impl BinanceLimiter {
     }
 
     /// Whether an order may go out now, or why not.
-    pub(crate) fn admit(
+    pub fn admit(
         &mut self,
         class: OrderClass,
         reduce_only: bool,
@@ -156,12 +176,12 @@ impl BinanceLimiter {
     }
 
     /// An order or a modify went out.
-    pub(crate) fn order_sent(&mut self, now_ms: u64) {
+    pub fn order_sent(&mut self, now_ms: u64) {
         self.add(LimitKind::Orders, now_ms);
     }
 
     /// A cancel went out: it costs weight, and is never refused.
-    pub(crate) fn cancel_sent(&mut self, now_ms: u64) {
+    pub fn cancel_sent(&mut self, now_ms: u64) {
         self.add(LimitKind::Weight, now_ms);
     }
 
@@ -246,7 +266,7 @@ impl BinanceLimiter {
 
 /// `exchangeInfo`'s `rateLimits`. Both an order and a weight limit have to be
 /// there, or the count would guard nothing.
-pub(crate) fn parse_rate_limits(exchange_info: &Value) -> Result<Vec<RateLimit>, String> {
+pub fn parse_rate_limits(exchange_info: &Value) -> Result<Vec<RateLimit>, String> {
     let rules: Vec<RateLimit> = exchange_info["rateLimits"]
         .as_array()
         .ok_or("Binance exchangeInfo has no rateLimits")?
@@ -274,7 +294,10 @@ fn parse_rate_limit(entry: &Value) -> Option<RateLimit> {
         "DAY" => 24 * 60 * MINUTE_MS,
         _ => return None,
     };
-    let interval_ms = entry["intervalNum"].as_u64().filter(|n| *n > 0)? * unit_ms;
+    let interval_ms = entry["intervalNum"]
+        .as_u64()
+        .filter(|n| *n > 0)?
+        .checked_mul(unit_ms)?;
     let limit = u32::try_from(entry["limit"].as_u64().filter(|n| *n > 0)?).ok()?;
     Some(RateLimit {
         kind,
@@ -425,6 +448,86 @@ mod tests {
                 .unwrap()
                 .retain(|rule| rule["rateLimitType"] != missing);
             assert!(parse_rate_limits(&info).is_err(), "{missing}");
+        }
+    }
+
+    /// What another crate does with the exported names, by their public path.
+    #[test]
+    fn the_public_api_parses_reads_and_enforces_limits() {
+        use crate::binance::{BinanceLimiter, LimitKind, OrderClass, RateLimit, parse_rate_limits};
+
+        let rules: Vec<RateLimit> = parse_rate_limits(&exchange_info()).unwrap();
+        let read: Vec<_> = rules
+            .iter()
+            .map(|rule| (rule.kind(), rule.interval_ms(), rule.limit()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (LimitKind::Weight, 60_000, 200),
+                (LimitKind::Orders, 60_000, 1000),
+                (LimitKind::Orders, 10_000, 100),
+            ]
+        );
+
+        let passive = OrderClass::of(false, false);
+        let mut limiter = BinanceLimiter::new(&rules);
+        for _ in 0..80 {
+            assert_eq!(limiter.admit(passive, false, NOW), Ok(()));
+            limiter.order_sent(NOW);
+        }
+        assert!(limiter.admit(passive, false, NOW).is_err());
+        let reduce_only = OrderClass::of(false, true);
+        assert_eq!(limiter.admit(reduce_only, true, NOW), Ok(()));
+        let hedge = OrderClass::of(true, false);
+        assert_eq!(limiter.admit(hedge, false, NOW), Ok(()));
+
+        let mut limiter = BinanceLimiter::new(&rules);
+        for _ in 0..160 {
+            assert_eq!(limiter.admit(passive, false, NOW), Ok(()));
+            limiter.cancel_sent(NOW);
+        }
+        assert!(limiter.admit(passive, false, NOW).is_err());
+    }
+
+    #[test]
+    fn every_interval_unit_is_read_in_milliseconds() {
+        for (interval, unit_ms) in [
+            ("SECOND", 1_000),
+            ("MINUTE", 60_000),
+            ("HOUR", 3_600_000),
+            ("DAY", 86_400_000),
+        ] {
+            // The last is the longest interval that fits.
+            for count in [1, 5, u64::MAX / unit_ms] {
+                let mut info = exchange_info();
+                info["rateLimits"][2]["interval"] = json!(interval);
+                info["rateLimits"][2]["intervalNum"] = json!(count);
+                let rules = parse_rate_limits(&info).unwrap();
+                let expected_ms = count * unit_ms;
+                assert_eq!(rules[2].interval_ms(), expected_ms, "{count} {interval}");
+            }
+        }
+    }
+
+    /// The first two would wrap to a zero-length window.
+    #[test]
+    fn an_interval_too_long_to_count_is_dropped() {
+        for (count, interval) in [
+            (1_u64 << 59, "MINUTE"),
+            (1_u64 << 61, "SECOND"),
+            (u64::MAX, "SECOND"),
+        ] {
+            let mut info = exchange_info();
+            info["rateLimits"][2]["interval"] = json!(interval);
+            info["rateLimits"][2]["intervalNum"] = json!(count);
+            let rules = parse_rate_limits(&info).unwrap();
+            assert_eq!(rules.len(), 2, "{count} {interval}: {rules:?}");
+
+            // With no other order limit, nothing is left to count orders by.
+            info["rateLimits"].as_array_mut().unwrap().remove(1);
+            let error = parse_rate_limits(&info).unwrap_err();
+            assert!(error.contains("no Orders limit"), "{interval}: {error}");
         }
     }
 
