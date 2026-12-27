@@ -2760,19 +2760,28 @@ fn graceful_shutdown_sweeps_open_orders_even_when_none_tracked() {
 
 /// Order state for BTCUSDT on `category`, and its instrument ID.
 fn order_state(category: Category) -> (super::orders::BinanceOrders, &'static str) {
-    use super::MarketDefinition;
-    use super::signing::BinanceSigner;
-    use super::units::OrderUnits;
-
     let instrument = match category {
         Category::Spot => "BINANCE.BTCUSDT",
         Category::Perp => "BINANCE.BTCUSDTP",
     };
+    (order_state_for(category, "BTCUSDT", instrument), instrument)
+}
+
+/// Order state for `symbol` on `category`.
+fn order_state_for(
+    category: Category,
+    symbol: &str,
+    instrument: &str,
+) -> super::orders::BinanceOrders {
+    use super::MarketDefinition;
+    use super::signing::BinanceSigner;
+    use super::units::OrderUnits;
+
     let def = MarketDefinition {
         schema_version: 2,
         instrument: instrument.into(),
         category,
-        symbol: "BTCUSDT".into(),
+        symbol: symbol.into(),
         base: "BTC".into(),
         quote: "USDT".into(),
         tick_size: "0.10".into(),
@@ -2780,17 +2789,185 @@ fn order_state(category: Category) -> (super::orders::BinanceOrders, &'static st
         min_qty: Some("0.001".into()),
         min_notional: Some("100".into()),
     };
-    let orders = super::orders::BinanceOrders::new(
+    super::orders::BinanceOrders::new(
         InstrumentId::from(instrument),
         category,
-        "BTCUSDT".into(),
+        symbol.into(),
         "BTC".into(),
         "USDT".into(),
         OrderUnits::from_definition(&def).unwrap(),
         BinanceSigner::new("k".into(), "s".into()).unwrap(),
         42,
+    )
+}
+
+/// One market's order state, and the messages Binance sends about an order.
+struct EntryReports {
+    orders: super::orders::BinanceOrders,
+    category: Category,
+    symbol: &'static str,
+    instrument: String,
+}
+
+impl EntryReports {
+    /// `symbol` must be one no other test uses: entry times are counted by
+    /// market for the whole process.
+    fn new(category: Category, symbol: &'static str) -> Self {
+        super::clock_diag::reset_for_market(category, symbol);
+        let suffix = match category {
+            Category::Spot => "",
+            Category::Perp => "P",
+        };
+        let instrument = format!("BINANCE.{symbol}{suffix}");
+        Self {
+            orders: order_state_for(category, symbol, &instrument),
+            category,
+            symbol,
+            instrument,
+        }
+    }
+
+    /// Sends an order, and returns the request's ID and `clientOrderId`.
+    fn place(&mut self, id: &str, post_only: bool) -> (Value, String) {
+        let order = submit(id, &self.instrument, Side::Buy, 80000.0, 0.010, post_only);
+        let request = self
+            .orders
+            .prepare_submit(&order, 1_000, 1_700_000_000_000)
+            .unwrap();
+        let request: Value = serde_json::from_str(&request.payload).unwrap();
+        let cloid = request["params"]["newClientOrderId"].as_str().unwrap();
+        (request["id"].clone(), cloid.to_owned())
+    }
+
+    /// The reply to `order.place`, which says the order was entered at `ms`.
+    fn reply(&mut self, request: &Value, order_id: u64, ms: u64) {
+        let time = match self.category {
+            Category::Spot => "transactTime",
+            Category::Perp => "updateTime",
+        };
+        let mut reply = json!({"id": request, "status": 200, "result": {"orderId": order_id}});
+        reply["result"][time] = json!(ms);
+        self.orders.on_ws_reply(&reply, 2_000).unwrap();
+    }
+
+    /// The user data stream's report `x`, sent at `sent_ms` about something
+    /// that happened at `ms`.
+    fn report(
+        &mut self,
+        (cloid, order_id): (&str, u64),
+        x: &str,
+        ms: Option<u64>,
+        sent_ms: u64,
+    ) -> Vec<VenueEvent> {
+        let mut order = json!({
+            "s": self.symbol, "c": cloid, "i": order_id, "x": x, "X": "NEW", "q": "0.010",
+            "l": "0", "L": "0", "z": "0", "n": "0", "t": -1
+        });
+        if let Some(ms) = ms {
+            order["T"] = json!(ms);
+        }
+        match self.category {
+            Category::Spot => {
+                order["e"] = json!("executionReport");
+                order["E"] = json!(sent_ms);
+                self.orders.on_spot_stream_event(&order, 3_000).unwrap()
+            }
+            Category::Perp => {
+                let message = json!({"e": "ORDER_TRADE_UPDATE", "E": sent_ms, "o": order});
+                self.orders.on_perp_stream_event(&message, 3_000).unwrap()
+            }
+        }
+    }
+
+    fn diag(&self) -> super::BinancePlaceClockDiag {
+        super::binance_place_clock_diag(self.category, self.symbol)
+    }
+}
+
+/// Of the replies, only the perpetual's is earlier than its `NEW` event, and
+/// only the perpetual's market counts it.
+#[test]
+fn a_reply_earlier_than_its_new_event_counts_for_its_own_market() {
+    const ENTERED: u64 = 1_700_000_000_100;
+    let mut spot = EntryReports::new(Category::Spot, "ENTRYPAIRUSDT");
+    let mut perp = EntryReports::new(Category::Perp, "ENTRYPAIRUSDT");
+
+    let (request, cloid) = perp.place("p1", true);
+    perp.reply(&request, 500, ENTERED - 3);
+    assert_eq!(perp.diag().place_vs_stream_samples, 0);
+    perp.report((&cloid, 500), "NEW", Some(ENTERED), ENTERED + 1);
+    let diag = perp.diag();
+    assert_eq!(
+        (
+            diag.place_vs_stream_samples,
+            diag.place_earlier_than_stream_total
+        ),
+        (1, 1)
     );
-    (orders, instrument)
+    assert_eq!(diag.place_vs_stream_min_ms, Some(-3));
+    assert_eq!(spot.diag(), super::BinancePlaceClockDiag::default());
+
+    // The event can also come before the reply.
+    let (request, cloid) = spot.place("s1", true);
+    spot.report((&cloid, 600), "NEW", Some(ENTERED), ENTERED + 1);
+    spot.reply(&request, 600, ENTERED);
+    let spot_diag = spot.diag();
+    assert_eq!(
+        (
+            spot_diag.place_vs_stream_samples,
+            spot_diag.place_earlier_than_stream_total
+        ),
+        (1, 0)
+    );
+    assert_eq!(perp.diag(), diag);
+}
+
+/// An `AMENDMENT` has the time of the change, an order that can take has no
+/// place in the queue to estimate, and `E` is when Binance sent the event.
+#[test]
+fn only_a_new_event_of_a_post_only_order_with_its_own_time_is_compared() {
+    const ENTERED: u64 = 1_700_000_000_100;
+    for category in [Category::Spot, Category::Perp] {
+        let mut reports = EntryReports::new(category, "ENTRYSKIPUSDT");
+        let cases = [
+            ("AMENDMENT", true, Some(ENTERED)),
+            ("NEW", false, Some(ENTERED)),
+            ("NEW", true, None),
+        ];
+        for (order_id, (x, post_only, ms)) in (500..).zip(cases) {
+            let (request, cloid) = reports.place(&format!("o{order_id}"), post_only);
+            reports.reply(&request, order_id, ENTERED - 3);
+            reports.report((&cloid, order_id), x, ms, ENTERED + 1);
+            assert_eq!(
+                reports.diag(),
+                super::BinancePlaceClockDiag::default(),
+                "{category:?} {x} {post_only} {ms:?}"
+            );
+        }
+        let (request, cloid) = reports.place("last", true);
+        reports.reply(&request, 900, ENTERED);
+        reports.report((&cloid, 900), "NEW", Some(ENTERED), ENTERED + 1);
+        assert_eq!(reports.diag().place_vs_stream_samples, 1, "{category:?}");
+    }
+}
+
+#[test]
+fn an_order_event_has_its_own_time_and_never_the_send_time() {
+    const ENTERED: u64 = 1_700_000_000_100;
+    for category in [Category::Spot, Category::Perp] {
+        let mut reports = EntryReports::new(category, "ENTRYTIMEUSDT");
+        for (order_id, ms) in [(500, Some(ENTERED)), (501, None)] {
+            let (_, cloid) = reports.place(&format!("o{order_id}"), true);
+            let events = reports.report((&cloid, order_id), "NEW", ms, ENTERED + 1);
+            let [accepted] = &events[..] else {
+                panic!("{category:?}: {events:?}");
+            };
+            assert!(matches!(accepted.event, OrderEvent::Accepted { .. }));
+            let venue_ts = ms.map(|ms| ms * 1_000_000);
+            assert_eq!(accepted.venue_ts, venue_ts, "{category:?}");
+            assert_eq!(accepted.event.timestamp(), venue_ts.unwrap_or(3_000));
+        }
+    }
 }
 
 /// Each time in force of a USD-M perp order, reduce-only and not, as signed.

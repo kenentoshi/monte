@@ -15,8 +15,10 @@
 //! Binance price/lot/notional filters, and `signing` signs REST and WebSocket
 //! API requests (HMAC-SHA256 or Ed25519). `line` picks the USD-M endpoints. The
 //! live gate of a USD-M session is made of `dms_lease` (the dead-man switch),
-//! `limiter` (the rate limits), and `fee_gate` (the commission rates).
+//! `limiter` (the rate limits), and `fee_gate` (the commission rates). `clock_diag`
+//! compares the times Binance gives for one order entry.
 
+mod clock_diag;
 mod dms_lease;
 mod fee_gate;
 mod limiter;
@@ -28,6 +30,7 @@ mod orders;
 pub(crate) mod signing;
 pub(crate) mod units;
 
+pub use clock_diag::{BinancePlaceClockDiag, binance_place_clock_diag};
 pub use dms_lease::{DEFAULT_DMS_COUNTDOWN, DEFAULT_DMS_REFRESH, DmsTiming};
 pub use fee_gate::{FEE_TOLERANCE_BPS, FeeRates};
 pub use limiter::{BinanceLimiter, LimitKind, OrderClass, RateLimit, parse_rate_limits};

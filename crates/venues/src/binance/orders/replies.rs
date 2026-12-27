@@ -4,6 +4,7 @@
 use super::{
     BinanceOrders, CancelState, EndKind, Ending, EventResult, InflightRequest, classify_reject,
 };
+use crate::binance::clock_diag::{EntryClock, note_entry};
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InternalOrderId, Timestamp, VenueOrderId};
 use monte_execution::{OrderEvent, RejectReason};
@@ -56,6 +57,15 @@ impl BinanceOrders {
             let venue_ms = result["transactTime"]
                 .as_u64()
                 .or_else(|| result["updateTime"].as_u64());
+            if order.post_only {
+                note_entry(
+                    self.category,
+                    &self.symbol,
+                    EntryClock::PlaceReply,
+                    &order.client_order_id,
+                    venue_ms,
+                );
+            }
             let stamp = Stamp::from_ms(venue_ms, now_ns);
             if let Some(oid) = oid {
                 order.order_id = Some(oid);

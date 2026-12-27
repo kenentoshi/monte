@@ -4,6 +4,7 @@
 //! - USD-M Futures: `ORDER_TRADE_UPDATE` (over `wss://fstream.binance.com/private/ws/<listenKey>`).
 
 use super::{BinanceOrders, EndKind, Ending, EventResult};
+use crate::binance::clock_diag::{EntryClock, note_entry};
 use crate::worker::Stamp;
 use monte_core::{Timestamp, VenueOrderId};
 use monte_execution::{ExecutionError, OrderEvent, RejectReason};
@@ -55,7 +56,8 @@ impl BinanceOrders {
             commission_asset: event["N"].as_str(),
             is_maker: event["m"].as_bool().unwrap_or(false),
             trade_id: event["t"].as_i64().unwrap_or(-1),
-            venue_ms: event["T"].as_u64().or_else(|| event["E"].as_u64()),
+            // Not `E`: that is when Binance sent the event.
+            venue_ms: event["T"].as_u64(),
         };
         self.apply_stream_update(update, now_ns)
     }
@@ -82,7 +84,8 @@ impl BinanceOrders {
             commission_asset: o["N"].as_str(),
             is_maker: o["m"].as_bool().unwrap_or(false),
             trade_id: o["t"].as_i64().unwrap_or(-1),
-            venue_ms: o["T"].as_u64().or_else(|| msg["E"].as_u64()),
+            // Not `E`: that is when Binance sent the event.
+            venue_ms: o["T"].as_u64().or_else(|| msg["T"].as_u64()),
         };
         self.apply_stream_update(update, now_ns)
     }
@@ -187,6 +190,16 @@ impl BinanceOrders {
                         )));
                     }
                     order.placing = false;
+                    // An `AMENDMENT` has the time of the amendment instead.
+                    if update.exec_type == "NEW" && order.post_only {
+                        note_entry(
+                            self.category,
+                            &self.symbol,
+                            EntryClock::StreamNew,
+                            &order.client_order_id,
+                            update.venue_ms,
+                        );
+                    }
                     if !order.accepted && !order.terminal {
                         order.accepted = true;
                         let venue_order_id = if update.order_id > 0 {
