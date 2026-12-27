@@ -1049,6 +1049,16 @@ pub(in crate::bot) fn quoting_strategy_runtime<V: LiveVenue>(
     venue: V,
     seeded: &[&str],
 ) -> LiveRuntime<V> {
+    woken_strategy_runtime(config_json, venue, seeded, None)
+}
+
+/// [`quoting_strategy_runtime`], asking its hooks for a cycle this often.
+pub(in crate::bot) fn woken_strategy_runtime<V: LiveVenue>(
+    config_json: &str,
+    venue: V,
+    seeded: &[&str],
+    overlay_wake_interval: Option<Duration>,
+) -> LiveRuntime<V> {
     use monte_engine::MarketDataUpdate;
     let mut config = RuntimeConfig::from_json(config_json).unwrap();
     config
@@ -1060,7 +1070,8 @@ pub(in crate::bot) fn quoting_strategy_runtime<V: LiveVenue>(
             .unwrap();
     let sink = open_post_trade_sink(&config, &crate::bot::tests::test_output()).unwrap();
     let runner = StrategyRunner::new(engine, venue, sink);
-    let mut runtime = LiveRuntime::new(runner, &config, Duration::ZERO).unwrap();
+    let mut runtime =
+        LiveRuntime::new(runner, &config, Duration::ZERO, overlay_wake_interval).unwrap();
     runtime.apply_initial_mode(Some(StrategyMode::Normal));
     for instrument in seeded {
         let snapshot = MarketDataPacket::single(MarketDataUpdate::book_snapshot(

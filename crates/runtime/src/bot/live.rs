@@ -1002,11 +1002,13 @@ impl<V: LiveVenue> LiveRuntime<V> {
     /// Wrap a runner whose venue is ready to trade. Lifecycle timestamps come
     /// from the wall clock, as every live venue reports them.
     /// `shutdown_grace` bounds how long graceful shutdown waits for its cancels
-    /// to be confirmed.
+    /// to be confirmed. `overlay_wake_interval` is how often the hooks are
+    /// asked for a cycle, if they are.
     pub(super) fn new(
         mut runner: LiveRunner<V>,
         config: &RuntimeConfig,
         shutdown_grace: Duration,
+        overlay_wake_interval: Option<Duration>,
     ) -> Result<Self, CliError> {
         runner.enable_wall_clock_lifecycle_timestamps();
         runner.engine.market_data.record_stale_order_removals();
@@ -1017,6 +1019,14 @@ impl<V: LiveVenue> LiveRuntime<V> {
                     strategy_control::MARKOUT_TIMER_INTERVAL_NS,
                     None,
                 )
+            })
+            .and_then(|clock_config| match overlay_wake_interval {
+                None => Ok(clock_config),
+                Some(interval) => clock_config.with_timer_clock(
+                    OVERLAY_WAKE_TIMER_TOKEN,
+                    interval.as_nanos() as u64,
+                    None,
+                ),
             })
             .map_err(RuntimeBuildError::from)?;
         Ok(Self {
@@ -1532,6 +1542,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             let mut handler = LiveRuntimeLoopHandler {
                 runner: &mut self.runner,
                 fill_markouts: &mut self.fill_markouts,
+                extension: self.extension.as_ref(),
                 action_lifecycle_timestamps,
                 cycles: Vec::new(),
                 order_event_cycles: Vec::new(),
@@ -1652,6 +1663,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         let mut handler = LiveRuntimeLoopHandler {
             runner: &mut self.runner,
             fill_markouts: &mut self.fill_markouts,
+            extension: self.extension.as_ref(),
             action_lifecycle_timestamps: ActionLifecycleTimestamps::default(),
             cycles: Vec::new(),
             order_event_cycles: Vec::new(),
@@ -1850,9 +1862,14 @@ impl<V: LiveVenue> LiveRuntime<V> {
     }
 }
 
+/// The timer clock that asks the hooks for a cycle; see
+/// [`LiveExtensionHooks::take_overlay_wake`](super::hooks::LiveExtensionHooks::take_overlay_wake).
+const OVERLAY_WAKE_TIMER_TOKEN: usize = strategy_control::MARKOUT_TIMER_TOKEN + 1;
+
 struct LiveRuntimeLoopHandler<'a, V: LiveVenue> {
     runner: &'a mut LiveRunner<V>,
     fill_markouts: &'a mut strategy_control::FillMarkouts,
+    extension: Option<&'a LiveExtension>,
     action_lifecycle_timestamps: ActionLifecycleTimestamps,
     cycles: Vec<StrategyEngineCycle>,
     order_event_cycles: Vec<StrategyEngineOrderEventCycle>,
@@ -1873,6 +1890,17 @@ impl<V: LiveVenue> EventLoopHandler for LiveRuntimeLoopHandler<'_, V> {
             self.cycles.push(
                 self.runner
                     .on_time_clock(tick.timestamp_ns, &tick.time_clock_intervals_ns)
+                    .map_err(|error| CliError::Live(format!("{error:?}")))?,
+            );
+        }
+        if tick.timer_tokens.contains(&OVERLAY_WAKE_TIMER_TOKEN)
+            && self.runner.engine.strategy.state.mode != StrategyMode::Stopped
+            && let Some(extension) = self.extension
+            && extension.take_wake(tick.timestamp_ns)
+        {
+            self.cycles.push(
+                self.runner
+                    .on_manual_control(tick.timestamp_ns)
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
         }

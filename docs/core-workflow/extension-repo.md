@@ -102,6 +102,7 @@ repo's commit (`<binary> git_commit=<monte> ext=<crate>@<ext> exe=<path>`):
 | `configure_build_options`, `build_strategy_engine` | The strategy engine is built, in every mode, `--dry-run` included | Actors the config does not name |
 | `wrap_live_venue` | A `--live` venue has connected | A risk check in front of it. Pass on every `ExecutionVenue` method, and never hold back a cancel or a reduce-only order |
 | `on_hook_tick` | Every 250 ms, whether or not data arrives | Watching the run; it can end it with `HookAction::TakeoverFlatten` |
+| `overlay_wake_interval`, `take_overlay_wake` | At startup, then at that interval while the strategy runs; never by default | Running a cycle at a deadline of your Actors' own, though no market data arrives |
 | `on_takeover_flatten` | Once, as the run ends | Cancelling what is open and closing the position |
 | `dual_takeover` | At startup, and as a run of two venues ends | Returning your `DualTakeover`, if the bot may run two venues ([below](#two-venues)) |
 | `on_shutdown_heartbeat` | Before the takeover, then every 250 ms while the venue closes | Telling a supervisor the process is alive |

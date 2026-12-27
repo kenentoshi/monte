@@ -167,7 +167,7 @@ fn live_runtime(config: &RuntimeConfig) -> LiveRuntime<ShadowExecutionVenue> {
             .unwrap();
     let sink = open_post_trade_sink(&config, &crate::bot::tests::test_output()).unwrap();
     let runner = StrategyRunner::new(engine, ShadowExecutionVenue::default(), sink);
-    let mut runtime = LiveRuntime::new(runner, &config, Duration::ZERO).unwrap();
+    let mut runtime = LiveRuntime::new(runner, &config, Duration::ZERO, None).unwrap();
     runtime.apply_initial_mode(Some(StrategyMode::Normal));
     runtime
 }

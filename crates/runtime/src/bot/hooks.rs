@@ -270,6 +270,21 @@ pub trait LiveExtensionHooks: Send {
         HookAction::Continue
     }
 
+    /// How often to ask [`Self::take_overlay_wake`], asked once as a live run
+    /// is built. `None`, the default, never asks, and adds no timer.
+    fn overlay_wake_interval(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Whether something the application's Actors waited for has come due by
+    /// `now_ns`, the wall clock, so that the strategy should run a cycle
+    /// though no market data arrived. Answering takes what was due: the same
+    /// deadline must not be answered twice. Not asked while the strategy is
+    /// stopped or once the takeover has begun.
+    fn take_overlay_wake(&self, _now_ns: u64) -> bool {
+        false
+    }
+
     /// The run is ending and still alive: called before the takeover, and then
     /// every [`HOOK_TICK_INTERVAL`] while the venue closes, which can take as
     /// long as its closing sweep. The takeover reports its own progress.
@@ -448,6 +463,12 @@ impl LiveExtension {
     pub(super) fn until_tick(&self, now: Instant) -> Duration {
         self.next_tick
             .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    /// Whether the hooks want a cycle at `now_ns`; not once the run is ending.
+    /// The hooks are free again as it returns, for the cycle to call them.
+    pub(super) fn take_wake(&self, now_ns: u64) -> bool {
+        !self.takeover_started && self.host.hooks().take_overlay_wake(now_ns)
     }
 
     /// The hooks for the takeover, the first time only: there is one.

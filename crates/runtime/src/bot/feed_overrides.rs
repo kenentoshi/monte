@@ -236,7 +236,7 @@ mod tests {
                 .unwrap();
         let (temp_dir, sink) = dummy_sink();
         let runner = StrategyRunner::new(engine, DummyLiveVenue, sink);
-        let mut runtime = LiveRuntime::new(runner, &config, Duration::from_secs(1)).unwrap();
+        let mut runtime = LiveRuntime::new(runner, &config, Duration::from_secs(1), None).unwrap();
 
         let binance = InstrumentId::from("BINANCE.XAUTUSDTP");
         let okx = InstrumentId::from("OKX.XAUUSDTP");
@@ -472,7 +472,7 @@ mod tests {
                 .unwrap();
         let live_runner = StrategyRunner::new(live_engine, DummyLiveVenue, live_sink);
         let live_runtime = std::cell::RefCell::new(
-            LiveRuntime::new(live_runner, &config, Duration::from_secs(1)).unwrap(),
+            LiveRuntime::new(live_runner, &config, Duration::from_secs(1), None).unwrap(),
         );
         run_scenario(
             &mut |env, recv| {
@@ -640,7 +640,7 @@ mod tests {
                 .unwrap();
         let (temp_dir, sink) = dummy_sink();
         let runner = StrategyRunner::new(engine, DummyLiveVenue, sink);
-        let mut runtime = LiveRuntime::new(runner, &config, Duration::from_secs(1)).unwrap();
+        let mut runtime = LiveRuntime::new(runner, &config, Duration::from_secs(1), None).unwrap();
 
         let t0 = 1_000_000_000_000_u64;
         runtime
@@ -738,7 +738,7 @@ mod tests {
                 .unwrap();
         let (temp_dir, sink) = dummy_sink();
         let runner = StrategyRunner::new(engine, DummyLiveVenue, sink);
-        let mut runtime = LiveRuntime::new(runner, &config, Duration::from_secs(1)).unwrap();
+        let mut runtime = LiveRuntime::new(runner, &config, Duration::from_secs(1), None).unwrap();
 
         let t0 = 1_000_000_000_000_u64;
         runtime

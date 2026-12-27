@@ -684,10 +684,12 @@ pub(super) fn live_runtime(
         )
     })?;
     let venue = MultiLiveVenue::new(venues)?;
+    let overlay_wake_interval = hooks.and_then(|host| host.hooks().overlay_wake_interval());
     let mut runtime = LiveRuntime::new(
         StrategyRunner::new(engine, venue, sink),
         config,
         shutdown_grace,
+        overlay_wake_interval,
     )?;
     runtime.extension = hooked;
     runtime.engine_leases = engine_leases;

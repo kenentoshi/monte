@@ -343,6 +343,7 @@ pub(super) fn live_sim_runtime(
         StrategyRunner::new(engine, venue, sink),
         config,
         shutdown_grace,
+        None,
     )
 }
 

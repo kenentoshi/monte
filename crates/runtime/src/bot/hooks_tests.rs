@@ -1,7 +1,7 @@
 //! The hooks of a live run: their tick, the one way such a run ends, and
 //! what the takeover is told.
 
-use super::tests::quoting_strategy_runtime;
+use super::tests::woken_strategy_runtime;
 use super::*;
 use crate::bot::hooks::TakeoverLimits;
 use crate::bot::tests::{runtime_config_json, test_dir};
@@ -102,6 +102,9 @@ struct Seen {
     venue_at_takeover: Vec<(usize, usize)>,
     heartbeats: Vec<Instant>,
     exits: Vec<(Result<(), String>, Option<ShutdownOutcome>)>,
+    /// Deadlines the recorder wants a cycle at, and when it was asked.
+    wakes_due: Vec<u64>,
+    wakes_asked: Vec<u64>,
 }
 
 /// What the recorder does at the `n`th tick, from 0.
@@ -121,6 +124,18 @@ impl LiveExtensionHooks for Recorder {
         let mut seen = self.seen.lock().unwrap();
         seen.ticks.push(ctx.clone());
         (self.on_tick)(seen.ticks.len() - 1)
+    }
+
+    fn overlay_wake_interval(&self) -> Option<Duration> {
+        Some(WAKE_INTERVAL)
+    }
+
+    fn take_overlay_wake(&self, now_ns: u64) -> bool {
+        let mut seen = self.seen.lock().unwrap();
+        seen.wakes_asked.push(now_ns);
+        let waiting = seen.wakes_due.len();
+        seen.wakes_due.retain(|due| *due > now_ns);
+        seen.wakes_due.len() < waiting
     }
 
     fn on_shutdown_heartbeat(&mut self, _: &str) {
@@ -153,6 +168,8 @@ impl LiveExtensionHooks for Recorder {
     }
 }
 
+const WAKE_INTERVAL: Duration = Duration::from_millis(10);
+
 const FLAT: TakeoverOutcome = TakeoverOutcome {
     is_flat: true,
     exit_code: ExitCode::SUCCESS,
@@ -173,9 +190,19 @@ impl Run {
     /// A run with a lease and a snapshot handle, its strategy quoting if
     /// `quoting` and otherwise flat with no order.
     fn new(quoting: bool, on_tick: OnTick, on_takeover: OnTakeover) -> Self {
+        Self::waking(quoting, on_tick, on_takeover, None)
+    }
+
+    fn waking(
+        quoting: bool,
+        on_tick: OnTick,
+        on_takeover: OnTakeover,
+        wake_interval: Option<Duration>,
+    ) -> Self {
         let venue = TakenVenue::default();
         let feeds: &[&str] = if quoting { &FEEDS } else { &[] };
-        let mut runtime = quoting_strategy_runtime(runtime_config_json(), venue.clone(), feeds);
+        let mut runtime =
+            woken_strategy_runtime(runtime_config_json(), venue.clone(), feeds, wake_interval);
         assert_eq!(!venue.state().submitted.is_empty(), quoting);
         let seen = Arc::new(Mutex::new(Seen::default()));
         let host = HookHost::new(Box::new(Recorder {
@@ -975,4 +1002,80 @@ fn a_run_without_hooks_touches_its_venues_leases() {
         TakeoverTrigger::SettleStop,
     );
     assert!(lease.is_valid(Instant::now()), "not touched while cancelling");
+}
+
+/// The cycles the timed events of 50 ms run, from `after_ms` from now, asked
+/// for at each millisecond.
+fn timed_cycles(run: &mut Run, after_ms: u64) -> Vec<StrategyEngineCycle> {
+    let from = now_timestamp_ns() + after_ms * 1_000_000;
+    let at = (0..50).map(|ms| from + ms * 1_000_000);
+    at.flat_map(|now| run.runtime.on_timed_event(now).unwrap())
+        .collect()
+}
+
+/// A deadline of the application's runs one cycle with no market data, within
+/// one interval of it; without one the timer only asks.
+#[test]
+fn a_wake_the_hooks_want_runs_one_cycle_without_market_data() {
+    let mut run = Run::waking(
+        true,
+        Box::new(|_| HookAction::Continue),
+        Box::new(|_| FLAT),
+        Some(WAKE_INTERVAL),
+    );
+    assert!(timed_cycles(&mut run, 0).is_empty());
+    let asked = std::mem::take(&mut run.seen().wakes_asked);
+    assert!((4..=6).contains(&asked.len()), "{asked:?}");
+
+    let due = asked.last().unwrap() + 15_000_000;
+    run.seen().wakes_due = vec![due, due + 1];
+    let mut woken_at = None;
+    for ms in 0..60 {
+        let now = asked.last().unwrap() + ms * 1_000_000;
+        let cycles = run.runtime.on_timed_event(now).unwrap();
+        if !cycles.is_empty() {
+            assert_eq!((cycles.len(), woken_at.replace(now)), (1, None));
+        }
+    }
+    let late = woken_at.expect("a cycle") - due;
+    assert!(late <= WAKE_INTERVAL.as_nanos() as u64, "{late} ns late");
+    assert!(run.seen().wakes_due.is_empty());
+}
+
+/// Nobody is asked while the strategy is stopped, or once the takeover began;
+/// what was due then is taken as the strategy runs again.
+#[test]
+fn a_stopped_strategy_is_not_woken() {
+    let mut run = Run::waking(
+        true,
+        Box::new(|_| HookAction::Continue),
+        Box::new(|_| FLAT),
+        Some(WAKE_INTERVAL),
+    );
+    run.seen().wakes_due = vec![1];
+    let set_mode = |run: &mut Run, mode| {
+        let state = &mut run.runtime.runner.engine.strategy.state;
+        state.set_mode(mode, "test");
+    };
+    set_mode(&mut run, StrategyMode::Stopped);
+    assert!(timed_cycles(&mut run, 0).is_empty());
+    assert!(run.seen().wakes_asked.is_empty());
+    set_mode(&mut run, StrategyMode::Normal);
+    assert_eq!(timed_cycles(&mut run, 100).len(), 1);
+
+    run.seen().wakes_asked.clear();
+    run.seen().wakes_due = vec![1];
+    let extension = run.runtime.extension.as_mut().unwrap();
+    assert!(extension.begin_takeover().is_some());
+    assert!(timed_cycles(&mut run, 200).is_empty());
+    assert!(run.seen().wakes_asked.is_empty());
+}
+
+/// A run whose hooks give no interval has no such timer.
+#[test]
+fn hooks_are_not_asked_for_a_cycle_by_default() {
+    let mut run = Run::flat(true);
+    run.seen().wakes_due = vec![1];
+    assert!(timed_cycles(&mut run, 0).is_empty());
+    assert!(run.seen().wakes_asked.is_empty());
 }

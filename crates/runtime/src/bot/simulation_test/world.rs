@@ -165,6 +165,7 @@ pub(super) fn run(plan: &Plan, config: &RuntimeConfig) -> Run {
             runner,
             config,
             Duration::from_millis(plan.run.shutdown_grace_ms),
+            None,
         )
         .expect("the live runtime builds");
         runtime.apply_initial_mode(Some(match process {
