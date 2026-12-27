@@ -437,7 +437,7 @@ mod tests {
         let mut bid = submit_on(&cycle.order_requests, Side::Buy).expect("a first bid");
         for (reason, what) in [
             (
-                RejectReason::PostOnlyWouldCross("cross".to_owned()),
+                RejectReason::NoFreeSlot("no free order slot".to_owned()),
                 "side block",
             ),
             (RejectReason::RateLimited("429".to_owned()), "venue mute"),

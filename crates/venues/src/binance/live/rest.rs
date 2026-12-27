@@ -40,6 +40,39 @@ pub(super) struct MarketRules {
     pub(super) version: u64,
 }
 
+/// Why the market's rules could not be read.
+pub(super) enum RulesFetchError {
+    /// Binance refused the read over its rate limit, which passes by itself.
+    RateLimited(String),
+    Other(String),
+}
+
+impl RulesFetchError {
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::RateLimited(message) | Self::Other(message) => message,
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::RateLimited(message) | Self::Other(message) => message,
+        }
+    }
+
+    /// The refusal of a GET answered with `status` and `body`.
+    fn refused(message: String, status: u16, body: &str) -> Self {
+        let code = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|json| json["code"].as_i64());
+        if matches!(status, 429 | 418) || matches!(code, Some(-1003 | -1015)) {
+            Self::RateLimited(message)
+        } else {
+            Self::Other(message)
+        }
+    }
+}
+
 impl MarketRules {
     fn parse(text: &str, category: Category, symbol: &str) -> Result<Self, String> {
         let raw: Value =
@@ -187,11 +220,20 @@ impl Rest {
     /// listing, which takes long enough to parse to hold up the session, so
     /// another thread does it.
     pub(super) async fn fetch_rules(&self) -> Result<MarketRules, String> {
-        let text = self.exchange_info().await?;
+        self.fetch_rules_classified()
+            .await
+            .map_err(RulesFetchError::into_message)
+    }
+
+    /// [`Self::fetch_rules`], telling a rate limit from every other failure.
+    pub(super) async fn fetch_rules_classified(&self) -> Result<MarketRules, RulesFetchError> {
+        let url = exchange_info_url(&self.base_url, self.category, &self.symbol);
+        let text = self.public_get_classified("exchangeInfo", &url).await?;
         let (category, symbol) = (self.category, self.symbol.clone());
         tokio::task::spawn_blocking(move || MarketRules::parse(&text, category, &symbol))
             .await
-            .map_err(|e| format!("Binance exchangeInfo parse: {e}"))?
+            .map_err(|e| RulesFetchError::Other(format!("Binance exchangeInfo parse: {e}")))?
+            .map_err(RulesFetchError::Other)
     }
 
     async fn exchange_info(&self) -> Result<String, String> {
@@ -202,21 +244,32 @@ impl Rest {
     /// GET a public endpoint, without the key or signature: Binance may refuse
     /// parameters an endpoint does not take.
     async fn public_get(&self, what: &str, url: &str) -> Result<String, String> {
+        self.public_get_classified(what, url)
+            .await
+            .map_err(RulesFetchError::into_message)
+    }
+
+    async fn public_get_classified(
+        &self,
+        what: &str,
+        url: &str,
+    ) -> Result<String, RulesFetchError> {
         let sent_ms = self.adjusted_now_ms();
         let resp = self
             .client
             .get(url)
             .send()
             .await
-            .map_err(|e| format!("Binance {what}: {e}"))?;
+            .map_err(|e| RulesFetchError::Other(format!("Binance {what}: {e}")))?;
         self.observe(&resp, sent_ms);
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|e| format!("Binance {what} body: {e}"))?;
+            .map_err(|e| RulesFetchError::Other(format!("Binance {what} body: {e}")))?;
         if !status.is_success() {
-            return Err(format!("Binance {what} refused ({status}): {text}"));
+            let message = format!("Binance {what} refused ({status}): {text}");
+            return Err(RulesFetchError::refused(message, status.as_u16(), &text));
         }
         Ok(text)
     }

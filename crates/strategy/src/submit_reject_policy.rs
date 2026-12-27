@@ -5,6 +5,10 @@ use std::collections::{BTreeMap, VecDeque};
 
 const NANOS_PER_SECOND: Timestamp = 1_000_000_000;
 const QUANTITY_SCALE: f64 = 1_000_000_000.0;
+/// Expired same-intent holds are dropped once this many are kept. A side whose
+/// price moves with every reject never asks for the old orders again, so
+/// nothing else would drop them.
+const SAME_INTENT_PRUNE_THRESHOLD: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmitRejectPolicyConfig {
@@ -12,6 +16,17 @@ pub struct SubmitRejectPolicyConfig {
     pub side_reject_threshold: usize,
     pub side_reject_window_ns: Timestamp,
     pub side_cooldown_ns: Timestamp,
+    /// Post-only orders on one side rejected for crossing within
+    /// `post_only_cross_window_ns` that space out the side's next submits by
+    /// `post_only_cross_cooldown_ns`. They count apart from the rejects above:
+    /// in a fast market the next price is usually good, and the side may be
+    /// the one closing a position, so it is slowed down rather than shut out.
+    /// From the threshold on, every reject starts the cooldown again, so a
+    /// side with one order out at a time is rejected at most
+    /// `threshold + elapsed / cooldown` times.
+    pub post_only_cross_threshold: usize,
+    pub post_only_cross_window_ns: Timestamp,
+    pub post_only_cross_cooldown_ns: Timestamp,
     /// Rejects for one actor and instrument within the window that stop the
     /// strategy. Expected rejects do not count: a fast market makes bursts
     /// of them with nothing wrong.
@@ -22,44 +37,42 @@ pub struct SubmitRejectPolicyConfig {
     /// that side accepted since, that stop the strategy. The cooldowns above
     /// slow a stuck side to a few attempts a minute, which never reaches a
     /// burst threshold; a count that only an accepted order resets reaches
-    /// this however slowly the side retries.
+    /// this however slowly the side retries. Expected rejects are not counted.
     pub consecutive_reject_limits: ConsecutiveRejectLimits,
 }
 
-/// How many rejects of each kind in a row stop the strategy.
+/// How many rejects of each kind in a row stop the strategy. Expected rejects
+/// have no limit: they are routine for a market maker, and the cooldowns bound
+/// how fast they can come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsecutiveRejectLimits {
     /// The same order fails a local check the same way every time.
     pub local_check: usize,
-    /// Routine for a market maker, so only a long run is a problem: the
-    /// venue, or our view of it, is wrong.
-    pub expected: usize,
     pub unexpected: usize,
     pub unknown_outcome: usize,
 }
 
 impl ConsecutiveRejectLimits {
     /// A local check fails the same way every time, so three in a row is
-    /// already a stuck loop. Expected and unexpected rejects come in runs
-    /// during normal trading (crossing post-only quotes, undecoded reverts),
-    /// so their limits sit well above those runs while still stopping a side
-    /// that never succeeds. A dropped connection resolves within a few
-    /// attempts.
+    /// already a stuck loop. Unexpected rejects come in runs during normal
+    /// trading (undecoded reverts), so their limit sits well above those runs
+    /// while still stopping a side that never succeeds. A dropped connection
+    /// resolves within a few attempts.
     pub fn live() -> Self {
         Self {
             local_check: 3,
-            expected: 50,
             unexpected: 25,
             unknown_outcome: 10,
         }
     }
 
-    pub fn limit(&self, kind: RejectKind) -> usize {
+    /// The limit for `kind`, or `None` if no run of it stops the strategy.
+    pub fn limit(&self, kind: RejectKind) -> Option<usize> {
         match kind {
-            RejectKind::LocalCheck => self.local_check,
-            RejectKind::Expected => self.expected,
-            RejectKind::Unexpected => self.unexpected,
-            RejectKind::UnknownOutcome => self.unknown_outcome,
+            RejectKind::LocalCheck => Some(self.local_check),
+            RejectKind::Expected => None,
+            RejectKind::Unexpected => Some(self.unexpected),
+            RejectKind::UnknownOutcome => Some(self.unknown_outcome),
         }
     }
 }
@@ -71,6 +84,9 @@ impl SubmitRejectPolicyConfig {
             side_reject_threshold: 3,
             side_reject_window_ns: 10 * NANOS_PER_SECOND,
             side_cooldown_ns: 30 * NANOS_PER_SECOND,
+            post_only_cross_threshold: 5,
+            post_only_cross_window_ns: 5 * NANOS_PER_SECOND,
+            post_only_cross_cooldown_ns: NANOS_PER_SECOND / 4,
             actor_reject_threshold: 6,
             actor_reject_window_ns: 10 * NANOS_PER_SECOND,
             stop_strategy_on_actor_threshold: true,
@@ -92,6 +108,7 @@ pub(crate) struct SubmitRejectPolicy {
     tick_sizes: BTreeMap<InstrumentId, f64>,
     same_intent_blocked_until: BTreeMap<SubmitFingerprint, Timestamp>,
     side_rejects: BTreeMap<SubmitSideKey, VecDeque<Timestamp>>,
+    post_only_cross_rejects: BTreeMap<SubmitSideKey, VecDeque<Timestamp>>,
     side_blocked_until: BTreeMap<SubmitSideKey, Timestamp>,
     side_blocks_generation: u64,
     actor_rejects: BTreeMap<SubmitActorInstrumentKey, VecDeque<Timestamp>>,
@@ -112,6 +129,7 @@ impl SubmitRejectPolicy {
             tick_sizes,
             same_intent_blocked_until: BTreeMap::new(),
             side_rejects: BTreeMap::new(),
+            post_only_cross_rejects: BTreeMap::new(),
             side_blocked_until: BTreeMap::new(),
             side_blocks_generation: 0,
             actor_rejects: BTreeMap::new(),
@@ -286,13 +304,13 @@ impl SubmitRejectPolicy {
 
     /// Count `order`'s reject, and hold back what it calls for: the
     /// identical submit, the side after a burst, and the strategy after a
-    /// run of one kind with nothing accepted, or after a burst of rejects
-    /// other than expected ones on the actor. A replace whose parent had
-    /// already left the book or was not yet live on the venue holds nothing
-    /// back, but counts toward the run of expected rejects. A venue's rate
-    /// limit is left to the rate-limit backoff, which mutes the whole venue,
-    /// and an order our own rate limiter dropped was never sent: neither
-    /// counts for anything here.
+    /// run of one kind with nothing accepted, or after a burst on the actor.
+    /// Expected rejects never stop the strategy, and a post-only order that
+    /// would have crossed holds the side back only for its own short cooldown.
+    /// A replace whose parent had already left the book or was not yet live on
+    /// the venue counts for nothing here. Nor does a venue's rate limit, which
+    /// is left to the rate-limit backoff that mutes the whole venue, or an
+    /// order our own rate limiter dropped, which was never sent.
     pub fn record_rejected_order(
         &mut self,
         order: &LiveOrder,
@@ -301,19 +319,43 @@ impl SubmitRejectPolicy {
     ) -> SubmitRejectPolicyAction {
         if matches!(
             reason,
-            RejectReason::RateLimited(_) | RejectReason::LocalPacerDropped(_)
+            RejectReason::RateLimited(_)
+                | RejectReason::LocalPacerDropped(_)
+                | RejectReason::ReplacedOrderGone
+                | RejectReason::OrderNotLive(_)
         ) {
             return SubmitRejectPolicyAction::default();
         }
         let fingerprint = self.fingerprint_for_order(order);
         let side_key = SubmitSideKey::from(&fingerprint);
         let kind = reason.kind();
+        self.hold_same_intent(fingerprint.clone(), timestamp);
+        if matches!(reason, RejectReason::PostOnlyWouldCross(_)) {
+            let crosses = self
+                .post_only_cross_rejects
+                .entry(side_key.clone())
+                .or_default();
+            push_recent(crosses, timestamp, self.config.post_only_cross_window_ns);
+            if crosses.len() >= self.config.post_only_cross_threshold {
+                self.block_side(side_key, timestamp, self.config.post_only_cross_cooldown_ns);
+            }
+            return SubmitRejectPolicyAction::default();
+        }
+        let side_rejects = self.side_rejects.entry(side_key.clone()).or_default();
+        push_recent(side_rejects, timestamp, self.config.side_reject_window_ns);
+        if side_rejects.len() >= self.config.side_reject_threshold {
+            self.block_side(side_key.clone(), timestamp, self.config.side_cooldown_ns);
+        }
+        // Expected rejects come in runs and bursts in a fast market with
+        // nothing wrong, and the cooldowns above bound how fast they come.
+        let Some(limit) = self.config.consecutive_reject_limits.limit(kind) else {
+            return SubmitRejectPolicyAction::default();
+        };
         let consecutive = self
             .consecutive_rejects
-            .entry((side_key.clone(), kind))
+            .entry((side_key, kind))
             .or_default();
         *consecutive += 1;
-        let limit = self.config.consecutive_reject_limits.limit(kind);
         let mut stop_reason =
             (self.config.stop_strategy_on_actor_threshold && *consecutive >= limit).then(|| {
                 format!(
@@ -322,32 +364,7 @@ impl SubmitRejectPolicy {
                     order.actor_id, order.side, order.instrument
                 )
             });
-        if matches!(
-            reason,
-            RejectReason::ReplacedOrderGone | RejectReason::OrderNotLive(_)
-        ) {
-            return SubmitRejectPolicyAction { stop_reason };
-        }
-
         let actor_key = SubmitActorInstrumentKey::from(&fingerprint);
-        self.same_intent_blocked_until.insert(
-            fingerprint,
-            timestamp.saturating_add(self.config.same_intent_cooldown_ns),
-        );
-        let side_rejects = self.side_rejects.entry(side_key.clone()).or_default();
-        push_recent(side_rejects, timestamp, self.config.side_reject_window_ns);
-        if side_rejects.len() >= self.config.side_reject_threshold {
-            self.side_blocks_generation = self.side_blocks_generation.wrapping_add(1);
-            self.side_blocked_until.insert(
-                side_key,
-                timestamp.saturating_add(self.config.side_cooldown_ns),
-            );
-        }
-        // Expected rejects come in bursts in a fast market with nothing
-        // wrong, so they stop the strategy only by their own run limit.
-        if kind == RejectKind::Expected {
-            return SubmitRejectPolicyAction { stop_reason };
-        }
         let actor_rejects = self.actor_rejects.entry(actor_key).or_default();
         push_recent(actor_rejects, timestamp, self.config.actor_reject_window_ns);
         if stop_reason.is_none()
@@ -365,6 +382,27 @@ impl SubmitRejectPolicy {
             ));
         }
         SubmitRejectPolicyAction { stop_reason }
+    }
+
+    /// Hold back a submit identical to the one just rejected.
+    fn hold_same_intent(&mut self, fingerprint: SubmitFingerprint, timestamp: Timestamp) {
+        if self.same_intent_blocked_until.len() >= SAME_INTENT_PRUNE_THRESHOLD {
+            self.same_intent_blocked_until
+                .retain(|_, until| timestamp < *until);
+        }
+        self.same_intent_blocked_until.insert(
+            fingerprint,
+            timestamp.saturating_add(self.config.same_intent_cooldown_ns),
+        );
+    }
+
+    /// Block submits on `side` for `cooldown_ns`, or for as long as it is
+    /// blocked already if that is longer.
+    fn block_side(&mut self, side: SubmitSideKey, timestamp: Timestamp, cooldown_ns: Timestamp) {
+        let until = timestamp.saturating_add(cooldown_ns);
+        let blocked_until = self.side_blocked_until.entry(side).or_insert(until);
+        *blocked_until = until.max(*blocked_until);
+        self.side_blocks_generation = self.side_blocks_generation.wrapping_add(1);
     }
 
     fn fingerprint_for_intent(&self, intent: &OrderIntent) -> Option<SubmitFingerprint> {
@@ -676,10 +714,6 @@ mod tests {
                 3,
             ),
             (
-                RejectReason::PostOnlyWouldCross("post-only order would cross".to_owned()),
-                50,
-            ),
-            (
                 RejectReason::Reverted("transaction reverted: InsufficientBalance()".to_owned()),
                 25,
             ),
@@ -704,13 +738,37 @@ mod tests {
         }
     }
 
-    /// A burst of expected rejects, as a fast market makes, does not stop
-    /// the strategy; the same burst of unexpected ones does. Both hold back
-    /// the identical order and block the side alike.
+    /// However long the run, expected rejects never stop the strategy.
+    #[test]
+    fn a_run_of_expected_rejects_never_stops_the_strategy() {
+        for reason in [
+            cross(),
+            RejectReason::NoFreeSlot("no free order slot".to_owned()),
+            RejectReason::BatchRolledBack,
+            RejectReason::OrderAlreadyFilled,
+        ] {
+            for step in [NANOS_PER_SECOND / 100, 60 * NANOS_PER_SECOND] {
+                let mut policy = policy();
+                for attempt in 1..=100 {
+                    let action = policy.record_rejected_order(
+                        &live_order(Side::Buy, 100.0, 1.0),
+                        &reason,
+                        attempt * step,
+                    );
+                    assert_eq!(action.stop_reason, None, "{reason:?} attempt {attempt}");
+                }
+                assert!(policy.consecutive_rejects.is_empty(), "{reason:?}");
+                assert!(policy.actor_rejects.is_empty(), "{reason:?}");
+            }
+        }
+    }
+
+    /// A burst of crossing post-only orders, as a fast market makes, does not
+    /// stop the strategy or block the side; the same burst of unexpected
+    /// rejects does both. Both hold back the identical order.
     #[test]
     fn a_burst_stops_the_strategy_unless_its_rejects_are_expected() {
-        let cross = RejectReason::PostOnlyWouldCross("post-only order would cross".to_owned());
-        for (reason, stops) in [(cross, false), (venue_error(), true)] {
+        for (reason, stops) in [(cross(), false), (venue_error(), true)] {
             let mut policy = policy();
             let mut action = SubmitRejectPolicyAction::default();
             for idx in 0..6 {
@@ -718,22 +776,108 @@ mod tests {
                 action = policy.record_rejected_order(
                     &live_order(side, 100.0 + idx as f64, 1.0),
                     &reason,
-                    idx * NANOS_PER_SECOND,
+                    idx * NANOS_PER_SECOND / 10,
                 );
             }
             assert_eq!(action.stop_reason.is_some(), stops, "{reason:?}");
-            assert!(!policy.allows_intent(
-                &OrderIntent::SubmitLimit {
-                    actor_id: ActorId::from("Quoter:q"),
-                    instrument: InstrumentId::from("KURU1.XAUT0USDC"),
-                    side: Side::Buy,
-                    price: 104.0,
-                    quantity: 1.0,
-                    post_only: true,
-                },
-                6 * NANOS_PER_SECOND,
-            ));
+            let now = 6 * NANOS_PER_SECOND / 10;
+            assert!(!policy.allows_intent(&submit(Side::Buy, 104.0, 1.0), now));
+            assert_eq!(
+                policy.allows_intent(&submit(Side::Buy, 105.0, 1.0), now),
+                !stops,
+                "{reason:?}"
+            );
         }
+    }
+
+    /// Four crossing orders in a row leave the side open for a fifth at a new
+    /// price; the fifth one's reject spaces the side out by the short cooldown
+    /// alone. The other side is not touched.
+    #[test]
+    fn crossing_orders_hold_a_side_back_only_briefly() {
+        let mut policy = policy();
+        let step = NANOS_PER_SECOND / 10;
+        for attempt in 1..=4 {
+            let price = 100.0 + attempt as f64;
+            policy.record_rejected_order(
+                &live_order(Side::Sell, price, 1.0),
+                &cross(),
+                attempt * step,
+            );
+            let now = attempt * step;
+            assert!(!policy.allows_intent(&submit(Side::Sell, price, 1.0), now));
+            assert!(policy.allows_intent(&submit(Side::Sell, price + 1.0, 1.0), now));
+        }
+
+        let fifth = 5 * step;
+        policy.record_rejected_order(&live_order(Side::Sell, 105.0, 1.0), &cross(), fifth);
+        let until = fifth + NANOS_PER_SECOND / 4;
+        assert!(!policy.allows_intent(&submit(Side::Sell, 106.0, 1.0), until - 1));
+        assert!(policy.allows_intent(&submit(Side::Buy, 106.0, 1.0), fifth));
+        assert!(policy.allows_intent(&submit(Side::Sell, 106.0, 1.0), until));
+    }
+
+    /// Crossing orders and other rejects count apart, and a short cooldown
+    /// never cuts a longer block short.
+    #[test]
+    fn crossing_orders_count_apart_from_other_rejects() {
+        let mut policy = policy();
+        for attempt in 1..=2 {
+            let order = live_order(Side::Buy, 100.0 + attempt as f64, 1.0);
+            policy.record_rejected_order(&order, &venue_error(), attempt);
+        }
+        for attempt in 3..=6 {
+            let order = live_order(Side::Buy, 100.0 + attempt as f64, 1.0);
+            policy.record_rejected_order(&order, &cross(), attempt);
+        }
+        assert!(policy.blocked_sides(6).is_empty());
+
+        policy.record_rejected_order(&live_order(Side::Buy, 107.0, 1.0), &venue_error(), 7);
+        let until = 7 + 30 * NANOS_PER_SECOND;
+        assert_eq!(policy.next_deadline_ns(), Some(until));
+        policy.record_rejected_order(&live_order(Side::Buy, 108.0, 1.0), &cross(), 8);
+        assert_eq!(policy.next_deadline_ns(), Some(until));
+    }
+
+    /// A side whose every order crosses, each at a new price and sent as soon
+    /// as it may be, is rejected at most `threshold + elapsed / cooldown`
+    /// times, and its held orders do not pile up.
+    #[test]
+    fn a_side_that_always_crosses_is_bounded() {
+        let mut policy = policy();
+        let start = NANOS_PER_SECOND;
+        let mut sent: Vec<Timestamp> = Vec::new();
+        for ms in 0..60_000 {
+            let now = start + ms * 1_000_000;
+            let price = 100.0 + ms as f64 * 0.01;
+            if !policy.allows_intent(&submit(Side::Sell, price, 1.0), now) {
+                continue;
+            }
+            sent.push(now);
+            let action =
+                policy.record_rejected_order(&live_order(Side::Sell, price, 1.0), &cross(), now);
+            assert_eq!(action.stop_reason, None);
+            assert!(policy.same_intent_blocked_until.len() <= SAME_INTENT_PRUNE_THRESHOLD);
+        }
+        let cooldown = NANOS_PER_SECOND / 4;
+        assert!(
+            sent[4..]
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] >= cooldown)
+        );
+        for (first, from) in sent.iter().enumerate() {
+            for seconds in [1, 10, 60] {
+                let within = sent[first..]
+                    .iter()
+                    .take_while(|at| **at - from < seconds * NANOS_PER_SECOND)
+                    .count();
+                assert!(
+                    within <= 5 + seconds as usize * 4,
+                    "{within} in {seconds} s"
+                );
+            }
+        }
+        assert!(sent.len() >= 200, "the side was shut out: {}", sent.len());
     }
 
     /// A venue's rate limit is left to the rate-limit backoff: refusals hold
@@ -818,45 +962,25 @@ mod tests {
         );
     }
 
-    /// A replace whose parent had already left the book holds nothing back,
-    /// but a run of them is still a run of expected rejects.
+    /// A replace whose parent had already left the book, or had yet to reach
+    /// the venue, counts for nothing, however many there are.
     #[test]
-    fn a_replace_of_a_gone_parent_holds_nothing_back_but_counts() {
-        let mut policy = policy();
-        let order = live_order(Side::Buy, 100.0, 1.0);
-        let intent = OrderIntent::SubmitLimit {
-            actor_id: order.actor_id.clone(),
-            instrument: order.instrument.clone(),
-            side: Side::Buy,
-            price: 100.0,
-            quantity: 1.0,
-            post_only: order.post_only,
-        };
-        for attempt in 1..50 {
-            let action =
-                policy.record_rejected_order(&order, &RejectReason::ReplacedOrderGone, attempt);
-            assert!(action.stop_reason.is_none());
-            assert!(policy.allows_intent(&intent, attempt));
+    fn a_replace_without_its_parent_holds_nothing_back() {
+        for reason in [
+            RejectReason::ReplacedOrderGone,
+            RejectReason::OrderNotLive("parent has not been sent yet".to_owned()),
+        ] {
+            let mut policy = policy();
+            let order = live_order(Side::Buy, 100.0, 10.0);
+            for attempt in 1..=100 {
+                let action = policy.record_rejected_order(&order, &reason, attempt);
+                assert_eq!(action.stop_reason, None);
+                assert!(policy.allows_intent(&submit(Side::Buy, 100.0, 10.0), attempt));
+                assert!(policy.allows_intent(&modify(Side::Buy, 100.0, 10.0), attempt));
+                assert!(policy.blocked_sides(attempt).is_empty());
+            }
+            assert!(policy.consecutive_rejects.is_empty());
         }
-        let action = policy.record_rejected_order(&order, &RejectReason::ReplacedOrderGone, 50);
-        assert!(action.stop_reason.is_some());
-    }
-
-    #[test]
-    fn order_not_live_does_not_hold_back_but_counts_toward_expected_run() {
-        let mut policy = policy();
-        let order = live_order(Side::Buy, 100.0, 10.0);
-        let intent = modify(Side::Buy, 100.0, 10.0);
-        let reason = RejectReason::OrderNotLive("parent has not been sent yet".to_owned());
-
-        for attempt in 1..50 {
-            let action = policy.record_rejected_order(&order, &reason, attempt);
-            assert!(action.stop_reason.is_none());
-            assert!(policy.allows_intent(&intent, attempt));
-            assert!(policy.blocked_sides(attempt).is_empty());
-        }
-        let action = policy.record_rejected_order(&order, &reason, 50);
-        assert!(action.stop_reason.is_some());
     }
 
     /// A side block and the same-intent cooldown hold back limit orders,
@@ -888,6 +1012,10 @@ mod tests {
         assert!(!policy.allows_intent(&submit(Side::Buy, 90.0, 1.0), 5));
         assert!(!policy.allows_intent(&modify(Side::Buy, 90.0, 1.0), 5));
         assert!(policy.allows_intent(&ioc, 5));
+    }
+
+    fn cross() -> RejectReason {
+        RejectReason::PostOnlyWouldCross("post-only order would cross".to_owned())
     }
 
     fn venue_error() -> RejectReason {

@@ -312,11 +312,24 @@ fn accepted(venue: &mut WorkerVenue, request: SubmitOrderRequest) {
     assert_eq!(outcome(venue, request), None, "{id:?}");
 }
 
-/// Assert that `request` was held back here, for a reason that says `why`.
+/// Assert that `request` was held back here as a failure to send, for a reason
+/// that says `why`.
 fn held_back(gated: &Gated, venue: &mut WorkerVenue, request: SubmitOrderRequest, why: &str) {
     let placed = gated.count("order.place");
     match outcome(venue, request) {
-        Some(RejectReason::NotSent(text) | RejectReason::RateLimited(text)) => {
+        Some(RejectReason::NotSent(text)) => assert!(text.contains(why), "{text}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(gated.count("order.place"), placed, "it was sent");
+}
+
+/// Assert that `request` was held back here over a rate limit that should
+/// pass, for a reason that says `why`.
+fn no_room(gated: &Gated, venue: &mut WorkerVenue, request: SubmitOrderRequest, why: &str) {
+    let placed = gated.count("order.place");
+    match outcome(venue, request) {
+        Some(RejectReason::NoFreeSlot(text)) => {
+            assert!(text.starts_with("binance_rate_limit: "), "{text}");
             assert!(text.contains(why), "{text}");
         }
         other => panic!("{other:?}"),
@@ -988,14 +1001,76 @@ fn changed_rules_are_taken_over_and_unreadable_ones_stop_opening() {
     std::thread::sleep(Duration::from_millis(600));
     accepted(&mut venue, opening("p3"));
 
-    gated.set(|s| s.exchange_info_refused = true);
+    gated.set(|s| s.exchange_info_refused = Some(("503 Service Unavailable", -1001)));
     std::thread::sleep(Duration::from_millis(600));
     held_back(&gated, &mut venue, opening("p4"), "market rules");
     held_back(&gated, &mut venue, hedge("h1"), "market rules");
     accepted(&mut venue, reducing("r1"));
-    gated.set(|s| s.exchange_info_refused = false);
+    gated.set(|s| s.exchange_info_refused = None);
     std::thread::sleep(Duration::from_millis(600));
     accepted(&mut venue, opening("p5"));
+}
+
+/// Rules that cannot be read over Binance's rate limit hold openings back as
+/// orders that found no room, and openings resume by themselves once the rules
+/// can be read again. Reducing goes on.
+#[test]
+fn a_rate_limit_on_the_rules_holds_openings_back_until_it_passes() {
+    for refusal in [
+        ("429 Too Many Requests\r\nRetry-After: 1", 0),
+        ("418 I'm a teapot\r\nRetry-After: 1", 0),
+        ("400 Bad Request", -1003),
+    ] {
+        let mut gated = Gated::new();
+        gated.config.live_gate.as_mut().unwrap().rules_refresh = Duration::from_millis(600);
+        let mut venue = gated.start().unwrap();
+        accepted(&mut venue, opening("p1"));
+
+        let reads = gated.count("GET /fapi/v1/exchangeInfo");
+        gated.set(|s| s.exchange_info_refused = Some(refusal));
+        wait_until("two reads are refused", Duration::from_secs(3), || {
+            gated.count("GET /fapi/v1/exchangeInfo") > reads + 2
+        });
+        no_room(&gated, &mut venue, opening("p2"), "market rules");
+        no_room(&gated, &mut venue, hedge("h1"), "market rules");
+        accepted(&mut venue, reducing("r1"));
+
+        gated.set(|s| s.exchange_info_refused = None);
+        std::thread::sleep(Duration::from_millis(1300));
+        accepted(&mut venue, opening("p3"));
+    }
+}
+
+/// A rate limit that lasts past its grace is a failure to send, whether it is
+/// the rules that cannot be read or the account that stays held.
+#[test]
+fn a_rate_limit_past_its_grace_is_a_failure() {
+    for (rules, why) in [(true, "market rules"), (false, "this account's requests")] {
+        let mut gated = Gated::new();
+        // Ten reads of the rules are the grace: 2 s.
+        gated.config.live_gate.as_mut().unwrap().rules_refresh = Duration::from_millis(200);
+        let mut venue = gated.start().unwrap();
+        accepted(&mut venue, opening("p1"));
+
+        if rules {
+            // No `Retry-After` on a 400, so nothing but the rules holds back.
+            gated.set(|s| s.exchange_info_refused = Some(("400 Bad Request", -1003)));
+        } else {
+            gated.set(|s| s.next_place_error = Some((-1015, "Too many new orders.".to_owned())));
+            assert!(outcome(&mut venue, opening("p2")).is_some());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        no_room(&gated, &mut venue, opening("p3"), "");
+        std::thread::sleep(Duration::from_secs(2));
+        held_back(
+            &gated,
+            &mut venue,
+            opening("p4"),
+            "persistent rate limit for ",
+        );
+        held_back(&gated, &mut venue, hedge("h1"), why);
+        accepted(&mut venue, reducing("r1"));
+    }
 }
 
 // --- Rate limits ---
@@ -1010,7 +1085,9 @@ fn a_rate_limit_refusal_stops_new_risk_only() {
         Some("418 I'm a teapot\r\nRetry-After: 30"),
         None,
     ] {
-        let gated = Gated::new();
+        let mut gated = Gated::new();
+        // The holds stay well within their grace.
+        gated.config.live_gate.as_mut().unwrap().rules_refresh = Duration::from_secs(60);
         let mut venue = gated.start().unwrap();
         accepted(&mut venue, opening("p1"));
         accepted(&mut venue, opening("p2"));
@@ -1032,8 +1109,8 @@ fn a_rate_limit_refusal_stops_new_risk_only() {
         }
         std::thread::sleep(Duration::from_millis(50));
 
-        held_back(&gated, &mut venue, opening("p4"), "rate-limited");
-        held_back(&gated, &mut venue, hedge("h1"), "rate-limited");
+        no_room(&gated, &mut venue, opening("p4"), "rate-limited");
+        no_room(&gated, &mut venue, hedge("h1"), "rate-limited");
         accepted(&mut venue, reducing("r1"));
         venue
             .replace(ReplaceOrderRequest {
@@ -1053,7 +1130,7 @@ fn a_rate_limit_refusal_stops_new_risk_only() {
         assert!(
             events.iter().any(|e| matches!(
                 e,
-                OrderEvent::Rejected { internal_order_id, reason: RejectReason::RateLimited(_), .. }
+                OrderEvent::Rejected { internal_order_id, reason: RejectReason::NoFreeSlot(_), .. }
                     if internal_order_id.as_str() == "p5"
             )),
             "{events:?}"
@@ -1061,6 +1138,25 @@ fn a_rate_limit_refusal_stops_new_risk_only() {
         assert_eq!(gated.count("order.modify"), 0);
         assert_eq!(gated.count("order.cancel"), 2);
     }
+}
+
+/// An order that would take more than its share of a window finds no room, a
+/// reduce-only one included.
+#[test]
+fn an_order_past_its_share_of_the_limit_finds_no_room() {
+    let gated = Gated::new();
+    gated.set(|s| s.orders_per_hour = Some(20));
+    let mut venue = gated.start().unwrap();
+    for id in 0..16 {
+        accepted(&mut venue, opening(&format!("p{id}")));
+    }
+    no_room(&gated, &mut venue, opening("p16"), "16 of 20 Orders");
+    for id in 0..3 {
+        accepted(&mut venue, reducing(&format!("r{id}")));
+    }
+    no_room(&gated, &mut venue, reducing("r3"), "19 of 20 Orders");
+    accepted(&mut venue, hedge("h1"));
+    no_room(&gated, &mut venue, hedge("h2"), "20 of 20 Orders");
 }
 
 // --- Reduce-only below the minimum notional (T-56) ---

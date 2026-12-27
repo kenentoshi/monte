@@ -21,6 +21,10 @@ const MINUTE_MS: u64 = 60_000;
 /// limits run by the minute, and its shortest ban is two.
 const DEFAULT_RETRY_MS: u64 = MINUTE_MS;
 const DEFAULT_BAN_MS: u64 = 2 * MINUTE_MS;
+/// A refusal that comes this soon after the last hold ended continues it: the
+/// first order after a hold may itself be what Binance refuses, and a strategy
+/// may wait half a minute before it sends that order.
+const LIMITER_HOLD_CHAIN_GAP_MS: u64 = 45_000;
 
 const REDUCE_ONLY_PERCENT: u64 = 95;
 const PASSIVE_PERCENT: u64 = 80;
@@ -109,6 +113,9 @@ impl Window {
 pub struct BinanceLimiter {
     windows: Vec<Window>,
     held_until_ms: u64,
+    /// When the first of the holds that follow each other without a break
+    /// began.
+    hold_streak_started_ms: Option<u64>,
 }
 
 impl BinanceLimiter {
@@ -116,6 +123,7 @@ impl BinanceLimiter {
         let mut limiter = Self {
             windows: Vec::new(),
             held_until_ms: 0,
+            hold_streak_started_ms: None,
         };
         limiter.set_rules(rules);
         limiter
@@ -144,6 +152,16 @@ impl BinanceLimiter {
     /// Whether Binance told us to stop and the time it named has not passed.
     pub(crate) fn is_held(&self, now_ms: u64) -> bool {
         now_ms < self.held_until_ms
+    }
+
+    /// How long Binance has kept telling us to stop, over holds that follow
+    /// each other within [`LIMITER_HOLD_CHAIN_GAP_MS`]; 0 when not held.
+    pub(crate) fn hold_streak_ms(&self, now_ms: u64) -> u64 {
+        if !self.is_held(now_ms) {
+            return 0;
+        }
+        self.hold_streak_started_ms
+            .map_or(0, |started| now_ms.saturating_sub(started))
     }
 
     /// Whether an order may go out now, or why not.
@@ -255,6 +273,11 @@ impl BinanceLimiter {
     /// Binance answered 429, or 418 (`banned`): stop adding risk for
     /// `retry_ms`, or for a time that covers its window if it names none.
     pub(crate) fn refused(&mut self, banned: bool, retry_ms: Option<u64>, now_ms: u64) {
+        let chained = self.held_until_ms > 0
+            && now_ms <= self.held_until_ms.saturating_add(LIMITER_HOLD_CHAIN_GAP_MS);
+        if !chained {
+            self.hold_streak_started_ms = Some(now_ms);
+        }
         let hold_ms = retry_ms.filter(|ms| *ms > 0).unwrap_or(if banned {
             DEFAULT_BAN_MS
         } else {
@@ -426,6 +449,36 @@ mod tests {
         limiter.refused(true, None, NOW);
         limiter.refused(false, Some(1), NOW);
         assert!(limiter.is_held(NOW + DEFAULT_BAN_MS - 1));
+    }
+
+    /// Holds that follow each other closely are one streak, timed from the
+    /// first; one that comes later than the gap starts another.
+    #[test]
+    fn holds_that_follow_each_other_are_one_streak() {
+        let mut limiter = limiter();
+        assert_eq!(limiter.hold_streak_ms(NOW), 0);
+        limiter.refused(false, None, NOW);
+        assert_eq!(limiter.hold_streak_ms(NOW + 1_000), 1_000);
+        // A refusal during the hold extends it.
+        limiter.refused(false, None, NOW + 30_000);
+        assert_eq!(limiter.hold_streak_ms(NOW + 89_999), 89_999);
+        let ended = NOW + 90_000;
+        assert_eq!(limiter.hold_streak_ms(ended), 0, "not held any more");
+        // Half a minute without an order, then the first one is refused too.
+        limiter.refused(false, None, ended + 30_000);
+        assert_eq!(limiter.hold_streak_ms(ended + 30_000), 120_000);
+        // At the gap it still counts as one; past it, not.
+        let ended = ended + 90_000;
+        limiter.refused(false, None, ended + LIMITER_HOLD_CHAIN_GAP_MS);
+        assert_eq!(
+            limiter.hold_streak_ms(ended + LIMITER_HOLD_CHAIN_GAP_MS),
+            180_000 + LIMITER_HOLD_CHAIN_GAP_MS
+        );
+        let ended = ended + LIMITER_HOLD_CHAIN_GAP_MS + DEFAULT_RETRY_MS;
+        let later = ended + LIMITER_HOLD_CHAIN_GAP_MS + 1;
+        limiter.refused(false, None, later);
+        assert_eq!(limiter.hold_streak_ms(later), 0);
+        assert_eq!(limiter.hold_streak_ms(later + 5), 5);
     }
 
     #[test]

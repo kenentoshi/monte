@@ -15,7 +15,7 @@
 //! as the countdown runs low, and Binance does when it runs out.
 
 use super::BinanceLiveConfig;
-use super::rest::{MarketRules, Rest};
+use super::rest::{MarketRules, Rest, RulesFetchError};
 use crate::binance::Category;
 use crate::binance::dms_lease::{BookCheck, DmsLease, DmsLock, DmsState, DmsTiming};
 use crate::binance::fee_gate::{FeeRates, FeeWatch};
@@ -37,6 +37,15 @@ use tokio::time::sleep;
 const ARM_ATTEMPTS: usize = 3;
 /// How long one read of the rules or of a price may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// The longest wait before the first retry of a failed read of the rules.
+const FIRST_RULES_RETRY: Duration = Duration::from_secs(5);
+/// Starts the reason of every order held back here over a rate limit, so that
+/// it can be told from other orders that found no room.
+const BINANCE_RATE_LIMIT_PREFIX: &str = "binance_rate_limit: ";
+/// How long Binance may refuse to give the rules over its rate limit, or how
+/// long holds after a 429 or 418 may follow each other, before that counts as
+/// a failure rather than a wait.
+const RATE_LIMIT_GRACE: Duration = Duration::from_secs(600);
 
 /// What a USD-M session must satisfy to trade live, checked at startup and for
 /// as long as it runs.
@@ -65,7 +74,9 @@ struct Rules {
     version: u64,
     /// Newer rules it has not taken over yet.
     waiting: Option<MarketRules>,
-    fetch_problem: Option<String>,
+    fetch_problem: Option<RulesFetchError>,
+    /// Since when every read has been refused over a rate limit.
+    rate_limited_since: Option<Instant>,
     adopt_problem: Option<String>,
 }
 
@@ -155,6 +166,7 @@ impl Gate {
                 version: rules.version,
                 waiting: None,
                 fetch_problem: None,
+                rate_limited_since: None,
                 adopt_problem: None,
             }),
             rules_refresh: config.rules_refresh,
@@ -299,14 +311,21 @@ impl Gate {
     }
 
     async fn keep_rules(&self) {
+        let max_retry = (self.rules_refresh / 12).max(Duration::from_millis(50));
+        let min_retry = max_retry.min(FIRST_RULES_RETRY);
+        let mut retry = min_retry;
         let mut wait = self.rules_refresh;
         loop {
             sleep(wait).await;
-            let read = within(READ_TIMEOUT, "exchangeInfo", self.rest.fetch_rules()).await;
+            let read = async { Ok(self.rest.fetch_rules_classified().await) };
+            let read = within(READ_TIMEOUT, "exchangeInfo", read)
+                .await
+                .unwrap_or_else(|timed_out| Err(RulesFetchError::Other(timed_out)));
             let mut rules = self.rules.borrow_mut();
             match read {
                 Ok(read) => {
                     rules.fetch_problem = None;
+                    rules.rate_limited_since = None;
                     if read.version == rules.version {
                         rules.waiting = None;
                         rules.adopt_problem = None;
@@ -314,10 +333,17 @@ impl Gate {
                         rules.waiting = Some(read);
                     }
                     wait = self.rules_refresh;
+                    retry = min_retry;
                 }
                 Err(error) => {
-                    note_problem(&mut rules.fetch_problem, error);
-                    wait = self.rules_refresh / 12;
+                    if matches!(error, RulesFetchError::RateLimited(_)) {
+                        rules.rate_limited_since.get_or_insert_with(Instant::now);
+                    } else {
+                        rules.rate_limited_since = None;
+                    }
+                    note_fetch_problem(&mut rules.fetch_problem, error);
+                    wait = retry;
+                    retry = retry.saturating_mul(2).min(max_retry);
                 }
             }
         }
@@ -344,7 +370,7 @@ impl Gate {
                 rules.adopt_problem = None;
             }
             Err(error) => {
-                note_problem(&mut rules.adopt_problem, error);
+                note_adopt_problem(&mut rules.adopt_problem, error);
                 rules.waiting = Some(waiting);
             }
         }
@@ -381,7 +407,13 @@ impl Gate {
     }
 
     /// Whether `submit` may go out now, or why not.
+    ///
+    /// An order held back over a rate limit was never sent, and the limit
+    /// passes by itself, so it only found no room ([`RejectReason::NoFreeSlot`]):
+    /// neither a failure to send nor a refusal of Binance's. Once the limit has
+    /// lasted past its grace it is a failure to send like the others.
     pub(super) fn admit(&self, submit: &SubmitOrderRequest) -> Result<(), RejectReason> {
+        let now_ms = self.rest.adjusted_now_ms();
         let ioc =
             submit.order_type == OrderType::Ioc || submit.time_in_force == TimeInForce::Ioc;
         if !submit.reduce_only {
@@ -391,15 +423,15 @@ impl Gate {
                 .then(|| "the engine's lease on the dead-man switch lapsed".to_owned())
                 .or_else(|| self.lease.borrow().refuses_opening(now, ioc))
                 .or_else(|| self.fees.borrow().refuses_opening())
-                .or_else(|| {
-                    rules
-                        .fetch_problem
-                        .as_ref()
-                        .or(rules.adopt_problem.as_ref())
-                        .map(|problem| format!("market rules: {problem}"))
-                });
+                .or_else(|| self.refuses_by_rules(&rules, now))
+                .or_else(|| self.refuses_by_long_hold(now_ms));
             if let Some(reason) = refused {
                 return Err(RejectReason::NotSent(reason));
+            }
+            if let Some(RulesFetchError::RateLimited(problem)) = &rules.fetch_problem {
+                return Err(RejectReason::NoFreeSlot(format!(
+                    "{BINANCE_RATE_LIMIT_PREFIX}market rules: {problem}"
+                )));
             }
         }
         self.limiter
@@ -407,9 +439,44 @@ impl Gate {
             .admit(
                 OrderClass::of(ioc, submit.reduce_only),
                 submit.reduce_only,
-                self.rest.adjusted_now_ms(),
+                now_ms,
             )
-            .map_err(RejectReason::RateLimited)
+            .map_err(|refused| {
+                RejectReason::NoFreeSlot(format!("{BINANCE_RATE_LIMIT_PREFIX}{refused}"))
+            })
+    }
+
+    /// Why the state of the market's rules is a failure, if it is: a rate
+    /// limit on reading them is one only past its grace.
+    fn refuses_by_rules(&self, rules: &Rules, now: Instant) -> Option<String> {
+        if let Some(problem) = &rules.adopt_problem {
+            return Some(format!("market rules: {problem}"));
+        }
+        match rules.fetch_problem.as_ref()? {
+            RulesFetchError::Other(problem) => Some(format!("market rules: {problem}")),
+            RulesFetchError::RateLimited(problem) => {
+                let since = rules.rate_limited_since?;
+                let lasted = now.saturating_duration_since(since);
+                (lasted >= rate_limit_grace(self.rules_refresh)).then(|| {
+                    format!(
+                        "persistent rate limit for {} s: market rules: {problem}",
+                        lasted.as_secs()
+                    )
+                })
+            }
+        }
+    }
+
+    /// Why the holds after a 429 or 418 are a failure, if they have followed
+    /// each other for longer than their grace.
+    fn refuses_by_long_hold(&self, now_ms: u64) -> Option<String> {
+        let lasted = Duration::from_millis(self.limiter.borrow().hold_streak_ms(now_ms));
+        (lasted >= rate_limit_grace(self.rules_refresh)).then(|| {
+            format!(
+                "persistent rate limit for {} s: Binance keeps refusing this account's requests",
+                lasted.as_secs()
+            )
+        })
     }
 
     pub(super) fn order_sent(&self) {
@@ -558,10 +625,39 @@ impl Gate {
     }
 }
 
-/// Record `problem`, and log it if it is a new one.
-fn note_problem(slot: &mut Option<String>, problem: String) {
+/// [`RATE_LIMIT_GRACE`], or ten reads of the rules where they are read more
+/// often than every minute.
+fn rate_limit_grace(rules_refresh: Duration) -> Duration {
+    RATE_LIMIT_GRACE.min(rules_refresh.saturating_mul(10))
+}
+
+/// Record why the rules could not be read, and log it if it is a new reason.
+fn note_fetch_problem(slot: &mut Option<RulesFetchError>, problem: RulesFetchError) {
+    if slot.as_ref().map(RulesFetchError::message) != Some(problem.message()) {
+        eprintln!("Binance: no new risk: market rules: {}", problem.message());
+    }
+    *slot = Some(problem);
+}
+
+/// Record why newer rules were not taken over, and log it if it is a new
+/// reason.
+fn note_adopt_problem(slot: &mut Option<String>, problem: String) {
     if slot.as_ref() != Some(&problem) {
         eprintln!("Binance: no new risk: market rules: {problem}");
         *slot = Some(problem);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rules read every minute leave a rate limit its whole ten minutes.
+    #[test]
+    fn the_grace_of_a_rate_limit_is_ten_minutes() {
+        for refresh in [60, 3600] {
+            let refresh = Duration::from_secs(refresh);
+            assert_eq!(rate_limit_grace(refresh), Duration::from_secs(600));
+        }
     }
 }

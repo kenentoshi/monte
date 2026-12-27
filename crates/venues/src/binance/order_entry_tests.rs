@@ -85,7 +85,10 @@ struct FakeState {
     cancel_all_refused: bool,
     /// Cancel-all reports success but leaves the orders on the book.
     cancel_all_ignored: bool,
-    exchange_info_refused: bool,
+    /// Answer `exchangeInfo` with this status and error code.
+    exchange_info_refused: Option<(&'static str, i64)>,
+    /// An order limit by the hour, on top of the usual ones.
+    orders_per_hour: Option<u32>,
     commission_refused: bool,
     /// What the account pays, maker and taker, as a share of notional.
     commission: (String, String),
@@ -255,9 +258,11 @@ async fn handle_rest(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
         state.lock().unwrap().log.push((Instant::now(), entry));
     }
 
+    let rules_refused = state.lock().unwrap().exchange_info_refused;
     let (status, body) = match (method, path) {
-        ("GET", "/fapi/v1/exchangeInfo") if state.lock().unwrap().exchange_info_refused => {
-            ("503 Service Unavailable", json!({"code": -1001, "msg": "Internal error."}))
+        ("GET", "/fapi/v1/exchangeInfo") if rules_refused.is_some() => {
+            let (status, code) = rules_refused.unwrap();
+            (status, json!({"code": code, "msg": "refused"}))
         }
         ("POST", "/fapi/v1/countdownCancelAll") => match state.lock().unwrap().countdown_refused {
             Some(status) => (status, json!({"code": -1003, "msg": "refused"})),
@@ -327,14 +332,21 @@ async fn handle_rest(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
                 }]
             }),
         ),
-        ("GET", "/fapi/v1/exchangeInfo") => (
+        ("GET", "/fapi/v1/exchangeInfo") => {
+            let mut limits = json!([
+                {"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 2400},
+                {"rateLimitType": "ORDERS", "interval": "MINUTE", "intervalNum": 1, "limit": 1200},
+                {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300}
+            ]);
+            if let Some(limit) = state.lock().unwrap().orders_per_hour {
+                limits.as_array_mut().unwrap().push(json!(
+                    {"rateLimitType": "ORDERS", "interval": "HOUR", "intervalNum": 1, "limit": limit}
+                ));
+            }
+            (
             "200 OK",
             json!({
-                "rateLimits": [
-                    {"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 2400},
-                    {"rateLimitType": "ORDERS", "interval": "MINUTE", "intervalNum": 1, "limit": 1200},
-                    {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300}
-                ],
+                "rateLimits": limits,
                 "symbols": [{
                     "symbol": "BTCUSDT",
                     "status": "TRADING",
@@ -349,7 +361,8 @@ async fn handle_rest(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) {
                     ]
                 }]
             }),
-        ),
+            )
+        }
         ("GET", "/fapi/v1/positionSide/dual") => {
             let dual = state.lock().unwrap().dual_side_position;
             ("200 OK", json!({"dualSidePosition": dual}))

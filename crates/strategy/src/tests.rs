@@ -4602,7 +4602,7 @@ fn submit_then_cancel_cancels_stale_order_during_side_block_and_requotes_on_dead
     engine
         .on_order_event(OrderEvent::Rejected {
             internal_order_id: replacement_id,
-            reason: RejectReason::PostOnlyWouldCross("post-only would cross".to_owned()),
+            reason: RejectReason::NoFreeSlot("no free order slot".to_owned()),
             timestamp: reject_ts,
             transaction_hash: None,
         })

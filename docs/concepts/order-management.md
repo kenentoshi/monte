@@ -331,42 +331,47 @@ four kinds:
 | Kind | Meaning | Reasons |
 | --- | --- | --- |
 | Local check | Refused before anything was sent. The same order fails the same way every time. | `InvalidPrice`, `InvalidSize`, `BelowMinimumValue`, `InvalidOrder` |
-| Expected | What a moving market does to orders — for example, a post-only order (maker-only limit) arriving after the opposite BBO moved across its price (`PostOnlyWouldCross`). Routine, though a long run of them means the venue or our view of it is wrong. | `PostOnlyWouldCross`, `OrderAlreadyFilled`, `OrderNotLive`, `ReplacedOrderGone`, `BatchRolledBack`, `NoFreeSlot`, `LocalPacerDropped` |
+| Expected | What a moving market does to orders — for example, a post-only order (maker-only limit) arriving after the opposite BBO moved across its price (`PostOnlyWouldCross`). Routine, so they never stop the strategy. | `PostOnlyWouldCross`, `OrderAlreadyFilled`, `OrderNotLive`, `ReplacedOrderGone`, `BatchRolledBack`, `NoFreeSlot`, `LocalPacerDropped` |
 | Unexpected | The venue refused for another reason. | `Reverted`, `RateLimited`, `VenueError` |
 | Unknown outcome | Not known to have reached the venue. | `NotSent` |
 
 ### Submit rejects
 
 A submit reject, including the new order of a failed modify, goes through
-four rules at once, in simulation and live (all but `RateLimited`
-and `LocalPacerDropped`; see below):
+these rules at once, in simulation and live (all but `RateLimited`,
+`LocalPacerDropped`, `ReplacedOrderGone`, and `OrderNotLive`; see below):
 
 | Rule | Effect | Counts | Reset by |
 | --- | --- | --- | --- |
 | Hold the identical order | The same submit or modify is held back for 5 s; a held modify cancels the side's resting order. | Every submit reject except `ReplacedOrderGone`, `OrderNotLive`, `RateLimited`, and `LocalPacerDropped` | Time |
-| Block the side | 3 rejects on one Actor's side within 10 s block submits on that side for 30 s; Quoters cancel stale resting orders on that side while blocked and re-quote when the block ends. | Every submit reject except `ReplacedOrderGone`, `OrderNotLive`, `RateLimited`, and `LocalPacerDropped` | Time |
-| Run stop, per kind | Rejects of one kind in a row on one Actor's side stop the strategy: **3 local checks, 50 expected, 25 unexpected, or 10 of unknown outcome.** | Every submit reject except `RateLimited` and `LocalPacerDropped`, each in its kind's own count | Only a submit accepted on that side |
+| Block the side | 3 rejects on one Actor's side within 10 s block submits on that side for 30 s; Quoters cancel stale resting orders on that side while blocked and re-quote when the block ends. | Every submit reject except `PostOnlyWouldCross`, `ReplacedOrderGone`, `OrderNotLive`, `RateLimited`, and `LocalPacerDropped` | Time |
+| Space out crossing orders | From the 5th `PostOnlyWouldCross` on one Actor's side within 5 s, each one blocks submits on that side for 250 ms. | `PostOnlyWouldCross` only | Time |
+| Run stop, per kind | Rejects of one kind in a row on one Actor's side stop the strategy: **3 local checks, 25 unexpected, or 10 of unknown outcome.** | Those three kinds except `RateLimited`, each in its own count | Only a submit accepted on that side |
 | Burst stop | 6 rejects for one Actor and instrument within 10 s stop the strategy. | Local check, unexpected, and unknown-outcome rejects. **Not expected ones.** | Time |
 
 How the rules relate:
 
 - **Only the run stop is per kind.** It keeps a separate count for each kind
   on each Actor's side. The hold and the side block apply to most expected
-  rejects, including post-only orders that would cross. The burst stop
-  counts every kind except expected.
-- **Kinds do not reset each other.** Two local checks with crosses between
+  rejects. Neither stop counts them.
+- **Kinds do not reset each other.** Two local checks with reverts between
   them still stop the strategy at the third local check. Only an accepted
   submit on that side resets that side's counts.
 - **The cooldowns cannot keep a stuck side below the run stop.** The hold and
   the side block slow a side that keeps failing to a few attempts a minute,
   which never reaches the burst stop's 6 in 10 s. The run stop has no
   window, so it is reached however slowly the side retries.
-- **Expected rejects stop the strategy only by their run limit of 50.** A fast
-  market makes bursts of crossing post-only quotes with nothing wrong, so they
-  do not count toward the burst stop.
+- **Expected rejects never stop the strategy.** A fast market makes runs and
+  bursts of them with nothing wrong. The cooldowns bound how fast they come.
+- **`PostOnlyWouldCross` slows a side down without shutting it out.** The next
+  price is usually good, and the side may be the one closing a position. A
+  side with one order out at a time is rejected for crossing at most
+  `5 + elapsed / 250 ms` times: 45 in 10 s, 245 in 60 s. A side that quotes
+  several levels at once multiplies that by its levels, so check the product
+  against the venue's order limits.
 - **`ReplacedOrderGone` and `OrderNotLive`** skip both cooldowns. A modify
   can receive either when its parent has already left the book or has yet
-  to reach the venue. Both count toward the run of 50 expected rejects.
+  to reach the venue. Neither counts toward any rule.
 - **An IOC is never held back**, by either cooldown or by a rate-limit mute: it
   rests nothing, and it may be what closes a position. Its rejects still count
   toward the stops.
@@ -382,10 +387,9 @@ How the rules relate:
 
 The limits (`ConsecutiveRejectLimits::live`) follow from what each kind
 means. A local check fails the same way every time, so three in a row is
-already a stuck loop. Expected and unexpected rejects come in runs during
-normal trading, such as crossing post-only quotes or undecoded reverts, so
-their limits sit well above those runs while still stopping a side that
-never succeeds. A dropped connection resolves within a few attempts.
+already a stuck loop. Unexpected rejects come in runs during normal trading,
+such as undecoded reverts, so their limit sits well above those runs while
+still stopping a side that never succeeds. A dropped connection resolves within a few attempts.
 
 ### Cancel rejects
 

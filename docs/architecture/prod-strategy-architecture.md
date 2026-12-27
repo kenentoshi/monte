@@ -425,9 +425,10 @@ reject/resubmit loop:
 | Rejects | Within | Effect |
 | --- | --- | --- |
 | 1 | — | The identical intent (actor, instrument, side, order type, price, quantity) is blocked for 5 s; a held modify cancels the side's resting order. |
-| 3 for one actor, instrument, and side | 10 s | Submits on that side are blocked for 30 s; Quoters cancel stale resting orders on that side while blocked and re-quote when the block ends. |
+| 3 for one actor, instrument, and side, not counting `PostOnlyWouldCross` | 10 s | Submits on that side are blocked for 30 s; Quoters cancel stale resting orders on that side while blocked and re-quote when the block ends. |
+| 5 `PostOnlyWouldCross` for one actor, instrument, and side | 5 s | That one and each after it block submits on that side for 250 ms. |
 | 6 for one actor and instrument, not counting expected rejects | 10 s | The strategy moves to `Stopped`. |
-| A run of one kind on one actor's side, with no submit on that side accepted since: 3 local check, 50 expected, 25 unexpected, or 10 unknown outcome | — | The strategy moves to `Stopped`. |
+| A run of one kind on one actor's side, with no submit on that side accepted since: 3 local check, 25 unexpected, or 10 unknown outcome | — | The strategy moves to `Stopped`. |
 
 - The end of a side block runs a cycle that evaluates every Actor (trigger
   `submit_reject_cooldown`), so a quiet book does not leave the side
@@ -436,13 +437,14 @@ reject/resubmit loop:
   cancels its orders until an operator sets a mode.
 - Counted: submit legs of a reverted packed call, and the new order of a
   rejected modify. Expected rejects (such as `PostOnlyWouldCross` or
-  `BatchRolledBack`) count toward the cooldowns and their own run limit, not
-  the 6 in 10 s; see
+  `BatchRolledBack`) count toward the cooldowns only and never stop the
+  strategy; see
   [Rejects](../concepts/order-management.md#rejects). The same cooldowns also hold back a matching modify.
 - Never held back: an IOC, by a side block, the identical-intent hold, or the
   [rate-limit backoff](#rate-limits). It may be what closes a position.
 - Not counted: a modify of an order that had already left the book
-  (`replaced order already left the book`), and a venue's rate limit
+  (`replaced order already left the book`) or had yet to reach the venue, and
+  a venue's rate limit
   (`rate_limited`), which the [rate-limit backoff](#rate-limits) handles.
 
 ### Cancel Rejects

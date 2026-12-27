@@ -86,7 +86,7 @@ With `live_gate: "required"` (USD-M only), a session opens orders only while eve
 | **Classic account** | On mainnet, refuses a portfolio-margin account | — |
 | **Commissions** | Refuses to start if `/fapi/v1/commissionRate` is above `maker_cost_bps` or `taker_cost_bps` by more than `fee_tolerance_bps` | Checks every fill. What fills paid above the configured costs adds up, cheaper fills do not make up for it, and once it passes the tolerance over the notional traded nothing more is opened until a restart. A commission in a third asset is priced at that asset's close in the minute of the fill |
 | **Dead-man switch** | Arms `POST /fapi/v1/countdownCancelAll` once the book is empty, before the first order | Renews it while the strategy's loop is alive, as below |
-| **Market rules** | Reads `exchangeInfo` | Reads it again every minute. A changed filter or rate limit is taken over; until it is, or while it cannot be read, nothing is opened |
+| **Market rules** | Reads `exchangeInfo` | Reads it again every minute. A changed filter or rate limit is taken over; until it is, or while it cannot be read, nothing is opened. A read refused over a [rate limit](#rate-limits) is retried after 5 s |
 | **Rate limits** | Takes `rateLimits` from `exchangeInfo` | Counts requests, corrected by the counts in Binance's answers |
 
 ### Dead-man switch
@@ -110,7 +110,7 @@ The session's own thread renews the switch, but only for a strategy loop that is
 
 ### Rate limits
 
-As a window fills up, orders are refused locally with `RejectReason::RateLimited`, the least important first:
+Orders held back here over a rate limit were never sent, so they are refused with `RejectReason::NoFreeSlot`, and a reason that starts with `binance_rate_limit: `. The strategy's [cooldowns](../../concepts/order-management.md#submit-rejects) slow it down, and it never stops over them. As a window fills up, the least important go first:
 
 | Request | Share of the limit it may use |
 | --- | --- |
@@ -119,7 +119,9 @@ As a window fills up, orders are refused locally with `RejectReason::RateLimited
 | **Resting reduce-only** | 95% of the order limit |
 | **Other resting order** | 80% of the order and of the weight limit |
 
-After HTTP `429` or `418`, only cancels and reduce-only orders go out until the time Binance names has passed (60 s after a `429` and 120 s after a `418` if it names none).
+After HTTP `429` or `418`, only cancels and reduce-only orders go out until the time Binance names has passed (60 s after a `429` and 120 s after a `418` if it names none). The same goes for orders that add risk while `exchangeInfo` cannot be read over a rate limit.
+
+If either lasts for 10 minutes, orders that add risk are refused with `RejectReason::NotSent` and a reason that says `persistent rate limit`, which stops the strategy after its usual run. A hold that starts within 45 s of the end of the last one continues it, so keep the strategy's own cooldowns under 45 s.
 
 ## Startup and Shutdown
 
@@ -146,7 +148,7 @@ Shutdown:
 
 | Condition | Severity | Behavior |
 | --- | --- | --- |
-| **Rate limits** (`-1003`, `-1015`, HTTP `429` / `418`) | Backoff | Mapped to `RejectReason::RateLimited`; triggers strategy rate-limit backoff. Under the [live gate](#rate-limits), also stops new risk |
+| **Rate limits** (`-1003`, `-1015`, HTTP `429` / `418`) | Backoff | An order Binance refuses is mapped to `RejectReason::RateLimited`; triggers strategy rate-limit backoff. Under the [live gate](#rate-limits), also stops new risk |
 | **Clock drift** | Prevented | Synced against `/api/v3/time` or `/fapi/v1/time` at startup, recovery, and rotation; signed REST calls send `recvWindow=5000` to avoid `-1021` |
 | **Planned 24 h rotation** | Seamless | At 23 h (once no WS API requests are in flight), opens fresh socket(s) before closing old ones so resting orders stay live; drains old socket(s) up to 5 s with deduplication |
 | **Disconnect or silence** (20 s pings; 60 s silence; keepalive failure; `listenKeyExpired`; `eventStreamTerminated`; `serverShutdown`) | Recoverable | Reconnects WS API + User Data Stream, cancels all open orders on the symbol over REST, queries tracked orders (`/api/v3/order` or `/fapi/v1/order`) and pages trades via `fromId` (`limit=1000`), and verifies position/balance |
