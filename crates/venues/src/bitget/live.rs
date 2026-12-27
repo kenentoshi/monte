@@ -143,6 +143,9 @@ pub struct BitgetLiveConfig {
     pub orders_per_second: Option<u32>,
     pub class_reserve: Option<ClassReserve>,
     pub open_max_wait: Option<Duration>,
+    /// Refuse at once a resting placement or a modify the cap holds back.
+    /// Only a [`BitgetPrivateWsMode::Single`] session does.
+    pub fail_fast_passives: bool,
     pub private_ws_mode: BitgetPrivateWsMode,
     /// The engine's lease on the dead-man switch. Without one the switch is
     /// refreshed as long as the worker runs, and disarmed once its closing
@@ -185,6 +188,9 @@ pub(super) fn spawn_live_venue_with(
                 (definition, Either::Left(session.run()))
             }
             BitgetPrivateWsMode::SplitThreeLane => {
+                if config.fail_fast_passives {
+                    return Err(format!("{VENUE} fails fast over a single connection only"));
+                }
                 let started = start(runtime, config, limits, timing, received, output);
                 let (definition, session): (_, Session<SplitTransport>) = started?;
                 (definition, Either::Right(Box::pin(session.run())))
@@ -906,28 +912,49 @@ impl Session {
         Ok(taken.len())
     }
 
-    /// Take the next queued request if it may be written now.
+    /// Take the next queued request if it may be written now. What it refuses
+    /// on the way is told here, before any write is waited for.
     fn next_frame(&mut self) -> Option<Frame> {
+        let frame = self.take_frame();
+        if self.config.fail_fast_passives {
+            let _ = self.report(Ok(()));
+        }
+        frame
+    }
+
+    /// One question of the pacing, at one time. Failing fast, a placement or a
+    /// modify it holds back is refused, and the question asked again of what
+    /// is left, until a request may go or only what waits is left.
+    fn take_frame(&mut self) -> Option<Frame> {
         if self.orders.in_flight.len() >= MAX_IN_FLIGHT {
             return None;
         }
         let clock = self.epoch.elapsed();
         let now = self.now();
-        match self.orders.ready_cancels() {
-            0 => {
-                let reduces = self.orders.next_placement_reduces()?;
-                if !reduces && self.openings_locked() {
-                    return None;
+        loop {
+            let ready = self.orders.ready_cancels();
+            if ready > 0 {
+                if let PacerDecision::Allow { orders } = self.pacer.cancel(ready, clock) {
+                    return self.orders.build_cancel(orders, now);
                 }
-                match self.pacer.place(reduces, clock) {
-                    PacerDecision::Defer { .. } | PacerDecision::Drop { .. } => None,
-                    PacerDecision::Allow { .. } => self.orders.build_submit(!reduces, now),
-                }
+                self.sweep_unemittable_passives_fail_fast(clock, now);
+                return None;
             }
-            ready => match self.pacer.cancel(ready, clock) {
-                PacerDecision::Defer { .. } | PacerDecision::Drop { .. } => None,
-                PacerDecision::Allow { orders } => self.orders.build_cancel(orders, now),
-            },
+            let reduces = self.orders.next_placement_reduces()?;
+            if !reduces && self.openings_locked() {
+                return None;
+            }
+            if let PacerDecision::Allow { .. } = self.pacer.place(reduces, clock) {
+                return self.orders.build_submit(!reduces, now);
+            }
+            if !self.config.fail_fast_passives {
+                return None;
+            }
+            if !self.orders.refuse_next_held(!reduces, now) {
+                // An IOC waits, and nothing may wait behind it.
+                self.sweep_unemittable_passives_fail_fast(clock, now);
+                return None;
+            }
         }
     }
 

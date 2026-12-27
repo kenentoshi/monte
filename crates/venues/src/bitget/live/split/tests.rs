@@ -256,6 +256,7 @@ fn config(fake: &Fake) -> BitgetLiveConfig {
         orders_per_second: None,
         class_reserve: None,
         open_max_wait: None,
+        fail_fast_passives: false,
         private_ws_mode: BitgetPrivateWsMode::SplitThreeLane,
         dcp_lease: None,
         order_snapshot: None,

@@ -468,6 +468,7 @@ impl Live {
             orders_per_second: None,
             class_reserve: None,
             open_max_wait: None,
+            fail_fast_passives: false,
             private_ws_mode: BitgetPrivateWsMode::Single,
             dcp_lease: None,
             order_snapshot: None,
@@ -1512,4 +1513,16 @@ fn rest_cancels_try_every_order_until_the_deadline() {
         }
         assert!(fake.is_clear());
     }
+}
+
+/// Only a session over a single connection fails fast.
+#[test]
+fn failing_fast_over_three_connections_is_refused() {
+    let fake = Fake::start(|_| {});
+    let refused = Live::start(&fake, |config, _| {
+        config.fail_fast_passives = true;
+        config.private_ws_mode = BitgetPrivateWsMode::SplitThreeLane;
+    });
+    let error = refused.err().expect("a refusal");
+    assert!(error.contains("single connection"), "{error}");
 }

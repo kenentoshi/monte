@@ -108,6 +108,19 @@ impl Session {
         }
     }
 
+    fn submit_ioc(&mut self, id: &str) {
+        self.handle_command(WorkerCommand::Submit(SubmitOrderRequest {
+            time_in_force: TimeInForce::Ioc,
+            post_only: false,
+            ..Self::request(id, true)
+        }));
+    }
+
+    /// Whether an answer is taken but not reported yet.
+    fn owes_a_report(&mut self) -> bool {
+        !self.orders.take_events().is_empty()
+    }
+
     fn cancel(&mut self, id: &str) {
         self.orders.cancel(&InternalOrderId::from(id), self.now());
     }
@@ -151,6 +164,7 @@ where
         orders_per_second: None,
         class_reserve: None,
         open_max_wait: None,
+        fail_fast_passives: false,
         private_ws_mode: BitgetPrivateWsMode::Single,
         dcp_lease: None,
         order_snapshot: None,
@@ -576,4 +590,264 @@ fn cancels_past_five_batches_a_second_go_singly_at_once() {
         let singles = vec!["cancel-order 1"; 4];
         assert_eq!(venue.requests(9).await, [batches, singles].concat());
     });
+}
+
+/// [`tiered`], failing fast, with no longest wait.
+fn failing_fast(config: &mut BitgetLiveConfig) {
+    tiered(10, 2, 3)(config);
+    config.open_max_wait = None;
+    config.fail_fast_passives = true;
+}
+
+/// Write the 5 openings and 3 reducing placements the cap of
+/// [`failing_fast`] lets go in one second, and forget their answers.
+async fn take_the_cap(session: &mut Session) {
+    for (count, reduce_only) in [(5, false), (3, true)] {
+        for id in 0..count {
+            session.submit(&format!("{reduce_only}{id}"), reduce_only);
+        }
+        session.flush().await.unwrap();
+    }
+    assert_eq!(session.unsent(), 0);
+}
+
+fn dropped(ids: &[&str]) -> Vec<String> {
+    let told = ids.iter();
+    told.map(|id| format!("{id} rejected LocalPacerDropped"))
+        .collect()
+}
+
+/// A reducing placement the cap holds back is refused in the turn it was asked
+/// for, with no longest wait set and with openings locked alike: nothing is
+/// written, no slot taken, and the strategy told before the flush returns.
+#[test]
+fn failing_fast_refuses_a_held_reducing_placement_at_once() {
+    for locked in [false, true] {
+        let mut venue = with_session_on(failing_fast, async move |session, _venue| {
+            take_the_cap(session).await;
+            session.config.dead_man_switch = locked;
+            session.armed = ArmedTerm::confirmed_in(None);
+            assert_eq!(session.openings_locked(), locked);
+            let (writes, in_flight) = (session.writes(), session.in_flight());
+            for n in 0..5 {
+                session.submit(&format!("reduce{n}"), true);
+                session.flush().await.unwrap();
+                assert!(!session.owes_a_report());
+                assert_eq!((session.unsent(), session.pace_on_one()), (0, None));
+            }
+            assert_eq!((session.writes(), session.in_flight()), (writes, in_flight));
+            assert_eq!(session.orders.pacing.dropped_fail_fast_reducings, 5);
+            // A cancel of one of them, late, has nothing to answer.
+            session.cancel("reduce0");
+            assert_eq!(session.orders.ready_cancels(), 0);
+            // The two slots kept for cancels are both still free.
+            session.cancel("false0");
+            session.cancel("false1");
+            session.flush().await.unwrap();
+            assert_eq!(session.orders.ready_cancels(), 0);
+        });
+        let refused = ["reduce0", "reduce1", "reduce2", "reduce3", "reduce4"];
+        assert_eq!(events(&mut venue), dropped(&refused), "{locked}");
+    }
+}
+
+/// What a batch refuses is told before the batch is waited for, so that a
+/// write that stalls or fails does not hold it back.
+#[test]
+fn failing_fast_reports_before_the_write() {
+    let mut venue = with_session_on(failing_fast, async |session, _venue| {
+        for n in 0..7 {
+            session.submit(&format!("open{n}"), false);
+        }
+        session.break_writes();
+        session.flush().await.unwrap_err();
+        assert!(!session.owes_a_report());
+        assert_eq!((session.in_flight(), session.unsent()), (5, 0));
+    });
+    assert_eq!(events(&mut venue), dropped(&["open5", "open6"]));
+}
+
+/// A cancel the cap holds back waits for its slot; a placement asked for with
+/// it does not wait behind it.
+#[test]
+fn failing_fast_refuses_placements_beside_a_held_cancel() {
+    let mut venue = with_session_on(failing_fast, async |session, mut venue| {
+        take_the_cap(session).await;
+        session.cancel("false0");
+        session.cancel("false1");
+        session.flush().await.unwrap();
+        session.cancel("false2");
+        session.submit("reduce", true);
+        session.submit("open", false);
+        session.flush().await.unwrap();
+        assert!(!session.owes_a_report());
+        assert_eq!((session.orders.ready_cancels(), session.unsent()), (1, 0));
+        assert!(session.pace_on_one().is_some(), "wakes for the cancel");
+        venue.requests(9).await;
+        sleep(SECOND_PAST).await;
+        session.flush().await.unwrap();
+        assert_eq!(venue.requests(1).await, ["cancel-order 1"]);
+    });
+    assert_eq!(events(&mut venue), dropped(&["reduce", "open"]));
+}
+
+/// An IOC the cap holds back waits for its slot, and the placements queued
+/// before or behind it are refused.
+#[test]
+fn failing_fast_keeps_an_ioc_and_refuses_what_waits_beside_it() {
+    for ioc_first in [true, false] {
+        let mut venue = with_session_on(failing_fast, async move |session, mut venue| {
+            take_the_cap(session).await;
+            venue.requests(8).await;
+            if ioc_first {
+                session.submit_ioc("ioc");
+                session.submit("reduce", true);
+            } else {
+                session.submit("open", false);
+                session.submit_ioc("ioc");
+            }
+            session.flush().await.unwrap();
+            assert!(!session.owes_a_report());
+            assert!(session.orders.is_queued(&InternalOrderId::from("ioc")));
+            assert_eq!(session.unsent(), 1);
+            sleep(SECOND_PAST).await;
+            session.flush().await.unwrap();
+            assert_eq!(venue.requests(1).await, ["place-order yes"]);
+            assert!(!session.orders.has_queued_work());
+        });
+        let refused = if ioc_first { "reduce" } else { "open" };
+        assert_eq!(events(&mut venue), dropped(&[refused]));
+    }
+}
+
+/// The placement refused is the one that would have gone next, a reducing one
+/// first; an opening that waits for the dead-man switch is not refused.
+#[test]
+fn failing_fast_refuses_in_the_order_requests_go() {
+    for locked in [false, true] {
+        let mut venue = with_session_on(failing_fast, async move |session, _venue| {
+            take_the_cap(session).await;
+            session.config.dead_man_switch = locked;
+            session.armed = ArmedTerm::confirmed_in(None);
+            session.submit("open", false);
+            session.submit("reduce", true);
+            session.flush().await.unwrap();
+            assert_eq!(session.unsent(), usize::from(locked));
+            if locked {
+                // Nor beside a held IOC, whose sweep refuses the rest.
+                session.submit_ioc("ioc");
+                session.submit("reduce2", true);
+                session.flush().await.unwrap();
+                let open = InternalOrderId::from("open");
+                assert!(session.orders.is_queued(&open));
+                assert_eq!(session.unsent(), 2);
+            }
+        });
+        let refused = if locked { "reduce2" } else { "open" };
+        assert_eq!(events(&mut venue), dropped(&["reduce", refused]));
+    }
+}
+
+/// A burst that fills the second leaves nothing behind to go at an old price
+/// once the window has room again.
+#[test]
+fn failing_fast_leaves_no_stale_placement_behind_a_burst() {
+    let mut venue = with_session_on(failing_fast, async |session, mut venue| {
+        for n in 0..100 {
+            session.submit(&format!("open{n}"), false);
+        }
+        session.flush().await.unwrap();
+        assert_eq!(venue.requests(5).await, ["place-order no"; 5]);
+        let writes = session.writes();
+        sleep(SECOND_PAST).await;
+        session.flush().await.unwrap();
+        assert_eq!((session.writes(), session.unsent()), (writes, 0));
+        assert_eq!(session.orders.pacing.dropped_fail_fast_openings, 95);
+    });
+    assert_eq!(events(&mut venue).len(), 95);
+}
+
+/// The limit on unanswered requests refuses nothing.
+#[test]
+fn failing_fast_keeps_what_waits_for_answers() {
+    let change = |config: &mut BitgetLiveConfig| {
+        tiered(94, 20, 9)(config);
+        config.fail_fast_passives = true;
+    };
+    let mut venue = with_session_on(change, async |session, _venue| {
+        for n in 0..67 {
+            session.submit(&format!("open{n}"), false);
+        }
+        session.flush().await.unwrap();
+        assert_eq!((session.in_flight(), session.unsent()), (MAX_IN_FLIGHT, 3));
+        session.orders.in_flight.clear();
+        session.flush().await.unwrap();
+        assert_eq!((session.in_flight(), session.unsent()), (1, 0));
+    });
+    assert_eq!(events(&mut venue), dropped(&["open65", "open66"]));
+}
+
+/// A modify the cap holds back is refused at once, reducing or not: its order
+/// rests on and is cancelled as ever, and a late cancel of the new one is
+/// answered here.
+#[test]
+fn failing_fast_refuses_a_held_modify_and_its_order_rests_on() {
+    for reduces in [false, true] {
+        let mut venue = with_session_on(failing_fast, async move |session, mut venue| {
+            session.submit("rest", false);
+            session.flush().await.unwrap();
+            let rest = InternalOrderId::from("rest");
+            let cloid = session.orders.by_internal[&rest].clone();
+            let row = push("order", order(&cloid, "live", "0", 0));
+            session.on_text(&row.to_string()).unwrap();
+            sleep(SECOND_PAST).await;
+            take_the_cap(session).await;
+            venue.requests(9).await;
+            session.orders.position_steps = if reduces { -2 } else { 0 };
+            session.modify("rest", "child");
+            session.flush().await.unwrap();
+            assert!(!session.owes_a_report() && !session.orders.has_queued_work());
+            assert_eq!(session.orders.pacing.dropped_fail_fast_amends, 1);
+            session.handle_command(WorkerCommand::Cancel(CancelOrderRequest {
+                timestamp: 1_000,
+                internal_order_id: InternalOrderId::from("child"),
+                venue_order_id: None,
+                actor_id: ActorId::from("Quoter:q"),
+                instrument: InstrumentId::from(INSTRUMENT),
+                side: Side::Buy,
+            }));
+            assert_eq!(session.orders.ready_cancels(), 0);
+            session.cancel("rest");
+            session.flush().await.unwrap();
+            assert_eq!(venue.requests(1).await, ["cancel-order 1"]);
+        });
+        let told = [
+            "rest accepted",
+            "rest uncancelled BatchRolledBack",
+            "child rejected LocalPacerDropped",
+            "child uncancelled OrderNotLive",
+        ];
+        assert_eq!(events(&mut venue), told, "{reduces}");
+    }
+}
+
+/// Queued, the default, the same load waits as it always has.
+#[test]
+fn nothing_is_refused_at_once_unless_failing_fast() {
+    let change = |config: &mut BitgetLiveConfig| {
+        failing_fast(config);
+        config.fail_fast_passives = false;
+    };
+    let mut venue = with_session_on(change, async |session, _venue| {
+        take_the_cap(session).await;
+        session.submit("reduce", true);
+        session.submit("open", false);
+        session.submit_ioc("ioc");
+        session.flush().await.unwrap();
+        assert_eq!(session.unsent(), 3);
+        sleep(SECOND_PAST).await;
+        session.flush().await.unwrap();
+        assert_eq!(session.unsent(), 0);
+    });
+    assert!(events(&mut venue).is_empty());
 }

@@ -1,6 +1,6 @@
 //! What pacing does to the requests of a Bitget session: how long cancels sat
-//! queued before they were written, and how many openings were dropped. Told in
-//! a log line every so often, and at once when a cancel waited too long.
+//! queued before they were written, and how many placements and modifies were
+//! dropped. Told in a log line every so often, and at once when a cancel waited too long.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +14,12 @@ const CANCEL_WAIT_ALERT_MS: u64 = 500;
 pub(crate) struct PacingStats {
     /// How many cancels waited each number of milliseconds.
     cancel_waits: BTreeMap<u64, u64>,
+    /// Openings dropped for waiting too long.
     pub(crate) dropped_openings: u64,
+    /// What was dropped at once, failing fast.
+    pub(crate) dropped_fail_fast_openings: u64,
+    pub(crate) dropped_fail_fast_reducings: u64,
+    pub(crate) dropped_fail_fast_amends: u64,
     alerted: bool,
     summed_up_ms: u64,
 }
@@ -62,18 +67,30 @@ impl PacingStats {
     /// tell.
     pub(crate) fn sum_up(&mut self) -> Option<String> {
         let (dropped, waits) = (self.dropped_openings, self.cancel_queue_wait());
+        let at_once = [
+            self.dropped_fail_fast_openings,
+            self.dropped_fail_fast_reducings,
+            self.dropped_fail_fast_amends,
+        ];
         let summed_up_ms = self.summed_up_ms;
         *self = Self {
             summed_up_ms,
             ..Self::default()
         };
-        if dropped == 0 && waits.is_none() {
+        let fail_fast = match at_once {
+            [0, 0, 0] => String::new(),
+            [openings, reducings, amends] => format!(
+                " dropped_fail_fast_openings={openings} \
+                 dropped_fail_fast_reducings={reducings} dropped_fail_fast_amends={amends}"
+            ),
+        };
+        if dropped == 0 && waits.is_none() && fail_fast.is_empty() {
             return None;
         }
         let (p99, max, cancels) = waits.unwrap_or_default();
         Some(format!(
             "Bitget pacer_summary cancel_queue_wait_ms_p99={p99} cancel_queue_wait_ms_max={max} \
-             cancels={cancels} dropped_openings={dropped}"
+             cancels={cancels} dropped_openings={dropped}{fail_fast}"
         ))
     }
 }
@@ -126,6 +143,11 @@ mod tests {
                 .unwrap()
                 .contains("max=900 cancels=1 dropped_openings=0")
         );
+        assert_eq!(stats.sum_up(), None);
+        stats.dropped_fail_fast_reducings = 2;
+        let told = " dropped_openings=0 dropped_fail_fast_openings=0 \
+                    dropped_fail_fast_reducings=2 dropped_fail_fast_amends=0";
+        assert!(stats.sum_up().unwrap().ends_with(told));
         assert_eq!(stats.sum_up(), None);
     }
 }

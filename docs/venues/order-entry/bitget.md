@@ -59,7 +59,7 @@ A modify is one `modify-order` request by `clientOid`, with the new price and `q
 - **A price moved away from the other side is not sent** (a bid lowered, an ask raised): a late fill at the old price would be one the new order could not have had. The order is cancelled and the new one refused as `ReplacedOrderGone`, so the Quoter places it again.
 - Nor is a modify whose total is filled by the time it would go: the rest of the order is cancelled.
 - An order has one modify in flight at most, and a modify is never sent twice, whatever becomes of its connection.
-- A modify our own rate cap holds back for [`open_max_wait_ms`](#class-reserves), counted from when it was asked for, is dropped: the old order rests on at its price and size, and the new one is refused as `LocalPacerDropped`. One on the side that brings the position to zero is never dropped.
+- A modify our own rate cap holds back for [`open_max_wait_ms`](#class-reserves), counted from when it was asked for, is dropped: the old order rests on at its price and size, and the new one is refused as `LocalPacerDropped`. One on the side that brings the position to zero is never dropped for waiting. [Failing fast](#failing-fast) drops either at once.
 - A cancel does not wait for the modify's outcome. The order's last price and `qty` tell whether the new order ever rested; a last row without them is read over REST.
 
 ## Fills and Fees
@@ -93,7 +93,8 @@ A graceful shutdown cancels over the WS, waits up to 2 s for the answers, and sw
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **Rate limits** (`429`, `25004`, `40500`, `30006`, `30007`) | Backoff | `RejectReason::RateLimited` → strategy rate-limit backoff; REST sweeps back off within their deadline |
-| **An opening held back by our own `orders_per_second` for `open_max_wait_ms`** | Expected | `RejectReason::LocalPacerDropped`: never sent, and nothing backs off. Cancels and position-reducing placements are never dropped |
+| **An opening held back by our own `orders_per_second` for `open_max_wait_ms`** | Expected | `RejectReason::LocalPacerDropped`: never sent, and nothing backs off. Cancels and position-reducing placements are never dropped for waiting |
+| **A resting placement or modify held back by our own `orders_per_second`, [failing fast](#failing-fast)** | Expected | `RejectReason::LocalPacerDropped`, as above, but at once and whatever its side |
 | **Unknown outcome** (`40010`, `40725`, `45001`, `25000`, `25001`, `40910`, `40015`) | Recoverable | The request may or may not have run: the order is read back |
 | **Lost WS, or no `"pong"` 10 s after a `"ping"`** | Recoverable | Rejects unsent requests as `NotSent`, reconnects, sweeps, settles every order from `order-info` + `fills`, verifies the position, and re-arms the dead-man switch |
 | **Unanswered request or missing push** (5 s for an answer, 2 s for a push) | Recoverable | The watchdog reads the order, backing off 250 ms to 2 s; still unresolved after 15 s, recovery |
@@ -143,6 +144,18 @@ Every 10 min, and as it stops, the worker logs how long cancels waited from the 
 Bitget pacer_summary cancel_queue_wait_ms_p99=<n> cancel_queue_wait_ms_max=<n> cancels=<n> dropped_openings=<n>
 Bitget pacer_alert event=cancel_queue_wait max_ms=<n> limit_ms=500
 ```
+
+## Failing Fast
+
+`passive_pacer_policy: "fail_fast"` keeps no resting placement and no modify waiting for `orders_per_second`: one the cap holds back is refused as `LocalPacerDropped` in the turn it was asked for, and takes no slot. The strategy hears of it before the turn's write, and may ask again at a fresh price.
+
+| Request | Held back by the cap |
+| --- | --- |
+| **Resting placement**, opening or reducing | Refused at once |
+| **Modify** | Refused at once; the old order rests on at its price and size |
+| **Cancel, IOC** | Waits for its slot, by its [class](#class-reserves). Every resting placement and modify the cap holds back beside it is refused |
+
+Only the cap refuses. An opening that waits for the dead-man switch, and whatever waits because 64 requests are unanswered, stays queued. It needs a single connection: with `split_three_lane` the config is refused. Dropped requests are counted in the `pacer_summary` line, as `dropped_fail_fast_openings`, `dropped_fail_fast_reducings`, and `dropped_fail_fast_amends`.
 
 ## Three Connections
 
@@ -200,6 +213,7 @@ Example `runtime.json` for an ETH perpetual
 | `orders_per_second` | *(none)* | `2..=600`; set it to the account's real limit, never lower as a throttle |
 | `class_reserve` | *(none)* | `{"cancel": 18, "hedge": 0, "reduce": 10}`: orders a second kept for each [class](#class-reserves); needs `orders_per_second`, and sums to less |
 | `open_max_wait_ms` | *(none)* | At least `50`; needs `orders_per_second` and `class_reserve`. Unset, an opening waits as long as it takes |
+| `passive_pacer_policy` | `"queue"` | `"queue"`, or `"fail_fast"` to [refuse at once](#failing-fast) what the cap holds back; not with `split_three_lane` |
 | `private_ws_mode` | `"single"` | `"single"`, or `"split_three_lane"` for [three connections](#three-connections) |
 | `rest_url`, `websocket_url` | mainnet | HTTPS and WSS (plain only to a loopback host), never with user info |
 | `api_key_env`, `api_secret_env`, `api_passphrase_env` | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` | Env vars in `--secrets-env`; the key needs trade permission |

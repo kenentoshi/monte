@@ -3,6 +3,7 @@
 
 use super::pacer::{PacerDecision, RequestClass};
 use super::{Session, SessionEnd, Transport};
+use crate::bitget::orders::Now;
 use std::time::Duration;
 
 impl<T: Transport> Session<T> {
@@ -43,6 +44,22 @@ impl<T: Transport> Session<T> {
     fn opening_queued_at(&self) -> Option<Duration> {
         let queued_ms = self.orders.oldest_opening_ms()?;
         Some(Duration::from_millis(queued_ms + 1))
+    }
+
+    /// Failing fast, refuse every queued placement and modify the cap holds
+    /// back at `clock`. An IOC waits, as does an opening for the dead-man
+    /// switch.
+    pub(super) fn sweep_unemittable_passives_fail_fast(&mut self, clock: Duration, now: Now) {
+        if !self.config.fail_fast_passives {
+            return;
+        }
+        let openings_locked = self.openings_locked();
+        let pacer = &mut self.pacer;
+        self.orders.refuse_all_held(
+            |class| pacer.next_at(class, clock).is_some(),
+            openings_locked,
+            now,
+        );
     }
 
     /// Rank the queued cancels, where the reserves of each class are set.

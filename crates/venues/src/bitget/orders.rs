@@ -214,6 +214,11 @@ impl Order {
         self.sent_at_ms.is_none() && !self.terminal
     }
 
+    /// Whether it may rest: any but an IOC.
+    fn rests(&self) -> bool {
+        self.tif != Tif::Ioc
+    }
+
     /// Since when its placement, or else its modify, waits to be written: a
     /// modify from when it was asked for, however long the order has rested.
     fn waits_since_ms(&self) -> Option<u64> {
@@ -663,6 +668,57 @@ impl BitgetOrders {
         let text = format!("dropped after waiting {waited} ms on our own Bitget order rate cap");
         self.refuse_unwritten(&cloid, RejectReason::LocalPacerDropped(text));
         self.pacing.dropped_openings += 1;
+    }
+
+    /// Refuse the placement or modify [`Self::build_submit`] would write next,
+    /// which our own rate limit holds back: known never to have been sent. An
+    /// IOC is kept, and the answer then `false`.
+    pub(crate) fn refuse_next_held(&mut self, allow_opening: bool, now: Now) -> bool {
+        let at = self.next_reducing().or(allow_opening.then_some(0));
+        let next = at.and_then(|at| self.queued_submits.get(at)).cloned();
+        let Some(cloid) = next.filter(|cloid| self.orders.get(cloid).is_some_and(Order::rests))
+        else {
+            return false;
+        };
+        self.refuse_held(&cloid, now);
+        true
+    }
+
+    /// [`Self::refuse_next_held`] for every queued placement and modify of a
+    /// class that is `held`, but for openings that are locked anyway.
+    pub(crate) fn refuse_all_held(
+        &mut self,
+        mut held: impl FnMut(RequestClass) -> bool,
+        openings_locked: bool,
+        now: Now,
+    ) {
+        let queued = self.queued_submits.iter();
+        let refused = queued.filter(|cloid| {
+            self.orders.get(*cloid).is_some_and(|order| {
+                let reduces = self.reduces(order);
+                let waits = !order.rests() || (openings_locked && !reduces);
+                !waits && held(RequestClass::of_placement(reduces))
+            })
+        });
+        for cloid in refused.cloned().collect::<Vec<_>>() {
+            self.refuse_held(&cloid, now);
+        }
+    }
+
+    fn refuse_held(&mut self, cloid: &str, now: Now) {
+        self.now = now;
+        let Some(order) = self.orders.get(cloid) else {
+            return;
+        };
+        let (reduces, amends) = (self.reduces(order), !order.unsent());
+        let (what, dropped) = match (amends, reduces) {
+            (true, _) => ("amend", &mut self.pacing.dropped_fail_fast_amends),
+            (_, true) => ("reduce", &mut self.pacing.dropped_fail_fast_reducings),
+            _ => ("open", &mut self.pacing.dropped_fail_fast_openings),
+        };
+        *dropped += 1;
+        let text = format!("fail_fast {what}: held back by our own Bitget order rate cap");
+        self.refuse_unwritten(cloid, RejectReason::LocalPacerDropped(text));
     }
 
     /// The class of the next request to write, if any is queued.

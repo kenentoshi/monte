@@ -3,7 +3,9 @@
 
 use crate::RuntimeBuildError;
 use crate::worker_venue::{LiveVenueHandles, WorkerLiveExecutionVenue, guard};
-use monte_config::{BitgetDeadManSwitchConfig, BitgetPrivateWsModeConfig, BitgetVenueConfig};
+use monte_config::{
+    BitgetDeadManSwitchConfig, BitgetPrivateWsModeConfig, BitgetVenueConfig, PassivePacerPolicy,
+};
 use monte_strategy::OrderSizeRules;
 use monte_venues::bitget::{
     BitgetCredentials, BitgetLiveConfig, BitgetNetwork, BitgetPrivateWsMode, ClassReserve,
@@ -67,6 +69,7 @@ pub fn bitget_live_config(
             reduce: reserve.reduce,
         }),
         open_max_wait: venue.open_max_wait_ms.map(Duration::from_millis),
+        fail_fast_passives: venue.passive_pacer_policy == PassivePacerPolicy::FailFast,
         private_ws_mode: match venue.private_ws_mode {
             BitgetPrivateWsModeConfig::Single => BitgetPrivateWsMode::Single,
             BitgetPrivateWsModeConfig::SplitThreeLane => BitgetPrivateWsMode::SplitThreeLane,
@@ -121,7 +124,8 @@ mod tests {
                 "symbol": "ETHUSDT", "tick_size": 0.01, "leverage": 5, "api_key_env": key,
                 "api_secret_env": key, "api_passphrase_env": key, "dead_man_switch": set["dms"],
                 "set_leverage_at_startup": set["set"], "orders_per_second": set["cap"],
-                "class_reserve": set["reserve"], "open_max_wait_ms": set["wait"]});
+                "class_reserve": set["reserve"], "open_max_wait_ms": set["wait"],
+                "passive_pacer_policy": set["policy"].as_str().unwrap_or("queue")});
             let VenueConfig::Bitget(venue) = serde_json::from_value(venue).unwrap() else {
                 panic!("expected a Bitget venue");
             };
@@ -139,6 +143,7 @@ mod tests {
             assert_eq!(config.batch_cancel_per_sec, DEFAULT_BATCH_CANCEL_PER_SEC);
             assert_eq!(config.network, BitgetNetwork::new(None, None).unwrap());
             assert!(config.class_reserve.is_none() && config.open_max_wait.is_none());
+            assert!(!config.fail_fast_passives);
         }
         let reserve = json!({"cancel": 18, "hedge": 1, "reduce": 10});
         let tiered = json!({"dms": "off", "set": false, "cap": 50, "reserve": reserve, "wait": 75});
@@ -146,6 +151,12 @@ mod tests {
         let reserve = config.class_reserve.unwrap();
         assert_eq!((reserve.cancel, reserve.hedge, reserve.reduce), (18, 1, 10));
         assert_eq!(config.open_max_wait, Some(Duration::from_millis(75)));
+        let policy = json!({"dms": "off", "set": false, "policy": "fail_fast"});
+        assert!(
+            live("BITGET_RUNTIME_TEST", policy)
+                .unwrap()
+                .fail_fast_passives
+        );
         let unset = live("BITGET_UNSET", json!({"dms": "off", "set": false}));
         assert!(unset.unwrap_err().to_string().contains("BITGET_UNSET"));
     }
