@@ -433,7 +433,7 @@ mod tests {
         let update = recorder_snapshot();
         assert_eq!(market.whole(&update), (8, update.clone()));
         let mut with_content = update.clone();
-        with_content.header.book_content = Some(Box::new(content()));
+        with_content.header.book_content = Some(std::sync::Arc::new(content()));
         assert_eq!(market.whole(&with_content), (8, with_content.clone()));
         let mut venue = MarketDataUpdate::book_snapshot(update.as_book_snapshot().unwrap().clone());
         venue.header.venue_timestamp_ns = Some(5);
@@ -476,7 +476,7 @@ mod tests {
         let in_trade: [Change; 4] = [
             ("trade_id", |update| trade_of(update).trade_id = Some(4)),
             ("book_content", |update| {
-                update.header.book_content = Some(Box::new(content()))
+                update.header.book_content = Some(std::sync::Arc::new(content()))
             }),
             ("another instrument", |update| {
                 update.header.instrument = InstrumentId::from("BINANCE.ETHUSDTP")

@@ -79,8 +79,8 @@ fn content() -> BookContent {
     };
     BookContent {
         depths: [depth; 3].into_iter().collect(),
-        bid_bands: [band; 3].into_iter().collect(),
-        ask_bands: [band; 3].into_iter().collect(),
+        bid_bands: [band; 4].into_iter().collect(),
+        ask_bands: [band; 4].into_iter().collect(),
         ..BookContent::default()
     }
 }

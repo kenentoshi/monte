@@ -8,6 +8,7 @@ pub mod strategy_subjects;
 pub mod strategy_telemetry;
 pub mod venue_capabilities;
 
+use book_content::BookContent;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
@@ -360,6 +361,9 @@ pub struct BookEvent {
     /// Timestamp (nanoseconds since the Unix epoch) of the most recent book
     /// update applied to this book, or `None` when none has been recorded.
     pub timestamp: Option<Timestamp>,
+    /// Which depth each price came from and when, or `None` where the
+    /// publisher does not say.
+    pub content: Option<Arc<BookContent>>,
 }
 
 impl BookEvent {
@@ -382,11 +386,17 @@ impl BookEvent {
             bids,
             asks,
             timestamp: None,
+            content: None,
         }
     }
 
     pub fn with_timestamp(mut self, timestamp: Option<Timestamp>) -> Self {
         self.timestamp = timestamp;
+        self
+    }
+
+    pub fn with_content(mut self, content: Option<Arc<BookContent>>) -> Self {
+        self.content = content;
         self
     }
 

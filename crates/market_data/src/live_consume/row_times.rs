@@ -13,6 +13,7 @@ use monte_feed::{BookContent, DepthStamp, OwnerBand};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value as JsonValue;
 use smallvec::SmallVec;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The flag bits of a `book_content` row.
@@ -31,7 +32,7 @@ pub(super) struct ContentRow {
     pub from: u32,
     pub to: u32,
     /// Taken by the update it describes.
-    pub content: Option<Box<BookContent>>,
+    pub content: Option<Arc<BookContent>>,
 }
 
 /// An envelope's content rows in order. Nearly every envelope has one or two.
@@ -78,7 +79,7 @@ impl RowTimes {
 
     /// The content of the book row made of the updates from `from` up to
     /// `to`, if the envelope describes exactly that row.
-    pub(super) fn content(&mut self, from: usize, to: usize) -> Option<Box<BookContent>> {
+    pub(super) fn content(&mut self, from: usize, to: usize) -> Option<Arc<BookContent>> {
         let index = self
             .rows
             .binary_search_by_key(&from, |row| row.from as usize)
@@ -106,13 +107,13 @@ fn is_trade(update: &WireUpdate) -> bool {
 pub(super) fn content_row(
     (from, to, flags): (u32, u32, u64),
     depths: SmallVec<[DepthStamp; 2]>,
-    bid_bands: SmallVec<[OwnerBand; 2]>,
-    ask_bands: SmallVec<[OwnerBand; 2]>,
+    bid_bands: SmallVec<[OwnerBand; 3]>,
+    ask_bands: SmallVec<[OwnerBand; 3]>,
 ) -> ContentRow {
     ContentRow {
         from,
         to,
-        content: Some(Box::new(BookContent {
+        content: Some(Arc::new(BookContent {
             depths,
             bid_bands,
             ask_bands,
@@ -123,7 +124,7 @@ pub(super) fn content_row(
     }
 }
 
-type SerdeBands = SmallVec<[(u64, u8); 2]>;
+type SerdeBands = SmallVec<[(u64, u8); 3]>;
 type SerdeRow = (
     u32,
     u32,

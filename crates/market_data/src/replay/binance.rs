@@ -272,7 +272,9 @@ impl BinanceReplayEvent {
             ) => vec![MarketDataUpdate::public_trade_update(
                 instrument,
                 monte_feed::PublicTradeUpdate::Binance(monte_feed::BinanceTradeUpdate {
-                    trade_update: TradeUpdate::new(timestamp, side, price, size),
+                    trade_update: TradeUpdate::new(timestamp, side, price, size).with_venue_time(
+                        venue_timestamp_ns.and_then(|ns| Timestamp::try_from(ns).ok()),
+                    ),
                     buyer_is_maker,
                 }),
             )],

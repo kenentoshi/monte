@@ -5759,7 +5759,7 @@ fn book_rows_bound_the_queue_ahead_of_resting_orders() {
         let snapshot =
             BookSnapshot::new(ms * 1_000_000, "KURU1.MONUSDC", levels(bids), levels(asks));
         let mut update = MarketDataUpdate::book_snapshot(snapshot);
-        update.header.book_content = Some(Box::new(content));
+        update.header.book_content = Some(std::sync::Arc::new(content));
         MarketDataPacket::single(update)
     };
     let queues = |engine: &StrategyEngine| {

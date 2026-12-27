@@ -11,6 +11,10 @@ use crate::Side;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
+/// An [`OwnerBand::depth`] for prices no depth vouches for: their quantities are
+/// from different frames, so [`BookContent::owner`] is `None` there.
+pub const NO_OWNER: u8 = u8::MAX;
+
 /// One synced depth, and the last frame applied to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DepthStamp {
@@ -30,7 +34,7 @@ pub struct OwnerBand {
     /// compared as integers: `0` and `u64::MAX` mean the band has no end, and
     /// `u64::MAX` is not a price.
     pub limit_px_bits: u64,
-    /// Index into [`BookContent::depths`].
+    /// Index into [`BookContent::depths`], or [`NO_OWNER`].
     pub depth: u8,
 }
 
@@ -40,8 +44,8 @@ pub struct BookContent {
     /// Every depth synced after the row.
     pub depths: SmallVec<[DepthStamp; 2]>,
     /// From the best price outward. No depth supplies a price past the last.
-    pub bid_bands: SmallVec<[OwnerBand; 2]>,
-    pub ask_bands: SmallVec<[OwnerBand; 2]>,
+    pub bid_bands: SmallVec<[OwnerBand; 3]>,
+    pub ask_bands: SmallVec<[OwnerBand; 3]>,
     /// The whole book, sent because a depth subscribed or resubscribed.
     pub is_full_snapshot: bool,
     /// The recorder's own periodic image of the book, stamped with its clock.
@@ -52,7 +56,7 @@ pub struct BookContent {
 
 impl BookContent {
     /// The depth that supplies `px`, or `None` when no synced depth reaches
-    /// it.
+    /// it or its band is [`NO_OWNER`].
     pub fn owner(&self, side: Side, px: f64) -> Option<DepthStamp> {
         let bits = px.to_bits();
         let band = match side {
@@ -139,6 +143,42 @@ mod tests {
         assert_eq!(depth(Side::Sell, 106.0), Some(50));
         assert_eq!(depth(Side::Sell, next_up(106.0)), None);
         assert_eq!(content.min_synced_depth_ts_ms(), Some(980));
+    }
+
+    /// A [`NO_OWNER`] band hides its prices from the band outside it.
+    #[test]
+    fn a_band_without_an_owner_is_a_hole() {
+        let band = |px: f64, depth| OwnerBand {
+            limit_px_bits: px.to_bits(),
+            depth,
+        };
+        let content = BookContent {
+            depths: smallvec![
+                DepthStamp {
+                    depth_id: 1000,
+                    seq: 8,
+                    content_ts_ms: 980
+                },
+                DepthStamp {
+                    depth_id: 1,
+                    seq: 9,
+                    content_ts_ms: 1_000
+                },
+            ],
+            bid_bands: smallvec![band(100.0, 1), band(98.0, NO_OWNER), band(90.0, 0)],
+            ask_bands: smallvec![band(101.0, 1), band(103.0, NO_OWNER), band(110.0, 0)],
+            ..BookContent::default()
+        };
+        assert!(!content.bid_bands.spilled() && !content.ask_bands.spilled());
+        let depth = |side, px| content.owner(side, px).map(|stamp| stamp.depth_id);
+        assert_eq!(depth(Side::Buy, 100.0), Some(1));
+        assert_eq!(depth(Side::Buy, 99.0), None);
+        assert_eq!(depth(Side::Buy, 98.0), None);
+        assert_eq!(depth(Side::Buy, next_down(98.0)), Some(1000));
+        assert_eq!(depth(Side::Sell, 101.0), Some(1));
+        assert_eq!(depth(Side::Sell, 103.0), None);
+        assert_eq!(depth(Side::Sell, next_up(103.0)), Some(1000));
+        assert_eq!(depth(Side::Sell, next_up(110.0)), None);
     }
 
     /// A depth holding fewer levels than it publishes covers its whole side.

@@ -175,6 +175,7 @@ impl CategoryApp {
             previous_final_update_id: data.previous_final_update_id,
             st: data.st,
             fast_depth: false,
+            match_ts_ms: self.category.book_match_ts_ms(data.transaction_time_ms),
             payload: BinancePayload::L2Update { changes },
         };
         self.handle_canonical_depth_diff_event(
@@ -249,6 +250,7 @@ impl CategoryApp {
             previous_final_update_id,
             st: data.st,
             fast_depth: true,
+            match_ts_ms: self.category.book_match_ts_ms(data.transaction_time_ms),
             payload: BinancePayload::L2Update { changes },
         };
         if admit == FastAdmit::Hold {
@@ -383,7 +385,8 @@ impl CategoryApp {
             snapshot.asks,
         );
         event.event_timestamp_ns = event_timestamp_ns;
-        market.append_event(event)?;
+        event.match_ts_ms = category.book_match_ts_ms(snapshot.transaction_time_ms);
+        market.append_rest_snapshot(event)?;
         let replayed = replay.len();
         for mut event in replay {
             event.received_timestamp_ns = accepted_ns;
@@ -515,6 +518,7 @@ fn snapshot_event(
         previous_final_update_id: None,
         st: None,
         fast_depth: false,
+        match_ts_ms: None,
         payload: BinancePayload::Snapshot { bids, asks },
     }
 }

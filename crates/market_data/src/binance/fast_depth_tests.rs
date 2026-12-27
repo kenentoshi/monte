@@ -74,6 +74,7 @@ impl Recorder {
                 ),
             ),
             book_state: BinanceBookState::default(),
+            snapshot_limit: 1_000,
             writer: BackgroundAvroWriter::spawn("test writer", "test-writer", Keep(rows.clone()))
                 .unwrap(),
         };

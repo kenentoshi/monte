@@ -16,10 +16,27 @@
 use crate::level_events::{Level, LevelChange};
 use crate::live_publish::{LiveBookLevel, LiveMarketDataUpdate, LiveSide};
 use crate::local_book::LocalBook;
+use monte_core::book_content::{BookContent, DepthStamp, NO_OWNER, OwnerBand};
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataUpdate};
 use monte_feed::{BookUpdate, FeedBookLevel, MultiLevelBookUpdate};
+use smallvec::{SmallVec, smallvec};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// [`DepthStamp::depth_id`] of the whole book: `@depth@100ms`, `@depth@0ms`
+/// and the REST snapshot, which share one sequence.
+pub(crate) const DEPTH_ID_BOOK: u16 = 1000;
+/// [`DepthStamp::depth_id`] of the top of book from `@bookTicker`.
+pub(crate) const DEPTH_ID_BBO: u16 = 1;
+
+/// Where each depth is in [`BookContent::depths`].
+const BOOK_IDX: u8 = 0;
+const BBO_IDX: u8 = 1;
+
+/// The update id (`u`) of the last frame applied to a depth, and its
+/// matching-engine time (`T`), in milliseconds, if it had one.
+type FrameStamp = (i64, Option<i64>);
 
 /// Map key for a `(side, price)` pair: `false` for `Buy`, `true` for `Sell`,
 /// paired with IEEE 754 price bits (positive finite prices order identically).
@@ -68,9 +85,119 @@ pub(crate) struct BinanceBookState {
     /// Prices modified by the active `Bbo` overlay since the last depth update
     /// that cleared `last_bbo`, mapped to their pre-BBO consumer size.
     bbo_touched: BTreeMap<PriceKey, f64>,
+    /// The last frame that changed the depth consumers hold; `None` once a
+    /// frame without a newer update id changed it.
+    book_stamp: Option<FrameStamp>,
+    /// The last accepted `Bbo`. Kept after depth catches up with it, so its
+    /// depth stays in [`BookContent::depths`], until the book is reseeded.
+    bbo_stamp: Option<FrameStamp>,
+    /// The outermost bid and ask of a REST snapshot cut off at its limit:
+    /// what lies past them is unknown.
+    bid_truncated_limit_bits: Option<u64>,
+    ask_truncated_limit_bits: Option<u64>,
 }
 
 impl BinanceBookState {
+    /// When the quantities consumers hold are from, or `None` when a frame
+    /// they came from has no update id or matching-engine time.
+    pub(crate) fn content(
+        &self,
+        is_full_snapshot: bool,
+        is_synthetic_image: bool,
+        is_depth_invalidation: bool,
+    ) -> Option<BookContent> {
+        if is_depth_invalidation {
+            return Some(BookContent {
+                is_depth_invalidation: true,
+                ..BookContent::default()
+            });
+        }
+        if !self.seeded {
+            return None;
+        }
+        let book = depth_stamp(DEPTH_ID_BOOK, self.book_stamp)?;
+        let bbo = depth_stamp(DEPTH_ID_BBO, self.bbo_stamp);
+        if self.last_bbo.is_some() && bbo.is_none() {
+            return None;
+        }
+        let mut depths: SmallVec<[DepthStamp; 2]> = smallvec![book];
+        depths.extend(bbo);
+        Some(BookContent {
+            depths,
+            bid_bands: self.owner_bands(Side::Buy),
+            ask_bands: self.owner_bands(Side::Sell),
+            is_full_snapshot,
+            is_synthetic_image,
+            is_depth_invalidation: false,
+        })
+    }
+
+    /// Which depth supplies each price of `side`. While a `Bbo` is ahead of
+    /// depth it supplies its price and better ones. Prices past it that
+    /// earlier `Bbo`s changed hold neither depth's quantity, so everything
+    /// out to the furthest of them has no owner.
+    fn owner_bands(&self, side: Side) -> SmallVec<[OwnerBand; 3]> {
+        let band = |limit_px_bits, depth| OwnerBand {
+            limit_px_bits,
+            depth,
+        };
+        let outer = match side {
+            Side::Buy => self.bid_truncated_limit_bits.unwrap_or(0),
+            Side::Sell => self.ask_truncated_limit_bits.unwrap_or(u64::MAX),
+        };
+        let Some(saved) = self.last_bbo else {
+            return smallvec![band(outer, BOOK_IDX)];
+        };
+        let (top, stale) = match side {
+            Side::Buy => {
+                let top = saved.bid_price.to_bits();
+                let mut stale = self.bbo_touched.range((false, 0)..(false, top));
+                (top, stale.next())
+            }
+            Side::Sell => {
+                let top = saved.ask_price.to_bits();
+                let mut stale = self.bbo_touched.range((true, top.saturating_add(1))..);
+                (top, stale.next_back())
+            }
+        };
+        let stale = stale.map(|(&(_, bits), _)| bits);
+        let mut bands: SmallVec<[OwnerBand; 3]> = smallvec![band(top, BBO_IDX)];
+        bands.extend(stale.map(|bits| band(bits, NO_OWNER)));
+        let reaches_further = stale.is_none_or(|bits| match side {
+            Side::Buy => outer < bits,
+            Side::Sell => outer > bits,
+        });
+        if reaches_further {
+            bands.push(band(outer, BOOK_IDX));
+        }
+        bands
+    }
+
+    fn clear_stamps(&mut self) {
+        self.book_stamp = None;
+        self.bbo_stamp = None;
+        self.bid_truncated_limit_bits = None;
+        self.ask_truncated_limit_bits = None;
+    }
+
+    /// Record where a snapshot cut off at `limit` levels a side ends.
+    fn set_truncated_limits(&mut self, limit: Option<u16>, bids: &[Level], asks: &[Level]) {
+        let is_cut = |levels: &[Level]| limit.is_some_and(|limit| levels.len() >= limit.into());
+        let bits = |level: &Level| level.price.to_bits();
+        self.bid_truncated_limit_bits = is_cut(bids).then(|| bids.iter().map(bits).min()).flatten();
+        self.ask_truncated_limit_bits = is_cut(asks).then(|| asks.iter().map(bits).max()).flatten();
+    }
+
+    /// Stamp a canonical diff applied with no overlay active. The book has
+    /// changed, so a diff that does not advance the update id leaves it
+    /// without a stamp.
+    fn stamp_plain_diff(&mut self, source_sequence: Option<i64>, match_ts_ms: Option<i64>) {
+        let previous = self.book_stamp.map(|(u, _)| u);
+        self.book_stamp = source_sequence
+            .filter(|&u| previous.is_none_or(|previous| u > previous))
+            .map(|u| (u, match_ts_ms));
+    }
+
     /// The raw canonical `@depth` book image, untouched by `@bookTicker` or
     /// `@depth@0ms` overlays, for archiving periodic minute snapshots.
     pub(crate) fn raw_book_image(&self) -> (Vec<Level>, Vec<Level>) {
@@ -80,7 +207,9 @@ impl BinanceBookState {
     /// Build a live minute-image `BookSnapshot` reflecting the current consumer
     /// book (`raw_book` overlaid with any active `@depth@0ms` / `@bookTicker`
     /// deltas) without mutating `raw_book` or clearing active overlays.
-    /// Valid feeds skip tagged images unless reseeding. The book timestamp
+    /// The image is tagged with the content of the book it repeats, which adds
+    /// no newer quantity. Valid feeds skip tagged images unless reseeding. The
+    /// book timestamp
     /// can predate a newer trade or BBO without triggering a venue snapshot warning.
     pub(crate) fn minute_image_live(
         &self,
@@ -94,9 +223,9 @@ impl BinanceBookState {
             feed_levels_slice(&bids),
             feed_levels_slice(&asks),
         );
-        vec![LiveMarketDataUpdate::Update(Box::new(
-            MarketDataUpdate::recorder_book_snapshot(snapshot),
-        ))]
+        let mut update = MarketDataUpdate::recorder_book_snapshot(snapshot);
+        update.header.book_content = self.content(false, true, false).map(Arc::new);
+        vec![LiveMarketDataUpdate::Update(Box::new(update))]
     }
 
     /// Whether any fast overlay (`@bookTicker` or `@depth@0ms`) is currently
@@ -134,9 +263,12 @@ impl BinanceBookState {
 
     /// Apply a `Snapshot` event (REST seed, archived minute image, partial-depth
     /// image, or empty gap marker) and return the normalized `(bids, asks)` to emit.
+    /// `snapshot_limit` is the most levels a side a REST seed can have.
     pub(crate) fn apply_snapshot(
         &mut self,
         source_sequence: Option<i64>,
+        match_ts_ms: Option<i64>,
+        snapshot_limit: Option<u16>,
         bids: &[Level],
         asks: &[Level],
     ) -> (Vec<Level>, Vec<Level>) {
@@ -148,6 +280,7 @@ impl BinanceBookState {
             self.last_bbo = None;
             self.overlaid.clear();
             self.bbo_touched.clear();
+            self.clear_stamps();
             return (Vec::new(), Vec::new());
         }
 
@@ -171,6 +304,8 @@ impl BinanceBookState {
         self.seeded = true;
         self.last_depth_update_id = source_sequence;
         self.last_fast_depth_update_id = None;
+        self.book_stamp = source_sequence.map(|u| (u, match_ts_ms));
+        self.set_truncated_limits(snapshot_limit, bids, asks);
 
         if let (Some(snap_u), Some(saved)) = (source_sequence, self.last_bbo)
             && snap_u < saved.update_id
@@ -179,6 +314,7 @@ impl BinanceBookState {
         }
 
         self.last_bbo = None;
+        self.bbo_stamp = None;
         self.overlaid.clear();
         self.bbo_touched.clear();
         (bids.to_vec(), asks.to_vec())
@@ -189,6 +325,7 @@ impl BinanceBookState {
     pub(crate) fn apply_l2_update(
         &mut self,
         source_sequence: Option<i64>,
+        match_ts_ms: Option<i64>,
         changes: &[LevelChange],
     ) -> Vec<LevelChange> {
         // Fast path: no active BBO or fast-depth overlay.
@@ -197,6 +334,7 @@ impl BinanceBookState {
             && self.overlaid.is_empty()
         {
             self.raw_book.apply(changes);
+            self.stamp_plain_diff(source_sequence, match_ts_ms);
             if let Some(u) = source_sequence {
                 self.last_depth_update_id =
                     Some(self.last_depth_update_id.map_or(u, |last| last.max(u)));
@@ -224,6 +362,10 @@ impl BinanceBookState {
         let caught_up_exact_fast =
             source_sequence.is_some() && source_sequence == self.last_fast_depth_update_id;
         self.last_fast_depth_update_id = None;
+        // A diff the fast path already delivered leaves its stamp in place.
+        if !caught_up_exact_fast {
+            self.book_stamp = source_sequence.map(|u| (u, match_ts_ms));
+        }
 
         // If a BBO overlay is still strictly ahead of this canonical diff,
         // emit only deeper levels (unless exact-fast already emitted them) and
@@ -297,6 +439,7 @@ impl BinanceBookState {
     pub(crate) fn apply_fast_l2_update(
         &mut self,
         source_sequence: i64,
+        match_ts_ms: Option<i64>,
         changes: &[LevelChange],
     ) -> Vec<LevelChange> {
         if !self.seeded {
@@ -310,6 +453,7 @@ impl BinanceBookState {
             return Vec::new();
         }
         self.last_fast_depth_update_id = Some(source_sequence);
+        self.book_stamp = Some((source_sequence, match_ts_ms));
 
         if let Some(saved) = self.last_bbo
             && source_sequence < saved.update_id
@@ -366,6 +510,7 @@ impl BinanceBookState {
     pub(crate) fn apply_bbo(
         &mut self,
         source_sequence: Option<i64>,
+        match_ts_ms: Option<i64>,
         bid_price: f64,
         bid_size: f64,
         ask_price: f64,
@@ -391,6 +536,11 @@ impl BinanceBookState {
                 ask_price,
                 ask_size,
             });
+            self.bbo_stamp = Some((u, match_ts_ms));
+        } else {
+            // The top has changed at an unknown point in the sequence.
+            self.book_stamp = None;
+            self.bbo_stamp = None;
         }
         deltas
     }
@@ -399,9 +549,10 @@ impl BinanceBookState {
     pub(crate) fn apply_fast_l2_update_live(
         &mut self,
         source_sequence: i64,
+        match_ts_ms: Option<i64>,
         changes: &[LevelChange],
     ) -> Vec<LiveMarketDataUpdate> {
-        let changes = self.apply_fast_l2_update(source_sequence, changes);
+        let changes = self.apply_fast_l2_update(source_sequence, match_ts_ms, changes);
         live_deltas(&changes)
     }
 
@@ -409,10 +560,13 @@ impl BinanceBookState {
     pub(crate) fn apply_snapshot_live(
         &mut self,
         source_sequence: Option<i64>,
+        match_ts_ms: Option<i64>,
+        snapshot_limit: Option<u16>,
         bids: &[Level],
         asks: &[Level],
     ) -> Vec<LiveMarketDataUpdate> {
-        let (bids, asks) = self.apply_snapshot(source_sequence, bids, asks);
+        let (bids, asks) =
+            self.apply_snapshot(source_sequence, match_ts_ms, snapshot_limit, bids, asks);
         vec![LiveMarketDataUpdate::BookSnapshot {
             bids: live_levels(&bids),
             asks: live_levels(&asks),
@@ -423,9 +577,10 @@ impl BinanceBookState {
     pub(crate) fn apply_l2_update_live(
         &mut self,
         source_sequence: Option<i64>,
+        match_ts_ms: Option<i64>,
         changes: &[LevelChange],
     ) -> Vec<LiveMarketDataUpdate> {
-        let changes = self.apply_l2_update(source_sequence, changes);
+        let changes = self.apply_l2_update(source_sequence, match_ts_ms, changes);
         live_deltas(&changes)
     }
 
@@ -433,12 +588,20 @@ impl BinanceBookState {
     pub(crate) fn apply_bbo_live(
         &mut self,
         source_sequence: Option<i64>,
+        match_ts_ms: Option<i64>,
         bid_price: f64,
         bid_size: f64,
         ask_price: f64,
         ask_size: f64,
     ) -> Vec<LiveMarketDataUpdate> {
-        let deltas = self.apply_bbo(source_sequence, bid_price, bid_size, ask_price, ask_size);
+        let deltas = self.apply_bbo(
+            source_sequence,
+            match_ts_ms,
+            bid_price,
+            bid_size,
+            ask_price,
+            ask_size,
+        );
         live_deltas(&deltas)
     }
 
@@ -459,6 +622,7 @@ impl BinanceBookState {
             self.last_bbo = None;
             self.overlaid.clear();
             self.bbo_touched.clear();
+            self.clear_stamps();
             return snapshot_replay_direct(timestamp, instrument, &[], &[]);
         }
 
@@ -480,10 +644,12 @@ impl BinanceBookState {
             self.last_bbo = None;
             self.overlaid.clear();
             self.bbo_touched.clear();
+            self.clear_stamps();
+            self.book_stamp = source_sequence.map(|u| (u, None));
             return snapshot_replay_direct(timestamp, instrument, bids, asks);
         }
 
-        let (bids, asks) = self.apply_snapshot(source_sequence, bids, asks);
+        let (bids, asks) = self.apply_snapshot(source_sequence, None, None, bids, asks);
         snapshot_replay_direct(timestamp, instrument, &bids, &asks)
     }
 
@@ -500,13 +666,14 @@ impl BinanceBookState {
             && self.overlaid.is_empty()
         {
             self.raw_book.apply(changes);
+            self.stamp_plain_diff(source_sequence, None);
             if let Some(u) = source_sequence {
                 self.last_depth_update_id =
                     Some(self.last_depth_update_id.map_or(u, |last| last.max(u)));
             }
             return deltas_replay_direct(timestamp, instrument, changes);
         }
-        let changes = self.apply_l2_update(source_sequence, changes);
+        let changes = self.apply_l2_update(source_sequence, None, changes);
         deltas_replay_direct(timestamp, instrument, &changes)
     }
 
@@ -518,7 +685,7 @@ impl BinanceBookState {
         source_sequence: i64,
         changes: &[LevelChange],
     ) -> Vec<MarketDataUpdate> {
-        let changes = self.apply_fast_l2_update(source_sequence, changes);
+        let changes = self.apply_fast_l2_update(source_sequence, None, changes);
         deltas_replay_direct(timestamp, instrument, &changes)
     }
 
@@ -533,7 +700,14 @@ impl BinanceBookState {
         ask_price: f64,
         ask_size: f64,
     ) -> Vec<MarketDataUpdate> {
-        let deltas = self.apply_bbo(source_sequence, bid_price, bid_size, ask_price, ask_size);
+        let deltas = self.apply_bbo(
+            source_sequence,
+            None,
+            bid_price,
+            bid_size,
+            ask_price,
+            ask_size,
+        );
         deltas_replay_direct(timestamp, instrument, &deltas)
     }
 
@@ -690,6 +864,17 @@ impl BinanceBookState {
     }
 }
 
+/// The stamp of a depth whose last frame had an update id and a
+/// matching-engine time.
+fn depth_stamp(depth_id: u16, frame: Option<FrameStamp>) -> Option<DepthStamp> {
+    let (update_id, match_ts_ms) = frame?;
+    Some(DepthStamp {
+        depth_id,
+        seq: u64::try_from(update_id).ok()?,
+        content_ts_ms: match_ts_ms?,
+    })
+}
+
 pub(crate) fn is_valid_bbo(bid_price: f64, bid_size: f64, ask_price: f64, ask_size: f64) -> bool {
     bid_price.is_finite()
         && bid_price > 0.0
@@ -766,6 +951,9 @@ fn feed_levels_slice(levels: &[Level]) -> Vec<FeedBookLevel> {
 }
 
 #[cfg(test)]
+mod content_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -784,25 +972,59 @@ mod tests {
     #[test]
     fn bbo_ignored_before_seed_and_when_stale_or_invalid() {
         let mut state = BinanceBookState::default();
-        assert!(state.apply_bbo(Some(10), 100.0, 2.0, 101.0, 3.0).is_empty());
+        assert!(
+            state
+                .apply_bbo(Some(10), None, 100.0, 2.0, 101.0, 3.0)
+                .is_empty()
+        );
 
         state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0), lvl(99.0, 4.0)],
             &[lvl(101.0, 6.0), lvl(102.0, 7.0)],
         );
-        assert!(state.apply_bbo(Some(100), 100.5, 1.0, 101.0, 6.0).is_empty());
-        assert!(state.apply_bbo(Some(99), 100.5, 1.0, 101.0, 6.0).is_empty());
-        assert!(state.apply_bbo(Some(101), 102.0, 1.0, 101.0, 1.0).is_empty());
-        assert!(state.apply_bbo(Some(101), 0.0, 1.0, 101.0, 1.0).is_empty());
-        assert!(state.apply_bbo(Some(101), 100.0, 0.0, 101.0, 1.0).is_empty());
         assert!(
             state
-                .apply_bbo(Some(101), f64::NAN, 1.0, 101.0, 1.0)
+                .apply_bbo(Some(100), None, 100.5, 1.0, 101.0, 6.0)
                 .is_empty()
         );
-        assert!(state.apply_bbo(Some(105), 100.0, 5.0, 101.0, 6.0).is_empty());
-        assert!(state.apply_bbo(Some(104), 100.5, 1.0, 101.0, 6.0).is_empty());
+        assert!(
+            state
+                .apply_bbo(Some(99), None, 100.5, 1.0, 101.0, 6.0)
+                .is_empty()
+        );
+        assert!(
+            state
+                .apply_bbo(Some(101), None, 102.0, 1.0, 101.0, 1.0)
+                .is_empty()
+        );
+        assert!(
+            state
+                .apply_bbo(Some(101), None, 0.0, 1.0, 101.0, 1.0)
+                .is_empty()
+        );
+        assert!(
+            state
+                .apply_bbo(Some(101), None, 100.0, 0.0, 101.0, 1.0)
+                .is_empty()
+        );
+        assert!(
+            state
+                .apply_bbo(Some(101), None, f64::NAN, 1.0, 101.0, 1.0)
+                .is_empty()
+        );
+        assert!(
+            state
+                .apply_bbo(Some(105), None, 100.0, 5.0, 101.0, 6.0)
+                .is_empty()
+        );
+        assert!(
+            state
+                .apply_bbo(Some(104), None, 100.5, 1.0, 101.0, 6.0)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -811,12 +1033,14 @@ mod tests {
         let mut consumer = LocalBook::default();
         let (bids, asks) = state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0), lvl(99.5, 3.0), lvl(99.0, 4.0)],
             &[lvl(101.0, 6.0), lvl(101.5, 2.0), lvl(102.0, 7.0)],
         );
         consumer.reset(&bids, &asks);
 
-        let deltas = state.apply_bbo(Some(105), 99.0, 8.0, 102.0, 9.0);
+        let deltas = state.apply_bbo(Some(105), None, 99.0, 8.0, 102.0, 9.0);
         apply_to_consumer(&mut consumer, &deltas);
         assert_eq!(
             consumer.image(),
@@ -837,18 +1061,21 @@ mod tests {
         let mut consumer = LocalBook::default();
         let (bids, asks) = state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0), lvl(98.0, 2.0)],
             &[lvl(101.0, 6.0), lvl(103.0, 3.0)],
         );
         consumer.reset(&bids, &asks);
 
-        let deltas = state.apply_bbo(Some(110), 99.0, 4.0, 102.0, 5.0);
+        let deltas = state.apply_bbo(Some(110), None, 99.0, 4.0, 102.0, 5.0);
         apply_to_consumer(&mut consumer, &deltas);
         assert_eq!(consumer.best_bid(), Some(99.0));
         assert_eq!(consumer.best_ask(), Some(102.0));
 
         let diff_out = state.apply_l2_update(
             Some(105),
+            None,
             &[
                 chg(Side::Buy, 100.5, 1.0),
                 chg(Side::Buy, 99.0, 99.0),
@@ -874,19 +1101,21 @@ mod tests {
         let mut consumer = LocalBook::default();
         let (bids, asks) = state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0), lvl(99.0, 4.0)],
             &[lvl(101.0, 6.0), lvl(102.0, 7.0)],
         );
         consumer.reset(&bids, &asks);
 
-        let d1 = state.apply_bbo(Some(102), 100.5, 2.0, 101.0, 9.0);
+        let d1 = state.apply_bbo(Some(102), None, 100.5, 2.0, 101.0, 9.0);
         apply_to_consumer(&mut consumer, &d1);
-        let d2 = state.apply_bbo(Some(104), 100.2, 1.0, 101.0, 9.0);
+        let d2 = state.apply_bbo(Some(104), None, 100.2, 1.0, 101.0, 9.0);
         apply_to_consumer(&mut consumer, &d2);
-        let d3 = state.apply_bbo(Some(106), 100.3, 3.0, 101.0, 9.0);
+        let d3 = state.apply_bbo(Some(106), None, 100.3, 3.0, 101.0, 9.0);
         apply_to_consumer(&mut consumer, &d3);
 
-        let diff_out = state.apply_l2_update(Some(110), &[chg(Side::Buy, 99.0, 10.0)]);
+        let diff_out = state.apply_l2_update(Some(110), None, &[chg(Side::Buy, 99.0, 10.0)]);
         apply_to_consumer(&mut consumer, &diff_out);
 
         assert!(!state.has_active_bbo());
@@ -900,11 +1129,19 @@ mod tests {
     #[test]
     fn older_snapshot_preserves_fresher_bbo_and_empty_snapshot_clears_overlay() {
         let mut state = BinanceBookState::default();
-        state.apply_snapshot(Some(100), &[lvl(100.0, 5.0)], &[lvl(101.0, 6.0)]);
-        let _ = state.apply_bbo(Some(110), 100.5, 2.0, 101.5, 3.0);
+        state.apply_snapshot(
+            Some(100),
+            None,
+            None,
+            &[lvl(100.0, 5.0)],
+            &[lvl(101.0, 6.0)],
+        );
+        let _ = state.apply_bbo(Some(110), None, 100.5, 2.0, 101.5, 3.0);
 
         let (bids, asks) = state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0), lvl(99.0, 4.0)],
             &[lvl(101.0, 6.0), lvl(102.0, 7.0)],
         );
@@ -915,10 +1152,14 @@ mod tests {
         assert_eq!(asks, vec![lvl(101.5, 3.0), lvl(102.0, 7.0)]);
         assert!(state.has_active_bbo());
 
-        let (bids, asks) = state.apply_snapshot(None, &[], &[]);
+        let (bids, asks) = state.apply_snapshot(None, None, None, &[], &[]);
         assert!(bids.is_empty() && asks.is_empty());
         assert!(!state.has_active_bbo());
-        assert!(state.apply_bbo(Some(120), 100.5, 2.0, 101.5, 3.0).is_empty());
+        assert!(
+            state
+                .apply_bbo(Some(120), None, 100.5, 2.0, 101.5, 3.0)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -927,6 +1168,8 @@ mod tests {
         let mut consumer = LocalBook::default();
         let (bids, asks) = state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0), lvl(99.0, 4.0)],
             &[lvl(101.0, 6.0), lvl(102.0, 7.0)],
         );
@@ -934,6 +1177,7 @@ mod tests {
 
         let fast1 = state.apply_fast_l2_update(
             103,
+            None,
             &[chg(Side::Buy, 100.5, 2.0), chg(Side::Buy, 99.0, 8.0)],
         );
         apply_to_consumer(&mut consumer, &fast1);
@@ -941,20 +1185,25 @@ mod tests {
         assert_eq!(consumer.size_at(Side::Buy, 99.0), 8.0);
         assert_eq!(state.raw_book_image().0[0], lvl(100.0, 5.0));
 
-        assert!(state.apply_bbo(Some(102), 100.6, 1.0, 101.0, 6.0).is_empty());
-        let bbo = state.apply_bbo(Some(105), 100.6, 1.0, 101.0, 6.0);
+        assert!(
+            state
+                .apply_bbo(Some(102), None, 100.6, 1.0, 101.0, 6.0)
+                .is_empty()
+        );
+        let bbo = state.apply_bbo(Some(105), None, 100.6, 1.0, 101.0, 6.0);
         apply_to_consumer(&mut consumer, &bbo);
         assert_eq!(consumer.best_bid(), Some(100.6));
 
         let fast2 = state.apply_fast_l2_update(
             104,
+            None,
             &[chg(Side::Buy, 100.6, 99.0), chg(Side::Buy, 99.0, 9.0)],
         );
         apply_to_consumer(&mut consumer, &fast2);
         assert_eq!(consumer.size_at(Side::Buy, 100.6), 1.0);
         assert_eq!(consumer.size_at(Side::Buy, 99.0), 9.0);
 
-        let canonical = state.apply_l2_update(Some(110), &[chg(Side::Buy, 99.0, 9.0)]);
+        let canonical = state.apply_l2_update(Some(110), None, &[chg(Side::Buy, 99.0, 9.0)]);
         apply_to_consumer(&mut consumer, &canonical);
         assert!(!state.has_active_overlay());
         assert_eq!(
@@ -970,15 +1219,17 @@ mod tests {
         let mut consumer = LocalBook::default();
         let (bids, asks) = state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0)],
             &[lvl(101.0, 6.0)],
         );
         consumer.reset(&bids, &asks);
 
-        let fast = state.apply_fast_l2_update(108, &[chg(Side::Buy, 100.0, 9.0)]);
+        let fast = state.apply_fast_l2_update(108, None, &[chg(Side::Buy, 100.0, 9.0)]);
         apply_to_consumer(&mut consumer, &fast);
 
-        let canonical = state.apply_l2_update(Some(108), &[chg(Side::Buy, 100.0, 9.0)]);
+        let canonical = state.apply_l2_update(Some(108), None, &[chg(Side::Buy, 100.0, 9.0)]);
         assert!(
             canonical.is_empty(),
             "expected no redundant deltas, got {canonical:?}"
@@ -992,11 +1243,13 @@ mod tests {
         let mut state = BinanceBookState::default();
         state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0), lvl(99.0, 4.0)],
             &[lvl(101.0, 6.0)],
         );
-        let _ = state.apply_fast_l2_update(105, &[chg(Side::Buy, 99.0, 8.0)]);
-        let _ = state.apply_bbo(Some(108), 100.5, 2.0, 101.0, 6.0);
+        let _ = state.apply_fast_l2_update(105, None, &[chg(Side::Buy, 99.0, 8.0)]);
+        let _ = state.apply_bbo(Some(108), None, 100.5, 2.0, 101.0, 6.0);
 
         // Live minute image must reflect fast depth (99.0 -> 8.0) + BBO (100.5 -> 2.0)
         // without clearing either overlay.
@@ -1024,7 +1277,7 @@ mod tests {
         // Replaying an archived canonical minute snapshot (u=100 < fast_u=105)
         // must also preserve the active overlays rather than reverting.
         let (raw_bids, raw_asks) = state.raw_book_image();
-        let (bids, _) = state.apply_snapshot(Some(100), &raw_bids, &raw_asks);
+        let (bids, _) = state.apply_snapshot(Some(100), None, None, &raw_bids, &raw_asks);
         assert_eq!(bids[0], lvl(100.5, 2.0));
         assert_eq!(bids[2], lvl(99.0, 8.0));
         assert!(state.has_active_overlay());
@@ -1036,28 +1289,34 @@ mod tests {
         let mut consumer = LocalBook::default();
         let (bids, asks) = state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0)],
             &[lvl(101.0, 6.0)],
         );
         consumer.reset(&bids, &asks);
 
         // No-op BBO at u=110 sets last_bbo without adding overlaid entries.
-        assert!(state.apply_bbo(Some(110), 100.0, 5.0, 101.0, 6.0).is_empty());
+        assert!(
+            state
+                .apply_bbo(Some(110), None, 100.0, 5.0, 101.0, 6.0)
+                .is_empty()
+        );
         // Shadowed @depth@0ms at u=105 and canonical @depth@100ms at u=105 touch 100.0 -> 9.0.
         assert!(
             state
-                .apply_fast_l2_update(105, &[chg(Side::Buy, 100.0, 9.0)])
+                .apply_fast_l2_update(105, None, &[chg(Side::Buy, 100.0, 9.0)])
                 .is_empty()
         );
         assert!(
             state
-                .apply_l2_update(Some(105), &[chg(Side::Buy, 100.0, 9.0)])
+                .apply_l2_update(Some(105), None, &[chg(Side::Buy, 100.0, 9.0)])
                 .is_empty()
         );
         assert_eq!(consumer.size_at(Side::Buy, 100.0), 5.0);
 
         // Canonical catch-up at u=115 omits 100.0; reconciliation must bring consumer to 9.0.
-        let out = state.apply_l2_update(Some(115), &[chg(Side::Buy, 99.0, 1.0)]);
+        let out = state.apply_l2_update(Some(115), None, &[chg(Side::Buy, 99.0, 1.0)]);
         apply_to_consumer(&mut consumer, &out);
         assert_eq!(consumer.image(), state.raw_book_image());
         assert_eq!(consumer.size_at(Side::Buy, 100.0), 9.0);
@@ -1069,18 +1328,20 @@ mod tests {
         let mut consumer = LocalBook::default();
         let (bids, asks) = state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0)],
             &[lvl(101.0, 6.0)],
         );
         consumer.reset(&bids, &asks);
 
         // Transient BBO at u=103 posts Buy 100.5 @ 2.0.
-        let bbo = state.apply_bbo(Some(103), 100.5, 2.0, 101.0, 6.0);
+        let bbo = state.apply_bbo(Some(103), None, 100.5, 2.0, 101.0, 6.0);
         apply_to_consumer(&mut consumer, &bbo);
         assert_eq!(consumer.best_bid(), Some(100.5));
 
         // Fast @depth@0ms at u=104 omits net-unchanged 100.5 (which cancelled) and updates ask.
-        let fast = state.apply_fast_l2_update(104, &[chg(Side::Sell, 101.0, 7.0)]);
+        let fast = state.apply_fast_l2_update(104, None, &[chg(Side::Sell, 101.0, 7.0)]);
         apply_to_consumer(&mut consumer, &fast);
         assert!(!state.has_active_bbo());
         assert_eq!(
@@ -1100,19 +1361,21 @@ mod tests {
         let mut consumer = LocalBook::default();
         let (bids, asks) = state.apply_snapshot(
             Some(100),
+            None,
+            None,
             &[lvl(100.0, 5.0), lvl(99.0, 3.0)],
             &[lvl(101.0, 6.0)],
         );
         consumer.reset(&bids, &asks);
 
-        let bbo = state.apply_bbo(Some(103), 99.0, 4.0, 101.0, 6.0);
+        let bbo = state.apply_bbo(Some(103), None, 99.0, 4.0, 101.0, 6.0);
         apply_to_consumer(&mut consumer, &bbo);
         assert!(
             state
-                .apply_fast_l2_update(102, &[chg(Side::Buy, 100.0, 0.0)])
+                .apply_fast_l2_update(102, None, &[chg(Side::Buy, 100.0, 0.0)])
                 .is_empty()
         );
-        let catchup = state.apply_fast_l2_update(103, &[chg(Side::Buy, 99.0, 4.0)]);
+        let catchup = state.apply_fast_l2_update(103, None, &[chg(Side::Buy, 99.0, 4.0)]);
         apply_to_consumer(&mut consumer, &catchup);
         assert_eq!(consumer.size_at(Side::Buy, 100.0), 0.0);
         assert_eq!(consumer.best_bid(), Some(99.0));
@@ -1121,17 +1384,23 @@ mod tests {
         // catch-up @depth@0ms updates ask only and must NOT delete live best bid 100.5.
         let mut state = BinanceBookState::default();
         let mut consumer = LocalBook::default();
-        let (bids, asks) = state.apply_snapshot(Some(100), &[lvl(100.0, 5.0)], &[lvl(101.0, 6.0)]);
+        let (bids, asks) = state.apply_snapshot(
+            Some(100),
+            None,
+            None,
+            &[lvl(100.0, 5.0)],
+            &[lvl(101.0, 6.0)],
+        );
         consumer.reset(&bids, &asks);
 
-        let bbo = state.apply_bbo(Some(103), 100.5, 2.0, 101.0, 6.0);
+        let bbo = state.apply_bbo(Some(103), None, 100.5, 2.0, 101.0, 6.0);
         apply_to_consumer(&mut consumer, &bbo);
         assert!(
             state
-                .apply_fast_l2_update(102, &[chg(Side::Buy, 100.5, 2.0)])
+                .apply_fast_l2_update(102, None, &[chg(Side::Buy, 100.5, 2.0)])
                 .is_empty()
         );
-        let catchup = state.apply_fast_l2_update(103, &[chg(Side::Sell, 101.0, 7.0)]);
+        let catchup = state.apply_fast_l2_update(103, None, &[chg(Side::Sell, 101.0, 7.0)]);
         apply_to_consumer(&mut consumer, &catchup);
         assert_eq!(consumer.best_bid(), Some(100.5));
         assert_eq!(consumer.size_at(Side::Buy, 100.5), 2.0);

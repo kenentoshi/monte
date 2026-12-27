@@ -2,7 +2,7 @@
 //! directly. Tests through the recorder and the wire are in `monte-runtime`.
 
 use super::*;
-use crate::book_content::{DepthStamp, OwnerBand};
+use crate::book_content::{DepthStamp, NO_OWNER, OwnerBand};
 use smallvec::smallvec;
 
 const PX: f64 = 100.0;
@@ -132,6 +132,21 @@ impl Rig {
 
     fn quality(&self) -> QueueQuality {
         self.tracker.quality(&root()).unwrap()
+    }
+
+    /// The counters without those of how much was looked at: what remains is
+    /// zero unless something was wrong or matched.
+    fn findings(&self) -> QueueCounters {
+        QueueCounters {
+            tracked_orders_total: 0,
+            bounded_entries_buy_total: 0,
+            bounded_entries_sell_total: 0,
+            settled_windows_total: 0,
+            bounded_rows_total: 0,
+            unowned_rows_total: 0,
+            recovered_restarts_total: 0,
+            ..self.tracker.counters()
+        }
     }
 }
 
@@ -318,7 +333,7 @@ fn a_partial_fill_leaves_the_bound_at_or_above_zero() {
         rig.quiet(1_020);
         assert_eq!(rig.upper(), Some(0.0));
         rig.wait(3_000);
-        assert_eq!(rig.tracker.counters(), QueueCounters::default());
+        assert_eq!(rig.findings(), QueueCounters::default());
     }
     // First seen after the fill, the level holds 0.25 of ours.
     let mut rig = Rig::accepted(1_000);
@@ -467,7 +482,7 @@ fn a_refused_amendment_explains_an_empty_level() {
     rig.frame(1_010, 0.0);
     rig.tracker.on_amend_rejected(&root());
     rig.tracker.on_removed(&root());
-    assert_eq!(rig.tracker.counters(), QueueCounters::default());
+    assert_eq!(rig.findings(), QueueCounters::default());
 }
 
 /// T-62: two amendments in a row use one slot, and undo in turn.
@@ -705,4 +720,180 @@ fn a_computed_price_meets_the_venues() {
     for px in [0.000_012_34, 1.0, 5_000.1, 123_456.789] {
         assert_eq!(venue_price(px), px);
     }
+}
+
+/// Without a public trade no window has put the bound to the test, however
+/// many packets and frames went by.
+#[test]
+fn a_window_without_a_trade_is_not_settled() {
+    let mut rig = Rig::accepted(1_000);
+    rig.frame(1_001, 11.0);
+    for _ in 0..1_000 {
+        rig.wait(1);
+    }
+    for ts_ms in 1_002..1_102 {
+        rig.frame(ts_ms, 11.0);
+    }
+    let counters = rig.tracker.counters();
+    assert_eq!(counters.settled_windows_total, 0);
+    assert_eq!(counters.bounded_entries_buy_total, 1);
+    assert_eq!(counters.bounded_entries_sell_total, 0);
+    assert_eq!(counters.bounded_rows_total, 101);
+}
+
+/// A window is settled by the later frame that ends it, once.
+#[test]
+fn a_window_with_a_trade_is_settled_once() {
+    let mut rig = Rig::accepted(1_000);
+    rig.frame(1_001, 11.0);
+    rig.trade(1, 1_005, 2.0);
+    rig.frame(1_001, 11.0);
+    assert_eq!(
+        rig.tracker.counters().settled_windows_total,
+        0,
+        "a frame no later than the last ends no window"
+    );
+    rig.frame(1_010, 9.0);
+    for _ in 0..100 {
+        rig.wait(1);
+    }
+    rig.quiet(1_011);
+    assert_eq!(rig.tracker.counters().settled_windows_total, 1);
+    assert_eq!(rig.tracker.counters().upper_breach_total, 0);
+}
+
+/// A window whose trade has no venue time was not judged.
+#[test]
+fn a_voided_window_is_not_settled() {
+    let mut rig = Rig::accepted(1_000);
+    rig.frame(1_001, 11.0);
+    rig.trade(1, 1_005, 2.0);
+    rig.packet().on_trade(Some(2), PX, 1.0, Side::Sell, None);
+    rig.frame(1_010, 8.0);
+    assert_eq!(rig.tracker.counters().settled_windows_total, 0);
+    assert_eq!(rig.tracker.counters().void_missing_trade_ts_total, 1);
+}
+
+/// An order filled within a window ends it with nothing left to explain. One
+/// canceled may have left the level before the trades did.
+#[test]
+fn a_fill_settles_the_open_window_and_a_cancel_does_not() {
+    for filled in [true, false] {
+        let mut rig = Rig::accepted(1_000);
+        rig.frame(1_001, 3.0);
+        rig.trade(1, 1_005, 2.0);
+        if filled {
+            rig.tracker.on_own_fill(&root(), 1.0, Some(1_005), 0.0, 0.0);
+        } else {
+            rig.tracker.on_own_qty_changed(&root(), 1.0, 0.0);
+        }
+        rig.tracker.on_removed(&root());
+        let counters = rig.tracker.counters();
+        assert_eq!(counters.settled_windows_total, u64::from(filled));
+    }
+}
+
+/// Orders at prices no depth has are never judged, and count as such.
+#[test]
+fn orders_without_an_owner_are_only_counted_as_unowned() {
+    let mut tracker = QueueTracker::new(STEP);
+    for index in 0..50_u32 {
+        let id = InternalOrderId::from(format!("order-{index}"));
+        let side = if index % 2 == 0 {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        tracker.on_submit(id.clone(), side, PX, 1.0, 0);
+        tracker.on_accepted(&id, 1_000);
+    }
+    let mut content = content(None, Some((1, 1_001)));
+    content.bid_bands[0].depth = NO_OWNER;
+    for seq in 1..=10 {
+        tracker.on_packet(seq * MS);
+        content.depths[0].seq = seq;
+        content.depths[0].content_ts_ms = 1_000 + seq as i64;
+        let levels = Levels(vec![(Side::Buy, PX, 5.0), (Side::Sell, PX, 5.0)]);
+        tracker.on_book_row(Some(&content), BookRowChange::Delta(&levels));
+        let ms = Some(1_000 + seq as i64);
+        tracker.on_trade(Some(seq), PX, 9.0, Side::Sell, ms);
+    }
+    tracker.on_packet(10 * CONFIRM_NS);
+    assert_eq!(
+        tracker.counters(),
+        QueueCounters {
+            tracked_orders_total: 16,
+            untracked_total: 34,
+            unowned_rows_total: 160,
+            ..QueueCounters::default()
+        }
+    );
+    assert!(tracker.snapshot().bounded_entries_by_depth.is_empty());
+}
+
+/// Only an order that a snapshot brought back counts as recovered, and only
+/// once the book bounds it again.
+#[test]
+fn a_reseeded_order_counts_as_recovered_once_it_is_bounded() {
+    let mut tracker = QueueTracker::new(STEP);
+    let first = BookContent {
+        is_full_snapshot: true,
+        ..content(None, Some((1, 900)))
+    };
+    let levels = Levels(vec![(Side::Buy, PX, 10.0)]);
+    tracker.on_packet(MS);
+    tracker.on_book_row(Some(&first), BookRowChange::Snapshot(&levels));
+    assert_eq!(tracker.counters(), QueueCounters::default());
+
+    let mut rig = Rig { tracker, now: MS };
+    rig.tracker.on_submit(root(), Side::Buy, PX, 1.0, rig.now);
+    rig.tracker.on_accepted(&root(), 1_000);
+    rig.frame(1_001, 11.0);
+    let cleared = BookContent {
+        is_depth_invalidation: true,
+        ..BookContent::default()
+    };
+    rig.packet()
+        .on_book_row(Some(&cleared), BookRowChange::Snapshot(&Levels::default()));
+    assert_eq!(rig.quality(), QueueQuality::Stale);
+    assert_eq!(rig.tracker.counters().recovered_restarts_total, 0);
+
+    // A snapshot from before the order entered bounds nothing yet.
+    rig.whole_book(1_000, 9.0);
+    assert_eq!(rig.quality(), QueueQuality::AwaitingBook);
+    assert_eq!(rig.tracker.counters().recovered_restarts_total, 0);
+    rig.whole_book(1_010, 9.0);
+    assert_eq!(rig.upper(), Some(8.0));
+    assert_eq!(rig.tracker.counters().recovered_restarts_total, 1);
+    rig.whole_book(1_020, 8.0);
+    let counters = rig.tracker.counters();
+    assert_eq!(counters.recovered_restarts_total, 1);
+    assert_eq!(counters.bounded_entries_buy_total, 2);
+}
+
+/// What the tracker says of itself names the depth each bound came from, and
+/// survives being written out and read back.
+#[test]
+fn a_snapshot_counts_bounds_by_depth_and_side() {
+    let mut rig = Rig::accepted(1_000);
+    rig.tracker
+        .on_submit(InternalOrderId::from("ask"), Side::Sell, 101.0, 1.0, 0);
+    rig.tracker
+        .on_accepted(&InternalOrderId::from("ask"), 1_000);
+    let mut both = content(Some((7, 1_002, PX)), Some((5, 1_001)));
+    both.ask_bands.push(OwnerBand {
+        limit_px_bits: u64::MAX,
+        depth: 1,
+    });
+    rig.row(&both, &[(Side::Buy, PX, 3.0), (Side::Sell, 101.0, 4.0)]);
+    let snapshot = rig.tracker.snapshot();
+    assert_eq!(snapshot.bounded_entries_by_depth[..], [(1, 1), (50, 1)]);
+    assert_eq!(snapshot.counters.bounded_entries_buy_total, 1);
+    assert_eq!(snapshot.counters.bounded_entries_sell_total, 1);
+    assert!(!snapshot.upper_disabled && !snapshot.trades_disabled);
+    let text = serde_json::to_string(&snapshot).unwrap();
+    assert_eq!(
+        serde_json::from_str::<QueueTrackerSnapshot>(&text).unwrap(),
+        snapshot
+    );
 }

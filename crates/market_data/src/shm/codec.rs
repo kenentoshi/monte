@@ -27,6 +27,7 @@ use monte_feed::{
     OwnerBand, ScalarUpdate, TradeUpdate,
 };
 use smallvec::SmallVec;
+use std::sync::Arc;
 
 /// The bytes before the content rows.
 pub(super) const ENVELOPE_HEADER_BYTES: usize = 56;
@@ -555,7 +556,7 @@ fn decode_with(
     let mut rows = ContentRows::with_capacity(usize::from(row_count));
     for _ in 0..row_count {
         let (from, to) = (input.u32()?, input.u32()?);
-        rows.push((from, to, Some(Box::new(input.content()?))));
+        rows.push((from, to, Some(Arc::new(input.content()?))));
     }
     let mut builder = Builder {
         identity,
@@ -608,7 +609,7 @@ fn decode_with(
 }
 
 /// `(from, to, content)`, whose content the update it describes takes.
-type ContentRows = SmallVec<[(u32, u32, Option<Box<BookContent>>); 4]>;
+type ContentRows = SmallVec<[(u32, u32, Option<Arc<BookContent>>); 4]>;
 
 /// Builds the updates of one envelope the way `live_consume` does: a run of
 /// deltas is one level batch, and anything else ends the run.
@@ -725,7 +726,7 @@ impl Builder<'_> {
 
     /// The content of the updates from `from` up to `to`, if a row describes
     /// exactly those.
-    fn content(&mut self, from: usize, to: usize) -> Option<Box<BookContent>> {
+    fn content(&mut self, from: usize, to: usize) -> Option<Arc<BookContent>> {
         let index = self
             .rows
             .binary_search_by_key(&from, |row| row.0 as usize)
@@ -819,7 +820,7 @@ impl Input<'_> {
         })
     }
 
-    fn bands(&mut self) -> Result<SmallVec<[OwnerBand; 2]>> {
+    fn bands(&mut self) -> Result<SmallVec<[OwnerBand; 3]>> {
         (0..self.u8()?)
             .map(|_| {
                 Ok(OwnerBand {
@@ -927,7 +928,7 @@ impl Input<'_> {
         );
         header.venue_timestamp_ns = self.u64_if(flags & HAS_HEADER_VENUE_TS != 0)?;
         if flags & SNAPSHOT_HAS_CONTENT != 0 {
-            header.book_content = Some(Box::new(self.content()?));
+            header.book_content = Some(Arc::new(self.content()?));
         }
         let (bids, asks) = self.sides(flags & SNAPSHOT_HAS_ORDER_COUNTS != 0)?;
         let snapshot = BookSnapshot::new(timestamp_ns, identity.instrument.clone(), bids, asks);

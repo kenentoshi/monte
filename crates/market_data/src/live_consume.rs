@@ -12,6 +12,7 @@ use serde_json::Value as JsonValue;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod canonical;
@@ -1149,7 +1150,7 @@ fn flush_pending_book_updates(
     instrument: InstrumentId,
     timestamp_ns: Timestamp,
     seq_meta: Option<(Option<u64>, Option<Timestamp>)>,
-    content: impl FnOnce(usize) -> Option<Box<BookContent>>,
+    content: impl FnOnce(usize) -> Option<Arc<BookContent>>,
 ) {
     if pending_book_updates.is_empty() {
         return;

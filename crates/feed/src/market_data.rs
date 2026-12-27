@@ -10,6 +10,7 @@ use crate::{
     ScalarUpdate, TradeUpdate,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BookSnapshot {
@@ -142,7 +143,7 @@ pub struct MarketUpdateHeader {
     /// several depths. `None` for any other venue, for a recorder from before
     /// it was published, and in replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub book_content: Option<Box<BookContent>>,
+    pub book_content: Option<Arc<BookContent>>,
 }
 
 impl MarketUpdateHeader {

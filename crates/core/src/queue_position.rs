@@ -32,7 +32,7 @@ mod early_match;
 mod slot;
 
 use early_match::EarlyMatches;
-use slot::{Settled, Slot};
+use slot::{Settled, Slot, SlotRowOutcome};
 
 /// Orders tracked on each side. A further order gets no estimate rather than
 /// displacing an older one.
@@ -123,8 +123,10 @@ impl<'a> BookRowChange<'a> {
 }
 
 /// What a tracker has counted since it was created.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueCounters {
+    /// Orders given a slot.
+    pub tracked_orders_total: u64,
     /// Orders not tracked because their side was full.
     pub untracked_total: u64,
     /// Rows ignored because a depth's sequence or content time went back.
@@ -145,6 +147,29 @@ pub struct QueueCounters {
     pub upper_breach_void_total: u64,
     /// and those of them void because a trade had no venue time.
     pub void_missing_trade_ts_total: u64,
+    /// Times an order without a bound got one, by the order's side.
+    pub bounded_entries_buy_total: u64,
+    pub bounded_entries_sell_total: u64,
+    /// Breach windows that held a trade and ended with nothing to void them:
+    /// the sample that a zero in `upper_breach_total` rests on.
+    pub settled_windows_total: u64,
+    /// Rows after which an order was `Bounded`, over all orders,
+    pub bounded_rows_total: u64,
+    /// and rows in which no depth had the order's price.
+    pub unowned_rows_total: u64,
+    /// Orders that lost their bound to a gap in the book and got one again
+    /// from a whole-book snapshot.
+    pub recovered_restarts_total: u64,
+}
+
+/// What a tracker has to say about itself, as of one moment.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueTrackerSnapshot {
+    pub counters: QueueCounters,
+    /// How often each depth gave an order without a bound one.
+    pub bounded_entries_by_depth: SmallVec<[(u16, u64); 4]>,
+    pub upper_disabled: bool,
+    pub trades_disabled: bool,
 }
 
 /// The last frame seen from one depth.
@@ -189,6 +214,7 @@ pub struct QueueTracker {
     trades_seen: VecDeque<(u64, TradeKey)>,
     early_matches: EarlyMatches,
     counters: QueueCounters,
+    bounded_entries_by_depth: SmallVec<[(u16, u64); 4]>,
     upper_disabled: bool,
     trades_disabled: bool,
 }
@@ -206,6 +232,7 @@ impl QueueTracker {
             trades_seen: VecDeque::with_capacity(REMEMBERED_TRADES),
             early_matches: EarlyMatches::default(),
             counters: QueueCounters::default(),
+            bounded_entries_by_depth: SmallVec::new(),
             upper_disabled: false,
             trades_disabled: false,
         }
@@ -213,6 +240,16 @@ impl QueueTracker {
 
     pub fn counters(&self) -> QueueCounters {
         self.counters
+    }
+
+    /// Allocates nothing while no more than four depths feed the book.
+    pub fn snapshot(&self) -> QueueTrackerSnapshot {
+        QueueTrackerSnapshot {
+            counters: self.counters,
+            bounded_entries_by_depth: self.bounded_entries_by_depth.clone(),
+            upper_disabled: self.upper_disabled,
+            trades_disabled: self.trades_disabled,
+        }
     }
 
     /// Whether a contradiction has withdrawn the instrument's estimates.
@@ -265,6 +302,7 @@ impl QueueTracker {
             return;
         }
         self.slots.push(Slot::new(id, side, venue_price(px), own));
+        self.counters.tracked_orders_total += 1;
     }
 
     /// The venue reported when the order entered the book: `createdTime` of a
@@ -422,8 +460,9 @@ impl QueueTracker {
             restarts,
             use_trades: !self.trades_disabled,
         };
-        for slot in &mut self.slots {
-            slot.on_row(&row);
+        for index in 0..self.slots.len() {
+            let outcome = self.slots[index].on_row(&row);
+            self.count_row(self.slots[index].side, outcome);
         }
     }
 
@@ -558,7 +597,28 @@ impl QueueTracker {
         }
     }
 
+    fn count_row(&mut self, side: Side, outcome: SlotRowOutcome) {
+        let counters = &mut self.counters;
+        counters.settled_windows_total += u64::from(outcome.settled_window);
+        counters.bounded_rows_total += u64::from(outcome.row_bounded);
+        counters.unowned_rows_total += u64::from(outcome.row_unowned);
+        counters.recovered_restarts_total += u64::from(outcome.recovered_from_stale);
+        let Some(depth_id) = outcome.entered_bounded_depth else {
+            return;
+        };
+        match side {
+            Side::Buy => counters.bounded_entries_buy_total += 1,
+            Side::Sell => counters.bounded_entries_sell_total += 1,
+        }
+        let by_depth = &mut self.bounded_entries_by_depth;
+        match by_depth.iter_mut().find(|(id, _)| *id == depth_id) {
+            Some((_, entries)) => *entries += 1,
+            None => by_depth.push((depth_id, 1)),
+        }
+    }
+
     fn count(&mut self, settled: Settled) {
+        self.counters.settled_windows_total += u64::from(settled.settled_window);
         self.counters.upper_breach_void_total += u64::from(settled.void);
         if settled.breach {
             self.counters.upper_breach_total += 1;

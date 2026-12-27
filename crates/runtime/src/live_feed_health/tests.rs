@@ -780,7 +780,7 @@ fn row_snapshot(instrument: &str, ts_ns: u64, content: Option<BookContent>) -> M
         vec![FeedBookLevel::aggregate(10.0, 5.0)],
         vec![FeedBookLevel::aggregate(11.0, 5.0)],
     ));
-    update.header.book_content = content.map(Box::new);
+    update.header.book_content = content.map(std::sync::Arc::new);
     MarketDataPacket::single(update)
 }
 
@@ -831,6 +831,21 @@ fn an_overrun_holds_the_feed_until_a_whole_book_arrives() {
                     Vec::<FeedBookLevel>::new(),
                 );
                 Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(empty)))
+            }),
+        ),
+        (
+            "an empty snapshot that voids every depth",
+            false,
+            Box::new(move |ts| {
+                let empty = BookSnapshot::new(
+                    ts,
+                    InstrumentId::from(OKX),
+                    Vec::<FeedBookLevel>::new(),
+                    Vec::<FeedBookLevel>::new(),
+                );
+                let mut update = MarketDataUpdate::book_snapshot(empty);
+                update.header.book_content = flags(false, false, true).map(std::sync::Arc::new);
+                Some(MarketDataPacket::single(update))
             }),
         ),
         (

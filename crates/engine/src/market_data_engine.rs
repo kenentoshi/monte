@@ -1217,6 +1217,7 @@ impl MarketDataEngine {
         let level_updates_seed = existing.level_updates_seed();
         let level_updates_to_seed = existing.level_updates_to_seed();
         let seed_on_scalar = existing.seed_on_scalar();
+        let previous_content = existing.last_book_content().cloned();
         let scalars = std::mem::take(existing.scalars_mut());
         let mut feed = Feed::from_levels(instrument.clone(), snapshot.bids, snapshot.asks)
             .with_curves(snapshot.curves.as_deref())
@@ -1230,6 +1231,10 @@ impl MarketDataEngine {
         if seeded {
             feed = feed.with_last_book_timestamp(Some(timestamp));
         }
+        feed.set_book_content_from(
+            previous_content,
+            header.and_then(|header| header.book_content.as_ref()),
+        );
         self.signal_graph.apply_feed_subscriptions(&mut feed);
         #[cfg(feature = "profiling")]
         if let Some(mutate_start) = mutate_start {
@@ -2289,8 +2294,10 @@ mod now_ns_tests {
 #[cfg(test)]
 mod feed_index_tests {
     use super::*;
-    use monte_feed::FeedBookLevel;
+    use monte_core::Side;
+    use monte_feed::{BookContent, BookUpdate, DepthStamp, FeedBookLevel, MultiLevelBookUpdate};
     use serde_json::json;
+    use std::sync::Arc;
 
     const COINBASE: &str = "COINBASE.ETHUSD";
     const OKX: &str = "OKX.ETHUSDT";
@@ -2388,6 +2395,95 @@ mod feed_index_tests {
         let unknown = InstrumentId::from(BYBIT);
         assert!(!engine.set_feed_stale(&unknown, true));
         assert!(!engine.feed_is_stale(&unknown) && !engine.feed_is_valid(&unknown));
+    }
+
+    /// Content whose one depth was at `seq`.
+    fn content(seq: u64) -> BookContent {
+        let mut content = BookContent::default();
+        content.depths.push(DepthStamp {
+            depth_id: 1,
+            seq,
+            content_ts_ms: seq as i64,
+        });
+        content
+    }
+
+    /// Each kind of row an Actor's book can come from.
+    fn rows(timestamp: u64) -> [(&'static str, MarketDataUpdate); 3] {
+        let level = || BookUpdate::new(timestamp, Side::Buy, 100.0, 1.0, 2.0);
+        let levels = MultiLevelBookUpdate::new(timestamp, vec![level()]);
+        [
+            ("a snapshot", snapshot(OKX, timestamp, 100.0, 101.0)),
+            ("a level", MarketDataUpdate::book_update(OKX, level())),
+            (
+                "levels",
+                MarketDataUpdate::multi_level_book_update(OKX, levels),
+            ),
+        ]
+    }
+
+    /// The `seq` of what the feed, and the book its Actors get, say the
+    /// levels are from.
+    fn seq_in_book(engine: &MarketDataEngine) -> Option<u64> {
+        let feed = engine.feeds.at(index(engine, OKX));
+        let seq = |content: &Arc<BookContent>| content.depths[0].seq;
+        let in_feed = feed.last_book_content().map(seq);
+        assert_eq!(feed.to_book_event().content.as_ref().map(seq), in_feed);
+        in_feed
+    }
+
+    /// A row's content replaces the last one, and a row without any leaves
+    /// none. A synthetic image says nothing new, so what the levels are from
+    /// stays, also through the new feed a snapshot builds.
+    #[test]
+    fn a_book_says_what_the_last_row_with_new_levels_was_from() {
+        for kind in 0..3 {
+            let mut engine = engine();
+            let mut apply = |timestamp, content: Option<BookContent>| {
+                let (label, mut update) = rows(timestamp)[kind].clone();
+                update.header.book_content = content.map(Arc::new);
+                engine.on_update(update);
+                (label, seq_in_book(&engine))
+            };
+            let label = apply(1, None).0;
+            assert_eq!(apply(2, Some(content(10))), (label, Some(10)));
+            assert_eq!(apply(3, Some(content(11))), (label, Some(11)));
+            let image = BookContent {
+                is_synthetic_image: true,
+                ..content(99)
+            };
+            assert_eq!(apply(4, Some(image)), (label, Some(11)));
+            assert_eq!(apply(5, None), (label, None));
+            assert_eq!(apply(6, Some(content(12))), (label, Some(12)));
+            let lost = BookContent {
+                is_depth_invalidation: true,
+                ..content(13)
+            };
+            assert_eq!(apply(7, Some(lost)), (label, None));
+        }
+    }
+
+    #[test]
+    fn a_book_a_recorder_cleared_is_from_nothing() {
+        let mut engine = engine();
+        let mut update = snapshot(OKX, 1, 100.0, 101.0);
+        update.header.book_content = Some(Arc::new(content(10)));
+        engine.on_update(update);
+        assert_eq!(seq_in_book(&engine), Some(10));
+
+        let mut cleared = MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            2,
+            InstrumentId::from(OKX),
+            Vec::<FeedBookLevel>::new(),
+            Vec::<FeedBookLevel>::new(),
+        ));
+        cleared.header.book_content = Some(Arc::new(BookContent {
+            is_depth_invalidation: true,
+            ..BookContent::default()
+        }));
+        engine.on_update(cleared);
+        assert!(!engine.feed_is_valid(&InstrumentId::from(OKX)));
+        assert_eq!(seq_in_book(&engine), None);
     }
 }
 

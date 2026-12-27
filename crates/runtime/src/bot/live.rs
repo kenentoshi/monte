@@ -5,6 +5,7 @@
 
 use super::hooks::{HookedVenue, LiveExtension};
 use super::*;
+use monte_core::queue_position::QueueTracker;
 use monte_venues::bitget::DcpLease;
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
@@ -1098,6 +1099,10 @@ impl<V: LiveVenue> LiveRuntime<V> {
             feeds_valid: engine.feeds_valid(),
             metrics: self.last_metrics,
             messages,
+            queue: engine
+                .order_manager
+                .queue_tracker(instrument)
+                .map(QueueTracker::snapshot),
         })
     }
 

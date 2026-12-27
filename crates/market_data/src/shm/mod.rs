@@ -25,6 +25,8 @@
 mod codec;
 #[cfg(target_os = "linux")]
 mod consume;
+#[cfg(test)]
+mod content_tests;
 #[cfg(target_os = "linux")]
 mod dir;
 #[cfg(target_os = "linux")]

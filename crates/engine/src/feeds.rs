@@ -194,16 +194,18 @@ impl Feeds {
     }
 
     /// Advance the book's latest sequence and venue timestamp from a level
-    /// update.
+    /// update, and record what its levels are from.
     pub(crate) fn note_book_update_header_at(
         &mut self,
         index: FeedIndex,
         header: Option<&MarketUpdateHeader>,
     ) {
+        let slot = &mut self.slots[index.get()];
+        slot.feed
+            .note_book_content(header.and_then(|header| header.book_content.as_ref()));
         let Some(header) = header else {
             return;
         };
-        let slot = &mut self.slots[index.get()];
         if let Some(seq) = header.source_sequence {
             slot.last_book_source_sequence = Some(
                 slot.last_book_source_sequence

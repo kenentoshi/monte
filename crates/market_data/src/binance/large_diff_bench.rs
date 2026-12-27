@@ -93,7 +93,7 @@ fn binance_large_diff_stage_cost() {
     book.reset(&side("bids"), &side("asks"));
     let mut book_state = BinanceBookState::default();
     let (init_bids, init_asks) = book.image();
-    let _ = book_state.apply_snapshot_live(Some(0), &init_bids, &init_asks);
+    let _ = book_state.apply_snapshot_live(Some(0), None, None, &init_bids, &init_asks);
     let mut seq = 1i64;
     let header = LiveEnvelopeHeader::for_market(binance::VENUE, "BTCUSDTP", Some("usdm"), "s");
     let fields = LiveEnvelopeFields::new(1, 1, 1).with_source_sequence(Some(1));
@@ -129,7 +129,7 @@ fn binance_large_diff_stage_cost() {
                 unreachable!()
             };
             seq += 1;
-            let updates = book_state.apply_l2_update_live(Some(seq), changes);
+            let updates = book_state.apply_l2_update_live(Some(seq), None, changes);
             lap(3);
             black_box(crate::live_publish::encode_body(&header, fields, &updates));
             lap(4);

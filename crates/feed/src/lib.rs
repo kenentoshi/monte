@@ -712,6 +712,9 @@ pub struct Feed {
     /// this feed. Trades do not advance it, so a trade stream cannot mask a
     /// stalled book.
     last_book_timestamp: Option<Timestamp>,
+    /// Where the levels of the last book row came from. `None` if that row
+    /// did not say.
+    last_book_content: Option<Arc<BookContent>>,
 }
 
 impl Feed {
@@ -733,6 +736,7 @@ impl Feed {
             level_updates_to_seed: LEVEL_UPDATES_TO_SEED,
             max_book_depth_bps: None,
             last_book_timestamp: None,
+            last_book_content: None,
         }
     }
 
@@ -826,6 +830,7 @@ impl Feed {
             level_updates_to_seed: LEVEL_UPDATES_TO_SEED,
             max_book_depth_bps: None,
             last_book_timestamp: None,
+            last_book_content: None,
         }
     }
 
@@ -837,6 +842,34 @@ impl Feed {
 
     pub fn last_book_timestamp(&self) -> Option<Timestamp> {
         self.last_book_timestamp
+    }
+
+    pub fn last_book_content(&self) -> Option<&Arc<BookContent>> {
+        self.last_book_content.as_ref()
+    }
+
+    /// Record the content of a row applied to this feed. A row without any,
+    /// and one that voids what earlier rows said, leave none. A synthetic
+    /// image repeats a book already applied, so it changes nothing.
+    pub fn note_book_content(&mut self, content: Option<&Arc<BookContent>>) {
+        match content {
+            Some(content) if content.is_synthetic_image => {}
+            Some(content) if !content.is_depth_invalidation => {
+                self.last_book_content = Some(Arc::clone(content));
+            }
+            _ => self.last_book_content = None,
+        }
+    }
+
+    /// [`Self::note_book_content`] for a feed a snapshot has rebuilt, where
+    /// `previous` is what the feed it replaces held.
+    pub fn set_book_content_from(
+        &mut self,
+        previous: Option<Arc<BookContent>>,
+        content: Option<&Arc<BookContent>>,
+    ) {
+        self.last_book_content = previous;
+        self.note_book_content(content);
     }
 
     /// Give each side the curve ranges a book snapshot lists for its
@@ -1403,6 +1436,7 @@ impl Feed {
             self.sell_book.aggregate_levels(),
         )
         .with_timestamp(self.last_book_timestamp)
+        .with_content(self.last_book_content.clone())
     }
 
     pub fn has_book_data(&self) -> bool {

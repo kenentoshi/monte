@@ -1319,7 +1319,8 @@ fn a_minute_images_envelope_and_row_are_fixed() {
                         r#""publisher_sequence":1,"publisher_session_id":"{session}","#,
                         r#""packet_type":"Data","event_ts_ns":{received_ns},"received_ts_ns":{received_ns},"normalized_ts_ns":{received_ns},"#,
                         r#""source":{{"source_sequence":9}},"#,
-                        r#""updates":[{{"type":"MarketDataUpdate","update":{{"header":{{"timestamp_ns":{received_ns},"instrument":"BINANCE.DOGEUSDTP","source_exchange":"Binance","source_event_type":{{"Generic":"RecorderBookSnapshot"}}}},"#,
+                        r#""updates":[{{"type":"MarketDataUpdate","update":{{"header":{{"timestamp_ns":{received_ns},"instrument":"BINANCE.DOGEUSDTP","source_exchange":"Binance","source_event_type":{{"Generic":"RecorderBookSnapshot"}},"#,
+                        r#""book_content":{{"depths":[{{"depth_id":1000,"seq":9,"content_ts_ms":{ms}}}],"bid_bands":[{{"limit_px_bits":0,"depth":0}}],"ask_bands":[{{"limit_px_bits":18446744073709551615,"depth":0}}],"is_full_snapshot":false,"is_synthetic_image":true,"is_depth_invalidation":false}}}},"#,
                         r#""payload":{{"Snapshot":{{"BookSnapshot":{{"timestamp":{received_ns},"instrument":"BINANCE.DOGEUSDTP","#,
                         r#""bids":[{{"price":0.2,"orders":[{{"quantity":2.0}}]}},{{"price":0.1999,"orders":[{{"quantity":7.0}}]}}],"#,
                         r#""asks":[{{"price":0.2001,"orders":[{{"quantity":6.0}}]}}]}}}}}}}}}}],"#,
@@ -1328,6 +1329,7 @@ fn a_minute_images_envelope_and_row_are_fixed() {
                     session = session,
                     received_ns = received_ns,
                     published_ns = published_ns,
+                    ms = ms,
                 )
             );
             let file = segment_files(root).pop().unwrap();

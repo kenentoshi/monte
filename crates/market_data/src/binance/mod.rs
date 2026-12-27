@@ -82,6 +82,8 @@ pub(crate) mod depth_snapshot;
 mod diff_book;
 mod fast_depth;
 mod sbe;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 
 use config::{BinanceCategory, BookStream, Config, MarketConfig, market_streams};
 use diff_book::{DiffBook, SnapshotFetcher, SnapshotResult, level_changes};
@@ -178,6 +180,7 @@ impl CategoryApp {
                                 ),
                             ),
                             book_state: BinanceBookState::default(),
+                            snapshot_limit: config.snapshot_limit,
                             writer: new_background(
                                 schema,
                                 config.avro_codec.codec(),
@@ -518,6 +521,7 @@ impl CategoryApp {
                     ),
                 ),
                 book_state: BinanceBookState::default(),
+                snapshot_limit: config.snapshot_limit,
                 writer: new_background(
                     self.schema,
                     config.avro_codec.codec(),
@@ -645,6 +649,7 @@ impl CategoryApp {
                 event_time_ns,
                 received_timestamp_ns,
                 None,
+                None,
                 bid_price,
                 bid_qty,
                 ask_price,
@@ -671,6 +676,7 @@ impl CategoryApp {
                     previous_final_update_id: None,
                     st: None,
                     fast_depth: false,
+                    match_ts_ms: None,
                     payload: BinancePayload::L2Update { changes },
                 };
                 self.handle_canonical_depth_diff_event(
@@ -703,6 +709,7 @@ impl CategoryApp {
                     previous_final_update_id: None,
                     st: None,
                     fast_depth: false,
+                    match_ts_ms: None,
                     payload: BinancePayload::Snapshot { bids, asks },
                 })
             }
@@ -731,6 +738,7 @@ impl CategoryApp {
                         previous_final_update_id: None,
                         st: None,
                         fast_depth: false,
+                        match_ts_ms: Some(transact_time_ns.div_euclid(1_000_000)),
                         payload: BinancePayload::Trade {
                             side: side_from_buyer_is_maker(trade.is_buyer_maker),
                             price: trade.price,
@@ -781,6 +789,7 @@ impl CategoryApp {
             .transpose()?
             .or(event_timestamp_ns)
             .unwrap_or(received_timestamp_ns);
+        let match_ts_ms = self.category.book_match_ts_ms(tick.transaction_time_ms);
         let bid_price = parse_decimal_f64(VENUE, &tick.bid_price, "bookTicker bid price")?;
         let bid_size = parse_decimal_f64(VENUE, &tick.bid_qty, "bookTicker bid qty")?;
         let ask_price = parse_decimal_f64(VENUE, &tick.ask_price, "bookTicker ask price")?;
@@ -791,6 +800,7 @@ impl CategoryApp {
             event_timestamp_ns,
             timestamp_ns,
             received_timestamp_ns,
+            match_ts_ms,
             tick.st,
             bid_price,
             bid_size,
@@ -807,6 +817,7 @@ impl CategoryApp {
         event_timestamp_ns: Option<i64>,
         timestamp_ns: i64,
         received_timestamp_ns: i64,
+        match_ts_ms: Option<i64>,
         st: Option<i32>,
         bid_price: f64,
         bid_size: f64,
@@ -830,6 +841,7 @@ impl CategoryApp {
             previous_final_update_id: None,
             st,
             fast_depth: false,
+            match_ts_ms,
             payload: BinancePayload::Bbo {
                 bid_price,
                 bid_size,
@@ -883,6 +895,9 @@ impl CategoryApp {
             previous_final_update_id: data.previous_final_update_id,
             st: data.st,
             fast_depth: false,
+            // Partial books carry no content: only the diff stream says which
+            // update each level is as of.
+            match_ts_ms: None,
             payload: BinancePayload::Snapshot {
                 bids: levels_from_ws(data.bids, "depth bid")?,
                 asks: levels_from_ws(data.asks, "depth ask")?,
@@ -918,6 +933,7 @@ impl CategoryApp {
             previous_final_update_id: None,
             st: trade.st,
             fast_depth: false,
+            match_ts_ms: Some(trade.trade_time_ms),
             payload: BinancePayload::Trade {
                 side: side_from_buyer_is_maker(trade.buyer_is_maker),
                 price: parse_decimal_f64(VENUE, &trade.price, "trade price")?,
@@ -939,12 +955,20 @@ struct MarketRuntime {
     /// Shared book normalizer for BBO overlay, fast-depth arbitration, and
     /// canonical minute-image snapshots.
     book_state: BinanceBookState,
+    /// The most levels a side the REST snapshots that seed the book can have.
+    snapshot_limit: u16,
     writer: BackgroundAvroWriter,
 }
 
 impl MarketRuntime {
     fn append_event(&mut self, event: BinanceEvent) -> Result<()> {
-        let sequence_number = self.publish(&event);
+        let sequence_number = self.publish(&event, false);
+        self.archive(event, sequence_number)
+    }
+
+    /// Publish and archive the REST snapshot that seeds a diff-depth book.
+    fn append_rest_snapshot(&mut self, event: BinanceEvent) -> Result<()> {
+        let sequence_number = self.publish(&event, true);
         self.archive(event, sequence_number)
     }
 
@@ -952,15 +976,18 @@ impl MarketRuntime {
     fn append_fast_l2_event(&mut self, update_id: i64, event: BinanceEvent) -> Result<()> {
         let updates = match &event.payload {
             BinancePayload::L2Update { changes } => {
-                self.book_state.apply_fast_l2_update_live(update_id, changes)
+                self.book_state
+                    .apply_fast_l2_update_live(update_id, event.match_ts_ms, changes)
             }
             _ => Vec::new(),
         };
-        let sequence_number = self.live.add(
+        let content = self.book_state.content(false, false, false);
+        let sequence_number = self.live.add_row(
             event.timestamp_ns,
             event.received_timestamp_ns,
             event.source_sequence,
             updates,
+            content,
         );
         self.archive(event, sequence_number)
     }
@@ -976,11 +1003,13 @@ impl MarketRuntime {
             monte_core::Timestamp::try_from(live_received_ns).unwrap_or(0),
             self.live.instrument_id().clone(),
         );
-        let sequence_number = self.live.add(
+        let sequence_number = self.live.add_row(
             live_received_ns,
             live_received_ns,
             event.source_sequence,
             updates,
+            // A whole `MarketDataUpdate` carries its content in its header.
+            None,
         );
         self.archive(event, sequence_number)
     }
@@ -988,28 +1017,50 @@ impl MarketRuntime {
     /// Normalize `event` through [`BinanceBookState`] and add it to the live
     /// envelope of its socket read. Returns the envelope's sequence number,
     /// which [`Self::archive`] takes.
-    fn publish(&mut self, event: &BinanceEvent) -> i64 {
+    fn publish(&mut self, event: &BinanceEvent, is_diff_rest_snapshot: bool) -> i64 {
+        let mut content = None;
         let updates = match &event.payload {
             BinancePayload::Snapshot { bids, asks } => {
-                self.book_state
-                    .apply_snapshot_live(event.source_sequence, bids, asks)
+                let updates = self.book_state.apply_snapshot_live(
+                    event.source_sequence,
+                    event.match_ts_ms,
+                    is_diff_rest_snapshot.then_some(self.snapshot_limit),
+                    bids,
+                    asks,
+                );
+                if bids.is_empty() && asks.is_empty() {
+                    content = self.book_state.content(false, false, true);
+                } else if is_diff_rest_snapshot {
+                    content = self.book_state.content(true, false, false);
+                }
+                updates
             }
             BinancePayload::L2Update { changes } => {
-                self.book_state
-                    .apply_l2_update_live(event.source_sequence, changes)
+                let updates = self.book_state.apply_l2_update_live(
+                    event.source_sequence,
+                    event.match_ts_ms,
+                    changes,
+                );
+                content = self.book_state.content(false, false, false);
+                updates
             }
             BinancePayload::Bbo {
                 bid_price,
                 bid_size,
                 ask_price,
                 ask_size,
-            } => self.book_state.apply_bbo_live(
-                event.source_sequence,
-                *bid_price,
-                *bid_size,
-                *ask_price,
-                *ask_size,
-            ),
+            } => {
+                let updates = self.book_state.apply_bbo_live(
+                    event.source_sequence,
+                    event.match_ts_ms,
+                    *bid_price,
+                    *bid_size,
+                    *ask_price,
+                    *ask_size,
+                );
+                content = self.book_state.content(false, false, false);
+                updates
+            }
             BinancePayload::Trade {
                 side,
                 price,
@@ -1022,10 +1073,17 @@ impl MarketRuntime {
                         monte_core::Timestamp::try_from(event.received_timestamp_ns).unwrap_or(0);
                     let venue_ts =
                         crate::replay::venue_time(event.timestamp_ns, event.received_timestamp_ns);
+                    // Only the match time: a queue estimate orders trades
+                    // against book content by it.
+                    let match_ts_ns = event
+                        .match_ts_ms
+                        .and_then(|ms| monte_core::Timestamp::try_from(ms).ok())
+                        .map(|ms| ms * 1_000_000);
                     let mut updates = vec![monte_engine::MarketDataUpdate::public_trade_update(
                         self.live.instrument_id().clone(),
                         monte_feed::PublicTradeUpdate::Binance(monte_feed::BinanceTradeUpdate {
-                            trade_update: monte_feed::TradeUpdate::new(ts, *side, *price, *size),
+                            trade_update: monte_feed::TradeUpdate::new(ts, *side, *price, *size)
+                                .with_venue_time(match_ts_ns),
                             buyer_is_maker: Some(extra.buyer_is_maker),
                         }),
                     )];
@@ -1039,11 +1097,12 @@ impl MarketRuntime {
                 }
             }
         };
-        self.live.add(
+        self.live.add_row(
             event.timestamp_ns,
             event.received_timestamp_ns,
             event.source_sequence,
             updates,
+            content,
         )
     }
 
@@ -1058,6 +1117,17 @@ impl MarketRuntime {
         self.writer
             .hold_with(timestamp_ns, move || event.to_avro(sequence_number));
         Ok(())
+    }
+}
+
+impl BinanceCategory {
+    /// The matching-engine time of a book frame that says `transaction_time_ms`.
+    /// Spot books have none.
+    fn book_match_ts_ms(self, transaction_time_ms: Option<i64>) -> Option<i64> {
+        match self {
+            Self::Spot => None,
+            Self::Usdm => transaction_time_ms,
+        }
     }
 }
 
@@ -1110,6 +1180,10 @@ struct BinanceEvent {
     previous_final_update_id: Option<i64>,
     st: Option<i32>,
     fast_depth: bool,
+    /// The matching-engine time (`T`) of a trade or USD-M diff-depth, BBO or
+    /// REST book. Never the time it was sent (`E`) or received: `None` when
+    /// Binance gives no `T`, as on every Spot book. Not archived.
+    match_ts_ms: Option<i64>,
     payload: BinancePayload,
 }
 
@@ -1478,6 +1552,7 @@ mod tests {
                 previous_final_update_id: Some(39),
                 st: Some(1),
                 fast_depth: false,
+                match_ts_ms: None,
                 payload: BinancePayload::Snapshot {
                     bids: vec![
                         Level {
@@ -1512,6 +1587,7 @@ mod tests {
                 previous_final_update_id: None,
                 st: Some(1),
                 fast_depth: false,
+                match_ts_ms: None,
                 payload: BinancePayload::Trade {
                     side: Side::Sell,
                     price: 100.5,
@@ -1536,6 +1612,7 @@ mod tests {
                 previous_final_update_id: None,
                 st: Some(1),
                 fast_depth: false,
+                match_ts_ms: None,
                 payload: BinancePayload::Trade {
                     side: Side::Buy,
                     price: 0.0,
@@ -1561,6 +1638,7 @@ mod tests {
                 previous_final_update_id: None,
                 st: Some(1),
                 fast_depth: false,
+                match_ts_ms: None,
                 payload: BinancePayload::Trade {
                     side: Side::Buy,
                     price: 99.0,
@@ -1585,6 +1663,7 @@ mod tests {
                 previous_final_update_id: None,
                 st: None,
                 fast_depth: false,
+                match_ts_ms: None,
                 payload: BinancePayload::Trade {
                     side: Side::Buy,
                     price: 100.5,
@@ -1787,6 +1866,7 @@ mod tests {
             previous_final_update_id: None,
             st: None,
             fast_depth: false,
+            match_ts_ms: None,
             payload,
         }
     }
@@ -1927,6 +2007,9 @@ mod tests {
 
 #[cfg(test)]
 mod recorder_tests;
+
+#[cfg(test)]
+mod content_tests;
 
 #[cfg(test)]
 mod latency_bench;

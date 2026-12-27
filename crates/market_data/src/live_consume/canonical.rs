@@ -385,7 +385,7 @@ impl<'a> Reader<'a> {
         Some(rows)
     }
 
-    fn bands(&mut self) -> Option<SmallVec<[OwnerBand; 2]>> {
+    fn bands(&mut self) -> Option<SmallVec<[OwnerBand; 3]>> {
         let mut bands = SmallVec::new();
         self.list(|reader| {
             reader.eat(b"[")?;

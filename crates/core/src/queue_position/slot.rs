@@ -3,7 +3,7 @@
 use super::{
     BookRowChange, BookStamp, CONFIRM_NS, Print, QueueEstimate, QueueOnAmend, QueueQuality,
 };
-use crate::book_content::BookContent;
+use crate::book_content::{BookContent, DepthStamp};
 use crate::{InternalOrderId, Side, Timestamp};
 use smallvec::SmallVec;
 
@@ -81,6 +81,25 @@ pub(super) struct Settled {
     pub void: bool,
     pub gate_falsified: bool,
     pub order_falsified: bool,
+    /// The order's last breach window held a trade and could be judged.
+    pub settled_window: bool,
+}
+
+/// What a row did to a slot, for the tracker to count.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SlotRowOutcome {
+    /// The depth the bound was taken from, if the row gave the order one it
+    /// did not have.
+    pub entered_bounded_depth: Option<u16>,
+    /// The row ended a breach window that held a trade and could be judged.
+    pub settled_window: bool,
+    /// The order is `Bounded` and a depth has its price.
+    pub row_bounded: bool,
+    /// No depth has the order's price.
+    pub row_unowned: bool,
+    /// The row gave a bound to an order that a snapshot brought back from
+    /// `Stale`.
+    pub recovered_from_stale: bool,
 }
 
 pub(super) struct Slot {
@@ -122,6 +141,9 @@ pub(super) struct Slot {
     /// An amendment has moved the order, so its creation time says nothing
     /// about its place.
     moved: bool,
+    /// A snapshot brought the order back from `Stale` and it has not been
+    /// `Bounded` since.
+    recovered_pending: bool,
 }
 
 /// How a trade at `trade_px` meets an order resting at `px`: `1` when it
@@ -163,6 +185,7 @@ impl Slot {
             fills_incomplete: false,
             before_amend: SmallVec::new(),
             moved: false,
+            recovered_pending: false,
         }
     }
 
@@ -289,6 +312,7 @@ impl Slot {
             self.await_book_at(before.px, before.gate_ts_ms);
             if before.stale {
                 self.quality = QueueQuality::Stale;
+                self.recovered_pending = false;
             }
         }
         self.own_floor_in_book = if self.losing_queue() {
@@ -303,6 +327,7 @@ impl Slot {
     /// Returns whether a breach sample was voided.
     pub fn make_stale(&mut self) -> bool {
         self.quality = QueueQuality::Stale;
+        self.recovered_pending = false;
         self.level_qty = None;
         self.base_stamp = None;
         self.start_window();
@@ -329,19 +354,39 @@ impl Slot {
         self.window_void = false;
     }
 
-    pub fn on_row(&mut self, row: &Row<'_>) {
+    pub fn on_row(&mut self, row: &Row<'_>) -> SlotRowOutcome {
         if row.restarts && self.quality == QueueQuality::Stale {
             self.quality = QueueQuality::AwaitingBook;
+            self.recovered_pending = true;
         }
+        let was_bounded = self.quality == QueueQuality::Bounded;
         let Some(owner) = row.content.owner(self.side, self.px) else {
             self.level_qty = None;
-            if self.quality == QueueQuality::Bounded {
+            if was_bounded {
                 self.quality = QueueQuality::AwaitingBook;
             }
-            return;
+            return SlotRowOutcome {
+                row_unowned: true,
+                ..SlotRowOutcome::default()
+            };
         };
+        let settled_window = self.on_owned_row(row, &owner);
+        let row_bounded = self.quality == QueueQuality::Bounded;
+        let entered = row_bounded && !was_bounded;
+        SlotRowOutcome {
+            entered_bounded_depth: entered.then_some(owner.depth_id),
+            settled_window,
+            row_bounded,
+            row_unowned: false,
+            recovered_from_stale: entered && std::mem::take(&mut self.recovered_pending),
+        }
+    }
+
+    /// Applies a row in which `owner` has the order's price. Returns whether
+    /// it ended a breach window that held a trade and could be judged.
+    fn on_owned_row(&mut self, row: &Row<'_>, owner: &DepthStamp) -> bool {
         if self.quality == QueueQuality::Stale {
-            return;
+            return false;
         }
         match row.change.levels().qty_after(self.side, self.px) {
             Some(qty) => self.level_qty = Some(qty),
@@ -349,17 +394,17 @@ impl Slot {
             None => {}
         }
         let Some(level) = self.level_qty else {
-            return;
+            return false;
         };
         let t = owner.content_ts_ms;
         if self.gate_ts_ms.is_none_or(|gate| t <= gate) {
             self.pre_entry_max = self.pre_entry_max.max(level);
-            return;
+            return false;
         }
         if level + row.half_step < self.own_floor_in_book {
             self.quality = QueueQuality::AwaitingBook;
             self.contradict(t, level, row.now_ns);
-            return;
+            return false;
         }
         if row.use_trades && level + row.half_step < self.held_at(t) {
             self.contradict(t, level, row.now_ns);
@@ -373,8 +418,9 @@ impl Slot {
         let bound = (level - self.own_floor_in_book).max(0.0);
         match self.base_stamp {
             Some(base) if self.quality == QueueQuality::Bounded => {
-                self.lower_to(bound, level, base, stamp);
+                let settled_window = self.lower_to(bound, level, base, stamp);
                 self.check_breach(false, row.now_ns, row.half_step);
+                settled_window
             }
             _ => {
                 self.quality = QueueQuality::Bounded;
@@ -385,11 +431,15 @@ impl Slot {
                 self.est_level = level;
                 self.base_stamp = Some(stamp);
                 self.start_window();
+                false
             }
         }
     }
 
-    fn lower_to(&mut self, bound: f64, level: f64, base: BookStamp, stamp: BookStamp) {
+    /// Returns whether the frame ended a breach window that held a trade and
+    /// could be judged.
+    fn lower_to(&mut self, bound: f64, level: f64, base: BookStamp, stamp: BookStamp) -> bool {
+        let mut settled_window = false;
         self.base_upper = self.base_upper.min(bound);
         let (from, to) = (base.content_ts_ms, stamp.content_ts_ms);
         if to > from {
@@ -403,6 +453,7 @@ impl Slot {
                 self.est *= 1.0 - canceled / others.max(canceled);
             }
             self.base_stamp = Some(stamp);
+            settled_window = self.window_is_judged();
             self.unshown_trades = 0.0;
             self.trades.0.retain(|(ts_ms, _)| *ts_ms > to);
             self.window_void = false;
@@ -410,6 +461,13 @@ impl Slot {
         self.est_level = level;
         self.tight = self.tight.clamp(0.0, bound);
         self.est = self.est.clamp(0.0, self.base_upper);
+        settled_window
+    }
+
+    /// Whether the trades since `base_stamp` put the bound to the test. A
+    /// window without a trade says nothing about it.
+    fn window_is_judged(&self) -> bool {
+        self.unshown_trades > 0.0 && !self.window_void && !self.fills_incomplete && !self.leaving
     }
 
     /// Returns whether the trade voided the breach window.
@@ -522,6 +580,7 @@ impl Slot {
         Settled {
             void: self.breach.is_some() && !filled,
             order_falsified: self.contradiction.is_some() && filled,
+            settled_window: filled && self.base_stamp.is_some() && self.window_is_judged(),
             ..Settled::default()
         }
     }

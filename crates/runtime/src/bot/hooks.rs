@@ -21,6 +21,7 @@
 
 use crate::worker_venue::LiveVenueHandles;
 use monte_config::StrategyConfig;
+use monte_core::queue_position::QueueTrackerSnapshot;
 use monte_core::{InstrumentId, InternalOrderId, Side, VenueOrderId};
 use monte_execution::{ExecutionError, ExecutionVenue, FatalKind};
 use monte_signals::SignalRegistry;
@@ -55,6 +56,8 @@ pub struct LiveStatusSnapshot {
     pub metrics: Option<StrategyMetrics>,
     /// Market data messages taken so far, heartbeats included.
     pub messages: u64,
+    /// The instrument's queue tracker, if its orders are tracked.
+    pub queue: Option<QueueTrackerSnapshot>,
 }
 
 /// What a hook tick is given: one venue's side of the run.

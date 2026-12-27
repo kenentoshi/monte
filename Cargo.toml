@@ -71,7 +71,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 ring = "0.17"
 ryu = "1"
 secp256k1 = { version = "0.31", features = ["recovery", "global-context"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha3 = "0.10"
 smallvec = { version = "1", features = ["const_generics", "serde"] }
