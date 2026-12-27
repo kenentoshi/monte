@@ -335,6 +335,9 @@ pub enum ActorOrderEventKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActorOrderEvent {
     pub timestamp: Timestamp,
+    /// The venue's own time for the event, if it gave one. Unlike
+    /// `timestamp`, never our clock.
+    pub venue_ts: Option<Timestamp>,
     pub internal_order_id: InternalOrderId,
     pub actor_id: ActorId,
     pub instrument: InstrumentId,
@@ -789,6 +792,7 @@ mod tests {
                 &ctx(100_000.0, StrategyMode::Normal, true, resting),
                 &ActorOrderEvent {
                     timestamp: 10,
+                    venue_ts: None,
                     internal_order_id: new_buy.internal_order_id.clone(),
                     actor_id: ActorId::from("Quoter:q1"),
                     instrument: InstrumentId::from("KURU1.MONUSDC"),
@@ -1440,6 +1444,7 @@ mod tests {
             ),
             &ActorOrderEvent {
                 timestamp: 10,
+                venue_ts: None,
                 internal_order_id: InternalOrderId::from("accepted-buy"),
                 actor_id: ActorId::from("Quoter:q1"),
                 instrument: InstrumentId::from("KURU1.MONUSDC"),
@@ -1752,6 +1757,7 @@ mod tests {
             ),
             &ActorOrderEvent {
                 timestamp: 10,
+                venue_ts: None,
                 internal_order_id: InternalOrderId::from("old-buy"),
                 actor_id: ActorId::from("Quoter:q1"),
                 instrument: InstrumentId::from("KURU1.MONUSDC"),
@@ -1799,6 +1805,7 @@ mod tests {
         };
         let accepted = |id: &str| ActorOrderEvent {
             timestamp: 10,
+            venue_ts: None,
             internal_order_id: InternalOrderId::from(id),
             actor_id: ActorId::from("Quoter:q1"),
             instrument: InstrumentId::from("KURU1.MONUSDC"),
@@ -1909,6 +1916,7 @@ mod tests {
             ),
             &ActorOrderEvent {
                 timestamp: 10,
+                venue_ts: None,
                 internal_order_id: InternalOrderId::from("new-buy"),
                 actor_id: ActorId::from("Quoter:q1"),
                 instrument: InstrumentId::from("KURU1.MONUSDC"),

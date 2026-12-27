@@ -324,6 +324,7 @@ fn a_retreat_is_replaced_once_its_cancel_is_confirmed() {
         ctx.resting_orders.to_mut().truncate(1);
         let event = ActorOrderEvent {
             timestamp: 0,
+            venue_ts: None,
             internal_order_id: "at-99.9".into(),
             actor_id: "Quoter:q1".into(),
             instrument: INSTRUMENT.into(),

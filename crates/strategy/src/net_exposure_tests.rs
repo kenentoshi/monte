@@ -931,6 +931,7 @@ fn resting_orders_are_judged_on_the_net_exposure_too() {
     };
     let cancel_refused = ActorOrderEvent {
         timestamp: 0,
+        venue_ts: None,
         internal_order_id: "s1".into(),
         actor_id,
         instrument: PRIMARY.into(),

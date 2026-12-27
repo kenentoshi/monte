@@ -753,6 +753,7 @@ fn runtime_cancels_quoter_in_cancel_only_modes_when_book_or_valuation_missing() 
         BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
     let accepted = ActorOrderEvent {
         timestamp: 42,
+        venue_ts: None,
         internal_order_id: InternalOrderId::from("Strategy:test|Quoter:q1|buy|1"),
         actor_id: ActorId::from("Quoter:q1"),
         instrument: InstrumentId::from("KURU1.MONUSDC"),
@@ -1985,6 +1986,7 @@ fn runtime_routes_order_events_to_owner_actor() {
     let fair_values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
     let event = ActorOrderEvent {
         timestamp: 42,
+        venue_ts: None,
         internal_order_id: InternalOrderId::from("Strategy:test|Actor:probe|buy|1"),
         actor_id: ActorId::from("Actor:probe"),
         instrument: InstrumentId::from("KURU1.MONUSDC"),
@@ -2076,6 +2078,7 @@ fn runtime_wakes_all_actors_after_fill_order_event() {
     ]);
     let event = ActorOrderEvent {
         timestamp: 42,
+        venue_ts: None,
         internal_order_id: InternalOrderId::from("Strategy:test|Actor:kuru|buy|1"),
         actor_id: ActorId::from("Actor:kuru"),
         instrument: InstrumentId::from("KURU1.MONUSDC"),
@@ -2142,6 +2145,7 @@ fn quoter_replenishes_fully_filled_side_on_fill_wakeup() {
     let fair_values = BTreeMap::from([(SignalId::from("Midpoint:fair"), fair_value(100.0, true))]);
     let event = ActorOrderEvent {
         timestamp: 42,
+        venue_ts: None,
         internal_order_id: InternalOrderId::from("Strategy:test|Quoter:q1|buy|1"),
         actor_id: ActorId::from("Quoter:q1"),
         instrument: InstrumentId::from("KURU1.MONUSDC"),
@@ -7153,6 +7157,58 @@ fn an_accept_handled_alone_acts_on_an_order_its_fill_already_ended() {
     );
 }
 
+/// Records when each event of an order of its own was, by our clock and by
+/// the venue's.
+struct EventTimeActor {
+    id: ActorId,
+    times: std::rc::Rc<std::cell::RefCell<Vec<(u64, Option<u64>)>>>,
+}
+
+impl Actor for EventTimeActor {
+    fn id(&self) -> &ActorId {
+        &self.id
+    }
+
+    fn on_signal_update(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+
+    fn on_signal_valid_update(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+
+    fn on_order_event(&self, _ctx: &ActorContext, event: &ActorOrderEvent) -> Vec<OrderIntent> {
+        let time = (event.timestamp, event.venue_ts);
+        self.times.borrow_mut().push(time);
+        Vec::new()
+    }
+}
+
+/// An event the venue gave no time has none, not ours in its place.
+#[test]
+fn an_actor_is_told_the_venue_time_of_its_order_event_or_that_there_is_none() {
+    let (mut engine, [accepted, filled]) = bid_accepted_and_filled_after_the_fair_value_fell();
+    let times = std::rc::Rc::default();
+    let quoter = &engine.strategy.actors()[0];
+    let recorder = EventTimeActor {
+        id: quoter.actor.id().clone(),
+        times: std::rc::Rc::clone(&times),
+    };
+    let slot = ActorSlot::new(
+        Box::new(recorder),
+        quoter.valuation.clone(),
+        quoter.instrument.clone(),
+        quoter.tick_size,
+    );
+    engine.strategy.add_actor(slot);
+
+    engine
+        .on_timed_order_events(vec![(accepted, Some(5)), (filled, None)])
+        .unwrap();
+
+    assert_eq!(*times.borrow(), [(8, Some(5)), (8, None)]);
+}
+
 /// Polled together, the acknowledgement and the fill are both applied before
 /// the Quoter runs, once: it leaves the filled bid alone and bids again
 /// skewed for the 1000 it bought, below the 99.98 it bids flat.
@@ -7608,6 +7664,7 @@ fn runtime_reevaluates_only_rejected_actor_on_cancel_rejected_when_stopped() {
     ]);
     let event = ActorOrderEvent {
         timestamp: 42,
+        venue_ts: None,
         internal_order_id: InternalOrderId::from("Strategy:test|Actor:kuru|buy|1"),
         actor_id: ActorId::from("Actor:kuru"),
         instrument: InstrumentId::from("KURU1.MONUSDC"),

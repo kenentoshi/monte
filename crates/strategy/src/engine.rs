@@ -1044,7 +1044,8 @@ impl StrategyEngine {
             // Marked before the Actors run, so a fill that takes drawdown past
             // a limit changes the mode they see.
             metrics = Some(self.mark_to_fair_value_from(fair_values, timestamp));
-            actor_order_event = actor_order_event_from_execution(applied_order_event, &order);
+            actor_order_event =
+                actor_order_event_from_execution(applied_order_event, venue_ts, &order);
             if shared_cancel_refused && let Some(actor_event) = &mut actor_order_event {
                 // Only the Actor needs the recheck. Keep the actual refusal
                 // for rate-limit backoff, cancel policy and response records.
@@ -1965,10 +1966,12 @@ fn pnl_mark_instruments(
 /// it would act on.
 fn actor_order_event_from_execution(
     event: &OrderEvent,
+    venue_ts: Option<Timestamp>,
     order: &LiveOrder,
 ) -> Option<ActorOrderEvent> {
     Some(ActorOrderEvent {
         timestamp: event.timestamp(),
+        venue_ts,
         internal_order_id: event.internal_order_id().clone(),
         actor_id: order.actor_id.clone(),
         instrument: order.instrument.clone(),
