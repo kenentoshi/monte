@@ -43,6 +43,11 @@ pub struct BitgetVenueConfig {
     /// `orders_per_second` and `class_reserve`. Unset, none is ever dropped;
     /// cancels and position-reducing placements never are.
     pub open_max_wait_ms: Option<u64>,
+    /// What becomes of a resting placement or a modify `orders_per_second`
+    /// holds back: `queue` (the default) keeps it waiting; `fail_fast` refuses
+    /// it at once, never sent. A cancel or an IOC waits either way. `fail_fast`
+    /// needs `private_ws_mode` `single`.
+    pub passive_pacer_policy: PassivePacerPolicy,
     /// `single` (the default) trades over one private websocket;
     /// `split_three_lane` over three: one for the `order` and `fill` pushes,
     /// one for placements that are not reduce-only, and one for cancels and
@@ -113,6 +118,15 @@ pub enum BitgetPrivateWsModeConfig {
     SplitThreeLane,
 }
 
+/// See [`BitgetVenueConfig::passive_pacer_policy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PassivePacerPolicy {
+    #[default]
+    Queue,
+    FailFast,
+}
+
 impl BitgetVenueConfig {
     pub fn api_key_env(&self) -> &str {
         self.api_key_env.as_deref().unwrap_or("BITGET_API_KEY")
@@ -176,6 +190,12 @@ pub(crate) fn validate_bitget_venue(venue: &BitgetVenueConfig, errors: &mut Vec<
             let message = "needs venue.orders_per_second and venue.class_reserve";
             refuse("venue.open_max_wait_ms", message);
         }
+    }
+    if venue.passive_pacer_policy == PassivePacerPolicy::FailFast
+        && venue.private_ws_mode == BitgetPrivateWsModeConfig::SplitThreeLane
+    {
+        let message = "fail_fast needs venue.private_ws_mode single, not split_three_lane";
+        refuse("venue.passive_pacer_policy", message);
     }
     let http = (&venue.rest_url, "venue.rest_url", EndpointTransport::Http);
     let ws = EndpointTransport::WebSocket;
@@ -252,6 +272,7 @@ mod tests {
         assert_eq!(venue.private_ws_mode, BitgetPrivateWsModeConfig::Single);
         assert!(!venue.set_leverage_at_startup && venue.orders_per_second.is_none());
         assert!(venue.class_reserve.is_none() && venue.open_max_wait_ms.is_none());
+        assert_eq!(venue.passive_pacer_policy, PassivePacerPolicy::Queue);
         assert_eq!(venue.api_key_env(), "BITGET_API_KEY");
         let config = VenueConfig::Bitget(venue);
         assert_eq!(config.venue_type(), "Bitget");
@@ -274,6 +295,7 @@ mod tests {
         for unknown in [
             r#"{"type": "Bitget", "colour": 1}"#,
             r#"{"type": "Bitget", "private_ws_mode": "split"}"#,
+            r#"{"type": "Bitget", "passive_pacer_policy": "drop"}"#,
             r#"{"type": "Bitget", "class_reserve": {"cancel": 1, "hedge": 0}}"#,
             r#"{"type": "Bitget", "class_reserve": {"cancel": 1, "hedge": 0, "reduce": 1, "open": 1}}"#,
         ] {
@@ -344,6 +366,28 @@ mod tests {
             json!({"open_max_wait_ms": 50, "orders_per_second": 29}),
         ] {
             assert_eq!(bitget(changes).1, [wait]);
+        }
+    }
+
+    /// Only a single connection refuses what the cap holds back.
+    #[test]
+    fn failing_fast_needs_a_single_connection() {
+        let ok: [&str; 0] = [];
+        for (mode, policy, refused) in [
+            ("single", "queue", &ok[..]),
+            ("single", "fail_fast", &ok),
+            ("split_three_lane", "queue", &ok),
+            (
+                "split_three_lane",
+                "fail_fast",
+                &["venue.passive_pacer_policy"],
+            ),
+        ] {
+            let changes = json!({"private_ws_mode": mode, "passive_pacer_policy": policy});
+            let (venue, errors) = bitget(changes);
+            assert_eq!(errors, refused, "{mode} {policy}");
+            let fails_fast = venue.passive_pacer_policy == PassivePacerPolicy::FailFast;
+            assert_eq!(fails_fast, policy == "fail_fast");
         }
     }
 
