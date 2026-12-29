@@ -4723,6 +4723,46 @@ mod tests {
         assert!(policy.stop_reason().is_none());
     }
 
+    /// A maker order that Bitget cancels for self-trade while a cancel of ours
+    /// is on its way answers that cancel: refused as gone (25204), then
+    /// accepted by the push, as the venue's scenario
+    /// `a_self_trade_cancel_expires_the_order_or_answers_its_cancel` has it.
+    /// However many orders end so, no cancel is counted as failed, and none is
+    /// left waiting for a fill.
+    #[test]
+    fn a_self_trade_cancel_under_our_own_cancel_never_stops_the_bot() {
+        let mut policy = CancelRejectPolicy::default();
+        let start = Instant::now();
+        let mut waiting = BTreeSet::new();
+        for n in 0..12 {
+            let id = InternalOrderId::from(format!("level-{n}"));
+            let refused = OrderEvent::CancelRejected {
+                timestamp: n,
+                internal_order_id: id.clone(),
+                reason: RejectReason::OrderAlreadyFilled,
+                transaction_hash: None,
+            };
+            let accepted = OrderEvent::CancelAccepted {
+                timestamp: n,
+                internal_order_id: id.clone(),
+                transaction_hash: None,
+            };
+            // The push may also come first; then Bitget's refusal says nothing.
+            if n % 2 == 0 {
+                policy.record_applied_order_event(&refused);
+                waiting.insert(id.clone());
+            }
+            policy.check_filled_unconfirmed(start, |id| waiting.contains(id));
+            policy.record_applied_order_event(&accepted);
+            waiting.remove(&id);
+        }
+        assert!(policy.counts.is_empty());
+        let much_later = start + Duration::from_secs(600);
+        policy.check_filled_unconfirmed(much_later, |id| waiting.contains(id));
+        assert_eq!(policy.take_shutdown_reason(), None);
+        assert_eq!(policy.stop_reason(), None);
+    }
+
     #[test]
     fn cancel_reject_policy_escalates_only_applied_rejects() {
         let mut policy = CancelRejectPolicy::default();

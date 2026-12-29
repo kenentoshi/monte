@@ -117,11 +117,24 @@ impl BitgetStpMode {
     }
 }
 
-/// The mode of a placement that may take liquidity, and of a post-only one.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct StpModes {
-    pub(crate) taking: BitgetStpMode,
-    pub(crate) post_only: BitgetStpMode,
+/// The mode each kind of placement states. A placement's JSON is written from
+/// [`Self::of`], so whoever needs to know what the orders really say asks the
+/// same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BitgetStpModes {
+    /// Of a placement that may take liquidity.
+    pub taking: BitgetStpMode,
+    pub post_only: BitgetStpMode,
+}
+
+impl BitgetStpModes {
+    pub const fn of(self, post_only: bool) -> BitgetStpMode {
+        if post_only {
+            self.post_only
+        } else {
+            self.taking
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,7 +331,7 @@ pub(crate) struct Frame {
 
 pub(crate) struct BitgetOrders {
     instrument: InstrumentId,
-    stp: StpModes,
+    stp: BitgetStpModes,
     pub(crate) units: OrderUnits,
     /// The time of the input at hand.
     now: Now,
@@ -357,7 +370,7 @@ impl BitgetOrders {
         instrument: InstrumentId,
         units: OrderUnits,
         run_id: u64,
-        stp: StpModes,
+        stp: BitgetStpModes,
     ) -> Self {
         Self {
             instrument,
@@ -521,11 +534,7 @@ impl BitgetOrders {
             Tif::Ioc => "ioc",
         };
         let reduce_only = if request.reduce_only { "yes" } else { "no" };
-        let stp = match tif {
-            Tif::PostOnly => self.stp.post_only,
-            Tif::Gtc | Tif::Ioc => self.stp.taking,
-        };
-        let stp = stp.placement_field();
+        let stp = self.stp.of(tif == Tif::PostOnly).placement_field();
         // Like every value Bitget is sent, plain ASCII with nothing to escape.
         let placement = format!(
             r#"{{"symbol":"{}","side":"{side}","orderType":"limit","qty":"{qty}","price":"{price}","timeInForce":"{time_in_force}","reduceOnly":"{reduce_only}","clientOid":"{cloid}"{stp}}}"#,

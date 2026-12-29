@@ -3,7 +3,7 @@
 
 use super::MarketDefinition;
 use super::orders::{
-    BitgetOrders, BitgetStpMode, MAX_IN_FLIGHT, NOT_FOUND_GRACE_MS, Now, OrderRead, StpModes,
+    BitgetOrders, BitgetStpMode, BitgetStpModes, MAX_IN_FLIGHT, NOT_FOUND_GRACE_MS, Now, OrderRead,
 };
 use super::units::OrderUnits;
 use crate::worker::VenueEvent;
@@ -136,10 +136,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        Self::stating(StpModes::default())
+        Self::stating(BitgetStpModes::default())
     }
 
-    fn stating(stp: StpModes) -> Self {
+    fn stating(stp: BitgetStpModes) -> Self {
         let units = OrderUnits::from_definition(&definition()).unwrap();
         Self {
             orders: BitgetOrders::new(InstrumentId::from(INSTRUMENT), units, 0xabc, stp),
@@ -800,10 +800,11 @@ fn a_placement_states_the_self_trade_prevention_mode_or_nothing() {
     let maker = (BitgetStpMode::CancelMaker, r#","stpMode":"cancel_maker""#);
     let both = (BitgetStpMode::CancelBoth, r#","stpMode":"cancel_both""#);
     for (taking, post_only) in [(none, none), (maker, taker), (taker, maker), (both, both)] {
-        let mut h = Harness::stating(StpModes {
+        let stp = BitgetStpModes {
             taking: taking.0,
             post_only: post_only.0,
-        });
+        };
+        let mut h = Harness::stating(stp);
         let now = h.now();
         for (n, (tif, reduce_only)) in [
             ("post_only", false),
@@ -826,11 +827,13 @@ fn a_placement_states_the_self_trade_prevention_mode_or_nothing() {
                 ..request(&format!("o{n}"))
             };
             h.orders.submit(placing, now);
-            let field = if tif == "post_only" {
-                post_only.1
+            let (mode, field) = if tif == "post_only" {
+                post_only
             } else {
-                taking.1
+                taking
             };
+            // Whoever asks what the orders state is told what the frame says.
+            assert_eq!(stp.of(tif == "post_only"), mode);
             let reduces = if reduce_only { "yes" } else { "no" };
             let want = format!(
                 "{{\"op\":\"trade\",\"id\":\"{n}\",\"topic\":\"place-order\",\

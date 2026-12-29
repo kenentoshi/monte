@@ -10,8 +10,8 @@ use monte_config::{
 use monte_strategy::OrderSizeRules;
 use monte_venues::bitget::{
     BitgetCredentials, BitgetLiveConfig, BitgetNetwork, BitgetPrivateWsMode, BitgetStpMode,
-    ClassReserve, DEFAULT_BATCH_CANCEL_PER_SEC, api_key_fingerprint, connect_bitget_live_venue,
-    fetch_bitget_account_uid,
+    BitgetStpModes, ClassReserve, DEFAULT_BATCH_CANCEL_PER_SEC, api_key_fingerprint,
+    connect_bitget_live_venue, fetch_bitget_account_uid,
 };
 use monte_venues::strategy_key::from_env_named;
 use std::time::Duration;
@@ -71,8 +71,7 @@ pub fn bitget_live_config(
         }),
         open_max_wait: venue.open_max_wait_ms.map(Duration::from_millis),
         fail_fast_passives: venue.passive_pacer_policy == PassivePacerPolicy::FailFast,
-        stp_mode: stp_mode(venue.stp_mode),
-        post_only_stp_mode: stp_mode(venue.post_only_stp_mode),
+        stp_modes: bitget_stp_modes(venue),
         private_ws_mode: match venue.private_ws_mode {
             BitgetPrivateWsModeConfig::Single => BitgetPrivateWsMode::Single,
             BitgetPrivateWsModeConfig::SplitThreeLane => BitgetPrivateWsMode::SplitThreeLane,
@@ -82,12 +81,19 @@ pub fn bitget_live_config(
     })
 }
 
-fn stp_mode(mode: BitgetStpModeConfig) -> BitgetStpMode {
-    match mode {
+/// What the placements of a session on `venue` state for self-trade
+/// prevention: the value [`bitget_live_config`] hands the session, which
+/// writes them from it.
+pub fn bitget_stp_modes(venue: &BitgetVenueConfig) -> BitgetStpModes {
+    let mode = |mode| match mode {
         BitgetStpModeConfig::None => BitgetStpMode::None,
         BitgetStpModeConfig::CancelTaker => BitgetStpMode::CancelTaker,
         BitgetStpModeConfig::CancelMaker => BitgetStpMode::CancelMaker,
         BitgetStpModeConfig::CancelBoth => BitgetStpMode::CancelBoth,
+    };
+    BitgetStpModes {
+        taking: mode(venue.stp_mode),
+        post_only: mode(venue.post_only_stp_mode),
     }
 }
 
@@ -158,8 +164,7 @@ mod tests {
             assert_eq!(config.network, BitgetNetwork::new(None, None).unwrap());
             assert!(config.class_reserve.is_none() && config.open_max_wait.is_none());
             assert!(!config.fail_fast_passives);
-            assert_eq!(config.stp_mode, BitgetStpMode::None);
-            assert_eq!(config.post_only_stp_mode, BitgetStpMode::None);
+            assert_eq!(config.stp_modes, BitgetStpModes::default());
         }
         let reserve = json!({"cancel": 18, "hedge": 1, "reduce": 10});
         let tiered = json!({"dms": "off", "set": false, "cap": 50, "reserve": reserve, "wait": 75});
@@ -180,12 +185,11 @@ mod tests {
         ] {
             let one = json!({"dms": "off", "set": false, "stp": stp});
             let config = live("BITGET_RUNTIME_TEST", one).unwrap();
-            assert_eq!(config.stp_mode, mode);
-            assert_eq!(config.post_only_stp_mode, BitgetStpMode::None);
+            let modes = |taking, post_only| BitgetStpModes { taking, post_only };
+            assert_eq!(config.stp_modes, modes(mode, BitgetStpMode::None));
             let other = json!({"dms": "off", "set": false, "post_only_stp": stp});
             let config = live("BITGET_RUNTIME_TEST", other).unwrap();
-            assert_eq!(config.stp_mode, BitgetStpMode::None);
-            assert_eq!(config.post_only_stp_mode, mode);
+            assert_eq!(config.stp_modes, modes(BitgetStpMode::None, mode));
         }
         let unset = live("BITGET_UNSET", json!({"dms": "off", "set": false}));
         assert!(unset.unwrap_err().to_string().contains("BITGET_UNSET"));

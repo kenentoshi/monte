@@ -7,7 +7,7 @@ use crate::bitget::live::pacer::ClassReserve;
 use crate::bitget::live::{BitgetPrivateWsMode, TIMING, start};
 use crate::bitget::live_tests::Fake;
 use crate::bitget::order_tests::{INSTRUMENT, SYMBOL, brief};
-use crate::bitget::{BitgetCredentials, BitgetStpMode, DcpLease};
+use crate::bitget::{BitgetCredentials, BitgetStpModes, DcpLease};
 use crate::live_session::{RecoveryLimits, connect, spawn_session_with};
 use crate::worker::{COMMAND_CAPACITY, WorkerVenue};
 use futures_util::{Sink, StreamExt};
@@ -257,8 +257,7 @@ fn config(fake: &Fake) -> BitgetLiveConfig {
         class_reserve: None,
         open_max_wait: None,
         fail_fast_passives: false,
-        stp_mode: BitgetStpMode::None,
-        post_only_stp_mode: BitgetStpMode::None,
+        stp_modes: BitgetStpModes::default(),
         private_ws_mode: BitgetPrivateWsMode::SplitThreeLane,
         dcp_lease: None,
         order_snapshot: None,

@@ -9,8 +9,8 @@ use super::order_tests::{INSTRUMENT, SYMBOL, T, answer, brief, definition, fill,
 use super::orders::CodeKind;
 use super::units::OrderUnits;
 use super::{
-    BitgetCredentials, BitgetNetwork, BitgetStpMode, DcpLease, OrderSnapshot, OrderSnapshotHandle,
-    block_on,
+    BitgetCredentials, BitgetNetwork, BitgetStpMode, BitgetStpModes, DcpLease, OrderSnapshot,
+    OrderSnapshotHandle, block_on,
 };
 use crate::live_session::RecoveryLimits;
 use crate::worker::WorkerVenue;
@@ -470,8 +470,7 @@ impl Live {
             class_reserve: None,
             open_max_wait: None,
             fail_fast_passives: false,
-            stp_mode: BitgetStpMode::None,
-            post_only_stp_mode: BitgetStpMode::None,
+            stp_modes: BitgetStpModes::default(),
             private_ws_mode: BitgetPrivateWsMode::Single,
             dcp_lease: None,
             order_snapshot: None,
@@ -1363,8 +1362,10 @@ fn a_single_connection_carries_exactly_these_frames() {
 fn a_session_states_its_self_trade_prevention_modes() {
     let fake = Fake::start(|_| {});
     let stating = |config: &mut Config, _: &mut Timing| {
-        config.stp_mode = BitgetStpMode::CancelMaker;
-        config.post_only_stp_mode = BitgetStpMode::CancelTaker;
+        config.stp_modes = BitgetStpModes {
+            taking: BitgetStpMode::CancelMaker,
+            post_only: BitgetStpMode::CancelTaker,
+        };
     };
     let mut live = Live::start(&fake, stating).unwrap();
     live.place("a");

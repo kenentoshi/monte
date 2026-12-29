@@ -42,7 +42,7 @@ pub use live::{
 };
 pub use order_snapshot::{OrderSnapshot, OrderSnapshotHandle, TrackedOrder};
 pub(crate) use orders::scalar;
-pub use orders::{BitgetStpMode, is_order_not_found_code};
+pub use orders::{BitgetStpMode, BitgetStpModes, is_order_not_found_code};
 pub use signing::{BitgetCredentials, api_key_fingerprint};
 
 use crate::market_rest::{
