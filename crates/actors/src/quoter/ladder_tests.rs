@@ -68,6 +68,7 @@ fn number(value: f64) -> SignalSnapshot {
 
 fn context(fair_value: f64) -> ActorContext<'static> {
     ActorContext {
+        edge_signal: None,
         instrument_position: 0.0,
         net_exposure: None,
         effective_position: 0.0,
@@ -139,7 +140,7 @@ use Sent::{Amend, Cancel, Submit};
 /// What the Quoter sends for one side, with each order named by its price.
 fn sent(quoter: &Quoter, ctx: &ActorContext, side: Side) -> Vec<Sent> {
     let mut intents = Vec::new();
-    quoter.quote_side(ctx, side, EDGE_BPS, &mut intents);
+    quoter.quote_side(ctx, side, EDGE_BPS, EDGE_BPS, &mut intents);
     let price_of = |id: &InternalOrderId| {
         ctx.resting_orders
             .iter()
@@ -573,7 +574,7 @@ fn a_ladder_keeps_its_rules_from_any_start_and_settles() {
                 order.internal_order_id = index.to_string().into();
             }
             let mut intents = Vec::new();
-            quoter.quote_side(&now, side, EDGE_BPS, &mut intents);
+            quoter.quote_side(&now, side, EDGE_BPS, EDGE_BPS, &mut intents);
             settled = intents.is_empty();
             let mut canceled = Vec::new();
             let mut submitted = Vec::new();

@@ -26,16 +26,19 @@ pub mod bybit;
 pub mod candle_replay;
 pub mod coinbase;
 pub mod crystal;
+pub mod edgex;
 pub mod extended;
 pub mod hellotrade;
 pub mod hyperliquid;
 pub mod kraken;
 pub mod lighter;
 pub(crate) mod live_feed_health;
-pub mod markout_mark;
+pub(crate) mod markouts;
 pub mod okx;
 mod onchain;
 pub mod order_rules;
+pub(crate) mod own_order_valuation;
+pub mod phoenix;
 pub mod output_access;
 pub mod polymarket;
 pub mod kalshi;
@@ -53,6 +56,7 @@ pub mod wallet_lock;
 pub mod wallet_telemetry;
 pub mod worker_venue;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
@@ -142,7 +146,7 @@ where
     }
     let events = kuru_market_data_order_fill_events(
         packet,
-        runner.engine.order_manager.orders().values().collect(),
+        runner.engine.order_manager.ordered_values().collect(),
     )
     .map_err(StrategyRunnerError::Strategy)?;
     if events.is_empty() {
@@ -343,7 +347,7 @@ impl fmt::Display for RuntimeBuildError {
         match self {
             Self::Config(error) => error.fmt(f),
             Self::EventLoop(error) => error.fmt(f),
-            Self::Strategy(error) => write!(f, "{error:?}"),
+            Self::Strategy(error) => error.fmt(f),
             Self::Io(error) => error.fmt(f),
             Self::MissingField(field) => write!(f, "missing runtime config field {field}"),
             Self::InvalidField { field, message } => {
@@ -403,13 +407,7 @@ pub fn build_runtime_options_with_prod_strategy_id(
         .with_prod_strategy_id(prod_strategy_id)
         .with_feeds_show_own_orders(true);
     for venue in &config.venues {
-        let instrument = venue
-            .instrument()
-            .cloned()
-            .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-        let tick_size = venue
-            .tick_size()
-            .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+        let (instrument, tick_size) = instrument_and_tick_size(venue)?;
         options = options
             .with_cancel_identifier_for_instrument(
                 instrument.clone(),
@@ -426,17 +424,21 @@ fn cancel_identifier_for_venue(venue: &VenueConfig) -> CancelOrderIdentifier {
         VenueConfig::Atlas(_) => SourceExchange::Atlas,
         VenueConfig::Kuru2(_) => SourceExchange::Kuru2,
         VenueConfig::Crystal(_) => SourceExchange::Crystal,
+        VenueConfig::EdgeX(_) => SourceExchange::EdgeX,
         VenueConfig::Extended(_) => SourceExchange::Extended,
         VenueConfig::HelloTrade(_) => SourceExchange::HelloTrade,
         VenueConfig::Hyperliquid(_) => SourceExchange::Hyperliquid,
+        VenueConfig::Kraken(v) if v.is_perp() => SourceExchange::KrakenFutures,
         VenueConfig::Kraken(_) => SourceExchange::Kraken,
         VenueConfig::Lighter(_) => SourceExchange::Lighter,
         VenueConfig::Okx(_) => SourceExchange::Okx,
+        VenueConfig::Phoenix(_) => SourceExchange::Phoenix,
         VenueConfig::Based(_) => SourceExchange::Based,
         VenueConfig::Binance(_) => SourceExchange::Binance,
         VenueConfig::Bitget(_) => SourceExchange::Bitget,
         VenueConfig::Bybit(_) => SourceExchange::Bybit,
         VenueConfig::Coinbase(_) => SourceExchange::Coinbase,
+        VenueConfig::Ondo(_) => SourceExchange::Ondo,
         VenueConfig::Qfex(_) => SourceExchange::Qfex,
         VenueConfig::Kalshi(_) => SourceExchange::Kalshi,
         VenueConfig::Travix(_) => SourceExchange::Travix,
@@ -469,6 +471,17 @@ pub fn build_kuru_market(venue_config: &VenueConfig) -> Result<KuruMarket, Runti
             .ok_or(RuntimeBuildError::MissingField("venue.market_address"))?,
         symbol,
     ))
+}
+
+fn instrument_and_tick_size(venue: &VenueConfig) -> Result<(InstrumentId, f64), RuntimeBuildError> {
+    let instrument = venue
+        .instrument()
+        .cloned()
+        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
+    let tick_size = venue
+        .tick_size()
+        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    Ok((instrument, tick_size))
 }
 
 /// The AccountCore account a KURU2 venue trades, if configured; otherwise the
@@ -552,8 +565,8 @@ pub fn build_strategy_engine_with_prod_strategy_id(
 /// instruments start flat), with each venue's `order_rules` for its
 /// instrument (unlisted instruments have none). Live, both come from the
 /// venues at startup; see [`venue_position`] and [`order_rules`]. Its
-/// signals include each traded instrument's markout mark; see
-/// [`markout_mark`].
+/// signals include the default PnL mark of a strategy that sets none; see
+/// [`monte_strategy::pnl_mark`].
 pub fn build_strategy_engine_starting_at(
     config: &RuntimeConfig,
     signal_registry: &SignalRegistry,
@@ -567,7 +580,7 @@ pub fn build_strategy_engine_starting_at(
         prod_strategy_id,
         starting_positions,
         order_rules,
-        true,
+        ExecutionMode::Live,
         None,
     )
 }
@@ -589,9 +602,38 @@ pub(crate) fn build_live_sim_strategy_engine(
         prod_strategy_id,
         starting_positions,
         order_rules,
-        false,
+        ExecutionMode::Simulated,
         hooks,
     )
+}
+
+/// Have the engine's own signal graph do only the work a strategy cycle reads:
+/// notify only changes to Actor valuations and PnL marks, and evaluate a
+/// valuation once per packet where possible. PnL marks must remain eager.
+///
+/// Only for runners that do not expose Signal notifications. Call it once the
+/// engine has all its Actors: a valuation added later would never wake its
+/// Actor.
+fn configure_signal_graph(engine: &mut StrategyEngine) {
+    let filter = engine
+        .market_data
+        .signal_graph
+        .notification_filter(engine.fair_value_signal_ids());
+    let graph = &mut engine.market_data.signal_graph;
+    graph.swap_notification_filter(&mut Some(filter));
+    graph.configure_packet_valuations(
+        engine
+            .strategy
+            .actors()
+            .iter()
+            .flat_map(|actor| actor.valuations()),
+        engine.pnl_mark_signals.values(),
+    );
+}
+
+pub(crate) enum ExecutionMode {
+    Live,
+    Simulated,
 }
 
 /// The strategy engine, its options and the engine itself built through
@@ -602,34 +644,47 @@ pub(crate) fn build_strategy_engine_inner(
     prod_strategy_id: u64,
     starting_positions: BTreeMap<InstrumentId, f64>,
     order_rules: BTreeMap<InstrumentId, OrderSizeRules>,
-    feeds_show_own_orders: bool,
+    execution: ExecutionMode,
     hooks: Option<&mut dyn bot::LiveExtensionHooks>,
 ) -> Result<StrategyEngine, RuntimeBuildError> {
     config.validate_with_registry(&signal_registry.validation_registry())?;
-    let mut options = build_runtime_options_with_prod_strategy_id(config, prod_strategy_id)?
-        .with_feeds_show_own_orders(feeds_show_own_orders);
+    let mut options = build_runtime_options_with_prod_strategy_id(config, prod_strategy_id)?;
+    if matches!(execution, ExecutionMode::Simulated) {
+        options = options.with_simulated_execution();
+    }
     options.starting_positions = starting_positions;
     for (instrument, rules) in order_rules {
         options = options.with_order_rules(instrument, rules);
     }
-    let strategy = markout_mark::with_markout_mark_signals(&config.strategy)?;
-    let mut engine = match hooks {
-        None => StrategyEngine::from_config(&strategy, &options, signal_registry)?,
-        Some(hooks) => {
-            let options = hooks.configure_build_options(options);
-            hooks
-                .build_strategy_engine(&strategy, &options, signal_registry)
-                .map_err(RuntimeBuildError::Extension)?
-        }
-    };
+    // Fold the runtime's overrides into the strategy's settings first, so the
+    // engine is built, and its signals' book reach checked, with both.
+    let mut strategy = Cow::Borrowed(&config.strategy);
     if !config.feed_overrides.is_empty() {
         let merged = merge_feed_policy_overrides(
             feed_policy_overrides_from_settings(&config.strategy.feed_settings),
             feed_policy_overrides_from_runtime(&config.feed_overrides),
         );
-        engine.market_data.set_feed_policy_overrides(merged);
+        let feed_settings = &mut strategy.to_mut().feed_settings;
+        for (instrument, policy) in merged {
+            let settings = feed_settings.entry(instrument).or_default();
+            settings.seeding_mode = policy.seeding_mode;
+            settings.trades_lead_the_book = policy.trades_lead_the_book;
+            settings.caps_book_depth = policy.caps_book_depth;
+        }
     }
-    Ok(engine)
+    match hooks {
+        None => Ok(StrategyEngine::from_config(
+            &strategy,
+            &options,
+            signal_registry,
+        )?),
+        Some(hooks) => {
+            let options = hooks.configure_build_options(options);
+            hooks
+                .build_strategy_engine(&strategy, &options, signal_registry)
+                .map_err(RuntimeBuildError::Extension)
+        }
+    }
 }
 
 /// Where a strategy process writes its files when `--output-dir` is not
@@ -669,13 +724,17 @@ impl RunOutput {
         self.file("responses.csv")
     }
 
+    pub fn fills_csv(&self) -> PathBuf {
+        self.file("fills.csv")
+    }
+
     pub fn strategy_log(&self) -> PathBuf {
         self.file("strategy_log.jsonl")
     }
 }
 
-/// Opens a run's post-trade output: its JSONL log and its actions and
-/// responses CSVs.
+/// Opens a run's post-trade output: its JSONL log and its actions, responses,
+/// and fills CSVs.
 pub fn open_post_trade_sink(
     config: &RuntimeConfig,
     output: &RunOutput,
@@ -685,18 +744,25 @@ pub fn open_post_trade_sink(
         .as_ref()
         .and_then(|post_trade| post_trade.async_queue_capacity)
         .unwrap_or(DEFAULT_POST_TRADE_QUEUE_CAPACITY);
-    let (jsonl, actions, responses) = (
+    let (jsonl, actions, responses, fills) = (
         output.post_trade_jsonl(),
         output.actions_csv(),
         output.responses_csv(),
+        output.fills_csv(),
     );
-    let sink =
-        open_async_post_trade_log_sink_with_capacity(&jsonl, &actions, &responses, queue_capacity)?;
+    let sink = open_async_post_trade_log_sink_with_capacity(
+        &jsonl,
+        &actions,
+        &responses,
+        &fills,
+        queue_capacity,
+    )?;
     output_access::grant_group_read_or_report([
         output.dir.as_path(),
         jsonl.as_path(),
         actions.as_path(),
         responses.as_path(),
+        fills.as_path(),
     ]);
     Ok(sink)
 }
@@ -705,10 +771,11 @@ pub fn open_async_post_trade_log_sink_with_capacity(
     jsonl_path: &Path,
     actions_path: &Path,
     responses_path: &Path,
+    fills_path: &Path,
     queue_capacity: usize,
 ) -> Result<RuntimePostTradeSink, RuntimeBuildError> {
     Ok(AsyncPostTradeSink::try_new(
-        open_post_trade_log_sink(jsonl_path, actions_path, responses_path)?,
+        open_post_trade_log_sink(jsonl_path, actions_path, responses_path, fills_path)?,
         queue_capacity,
     )?)
 }
@@ -717,11 +784,13 @@ pub fn open_post_trade_log_sink(
     jsonl_path: &Path,
     actions_path: &Path,
     responses_path: &Path,
+    fills_path: &Path,
 ) -> Result<RuntimeFilePostTradeSink, RuntimeBuildError> {
     Ok(PostTradeLogWriter::open(
         jsonl_path,
         actions_path,
         responses_path,
+        fills_path,
     )?)
 }
 
@@ -900,6 +969,7 @@ mod tests {
             output.post_trade_jsonl(),
             output.actions_csv(),
             output.responses_csv(),
+            output.fills_csv(),
         ];
         // What a unit's `UMask=0077` leaves: owner-only directory and files.
         std::fs::create_dir_all(&dir).unwrap();
@@ -940,13 +1010,38 @@ mod tests {
             names,
             [
                 "run_a-actions.csv",
+                "run_a-fills.csv",
                 "run_a-post_trade.jsonl",
                 "run_a-responses.csv",
                 "run_b-actions.csv",
+                "run_b-fills.csv",
                 "run_b-post_trade.jsonl",
                 "run_b-responses.csv",
             ]
         );
+    }
+
+    /// While the run is still going, a fills file with only its header says
+    /// nothing has filled; no file says the build predates it.
+    #[test]
+    fn a_run_without_fills_has_a_header_only_fills_file_from_startup() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test-output")
+            .join(format!("post-trade-no-fills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let output = RunOutput::new(&dir, "run_a");
+
+        let sink = open_post_trade_sink(&valid_config(), &output).unwrap();
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+        let at_startup = read(output.fills_csv());
+        assert!(at_startup.starts_with("timestamp,answer_observed_ts,"));
+        assert_eq!(at_startup.lines().count(), 1);
+        assert_eq!(at_startup, read(output.responses_csv()));
+
+        drop(sink);
+        assert_eq!(read(output.fills_csv()), at_startup);
     }
 
     #[test]

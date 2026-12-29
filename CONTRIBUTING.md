@@ -18,7 +18,7 @@ By submitting a pull request, you agree that your contributions are licensed und
 
 - **Rust:** `1.95+` (declared in [Cargo.toml](Cargo.toml))
 - **Python:** `3.10+` (`3.12` is used in CI)
-- **Node.js & npm:** only needed when working on `data-dashboard/` or `apps/live-viewer/`
+- **Node.js & npm:** used for the Data Dashboard, docs site, and LiveViewer UI tests
 
 ### Local Installation
 
@@ -36,6 +36,19 @@ For notebooks and model fitting, install the research extras instead:
 ```sh
 python -m pip install -e ".[research]"
 ```
+
+### Nix (optional)
+
+With Nix and flakes enabled, [flake.nix](flake.nix) provides everything above instead: the Rust release from [rust-toolchain.toml](rust-toolchain.toml) (with clippy, rustfmt, rust-analyzer), `cargo-nextest`, `cargo-deny`, Python 3.12 with the test dependencies, `ruff`, and Node.js. On Linux it links with mold, as CI does. The shell sets `PYTHONPATH` to `src`.
+
+```sh
+nix develop            # tests, lints, JS and docs
+nix develop .#research # adds the research extras (numpy, scipy, scikit-learn, matplotlib, jupyter)
+nix build              # release binaries in ./result/bin
+nix flake check        # release build, clippy, and nextest (dev profile)
+```
+
+Run `nix flake update` to bump nixpkgs and the toolchain sources; change the Rust release in `rust-toolchain.toml` only.
 
 ---
 
@@ -74,7 +87,7 @@ See [docs/core-workflow/testing.md](docs/core-workflow/testing.md) for full deta
 
 We maintain detailed checklists in [AGENTS.md](AGENTS.md) for the most common extension points:
 
-- **New Signal:** Add a signal sampling test (≥ 200 rows) with best bid/ask context and trade impulses. See [Writing a New Signal](docs/core-workflow/writing-a-new-signal.md).
+- **New Signal:** Add a signal sampling test (≥ 200 rows) with best bid/ask context and trade impulses. See [Writing a New Signal](docs/core-workflow/writing-a-new-signal.md) and the [adding-a-signal skill](skills/adding-a-signal/SKILL.md).
 - **New Market Data Source:** Read [docs/architecture/recording.md](docs/architecture/recording.md) first and follow [docs/checklists/new-market-data-source.md](docs/checklists/new-market-data-source.md) (and see `skills/adding-a-market-data-source/`). To record or use Pyth Pro prices, see `skills/using-pyth-pro-market-data/`. Recorders must align to 15-minute UTC windows (`SEGMENT_SECONDS=900`), announce segments to `MARKET_DATA_SEGMENT_SPOOL`, publish via `LiveBatcher`, and register in `BASE_UNIT_VENUES` or `CONTRACT_SIZED_VENUES`.
 - **New Trading Venue:** Follow [docs/checklists/new-trading-venue.md](docs/checklists/new-trading-venue.md): record the venue first, measure and configure its simulator queue model before enabling live trading, wire venue capabilities and default fees, time every request (`WorkerOutput::time`), test against a fake venue, and document it under `docs/venues/order-entry/`.
 - **Performance Optimizations:** Follow [docs/checklists/performance-optimization.md](docs/checklists/performance-optimization.md): profile the target fixture(s) before and after with identical commands/data/build mode, and include the before/after numbers in your PR description.
@@ -87,6 +100,9 @@ We maintain detailed checklists in [AGENTS.md](AGENTS.md) for the most common ex
   `type(scope): concise summary`
   (e.g., `feat(signals): add book imbalance decay`, `fix(kuru2): handle empty book resync`).
 - Common types: `feat`, `fix`, `docs`, `test`, `refactor`, `chore`, `perf`, `ci`, `build`.
+- PR titles must be Conventional Commits too (`type(scope)!: summary`, with the
+  types above or `revert`): release versions and notes are built from them.
+  The PR Title check enforces this.
 - Use bullet points in the commit body to explain *what* changed and *why* when not obvious.
 - Keep production source files focused and modular (avoid growing single production Rust or Python files past ~1,000 LOC when they can be cleanly split; long test files are fine).
 - Never include private keys, credentials, or production strategy IDs/configs/wallets in commits, comments, or PR descriptions.

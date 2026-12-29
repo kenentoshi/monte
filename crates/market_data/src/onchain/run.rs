@@ -185,6 +185,15 @@ pub(crate) async fn run<V: OnchainVenue>(
     config: &RunConfig,
     publisher: &str,
 ) -> Result<()> {
+    #[cfg(feature = "mip16-backfill")]
+    if config.end.is_some() {
+        eprintln!(
+            "{}: reading backfill logs and headers via MIP-16",
+            venue.exchange()
+        );
+        let source = super::mip16::Mip16LogSource::new(rpc.clone());
+        return run_with_source(venue, &source, rpc, config, publisher).await;
+    }
     let source = RpcLogSource::new(rpc.clone());
     run_with_source(venue, &source, rpc, config, publisher).await
 }
@@ -586,10 +595,7 @@ mod tests {
                 assert_eq!((config.start, config.end), (Some(10), Some(20)));
             },
         );
-    }
-
-    #[test]
-    fn start_block_without_end_block_is_a_follow_mode_fallback() {
+        // A start block alone still selects follow mode.
         with_env(&env_with(&[("START_BLOCK", Some("10"))]), || {
             let config = RunConfig::from_env().unwrap();
             assert_eq!((config.start, config.end), (Some(10), None));

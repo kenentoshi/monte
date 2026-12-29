@@ -57,6 +57,11 @@ struct FakeState {
     hide_next_listing: bool,
     listing_hidden_until: Option<Instant>,
     fill_pages: usize,
+    /// Reads that answer 503 the next time they are asked for.
+    failing_reads: Vec<&'static str>,
+    fill_read_delays: std::collections::VecDeque<Duration>,
+    close_ws_after_fills_status: Option<u16>,
+    on_nonempty_listing: Option<fn(&mut FakeState)>,
     paths: Vec<String>,
 }
 
@@ -85,6 +90,10 @@ impl FakeState {
             hide_next_listing: false,
             listing_hidden_until: None,
             fill_pages: 0,
+            failing_reads: Vec::new(),
+            fill_read_delays: Default::default(),
+            close_ws_after_fills_status: None,
+            on_nonempty_listing: None,
             paths: Vec::new(),
         }
     }
@@ -249,7 +258,24 @@ async fn handle_http(stream: &mut tokio::net::TcpStream, state: Arc<Mutex<FakeSt
         state.lock().unwrap().signed_requests += 1;
     }
 
+    if path.ends_with("/fills") {
+        let delay = state.lock().unwrap().fill_read_delays.pop_front();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
     let (status, resp_body) = route_http(method, path, body_str, &state);
+    if resp_body["orders"]
+        .as_array()
+        .is_some_and(|orders| !orders.is_empty())
+    {
+        let hook = state.lock().unwrap().on_nonempty_listing.take();
+        if let Some(hook) = hook {
+            hook(&mut state.lock().unwrap());
+            // Let the WS task deliver the frame before the listing returns.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
     let body_bytes = resp_body.to_string();
     let reply = format!(
         "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -257,6 +283,12 @@ async fn handle_http(stream: &mut tokio::net::TcpStream, state: Arc<Mutex<FakeSt
         body_bytes
     );
     let _ = stream.write_all(reply.as_bytes()).await;
+    if path.ends_with("/fills") {
+        let mut st = state.lock().unwrap();
+        if st.close_ws_after_fills_status == Some(status) {
+            st.ws_tx.take().unwrap().send(Message::Close(None)).unwrap();
+        }
+    }
 }
 
 fn route_http(
@@ -276,6 +308,15 @@ fn route_http(
             .status = "executed".into();
         st.position = 1.0;
         st.fills.push(fill);
+    }
+    if method == "GET"
+        && let Some(index) = st
+            .failing_reads
+            .iter()
+            .position(|read| path.ends_with(read))
+    {
+        st.failing_reads.remove(index);
+        return (503, json!({ "code": "service_unavailable" }));
     }
     // Public market metadata
     if method == "GET" && path.starts_with("/trade-api/v2/markets/") {
@@ -615,6 +656,167 @@ where
     panic!("timed out waiting for events; collected: {events:?}");
 }
 
+fn accepted_parent(size: f64) -> (super::orders::KalshiOrderTracker, SubmitOrderRequest) {
+    let rules = super::units::KalshiMarketRules {
+        category: KalshiCategory::Event,
+        ticker: "KXTEST".into(),
+        contract_size: 1.0,
+        min_tick_ticks: 100,
+        price_bands: vec![],
+        min_qty_lots: 100,
+        qty_step_lots: 100,
+        fractional_trading_enabled: false,
+        exchange_index: None,
+        market_version: None,
+    };
+    let mut tracker = super::orders::KalshiOrderTracker::new(rules, "test".into(), 0);
+    let instrument = "KALSHI.KXTEST";
+    let parent = make_submit("parent", instrument, Side::Buy, 0.50, size, true);
+    tracker.prepare_submit(&parent).unwrap();
+    let response = serde_json::from_value(json!({"order_id": "resting"})).unwrap();
+    tracker
+        .on_submit_accepted(&parent.internal_order_id, &response, false, 1)
+        .unwrap();
+
+    (tracker, parent)
+}
+
+#[test]
+fn late_parent_fill_validates_every_successor_before_charging_the_position() {
+    let (mut tracker, _) = accepted_parent(10.0);
+    let instrument = "KALSHI.KXTEST";
+    let mut old = String::new();
+    for (parent, child, size) in [("parent", "middle", 8.0), ("middle", "child", 6.0)] {
+        let amend = tracker
+            .prepare_amend(&ReplaceOrderRequest {
+                cancel: make_cancel(parent, instrument, Side::Buy),
+                submit: make_submit(child, instrument, Side::Buy, 0.51, size, true),
+            })
+            .unwrap();
+        if old.is_empty() {
+            old = amend.old_client_order_id.clone();
+        }
+        let response = serde_json::from_value(json!({"order_id":"resting"})).unwrap();
+        tracker.on_amend_accepted(&amend, &response, 2).unwrap();
+    }
+    let mut recovery = crate::recovery::native::Recovery::new(
+        "kalshi",
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        false,
+    )
+    .unwrap();
+    let (mut output, _rx) = crate::worker::WorkerOutput::capture_events();
+    recovery.watch(&mut output, tracker.exposure().unwrap());
+    let mut fill = |trade: &str, client: Option<&str>, size: &str| {
+        let msg = json!({"order_id":"resting","trade_id":trade,"client_order_id":client,
+            "book_side":"bid","yes_price_dollars":"0.5000","count":size})
+        .to_string();
+        tracker.on_ws_fill(&serde_json::from_str(&msg).unwrap(), 3)
+    };
+    assert!(fill("late", Some(&old), "7.00").is_err());
+    // The observer only registered the surviving child. A late execution
+    // attributed to the retired grandparent still reduces its resting size.
+    output.emit_all(fill("first", Some(&old), "1.00").unwrap());
+    let mut book = crate::recovery::native::Book::default();
+    book.resting(&"child".into(), Some("resting"), Side::Buy, 600, 100, false)
+        .unwrap();
+    assert!(
+        recovery
+            .balance(book, "contracts", Ok(1.0), 1.0, 0.0, false)
+            .unwrap()
+    );
+    recovery.drained().unwrap();
+    assert_eq!(fill("current", None, "3.00").unwrap().len(), 1);
+    let events = fill("late", Some(&old), "2.00").unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(
+        matches!(&events[0].event,OrderEvent::Filled {internal_order_id,..} if internal_order_id.as_str()=="parent")
+    );
+    assert!(
+        matches!(&events[1].event,OrderEvent::Expired {internal_order_id,..} if internal_order_id.as_str()=="child")
+    );
+    assert!(fill("late", Some(&old), "2.00").unwrap().is_empty());
+    assert_eq!(tracker.position_lots(), 600);
+    assert!(!tracker.has_open_orders());
+}
+
+#[test]
+fn terminal_quantity_must_cover_earlier_kalshi_reports() {
+    let (mut tracker, _) = accepted_parent(10.0);
+    for (status, count, valid) in [
+        ("resting", "4.00", true),
+        ("resting", "0.00", true),
+        ("canceled", "3.00", false),
+        ("canceled", "4.00", true),
+    ] {
+        let row = json!({"order_id":"resting","status":status,"fill_count":count}).to_string();
+        let result = tracker.on_ws_user_order(&serde_json::from_str(&row).unwrap(), 2);
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            assert!(result.unwrap().is_empty());
+        }
+    }
+    assert!(tracker.has_open_orders());
+}
+
+#[test]
+fn a_refused_post_only_order_ignores_its_own_cancel_report() {
+    for category in [KalshiCategory::Event, KalshiCategory::Perp] {
+        let mut rules = accepted_parent(10.0).0.rules().clone();
+        rules.category = category;
+        let mut tracker = super::orders::KalshiOrderTracker::new(rules, "test".into(), 0);
+        let refused = make_submit("refused", "KALSHI.KXTEST", Side::Buy, 0.55, 10.0, true);
+        let prepared = tracker.prepare_submit(&refused).unwrap();
+        tracker.on_submit_rejected(
+            &refused.internal_order_id,
+            RejectReason::PostOnlyWouldCross("post only cross".into()),
+            2,
+        );
+        // Kalshi answers the create with 400, then reports the same order here.
+        for (filled, valid) in [("0.00", true), ("1.00", false)] {
+            let mut row = json!({"order_id":"crossed","client_order_id":prepared.client_order_id,
+                "ticker":"KXTEST","last_update_reason":"PostOnlyCrossCancel"});
+            // Margin omits status and names the counts differently.
+            if category == KalshiCategory::Perp {
+                row["fill_count"] = json!(filled);
+                row["remaining_count"] = json!("0.00");
+            } else {
+                row["status"] = json!("canceled");
+                row["fill_count_fp"] = json!(filled);
+                row["remaining_count_fp"] = json!("0.00");
+            }
+            let row = row.to_string();
+            let result = tracker.on_ws_user_order(&serde_json::from_str(&row).unwrap(), 3);
+            assert_eq!(result.is_ok(), valid, "{category:?}: {result:?}");
+            if valid {
+                assert!(result.unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_post_only_ioc_amend_leaves_the_parent_live_without_a_pending_write() {
+    let (mut tracker, parent) = accepted_parent(1.0);
+    let instrument = "KALSHI.KXTEST";
+    let mut amend = ReplaceOrderRequest {
+        cancel: make_cancel("parent", instrument, Side::Buy),
+        submit: make_submit("child", instrument, Side::Buy, 0.51, 1.0, true),
+    };
+    amend.submit.time_in_force = TimeInForce::Ioc;
+    assert!(matches!(
+        tracker.prepare_amend(&amend),
+        Err(RejectReason::InvalidOrder(_))
+    ));
+    assert_eq!(tracker.uncertain_write(), None);
+    assert_eq!(
+        tracker.open_venue_orders(),
+        vec![(parent.internal_order_id, "resting".into())]
+    );
+    amend.submit.time_in_force = TimeInForce::Gtc;
+    tracker.prepare_amend(&amend).unwrap();
+}
+
 #[test]
 fn event_lifecycle_submit_fill_amend_cancel_and_shutdown() {
     let mut init = FakeState::new(KalshiCategory::Event, "KXTEST-26DEC");
@@ -711,6 +913,7 @@ fn event_lifecycle_submit_fill_amend_cancel_and_shutdown() {
     }
 
     // 3. Native amend (reprice resting 6 contracts to 0.56)
+    server.state.lock().unwrap().amend_remaining = Some("6.00".into());
     venue
         .replace(ReplaceOrderRequest {
             cancel: make_cancel("o1", "KALSHI.KXTEST-26DEC", Side::Buy),
@@ -883,18 +1086,12 @@ fn every_request_is_timed_sent_or_not() {
         } if internal_order_id.as_str() == "venue-cross"
     )));
 
-    let timings = venue.poll_action_lifecycle_timestamps();
-    assert!(
-        timings.iter().any(|t| t.internal_order_id.as_str() == "local-bad"),
-        "local reject must still produce an action timing"
-    );
-    assert!(
-        timings.iter().any(|t| {
-            t.internal_order_id.as_str() == "venue-cross"
-                && t.timing.send_start_ts.is_some()
-                && t.timing.send_done_ts.is_some()
-        }),
-        "sent request must record send_start_ts and send_done_ts"
+    crate::worker::assert_timings_unordered(
+        &mut venue,
+        [
+            ("local-bad", false),
+            ("venue-cross", true),
+        ],
     );
 }
 
@@ -1063,6 +1260,223 @@ fn reconnect_binds_a_fully_executed_create_from_order_details() {
     venue.check_health().unwrap();
 }
 
+fn check_failed_recovery(
+    configure: impl FnOnce(&mut FakeState),
+    limit: Duration,
+    reason: &str,
+    expected_fill_reads: usize,
+) {
+    let ticker = "KXTEST-26DEC";
+    let server = FakeKalshiServer::start(FakeState::new(KalshiCategory::Event, ticker));
+    let cfg = test_config(&server, KalshiCategory::Event, ticker);
+    let (mut venue, _) = connect_kalshi_live_venue(cfg).unwrap();
+    venue
+        .submit(make_submit(
+            "o1",
+            "KALSHI.KXTEST-26DEC",
+            Side::Buy,
+            0.55,
+            1.0,
+            true,
+        ))
+        .unwrap();
+    drain_until(&mut venue, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Accepted { .. }))
+    });
+    {
+        let mut st = server.state.lock().unwrap();
+        st.paths.clear();
+        st.failing_reads.push("/fills");
+        configure(&mut st);
+    }
+    let deadline = Instant::now() + limit;
+    server.drop_ws();
+    loop {
+        if let Err(error) = venue.check_health() {
+            assert!(error.to_string().contains(reason), "{error}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "recovery did not stop in time");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Check before dropping the worker, which also cancels on shutdown.
+    let st = server.state.lock().unwrap();
+    assert!(st.failing_reads.is_empty());
+    assert!(st.fill_read_delays.is_empty());
+    assert_eq!(
+        st.paths
+            .iter()
+            .filter(|path| path.split('?').next().unwrap().ends_with("/fills"))
+            .count(),
+        expected_fill_reads
+    );
+    assert_eq!(st.orders["oid-1"].status, "canceled");
+}
+
+#[test]
+fn reconnect_bounds_in_flight_reads_across_attempts() {
+    // Each read fits the request timeout. The second would succeed after
+    // the shared settlement deadline if only checked between attempts.
+    check_failed_recovery(
+        |st| st.fill_read_delays = [Duration::from_secs(4), Duration::from_secs(9)].into(),
+        Duration::from_secs(12),
+        "reconciliation timed out",
+        2,
+    );
+}
+
+#[test]
+fn reconnect_stops_if_replacement_socket_closes_after_failed_read() {
+    check_failed_recovery(
+        |st| st.close_ws_after_fills_status = Some(503),
+        Duration::from_secs(5),
+        "WS closed during recovery",
+        1,
+    );
+}
+
+#[test]
+fn reconnect_stops_if_replacement_socket_closes_during_successful_retry() {
+    check_failed_recovery(
+        |st| st.close_ws_after_fills_status = Some(200),
+        Duration::from_secs(5),
+        "WS closed during recovery",
+        2,
+    );
+}
+
+#[test]
+fn reconnect_keeps_newly_listed_id_for_cleanup_on_second_disconnect() {
+    let ticker = "KXTEST-26DEC";
+    let server = FakeKalshiServer::start(FakeState::new(KalshiCategory::Event, ticker));
+    let cfg = test_config(&server, KalshiCategory::Event, ticker);
+    let (mut venue, _) = connect_kalshi_live_venue(cfg).unwrap();
+    {
+        let mut st = server.state.lock().unwrap();
+        st.lose_create_reply = true;
+        st.on_nonempty_listing = Some(|st| {
+            st.failing_reads = vec!["/orders"; 4];
+            st.ws_tx.take().unwrap().send(Message::Close(None)).unwrap();
+        });
+    }
+    venue
+        .submit(make_submit(
+            "o1",
+            "KALSHI.KXTEST-26DEC",
+            Side::Buy,
+            0.55,
+            1.0,
+            true,
+        ))
+        .unwrap();
+    let events = drain_until(&mut venue, |events| events.len() >= 2);
+    assert!(matches!(
+        &events[..],
+        [
+            OrderEvent::Accepted { .. },
+            OrderEvent::CancelAccepted { .. }
+        ]
+    ));
+    assert_eq!(server.state.lock().unwrap().canceled_ids, ["oid-1"]);
+}
+
+#[test]
+fn reconnect_rechecks_position_after_queued_fill_exposes_a_missed_fill() {
+    let ticker = "KXTEST-26DEC";
+    let server = FakeKalshiServer::start(FakeState::new(KalshiCategory::Event, ticker));
+    let cfg = test_config(&server, KalshiCategory::Event, ticker);
+    let (mut venue, _) = connect_kalshi_live_venue(cfg).unwrap();
+    for (id, side, price) in [("buy", Side::Buy, 0.55), ("sell", Side::Sell, 0.56)] {
+        venue
+            .submit(make_submit(
+                id,
+                "KALSHI.KXTEST-26DEC",
+                side,
+                price,
+                1.0,
+                true,
+            ))
+            .unwrap();
+        drain_until(&mut venue, |events| !events.is_empty());
+    }
+    // Both fills net to zero. Only the sell arrives on the replacement socket.
+    server.state.lock().unwrap().on_nonempty_listing = Some(|st| {
+        let ts = super::rest::now_unix_ms();
+        let sell = json!({
+            "trade_id":"queued", "order_id":"oid-2", "ticker":st.ticker,
+            "book_side":"ask", "yes_price_dollars":"0.5600", "count_fp":"1.00",
+            "fee_cost":"0.00", "ts_ms":ts
+        });
+        st.ws_tx
+            .as_ref()
+            .unwrap()
+            .send(Message::Text(
+                json!({"type":"fill","msg":sell}).to_string().into(),
+            ))
+            .unwrap();
+        st.fills.push(json!({
+            "trade_id":"missed", "order_id":"oid-1", "ticker":st.ticker,
+            "book_side":"bid", "yes_price_dollars":"0.5500", "count_fp":"1.00",
+            "fee_cost":"0.00", "ts_ms":ts
+        }));
+        st.fills.push(sell);
+        for order in st.orders.values_mut() {
+            order.status = "executed".into();
+        }
+    });
+    server.drop_ws();
+    let events = drain_until(&mut venue, |events| events.len() >= 2);
+    assert!(
+        matches!(&events[..], [
+            OrderEvent::Filled { fill_id: sell, .. },
+            OrderEvent::Filled { fill_id: buy, .. }
+        ] if sell == "queued" && buy == "missed"),
+        "{events:?}"
+    );
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn reconnect_retries_reads_that_fail() {
+    let server = FakeKalshiServer::start(FakeState::new(KalshiCategory::Perp, "KXXRPPERP"));
+    let cfg = test_config(&server, KalshiCategory::Perp, "KXXRPPERP");
+    let (mut venue, _) = connect_kalshi_live_venue(cfg).unwrap();
+    {
+        let mut st = server.state.lock().unwrap();
+        st.lose_create_reply = true;
+        st.fill_on_create = true;
+        st.failing_reads = vec!["/fills", "/orders/oid-1", "/positions", "/orders"];
+    }
+    venue
+        .submit(make_submit(
+            "p1",
+            "KALSHI.PERP.XRPUSDP",
+            Side::Buy,
+            0.7925,
+            2.5,
+            false,
+        ))
+        .unwrap();
+    let events = drain_until(&mut venue, |e| e.len() >= 2);
+    assert!(matches!(
+        &events[..],
+        [
+            OrderEvent::Accepted { .. },
+            OrderEvent::Filled {
+                left_book: true,
+                ..
+            }
+        ]
+    ));
+    drain_until(&mut venue, |_| {
+        server.state.lock().unwrap().failing_reads.is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    venue.check_health().unwrap();
+}
+
 #[test]
 fn margin_cancellation_without_status_waits_for_reported_fills() {
     for filled in ["0.00", "1.00"] {
@@ -1090,16 +1504,21 @@ fn margin_cancellation_without_status_waits_for_reported_fills() {
                 "side":"bid","price":"0.7925","count":filled
             }}));
         }
-        let events = drain_until(&mut venue, |e| !e.is_empty());
+        let events = drain_until(&mut venue, |e| {
+            e.len() >= if filled == "0.00" { 1 } else { 2 }
+        });
         if filled == "0.00" {
             assert!(matches!(&events[..], [OrderEvent::Expired { .. }]));
         } else {
             assert!(matches!(
                 &events[..],
-                [OrderEvent::Filled {
-                    left_book: true,
-                    ..
-                }]
+                [
+                    OrderEvent::Filled {
+                        left_book: false,
+                        ..
+                    },
+                    OrderEvent::Expired { .. }
+                ]
             ));
         }
     }
@@ -1317,4 +1736,104 @@ fn reconnect_recovers_a_missed_fill_when_rest_reads_lag_together() {
         );
         venue.check_health().unwrap();
     }
+}
+
+/// An IOC as `OrderManager` builds a strategy's: both fields say so.
+#[test]
+fn a_strategy_ioc_is_sent_and_expires_unfilled() {
+    let server = FakeKalshiServer::start(FakeState::new(KalshiCategory::Event, "KXTEST-26DEC"));
+    let config = test_config(&server, KalshiCategory::Event, "KXTEST-26DEC");
+    let (mut venue, _) = connect_kalshi_live_venue(config).expect("connect");
+    venue
+        .submit(SubmitOrderRequest {
+            order_type: OrderType::Ioc,
+            time_in_force: TimeInForce::Ioc,
+            ..make_submit("ioc", "KALSHI.KXTEST-26DEC", Side::Buy, 0.55, 10.0, false)
+        })
+        .unwrap();
+    let events = drain_until(&mut venue, |events| events.len() == 2);
+    assert!(
+        matches!(
+            events[..],
+            [OrderEvent::Accepted { .. }, OrderEvent::Expired { .. }]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn generated_native_recovery_history() {
+    for (category, contract_size) in [(KalshiCategory::Event, 1.0), (KalshiCategory::Perp, 0.0001)]
+    {
+        let rules = super::units::KalshiMarketRules {
+            category,
+            ticker: "KXTEST".into(),
+            contract_size,
+            min_tick_ticks: 100,
+            price_bands: vec![],
+            min_qty_lots: 100,
+            qty_step_lots: 100,
+            fractional_trading_enabled: false,
+            exchange_index: None,
+            market_version: None,
+        };
+        let mut tracker = super::orders::KalshiOrderTracker::new(rules, "test".into(), 0);
+        let instrument = "KALSHI.KXTEST";
+        let parent = make_submit(
+            "parent",
+            instrument,
+            Side::Buy,
+            0.50 / contract_size,
+            3.0 * contract_size,
+            true,
+        );
+        tracker.prepare_submit(&parent).unwrap();
+        tracker.exposure().unwrap().replay(contract_size);
+    }
+}
+
+#[test]
+fn unsized_removal_waits_for_reported_fills_before_draining() {
+    let (mut tracker, _) = accepted_parent(10.0);
+    for row in [
+        r#"{"order_id":"resting","status":"resting","fill_count":"4.00"}"#,
+        r#"{"order_id":"resting","status":"canceled"}"#,
+    ] {
+        assert!(
+            tracker
+                .on_ws_user_order(&serde_json::from_str(row).unwrap(), 2)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let trade = r#"{"trade_id":"late","order_id":"resting","book_side":"bid","yes_price_dollars":"0.5000","count":"4.00"}"#;
+    let events = tracker
+        .on_ws_fill(&serde_json::from_str(trade).unwrap(), 4)
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Filled { .. }));
+    assert!(matches!(events[1].event, OrderEvent::Expired { .. }));
+    assert!(!tracker.has_open_orders());
+    let (mut output, _) = crate::worker::WorkerOutput::capture_events();
+    let mut recovery = crate::recovery::native::Recovery::new(
+        "kalshi",
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        false,
+    )
+    .unwrap();
+    recovery.watch(&mut output, tracker.exposure().unwrap());
+    assert!(
+        recovery
+            .balance(
+                tracker.recovery_book(&[]).unwrap(),
+                "contracts",
+                Ok(4.),
+                4.,
+                0.,
+                false
+            )
+            .unwrap()
+    );
+    output.emit_all(tracker.reconcile_open_orders(&[], 5).unwrap());
+    recovery.drained().unwrap();
 }

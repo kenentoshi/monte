@@ -53,22 +53,22 @@ pub(crate) struct FastApplied {
     pub(crate) accepted: bool,
 }
 
-type Levels = BTreeMap<u64, f64>;
+pub(crate) type Levels = BTreeMap<u64, f64>;
 
-struct DepthBook {
-    depth: u16,
-    bids: Levels,
-    asks: Levels,
-    synced: bool,
-    seq: Option<i64>,
+pub(crate) struct DepthBook {
+    pub(crate) depth: u16,
+    pub(crate) bids: Levels,
+    pub(crate) asks: Levels,
+    pub(crate) synced: bool,
+    pub(crate) seq: Option<i64>,
     /// The venue's time of the last frame applied, in milliseconds.
     ts_ms: Option<i64>,
 }
 
 impl DepthBook {
-    fn new(spec: DepthSpec) -> Self {
+    fn new(depth: u16) -> Self {
         Self {
-            depth: spec.depth,
+            depth,
             bids: Levels::new(),
             asks: Levels::new(),
             synced: false,
@@ -104,7 +104,7 @@ impl DepthBook {
         }
     }
 
-    fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.bids.clear();
         self.asks.clear();
         self.synced = false;
@@ -142,8 +142,17 @@ fn owner(bands: &[Band], key: u64) -> Option<usize> {
         .map(|band| band.book)
 }
 
+/// Some feeds allow a shallower, older window to contribute prices
+/// beyond a fresher deep book. Others discard that window entirely.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    IncreasingDepth,
+    AllWindows,
+}
+
 pub(crate) struct MergedBook {
-    books: Vec<DepthBook>,
+    coverage: Coverage,
+    pub(crate) books: Vec<DepthBook>,
     bids: Levels,
     asks: Levels,
     started: bool,
@@ -152,8 +161,20 @@ pub(crate) struct MergedBook {
 
 impl MergedBook {
     pub(crate) fn new(specs: &[DepthSpec]) -> Self {
+        Self::with_coverage(
+            specs.iter().map(|spec| spec.depth),
+            Coverage::IncreasingDepth,
+        )
+    }
+
+    pub(crate) fn all_windows(depths: &[u16]) -> Self {
+        Self::with_coverage(depths.iter().copied(), Coverage::AllWindows)
+    }
+
+    fn with_coverage(depths: impl Iterator<Item = u16>, coverage: Coverage) -> Self {
         Self {
-            books: specs.iter().copied().map(DepthBook::new).collect(),
+            coverage,
+            books: depths.map(DepthBook::new).collect(),
             bids: Levels::new(),
             asks: Levels::new(),
             started: false,
@@ -427,7 +448,7 @@ impl MergedBook {
             let book = &self.books[index];
             // A book that is older-or-equal and shallower-or-equal than an
             // already-processed book cannot supply valid levels beyond it.
-            if book.depth <= max_depth {
+            if self.coverage == Coverage::IncreasingDepth && book.depth <= max_depth {
                 continue;
             }
             max_depth = book.depth;
@@ -466,7 +487,18 @@ impl MergedBook {
             .collect()
     }
 
-    fn merge(&mut self, restarted: bool, changed: usize, touched: [Vec<u64>; 2]) -> MergedUpdate {
+    #[cfg(test)]
+    pub(crate) fn levels(&self) -> (&Levels, &Levels) {
+        (&self.bids, &self.asks)
+    }
+
+    /// Compare only prices whose owner changed or whose owner touched them.
+    pub(crate) fn merge(
+        &mut self,
+        restarted: bool,
+        changed: usize,
+        touched: [Vec<u64>; 2],
+    ) -> MergedUpdate {
         if self.books.iter().all(|book| !book.synced) {
             self.bids.clear();
             self.asks.clear();
@@ -583,7 +615,7 @@ fn set_level(side: &mut Levels, price: f64, size: f64) {
     }
 }
 
-fn diff_levels<'a>(
+pub(crate) fn diff_levels<'a>(
     old: impl Iterator<Item = (&'a u64, &'a f64)>,
     new: impl Iterator<Item = (&'a u64, &'a f64)>,
     diffs: &mut Vec<(u64, f64)>,

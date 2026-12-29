@@ -3,13 +3,14 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import itertools
 import json
 import os
 import posixpath
 from pathlib import Path
+import secrets
 import shutil
 import shlex
 import subprocess
@@ -19,6 +20,11 @@ import time
 from typing import Any, Collection, Mapping, Sequence
 
 from monte.signal_sampling import SignalSampling, SignalSamplingSpec
+from monte.signal_sampling.npy_output import (
+    concatenate_npy_shards,
+    is_complete_npy_output,
+    publish_npy_output,
+)
 from monte.signal_sampling.cloud_prefetch import (
     DEFAULT_CHANNEL,
     Runner,
@@ -32,6 +38,7 @@ from monte.market_data.colo import (
     colo_root,
     require_colo,
 )
+from monte.market_data.funding import funding_instruments, prefetch_range
 from monte.market_data.fallback import (
     allows_tardis_fallback,
     prefetch_tardis_gaps,
@@ -54,6 +61,7 @@ from monte.strategy import (
     StrategySimulation,
     StrategySimulationBatch,
 )
+from monte.strategy.simulation import emit_simulation_warnings
 from monte._hashing import canonical_json_digest
 from monte._subprocess import (
     DEFAULT_SERVICE_USER,
@@ -204,6 +212,8 @@ class HistoricalResearchClient:
         runner: Runner | None = None,
         segment_window_start: str | int | None = None,
         segment_window_end: str | int | None = None,
+        require_end_coverage: bool = False,
+        ignore_missing_manifest: bool = False,
     ) -> list[FetchPlan]:
         """Fetch the day partitions `start` to `end` touch. With a segment
         window, fetch only the segments that overlap it, not whole days."""
@@ -236,6 +246,7 @@ class HistoricalResearchClient:
                         runner=runner,
                         segment_window_start=segment_window_start,
                         segment_window_end=segment_window_end,
+                        ignore_missing_manifest=ignore_missing_manifest,
                     )
                 )
             if eligible:
@@ -272,6 +283,7 @@ class HistoricalResearchClient:
                 runner=runner,
                 segment_window_start=segment_window_start,
                 segment_window_end=segment_window_end,
+                ignore_missing_manifest=ignore_missing_manifest,
             )
         if (
             fallback_store is not None
@@ -293,6 +305,7 @@ class HistoricalResearchClient:
                 fallback_market_data_root=self.config.fallback_market_data_root,
                 fallback_catalog_root=self.config.fallback_catalog_root,
                 fallback_store=fallback_store,
+                require_end_coverage=require_end_coverage,
                 channel=channel,
                 execute=execute,
                 refresh_manifest=refresh_manifest,
@@ -479,6 +492,7 @@ class RemoteHistoricalResearchClient:
     ) -> subprocess.CompletedProcess[str]:
         runner = runner or _run_checked
         payload = signal_sampling_spec_dict(spec)
+        npy = payload.get("output_format") == "npy"
         local_output_path = _local_output_path(spec, payload, output_path)
         local_output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -488,10 +502,12 @@ class RemoteHistoricalResearchClient:
         if start is None or end is None:
             raise ValueError("remote sampling spec requires start_ts and end_ts")
 
+        # Give this run a private folder through the end of the transfer, so an
+        # overlapping run can neither replace its output nor delete it.
         job_id = _remote_sampling_job_id(payload)
         remote_dir = _posix_join(str(self.config.remote_output_root), job_id)
         remote_spec_path = _posix_join(remote_dir, "spec.json")
-        remote_output_path = _posix_join(remote_dir, "samples.csv")
+        remote_output_path = _posix_join(remote_dir, "samples" if npy else "samples.csv")
         payload["output_path"] = remote_output_path
 
         with tempfile.TemporaryDirectory(prefix="monte-remote-sampling-") as tmpdir:
@@ -545,7 +561,10 @@ class RemoteHistoricalResearchClient:
         )
 
         copy_start = time.perf_counter()
-        runner(self._scp_from_argv(remote_output_path, local_output_path))
+        if npy:
+            self._copy_npy_output(runner, remote_output_path, local_output_path)
+        else:
+            runner(self._scp_from_argv(remote_output_path, local_output_path))
         if self.config.fallback_colos:
             local_manifest = local_output_path.with_suffix(
                 f"{local_output_path.suffix}.source_manifest.json"
@@ -556,6 +575,7 @@ class RemoteHistoricalResearchClient:
                     local_manifest,
                 )
             )
+        runner(self._ssh_argv(f"rm -rf -- {shlex.quote(remote_dir)}"))
         copy_elapsed = time.perf_counter() - copy_start
         print(
             f"remote sampling copied back to {local_output_path} "
@@ -568,6 +588,23 @@ class RemoteHistoricalResearchClient:
             stdout=f"remote sampling copied to {local_output_path}\n",
             stderr="",
         )
+
+    def _copy_npy_output(self, runner: Runner, remote_path: str, local_path: Path) -> None:
+        # Copy beside the destination, so a failed copy leaves an older output whole.
+        with tempfile.TemporaryDirectory(dir=local_path.parent) as staged:
+            argv = scp_from_argv(
+                self.config.ssh_target,
+                remote_path,
+                staged,
+                ssh_args=self.config.ssh_args,
+                ssh_port=self.config.ssh_port,
+                recursive=True,
+            )
+            runner(argv)
+            copied = Path(staged) / posixpath.basename(remote_path)
+            if not is_complete_npy_output(copied):
+                raise RuntimeError(f"incomplete npy output copied from {remote_path}")
+            publish_npy_output(copied, local_path)
 
     def sample_signals_sharded(
         self,
@@ -585,6 +622,7 @@ class RemoteHistoricalResearchClient:
     ) -> subprocess.CompletedProcess[str]:
         validate_max_workers(max_workers)
         payload = signal_sampling_spec_dict(spec)
+        npy = payload.get("output_format") == "npy"
         local_output_path = _local_output_path(spec, payload, output_path)
 
         start = payload.get("start_ts")
@@ -595,6 +633,15 @@ class RemoteHistoricalResearchClient:
         end_ns = _timestamp_ns(end)
         if start_ns >= end_ns:
             raise ValueError("remote sharded sampling start_ts must be before end_ts")
+        # Its row covers the whole run, which no single shard replays.
+        if any(
+            isinstance(sampler, Mapping) and sampler.get("type") == "EndSampler"
+            for sampler in payload.get("samplers") or ()
+        ):
+            raise ValueError(
+                "remote sharded sampling does not support EndSampler; "
+                "use sample_signals to sample the range in one run"
+            )
 
         shard_duration_ns = _duration_ns(
             shard_duration_seconds,
@@ -640,7 +687,9 @@ class RemoteHistoricalResearchClient:
                         f"{shard_payload['name']}_shard_{shard_index:04d}"
                     )
 
-                shard_output_path = tmp_path / f"shard-{shard_index:04d}.csv"
+                shard_output_path = tmp_path / (
+                    f"shard-{shard_index:04d}" if npy else f"shard-{shard_index:04d}.csv"
+                )
                 shard_jobs.append(
                     (shard_payload, shard_output_path, shard_start_ns, shard_end_ns)
                 )
@@ -707,7 +756,7 @@ class RemoteHistoricalResearchClient:
                 for _, shard_output_path, shard_start_ns, shard_end_ns in shard_jobs
             ]
 
-            rows_written = _concatenate_csv_shards(
+            rows_written = (concatenate_npy_shards if npy else _concatenate_csv_shards)(
                 shard_outputs,
                 output_path=local_output_path,
             )
@@ -740,6 +789,7 @@ class RemoteHistoricalResearchClient:
         simulation: StrategySimulation | JsonObject,
         *,
         prefetch: bool = True,
+        prefetch_funding: bool = True,
         channel: str = DEFAULT_CHANNEL,
         refresh_manifest: bool = True,
         runner: Runner | None = None,
@@ -759,17 +809,17 @@ class RemoteHistoricalResearchClient:
         if start is None or end is None:
             raise ValueError("remote simulation spec requires start_ns and end_ns")
 
-        job_id = _remote_simulation_job_id(payload)
+        strategy_payload = simulation_strategy_payload(simulation, payload)
+        payload["market_data_root"] = str(self.config.market_data_root)
+        job_id = _remote_simulation_job_id(payload, strategy_payload, self.config)
         remote_dir = _posix_join(str(self.config.remote_output_root), job_id)
         remote_spec_path = _posix_join(remote_dir, "simulation.json")
         remote_strategy_path = _posix_join(remote_dir, "strategy.json")
         remote_summary_path = _posix_join(remote_dir, "summary.json")
         remote_archive_path = _posix_join(remote_dir, "results.tar.gz")
-        strategy_payload = simulation_strategy_payload(simulation, payload)
         if strategy_payload is not None:
             payload["strategy_path"] = remote_strategy_path
             payload.pop("strategy", None)
-        payload["market_data_root"] = str(self.config.market_data_root)
         payload["output"] = _remote_output_dict(remote_dir, local_output.csvs)
 
         with tempfile.TemporaryDirectory(prefix="monte-remote-simulation-") as tmpdir:
@@ -792,26 +842,12 @@ class RemoteHistoricalResearchClient:
             uploads.append((spec_path, remote_spec_path))
             self._upload_remote_files(runner, [remote_dir], uploads)
 
-            if prefetch:
-                runner(
-                    self._ssh_argv(
-                        _join_remote_commands_in_dir(
-                            str(self.config.repo_path),
-                            [
-                                self._remote_prefetch_command(
-                                    instruments=instruments,
-                                    start=str(_simulation_prefetch_start(payload)),
-                                    end=str(end),
-                                    channel=channel,
-                                    refresh_manifest=refresh_manifest,
-                                )
-                            ],
-                        )
-                    )
-                )
+            self._prefetch_simulation(
+                payload, instruments, prefetch, prefetch_funding, channel, refresh_manifest, runner
+            )
 
             remote_start = time.perf_counter()
-            runner(
+            completed = runner(
                 self._ssh_argv(
                     _join_remote_commands_in_dir(
                         str(self.config.repo_path),
@@ -854,11 +890,12 @@ class RemoteHistoricalResearchClient:
             flush=True,
         )
         summary = _read_json(local_output.directory / "summary.json")
+        emit_simulation_warnings(completed.stderr)
         return SimulationResult(
             summary=summary,
             output=local_output,
             stdout=json.dumps(summary, separators=(",", ":")),
-            stderr="",
+            stderr=completed.stderr,
         )
 
     def run_simulation_batch(
@@ -866,6 +903,7 @@ class RemoteHistoricalResearchClient:
         simulation: StrategySimulationBatch | JsonObject,
         *,
         prefetch: bool = True,
+        prefetch_funding: bool = True,
         channel: str = DEFAULT_CHANNEL,
         refresh_manifest: bool = True,
         runner: Runner | None = None,
@@ -886,15 +924,15 @@ class RemoteHistoricalResearchClient:
         if start is None or end is None:
             raise ValueError("remote simulation spec requires start_ns and end_ns")
 
-        job_id = _remote_simulation_job_id(payload)
+        strategy_payloads = simulation_case_strategy_payloads(simulation, payload)
+        payload["market_data_root"] = str(self.config.market_data_root)
+        job_id = _remote_simulation_job_id(payload, strategy_payloads, self.config)
         remote_dir = _posix_join(str(self.config.remote_output_root), job_id)
         remote_spec_path = _posix_join(remote_dir, "simulation.json")
         remote_summary_path = _posix_join(remote_dir, "summary.json")
         remote_archive_path = _posix_join(remote_dir, "results.tar.gz")
         remote_case_dirs = _remote_simulation_case_dirs(payload)
-        strategy_payloads = simulation_case_strategy_payloads(simulation, payload)
 
-        payload["market_data_root"] = str(self.config.market_data_root)
         for case in payload["strategy_cases"]:
             name = _simulation_case_name(case)
             remote_case_dir = _posix_join(remote_dir, remote_case_dirs[name])
@@ -937,26 +975,12 @@ class RemoteHistoricalResearchClient:
                 [*strategy_uploads, (spec_path, remote_spec_path)],
             )
 
-            if prefetch:
-                runner(
-                    self._ssh_argv(
-                        _join_remote_commands_in_dir(
-                            str(self.config.repo_path),
-                            [
-                                self._remote_prefetch_command(
-                                    instruments=instruments,
-                                    start=str(_simulation_prefetch_start(payload)),
-                                    end=str(end),
-                                    channel=channel,
-                                    refresh_manifest=refresh_manifest,
-                                )
-                            ],
-                        )
-                    )
-                )
+            self._prefetch_simulation(
+                payload, instruments, prefetch, prefetch_funding, channel, refresh_manifest, runner
+            )
 
             remote_start = time.perf_counter()
-            runner(
+            completed = runner(
                 self._ssh_argv(
                     _join_remote_commands_in_dir(
                         str(self.config.repo_path),
@@ -1006,12 +1030,102 @@ class RemoteHistoricalResearchClient:
             flush=True,
         )
         summary = _read_json(_local_simulation_batch_summary_path(local_outputs))
+        emit_simulation_warnings(completed.stderr)
         return SimulationBatchResult(
             summary=summary,
             outputs=local_outputs,
             stdout=json.dumps(summary, separators=(",", ":")),
-            stderr="",
+            stderr=completed.stderr,
         )
+
+    def prefetch_funding(
+        self,
+        simulation: StrategySimulation | StrategySimulationBatch | JsonObject,
+        *,
+        refresh_manifest: bool = False,
+        binary: str = "target/release/funding_sync",
+        runner: Runner | None = None,
+    ) -> None:
+        """Fetch and check only funding on the research host before a sweep."""
+        payload = simulation_spec_dict(simulation)
+        commands = self._funding_prefetch_commands(payload, refresh_manifest, check_binary=binary)
+        if commands:
+            command = _join_remote_commands_in_dir(str(self.config.repo_path), commands)
+            (runner or _run_checked)(self._ssh_argv(command))
+
+    def _prefetch_simulation(
+        self,
+        payload: JsonObject,
+        instruments: Sequence[str],
+        books: bool,
+        funding: bool,
+        channel: str,
+        refresh_manifest: bool,
+        runner: Runner,
+    ) -> None:
+        commands = []
+        if books:
+            commands.append(
+                self._remote_prefetch_command(
+                    instruments=instruments,
+                    start=str(_simulation_prefetch_start(payload)),
+                    require_end_coverage=True,
+                    end=str(_simulation_prefetch_end(payload)),
+                    channel=channel,
+                    refresh_manifest=refresh_manifest,
+                )
+            )
+        if funding:
+            commands.extend(self._funding_prefetch_commands(payload, refresh_manifest))
+        if commands:
+            runner(self._ssh_argv(_join_remote_commands_in_dir(str(self.config.repo_path), commands)))
+
+    def _funding_prefetch_commands(
+        self,
+        payload: JsonObject,
+        refresh_manifest: bool,
+        *,
+        check_binary: str | None = None,
+    ) -> list[str]:
+        instruments = funding_instruments(payload)
+        if not instruments:
+            return []
+        universal = replace(
+            self.config,
+            colo="univ",
+            fallback_colos=(),
+            market_data_root=payload.get("funding_root")
+            or Path(self.config.market_data_root).parent / "univ",
+            catalog_root=Path(self.config.catalog_root).parent / "univ",
+            fallback_market_data_root=None,
+            fallback_catalog_root=None,
+        )
+        commands = [
+            RemoteHistoricalResearchClient(universal)._remote_prefetch_command(
+                instruments=instruments,
+                start=str(payload["start_ns"]),
+                end=str(payload["end_ns"]),
+                channel=DEFAULT_CHANNEL,
+                refresh_manifest=refresh_manifest,
+            )
+            + " --funding"
+        ]
+        # Ordinary runs validate in the simulation binary. A standalone
+        # prefetch must detect withheld days before a sweep starts.
+        if check_binary:
+            commands.append(
+                shlex.join(
+                    [
+                        check_binary,
+                        "--check",
+                        str(universal.market_data_root),
+                        str(payload["start_ns"]),
+                        str(payload["end_ns"]),
+                        *instruments,
+                    ]
+                )
+            )
+        return commands
 
     def _remote_prefetch_command(
         self,
@@ -1021,6 +1135,7 @@ class RemoteHistoricalResearchClient:
         end: str,
         channel: str,
         refresh_manifest: bool,
+        require_end_coverage: bool = False,
     ) -> str:
         args = [
             self.config.python_bin,
@@ -1044,6 +1159,8 @@ class RemoteHistoricalResearchClient:
         ]
         if refresh_manifest:
             args.append("--refresh-manifest")
+        if require_end_coverage:
+            args.append("--require-end-coverage")
         for fc in self.config.fallback_colos:
             args.extend(["--fallback-colo", fc])
         if self.config.fallback_market_data_root is not None:
@@ -1137,14 +1254,25 @@ def main(argv: list[str] | None = None) -> int:
                 fallback_catalog_root=args.fallback_catalog_root,
             )
         )
-        plans = client.prefetch(
-            args.instrument,
-            start=args.start,
-            end=args.end,
-            channel=args.channel,
-            execute=args.execute,
-            refresh_manifest=args.refresh_manifest,
-        )
+        if args.funding:
+            if args.colo != "univ":
+                parser.error("--funding requires --colo univ")
+            plans = prefetch_range(
+                instruments=args.instrument, start=args.start, end=args.end,
+                market_data_root=args.market_data_root, catalog_root=args.catalog_root,
+                store=client.config.object_store, execute=args.execute,
+                refresh_manifest=args.refresh_manifest, rclone_bin=args.rclone_bin,
+            )
+        else:
+            plans = client.prefetch(
+                args.instrument,
+                start=args.start,
+                end=args.end,
+                channel=args.channel,
+                execute=args.execute,
+                refresh_manifest=args.refresh_manifest,
+                require_end_coverage=args.require_end_coverage,
+            )
         print(json.dumps({"plans": [plan.to_dict() for plan in plans]}, indent=2))
         return 0
 
@@ -1211,6 +1339,21 @@ def simulation_case_strategy_payloads(
 
 
 def _local_output_path(
+    spec: SignalSamplingSpec | JsonObject,
+    payload: JsonObject,
+    output_path: str | Path | None,
+) -> Path:
+    path = _requested_output_path(spec, payload, output_path)
+    # Fail before the remote run, not when copying its output back.
+    if payload.get("output_format") == "npy":
+        if path.is_file():
+            raise ValueError(f"npy output needs a directory, but {path} is a file")
+    elif path.is_dir():
+        raise ValueError(f"CSV output needs a file, but {path} is a directory")
+    return path
+
+
+def _requested_output_path(
     spec: SignalSamplingSpec | JsonObject,
     payload: JsonObject,
     output_path: str | Path | None,
@@ -1446,14 +1589,40 @@ def _concatenate_csv_shards(
 
 
 def _remote_sampling_job_id(spec: JsonObject) -> str:
+    """Name a new folder on the host for one run.
+
+    The random token keeps overlapping runs apart, even of the same spec. The
+    spec's name only makes the folder recognizable, so it is cut to fit the
+    usual 255-byte limit on a folder name.
+    """
+    token = secrets.token_hex(16)
     name = spec.get("name")
     if isinstance(name, str) and name:
-        return _safe_remote_name(name)
-    digest = canonical_json_digest(spec, 15)
-    return digest
+        prefix = _safe_remote_name(name).encode()[:200].decode(errors="ignore")
+        return f"{prefix}_{token}"
+    return token
 
 
-def _remote_simulation_job_id(spec: JsonObject) -> str:
+def _remote_simulation_job_id(
+    spec: JsonObject, strategies: Any, config: RemoteHistoricalResearchConfig
+) -> str:
+    """Name the run's folder on the host.
+
+    Runs of one instrument and window can overlap, so the name covers the whole
+    spec, the strategies it may only name by path, and the market data
+    settings passed separately to the replay command.
+    """
+    fallback_root = config.fallback_market_data_root
+    digest = canonical_json_digest(
+        {
+            "spec": spec,
+            "strategies": strategies,
+            "colo": config.colo,
+            "fallback_colos": config.fallback_colos,
+            "fallback_market_data_root": str(fallback_root) if fallback_root is not None else None,
+        },
+        15,
+    )
     simulator = spec.get("simulator")
     instrument = None
     if isinstance(simulator, dict):
@@ -1462,15 +1631,14 @@ def _remote_simulation_job_id(spec: JsonObject) -> str:
         safe_instrument = _safe_remote_name(instrument)
         return (
             f"simulation_{safe_instrument}_"
-            f"{spec.get('start_ns')}_{spec.get('end_ns')}"
+            f"{spec.get('start_ns')}_{spec.get('end_ns')}_{digest}"
         )
-    digest = canonical_json_digest(spec, 15)
     return f"simulation_{digest}"
 
 
 def _safe_remote_name(value: str) -> str:
     safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in value)
-    return safe.strip("._-") or _remote_sampling_job_id({"name": None, "value": value})
+    return safe.strip("._-") or canonical_json_digest({"name": None, "value": value}, 15)
 
 
 def _posix_join(*parts: str) -> str:
@@ -1601,6 +1769,12 @@ def _arg_parser() -> argparse.ArgumentParser:
     prefetch.add_argument("--fallback-catalog-root", default=None)
     prefetch.add_argument("--rclone-bin", default="rclone")
     prefetch.add_argument("--refresh-manifest", action="store_true")
+    prefetch.add_argument("--funding", action="store_true", help="fetch universal funding, including today")
+    prefetch.add_argument(
+        "--require-end-coverage",
+        action="store_true",
+        help="Check Tardis fallback through the exact end of a simulation window.",
+    )
     prefetch.add_argument("--execute", action="store_true")
     return parser
 
@@ -1722,6 +1896,32 @@ def _simulation_prefetch_start(payload: JsonObject) -> int:
         return parse_timestamp_ns(init_ns)
     start_ns = parse_timestamp_ns(payload["start_ns"])
     return max(0, start_ns - _DEFAULT_SIGNAL_SAMPLING_WARMUP_NS)
+
+
+def _simulation_prefetch_end(payload: JsonObject) -> int:
+    """Return the latest timestamp strategy_simulation will read for `payload`.
+
+    Matches `replay_end_ns` in `crates/runtime/src/strategy_simulation/run.rs`:
+    a negative `fill_delta_vs_md_ms` reads that far past `end_ns`.
+    """
+    shared = payload.get("simulators") or [payload.get("simulator") or {}]
+    cases = payload.get("strategy_cases") or []
+    if cases:
+        simulators = [
+            simulator
+            for case in cases
+            for simulator in (case.get("simulators") or shared)
+        ]
+    else:
+        simulators = shared
+    lookahead_ms = max(
+        (
+            -simulator.get("latency_model", {}).get("fill_delta_vs_md_ms", 0)
+            for simulator in simulators
+        ),
+        default=0,
+    )
+    return parse_timestamp_ns(payload["end_ns"]) + max(0, lookahead_ms) * 1_000_000
 
 
 if __name__ == "__main__":

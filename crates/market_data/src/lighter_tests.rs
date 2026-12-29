@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_env::{
-    replay_recent, scripted_socket, segment_definition, segment_files, segment_rows, serve_json,
+    assert_recorder_stops, replay_recent, replayed_best_bid, run_until_done, scripted_socket,
+    segment_definition, segment_files, segment_rows, serve_json,
 };
 use std::path::Path;
 
@@ -80,16 +81,7 @@ fn a_recording_carries_the_definition_it_looked_up_and_replays_by_it() {
         &[4510],
         &[("LIGHTER_WS_URL", Some(socket.url.as_str()))],
         |root| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
-            assert!(
-                error.to_string().contains("closed by the venue"),
-                "{error:#}"
-            );
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
             let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
             assert_eq!(files.len(), 1, "{files:?}");
             let definition: MarketDefinition = segment_definition(&files[0]);
@@ -147,9 +139,10 @@ fn the_recorded_instruments_file_lists_markets_once() {
 fn reloading_config_does_not_reclaim_the_archive() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     with_recorder_env(&runtime, "lighter_reload", &[91, 0, 4510], &[], |_| {
-        let config = runtime
-            .block_on(Config::from_env())
-            .expect("startup config");
+        let (config, _) = crate::test_env::startup_and_reload(
+            || runtime.block_on(Config::from_env()),
+            |config| &config.data_dir,
+        );
         let markets: Vec<(&str, &str)> = config
             .markets
             .iter()
@@ -159,10 +152,6 @@ fn reloading_config_does_not_reclaim_the_archive() {
             markets,
             [("perp", "MON"), ("perp", "ETH"), ("spot", "WEETHUSDC")]
         );
-        crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-        runtime
-            .block_on(Config::from_env())
-            .expect("a config reload while this process holds the archive");
     });
 }
 
@@ -235,26 +224,8 @@ fn sample_events() -> Vec<LighterEvent> {
             offset: Some(5),
             begin_nonce: None,
             payload: LighterPayload::Snapshot {
-                bids: vec![
-                    Level {
-                        price: 100.0,
-                        size: 2.0,
-                    },
-                    Level {
-                        price: 99.5,
-                        size: 0.25,
-                    },
-                ],
-                asks: vec![
-                    Level {
-                        price: 100.0,
-                        size: 2.0,
-                    },
-                    Level {
-                        price: 99.5,
-                        size: 0.25,
-                    },
-                ],
+                bids: crate::test_env::sample_levels(),
+                asks: crate::test_env::sample_levels(),
             },
         },
         LighterEvent {
@@ -267,18 +238,7 @@ fn sample_events() -> Vec<LighterEvent> {
             offset: Some(5),
             begin_nonce: None,
             payload: LighterPayload::L2Update {
-                changes: vec![
-                    LevelChange {
-                        side: Side::Buy,
-                        price: 100.0,
-                        size: 0.0,
-                    },
-                    LevelChange {
-                        side: Side::Sell,
-                        price: 101.0,
-                        size: 3.5,
-                    },
-                ],
+                changes: crate::test_env::sample_level_changes(),
             },
         },
         LighterEvent {
@@ -296,6 +256,8 @@ fn sample_events() -> Vec<LighterEvent> {
                 size: 1.5,
                 trade_id: "t1".to_string(),
                 extra: LighterTradeExtra {
+                    batch_start: true,
+                    trade_id: Some(42),
                     trade_type: "trade".to_string(),
                     tx_hash: "0xabc".to_string(),
                     is_maker_ask: true,
@@ -321,6 +283,8 @@ fn sample_events() -> Vec<LighterEvent> {
                 size: 0.5,
                 trade_id: "t2".to_string(),
                 extra: LighterTradeExtra {
+                    batch_start: true,
+                    trade_id: Some(43),
                     trade_type: "liquidation".to_string(),
                     tx_hash: "0xdef".to_string(),
                     is_maker_ask: false,
@@ -336,14 +300,14 @@ fn sample_events() -> Vec<LighterEvent> {
 
 #[test]
 fn recorded_events_match_the_schema() {
-    let schema = Schema::parse_str(include_str!("../schemas/lighter_market_event.avsc")).unwrap();
-    for (sequence_number, event) in sample_events().into_iter().enumerate() {
-        let value = event.to_avro(sequence_number as i64);
-        assert!(value.validate(&schema), "{value:?}");
-    }
+    crate::test_env::assert_event_schema(
+        include_str!("../schemas/lighter_market_event.avsc"),
+        sample_events(),
+        LighterEvent::to_avro,
+    );
 }
 
-/// Book snapshots and updates older than `min_event_timestamp_ns` must not be
+/// Book snapshots and updates older than `min_trade_timestamp_ns` must not be
 /// dropped: dropping the initial snapshot would leave `last_nonce` unset and
 /// cause subsequent `update/order_book` deltas to be dropped.
 /// Trades older than the lookback are still filtered.
@@ -392,33 +356,10 @@ fn book_messages_older_than_lookback_are_not_dropped_or_promoted() {
         &[4510],
         &[("LIGHTER_WS_URL", Some(socket.url.as_str()))],
         |root| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
-            assert!(
-                error.to_string().contains("closed by the venue"),
-                "{error:#}"
-            );
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
             let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
             assert_eq!(files.len(), 1, "{files:?}");
-            let reader =
-                apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
-            let event_types: Vec<String> = reader
-                .map(|row| match row.unwrap() {
-                    apache_avro::types::Value::Record(fields) => fields
-                        .into_iter()
-                        .find(|(name, _)| name == "eventType")
-                        .and_then(|(_, value)| match value {
-                            apache_avro::types::Value::Enum(_, label) => Some(label),
-                            _ => None,
-                        })
-                        .expect("eventType enum"),
-                    other => panic!("expected record, got {other:?}"),
-                })
-                .collect();
+            let event_types = crate::test_env::segment_event_types(&files[0]);
             assert_eq!(
                 event_types,
                 vec!["Snapshot".to_string(), "L2Update".to_string()],
@@ -643,12 +584,7 @@ fn sequence_gap_unseeds_resubscribes_and_resumes_on_fresh_snapshot() {
         &[4510],
         &[("LIGHTER_WS_URL", Some(ws_url.as_str()))],
         |root| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
+            let error = run_until_done(&runtime, run_from_env).expect_err("the venue closed");
             let server_result = runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), server_handle).await
             });
@@ -691,83 +627,86 @@ fn sequence_gap_unseeds_resubscribes_and_resumes_on_fresh_snapshot() {
     );
 }
 
+async fn sequence_gap_server(contiguous_before_gap: bool) -> (String, tokio::task::JoinHandle<()>) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        for _ in 0..3 {
+            let _ = next_json(&mut ws).await;
+        }
+
+        let snap = |nonce: i64| {
+            json!({
+                "channel": "order_book:4510",
+                "type": "subscribed/order_book",
+                "timestamp": now_ms,
+                "order_book": {
+                    "bids": [{"price": "4012.50", "size": "1.2500"}],
+                    "asks": [{"price": "4013.00", "size": "0.7500"}],
+                    "nonce": nonce
+                }
+            })
+        };
+        let delta = |begin_nonce: i64, nonce: i64| {
+            json!({
+                "channel": "order_book:4510",
+                "type": "update/order_book",
+                "timestamp": now_ms + 10,
+                "order_book": {
+                    "bids": [{"price": "4012.50", "size": "2.0000"}],
+                    "asks": [],
+                    "begin_nonce": begin_nonce,
+                    "nonce": nonce
+                }
+            })
+        };
+
+        for base in [10, 20, 30] {
+            ws.send(Message::Text(snap(base).to_string().into()))
+                .await
+                .unwrap();
+            let gap = if contiguous_before_gap {
+                ws.send(Message::Text(delta(base, base + 1).to_string().into()))
+                    .await
+                    .unwrap();
+                base + 5
+            } else {
+                base + 2
+            };
+            ws.send(Message::Text(delta(gap, gap + 1).to_string().into()))
+                .await
+                .unwrap();
+
+            // Only the third consecutive gap ends the session without a resubscription.
+            if base == 30 && !contiguous_before_gap {
+                break;
+            }
+            for _ in 0..2 {
+                let _ = next_json(&mut ws).await;
+            }
+        }
+        if contiguous_before_gap {
+            ws.send(Message::Text(snap(40).to_string().into()))
+                .await
+                .unwrap();
+            ws.send(Message::Close(None)).await.unwrap();
+        }
+        while ws.next().await.is_some() {}
+    });
+    (format!("ws://{addr}"), handle)
+}
+
 /// Three consecutive sequence gaps without a contiguous update between them
 /// exit the recorder with an error rather than resubscribing forever.
 #[test]
 fn three_consecutive_sequence_gaps_exit_the_recorder() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let now_ms = chrono::Utc::now().timestamp_millis();
-
-    let (ws_url, server_handle) = runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-
-            for _ in 0..3 {
-                let _ = next_json(&mut ws).await;
-            }
-
-            let snap = |nonce: i64| {
-                json!({
-                    "channel": "order_book:4510",
-                    "type": "subscribed/order_book",
-                    "timestamp": now_ms,
-                    "order_book": {
-                        "bids": [{"price": "4012.50", "size": "1.2500"}],
-                        "asks": [{"price": "4013.00", "size": "0.7500"}],
-                        "nonce": nonce
-                    }
-                })
-            };
-            let delta = |begin_nonce: i64, nonce: i64| {
-                json!({
-                    "channel": "order_book:4510",
-                    "type": "update/order_book",
-                    "timestamp": now_ms + 10,
-                    "order_book": {
-                        "bids": [{"price": "4012.50", "size": "2.0000"}],
-                        "asks": [],
-                        "begin_nonce": begin_nonce,
-                        "nonce": nonce
-                    }
-                })
-            };
-
-            // Gap 1 -> resubscribe
-            ws.send(Message::Text(snap(10).to_string().into()))
-                .await
-                .unwrap();
-            ws.send(Message::Text(delta(12, 13).to_string().into()))
-                .await
-                .unwrap();
-            for _ in 0..2 {
-                let _ = next_json(&mut ws).await;
-            }
-
-            // Gap 2 -> resubscribe
-            ws.send(Message::Text(snap(20).to_string().into()))
-                .await
-                .unwrap();
-            ws.send(Message::Text(delta(22, 23).to_string().into()))
-                .await
-                .unwrap();
-            for _ in 0..2 {
-                let _ = next_json(&mut ws).await;
-            }
-
-            // Gap 3 -> recorder exits with error
-            ws.send(Message::Text(snap(30).to_string().into()))
-                .await
-                .unwrap();
-            ws.send(Message::Text(delta(32, 33).to_string().into()))
-                .await
-                .unwrap();
-            while ws.next().await.is_some() {}
-        });
-        (format!("ws://{addr}"), handle)
-    });
+    let (ws_url, server_handle) = runtime.block_on(sequence_gap_server(false));
 
     with_recorder_env(
         &runtime,
@@ -775,12 +714,7 @@ fn three_consecutive_sequence_gaps_exit_the_recorder() {
         &[4510],
         &[("LIGHTER_WS_URL", Some(ws_url.as_str()))],
         |root| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("circuit breaker exits");
+            let error = run_until_done(&runtime, run_from_env).expect_err("circuit breaker exits");
             let server_result = runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), server_handle).await
             });
@@ -813,70 +747,7 @@ fn three_consecutive_sequence_gaps_exit_the_recorder() {
 #[test]
 fn contiguous_update_resets_consecutive_gap_counter() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let now_ms = chrono::Utc::now().timestamp_millis();
-
-    let (ws_url, server_handle) = runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-
-            for _ in 0..3 {
-                let _ = next_json(&mut ws).await;
-            }
-
-            let snap = |nonce: i64| {
-                json!({
-                    "channel": "order_book:4510",
-                    "type": "subscribed/order_book",
-                    "timestamp": now_ms,
-                    "order_book": {
-                        "bids": [{"price": "4012.50", "size": "1.2500"}],
-                        "asks": [{"price": "4013.00", "size": "0.7500"}],
-                        "nonce": nonce
-                    }
-                })
-            };
-            let delta = |begin_nonce: i64, nonce: i64| {
-                json!({
-                    "channel": "order_book:4510",
-                    "type": "update/order_book",
-                    "timestamp": now_ms + 10,
-                    "order_book": {
-                        "bids": [{"price": "4012.50", "size": "2.0000"}],
-                        "asks": [],
-                        "begin_nonce": begin_nonce,
-                        "nonce": nonce
-                    }
-                })
-            };
-
-            // Three gaps, each preceded by a healthy contiguous delta that resets the counter.
-            for round in 0..3 {
-                let base = (round + 1) * 10;
-                ws.send(Message::Text(snap(base).to_string().into()))
-                    .await
-                    .unwrap();
-                ws.send(Message::Text(delta(base, base + 1).to_string().into()))
-                    .await
-                    .unwrap();
-                ws.send(Message::Text(delta(base + 5, base + 6).to_string().into()))
-                    .await
-                    .unwrap();
-                for _ in 0..2 {
-                    let _ = next_json(&mut ws).await;
-                }
-            }
-
-            ws.send(Message::Text(snap(40).to_string().into()))
-                .await
-                .unwrap();
-            ws.send(Message::Close(None)).await.unwrap();
-            while ws.next().await.is_some() {}
-        });
-        (format!("ws://{addr}"), handle)
-    });
+    let (ws_url, server_handle) = runtime.block_on(sequence_gap_server(true));
 
     with_recorder_env(
         &runtime,
@@ -884,12 +755,7 @@ fn contiguous_update_resets_consecutive_gap_counter() {
         &[4510],
         &[("LIGHTER_WS_URL", Some(ws_url.as_str()))],
         |_| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
+            let error = run_until_done(&runtime, run_from_env).expect_err("the venue closed");
             let server_result = runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), server_handle).await
             });
@@ -923,16 +789,7 @@ fn snapshot_missing_nonce_exits_with_error() {
         &[4510],
         &[("LIGHTER_WS_URL", Some(socket.url.as_str()))],
         |_| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("snapshot missing nonce");
-            assert!(
-                error.to_string().contains("snapshot missing nonce"),
-                "{error:#}"
-            );
+            assert_recorder_stops(&runtime, run_from_env, "snapshot missing nonce");
         },
     );
 }
@@ -995,7 +852,7 @@ fn trades_record_account_and_order_ids_and_replay() {
             "transaction_time": now_ms * 1_000
         }],
         "liquidation_trades": [{
-            "trade_id": 16_164_557_908i64,
+            "trade_id": 16_164_557_906i64,
             "tx_hash": "0x019e",
             "type": "liquidation",
             "price": "4012.50",
@@ -1005,22 +862,17 @@ fn trades_record_account_and_order_ids_and_replay() {
         }]
     });
     let socket = runtime.block_on(scripted_socket(3, vec![trade_msg]));
+    let (nats_url, captured) = crate::test_env::capturing_nats();
     with_recorder_env(
         &runtime,
         "lighter_trade_ids",
         &[4510],
-        &[("LIGHTER_WS_URL", Some(socket.url.as_str()))],
+        &[
+            ("LIGHTER_WS_URL", Some(socket.url.as_str())),
+            ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+        ],
         |root| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
-            assert!(
-                error.to_string().contains("closed by the venue"),
-                "{error:#}"
-            );
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
 
             let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
             assert_eq!(files.len(), 1, "{files:?}");
@@ -1050,21 +902,78 @@ fn trades_record_account_and_order_ids_and_replay() {
                 ]
             );
 
-            // Replay must decode the new TradePayload fields without error.
+            // The earlier liquidation is last on the wire and first in both parsers.
             let packets = replay_recent(&root.join("market_data"), "LIGHTER.WEETHUSDC").unwrap();
-            let trade_prices: Vec<f64> = packets
+            let live = crate::test_env::captured_envelopes(&captured, "LIGHTER.WEETHUSDC", 1);
+            assert_eq!(
+                live[0].packet.as_ref().unwrap().updates(),
+                packets[0].updates()
+            );
+            let trades: Vec<_> = packets
                 .iter()
                 .flat_map(|packet| packet.updates())
                 .filter_map(|update| match &update.payload {
                     monte_engine::MarketDataUpdatePayload::PublicTrade(
                         monte_engine::PublicTradeUpdate::Lighter(trade),
-                    ) => Some(trade.trade_update.price),
+                    ) => Some((
+                        trade.trade_id,
+                        trade.trade_type.as_deref(),
+                        trade.trade_update.price,
+                    )),
                     _ => None,
                 })
                 .collect();
-            assert_eq!(trade_prices, vec![4012.75, 4012.50]);
+            assert_eq!(
+                trades,
+                [
+                    (Some(16_164_557_906), Some("liquidation"), 4012.50),
+                    (Some(16_164_557_907), Some("trade"), 4012.75),
+                ]
+            );
         },
     );
+}
+
+/// Subscribing a market sends its latest 50 trades. One added while recording
+/// skips those from before it was added, as every market does at startup.
+#[test]
+fn a_hot_added_market_skips_older_trades() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_recorder_env(&runtime, "lighter_hot_add", &[91, 4510], &[], |root| {
+        let updated = runtime.block_on(Config::from_env()).unwrap();
+        let mut config = updated.clone();
+        let added = config.markets.pop().unwrap();
+        // Recording began an hour before the market was added.
+        config.initial_lookback = Duration::from_secs(3600);
+        let schema = Box::leak(Box::new(
+            Schema::parse_str(include_str!("../schemas/lighter_market_event.avsc")).unwrap(),
+        ));
+        let mut app = App::from_config(config, schema).unwrap();
+        app.add_market(&updated, added).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let trade = |id: i64, time: i64| {
+            json!({
+                "trade_id": id, "tx_hash": "0xabc", "type": "trade", "price": "4012.75",
+                "size": "0.5000", "is_maker_ask": true, "timestamp": time
+            })
+        };
+        let trades = json!({
+            "channel": "trade:4510",
+            "type": "subscribed/trade",
+            "trades": [trade(2, now_ms), trade(1, now_ms - 600_000)]
+        });
+        app.handle_text(&trades.to_string(), now_ms * 1_000_000)
+            .unwrap();
+        app.close_writers().unwrap();
+
+        let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
+        let reader = apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
+        let ids: Vec<Value> = reader
+            .flat_map(|row| trade_payload_fields(row.unwrap()))
+            .filter_map(|(name, value)| (name == "tradeId").then_some(value))
+            .collect();
+        assert_eq!(ids, [Value::String("2".to_string())]);
+    });
 }
 
 /// Previously recorded Lighter segments written with the old `TradePayload`
@@ -1095,7 +1004,7 @@ fn old_schema_trade_segments_decode_against_updated_schema_and_replay() {
     trade_fields.retain(|f| {
         !matches!(
             f["name"].as_str(),
-            Some("askAccountId" | "bidAccountId" | "askOrderId" | "bidOrderId")
+            Some("askAccountId" | "bidAccountId" | "askOrderId" | "bidOrderId" | "batchStart")
         )
     });
     let old_schema = Schema::parse_str(&old_schema_json.to_string()).unwrap();
@@ -1254,16 +1163,7 @@ fn ticker_bbo_arbitrates_ahead_of_order_book_and_reconciles() {
         &[4510],
         &[("LIGHTER_WS_URL", Some(socket.url.as_str()))],
         |root| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
-            assert!(
-                error.to_string().contains("closed by the venue"),
-                "{error:#}"
-            );
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
 
             let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
             assert_eq!(files.len(), 1, "{files:?}");
@@ -1300,6 +1200,70 @@ fn ticker_bbo_arbitrates_ahead_of_order_book_and_reconciles() {
                 deltas,
                 vec![(Side::Buy, 4012.75, 2.5), (Side::Sell, 4014.0, 3.0)]
             );
+        },
+    );
+}
+
+/// `ticker` shows a fill before its trade arrives, so the trade must not come
+/// off the book again.
+#[test]
+fn a_trade_the_ticker_already_showed_leaves_the_book_alone() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let traded_at = now_ms * 1_000 + 5_000;
+    let bid = |size| json!({"price": "4012.50", "size": size});
+    let snapshot = json!({
+        "channel": "order_book:4510",
+        "type": "subscribed/order_book",
+        "timestamp": now_ms,
+        "order_book": {
+            "bids": [bid("1.2500"), {"price": "4012.00", "size": "5.0000"}],
+            "asks": [{"price": "4013.00", "size": "0.7500"}],
+            "nonce": 100
+        }
+    });
+    let ticker = json!({
+        "channel": "ticker:4510",
+        "type": "update/ticker",
+        "timestamp": now_ms + 5,
+        "nonce": 105,
+        "ticker": {
+            "b": bid("0.5000"),
+            "a": {"price": "4013.00", "size": "0.7500"},
+            "last_updated_at": traded_at
+        }
+    });
+    let trade = json!({
+        "channel": "trade:4510",
+        "type": "update/trade",
+        "trades": [{
+            "trade_id": 1,
+            "tx_hash": "0x01",
+            "type": "trade",
+            "price": "4012.50",
+            "size": "0.7500",
+            "is_maker_ask": false,
+            "timestamp": now_ms + 5,
+            "transaction_time": traded_at
+        }]
+    });
+    let batch = json!({
+        "channel": "order_book:4510",
+        "type": "update/order_book",
+        "timestamp": now_ms + 40,
+        "order_book": {"bids": [bid("0.5000")], "asks": [], "begin_nonce": 100, "nonce": 105}
+    });
+    let socket = runtime.block_on(scripted_socket(3, vec![snapshot, ticker, trade, batch]));
+    with_recorder_env(
+        &runtime,
+        "lighter_ticker_before_trade",
+        &[4510],
+        &[("LIGHTER_WS_URL", Some(socket.url.as_str()))],
+        |root| {
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
+
+            let best_bid = replayed_best_bid(&root.join("market_data"), "LIGHTER.WEETHUSDC");
+            assert_eq!(best_bid, (4012.5, 0.5));
         },
     );
 }
@@ -1370,12 +1334,7 @@ fn ws_auth_token_sends_auth_frame_before_subscribing() {
             ("LIGHTER_WS_AUTH_TOKEN", Some("  ro-test-token  ")),
         ],
         |root| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
+            let error = run_until_done(&runtime, run_from_env).expect_err("the venue closed");
             let server_result = runtime.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), server_handle).await
             });
@@ -1388,6 +1347,54 @@ fn ws_auth_token_sends_auth_frame_before_subscribing() {
             let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
             assert_eq!(files.len(), 1, "{files:?}");
             assert_eq!(segment_rows(&files[0]), 1);
+        },
+    );
+}
+
+/// Startup requests are paced through the same event loop that reads venue
+/// responses, so a rejection stops the queue before another request is sent.
+#[test]
+fn websocket_errors_interrupt_the_startup_request_queue() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (ws_url, server_handle) = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            let first = next_json(&mut ws).await;
+            assert_eq!(first["type"], "subscribe");
+            assert_eq!(first["channel"], "order_book/4510");
+            ws.send(Message::Text(
+                json!({"type": "error", "message": "subscription rejected"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            match tokio::time::timeout(Duration::from_millis(15), ws.next()).await {
+                Err(_) | Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) => {}
+                other => panic!("recorder sent another startup request after an error: {other:?}"),
+            }
+        });
+        (format!("ws://{addr}"), handle)
+    });
+
+    with_recorder_env(
+        &runtime,
+        "lighter_ws_error_interrupts_startup",
+        &[4510],
+        &[("LIGHTER_WS_URL", Some(ws_url.as_str()))],
+        |_| {
+            let error = run_until_done(&runtime, run_from_env)
+                .expect_err("websocket error frame must fail");
+            assert!(
+                error.to_string().contains("Lighter websocket error"),
+                "{error:#}"
+            );
+            runtime.block_on(server_handle).unwrap();
         },
     );
 }
@@ -1418,11 +1425,7 @@ fn ws_error_frames_exit_with_error() {
             &[4510],
             &[("LIGHTER_WS_URL", Some(socket.url.as_str()))],
             |_| {
-                let error = runtime
-                    .block_on(async {
-                        tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                    })
-                    .expect("the recorder ends")
+                let error = run_until_done(&runtime, run_from_env)
                     .expect_err("websocket error frame must fail");
                 assert!(
                     error.to_string().contains("Lighter websocket error"),
@@ -1475,16 +1478,7 @@ fn ws_route_fallback_handles_reordered_keys_and_control_frames() {
         &[4510],
         &[("LIGHTER_WS_URL", Some(ws_url.as_str()))],
         |root| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
-            assert!(
-                error.to_string().contains("closed by the venue"),
-                "{error:#}"
-            );
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
             runtime
                 .block_on(async {
                     tokio::time::timeout(Duration::from_secs(5), server_handle).await
@@ -1504,4 +1498,96 @@ fn ws_route_fallback_handles_reordered_keys_and_control_frames() {
             );
         },
     );
+}
+
+#[test]
+fn trade_messages_keep_wire_order_until_consumed_live_or_replayed() {
+    use crate::live_publish::{LiveMarketDataUpdate, encode_live_updates};
+    use monte_engine::{MarketDataUpdate, MarketDataUpdatePayload, PublicTradeUpdate};
+
+    fn id(update: &MarketDataUpdate) -> u64 {
+        let MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::Lighter(trade)) =
+            &update.payload
+        else {
+            panic!("expected a Lighter trade");
+        };
+        trade.trade_id.unwrap()
+    }
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_recorder_env(&runtime, "lighter_batches", &[4510], &[], |root| {
+        let config = runtime.block_on(Config::from_env()).unwrap();
+        let schema = Box::leak(Box::new(
+            Schema::parse_str(include_str!("../schemas/lighter_market_event.avsc")).unwrap(),
+        ));
+        let mut app = App::from_config(config, schema).unwrap();
+        let now = now_timestamp_ns().unwrap();
+        let trade = |id: u64| {
+            json!({
+                "trade_id": id, "tx_hash": "0xabc", "type": if id == 13 { "liquidation" } else { "trade" },
+                "price": id.to_string(),
+                "size": "0.5", "is_maker_ask": true, "timestamp": now / 1_000_000
+            })
+        };
+        // A second frame in the same socket read must not move ahead of the first.
+        for message in [
+            json!({"trades": [trade(14), trade(12)], "liquidation_trades": [trade(13)]}),
+            json!({"trades": [trade(10), trade(9)]}),
+        ] {
+            let mut frame = message;
+            frame["channel"] = json!("trade:4510");
+            frame["type"] = json!("update/trade");
+            app.handle_text(&frame.to_string(), now).unwrap();
+        }
+        let live = &app.markets_by_index[&4510].live;
+        let pending = live.pending_updates().unwrap();
+        let raw: Vec<_> = pending
+            .iter()
+            .filter_map(|update| match update {
+                LiveMarketDataUpdate::Update(u) => Some(id(u)),
+                LiveMarketDataUpdate::RowBoundary => None,
+                _ => panic!("unexpected live update"),
+            })
+            .collect();
+        assert_eq!(raw, [14, 12, 13, 10, 9]);
+        let decode = |wire: &str| {
+            crate::live_consume::decode_wire_updates(wire, live.instrument_id(), now as u64)
+                .unwrap()
+        };
+        let decoded = decode(&encode_live_updates(pending).unwrap());
+        assert_eq!(
+            decoded.iter().map(id).collect::<Vec<_>>(),
+            [12, 13, 14, 9, 10]
+        );
+        // The legacy decoder accepts updates with the type field last.
+        let legacy = pending
+            .iter()
+            .map(|update| match update {
+                LiveMarketDataUpdate::Update(u) => format!(
+                    r#"{{"update":{},"type":"MarketDataUpdate"}}"#,
+                    serde_json::to_string(u).unwrap()
+                ),
+                _ => r#"{"type":"RowBoundary"}"#.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(decode(&format!("[{legacy}]")), decoded);
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+
+        let files = segment_files(&root.join("market_data/lighter/spot/events/WEETHUSDC"));
+        let reader = apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
+        let ids: Vec<_> = reader
+            .map(|row| {
+                let Value::Record(fields) = row.unwrap() else {
+                    panic!("expected record")
+                };
+                avro_optional_long(&fields, "sourceSequence").unwrap() as u64
+            })
+            .collect();
+        assert_eq!(ids, raw);
+        let packets = replay_recent(&root.join("market_data"), "LIGHTER.WEETHUSDC").unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].updates(), decoded.as_slice());
+    });
 }

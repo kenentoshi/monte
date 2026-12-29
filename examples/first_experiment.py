@@ -41,6 +41,7 @@ from monte.signals import (
     Signal,
 )
 from monte.strategy import (
+    ConstantReceive,
     Quoter,
     SimulationCase,
     SimulationOutput,
@@ -78,7 +79,7 @@ def build_valuations() -> dict[str, Signal]:
         weights=[0.5, 0.3, 0.2],
         signals=[
             Microprice("COINBASE.MONUSD"),
-            PriceForSize("BINANCE.MONUSDTP", target_qty=25_000),
+            PriceForSize("BINANCE.MONUSDTP", target_qty=25_000, max_depth_bps=200),
             Midpoint("BYBIT.MONUSDTP"),
         ],
     )
@@ -196,8 +197,9 @@ def run_experiment(out_dir: Path) -> None:
         end_ns=END_NS,
         simulator=SimulatorConfig(
             instrument=TRADED,
-            submit_latency_to_md_ms=400,
-            cancel_latency_to_md_ms=400,
+            latency_model=ConstantReceive(
+                alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400
+            ),
         ),
         instruments=[*REFS, TRADED],
         tick_sizes={TRADED: 0.000001},
@@ -219,7 +221,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Output directory for simulation CSVs and summaries.",
     )
     args = parser.parse_args(argv)
-    run_experiment(args.out)
+    # Resolve here: simulation specs resolve relative paths against other
+    # directories (strategy_path against the spec's own directory, outputs
+    # against the repo root), so a relative --out would point elsewhere.
+    run_experiment(args.out.resolve())
     return 0
 
 

@@ -8,6 +8,7 @@ use crate::recorder_websocket::MAX_READY_FRAMES;
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::MarketDataUpdate;
+use monte_feed::TradeUpdate;
 use monte_venues::databento::BookSchema;
 use anyhow::{Context, Result, anyhow, bail};
 use apache_avro::{Codec, Schema as AvroSchema};
@@ -23,7 +24,9 @@ use dotenvy::dotenv;
 use events::{DatabentoEvent, DatabentoPayload, finite_positive_level};
 pub(crate) use events::{DatabentoTradeSideInferer, carries_trade};
 use futures_util::FutureExt;
-pub(crate) use mbo::{ArchivedMboSnapshot, MboBookState, MboRecord};
+pub(crate) use mbo::{
+    ArchivedMboSnapshot, ArchivedSnapshotOrder, ArchivedSnapshotSide, MboBookState, MboRecord,
+};
 use mbo::{SNAPSHOT_INTERVAL_NS, encode_snapshot_avro};
 use std::{collections::HashMap, path::PathBuf};
 use tokio::time::{Duration, Instant, interval, sleep_until};
@@ -642,14 +645,17 @@ impl MarketRuntime {
             DatabentoPayload::Trade { side, price, size } => self
                 .side_inferer
                 .side_for_trade(*side, *price)
-                .map(|side| {
-                    vec![LiveMarketDataUpdate::Trade {
-                        side: side.into(),
-                        price: *price,
-                        quantity: *size,
-                        trade_id: None,
-                        exch_ts_ms: None,
-                    }]
+                .and_then(|side| {
+                    let ts = Timestamp::try_from(event.ts_recv_ns).ok()?;
+                    let mut updates = vec![MarketDataUpdate::trade_update(
+                        self.instrument.clone(),
+                        TradeUpdate::new(ts, side, *price, *size),
+                    )];
+                    crate::replay::mark_venue_time(
+                        &mut updates,
+                        crate::replay::venue_time(event.ts_event_ns, event.ts_recv_ns),
+                    );
+                    Some(live_updates_from_market_data_updates(updates))
                 })
                 .unwrap_or_default(),
             DatabentoPayload::Mbo { .. } => Vec::new(),

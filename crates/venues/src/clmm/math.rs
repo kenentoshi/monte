@@ -6,6 +6,46 @@ use monte_core::Side;
 use num_bigint::BigUint;
 use num_traits::{One, ToPrimitive, Zero};
 
+/// Net raw input after rounding the fee up. Dividing first avoids overflow.
+pub(super) fn net_swap_input(input: u128, pips: u32) -> Option<u128> {
+    let denominator = u128::from(crate::univ4::PIPS_DENOMINATOR);
+    let keep = denominator.checked_sub(u128::from(pips))?;
+    Some((input / denominator) * keep + (input % denominator) * keep / denominator)
+}
+
+/// Swap logs give aggregate amounts, so round once even if several steps paid fees.
+pub fn pre_fee_swap_price(side: Side, gross_price: f64, input: u128, pips: u32) -> Option<f64> {
+    let net = net_swap_input(input, pips)?;
+    if net == 0 {
+        return None;
+    }
+    let fraction = net as f64 / input as f64;
+    Some(match side {
+        Side::Buy => gross_price * fraction,
+        Side::Sell => gross_price / fraction,
+    })
+}
+
+/// `price`, or `limit` if rounding alone made the swap look worse than its
+/// limit. The pool rounds a swap's output down and its input up, each by up to
+/// one raw unit, which moves the price of a dust fill by many basis points
+/// although the pool itself stopped at the limit.
+pub(super) fn undo_dust_rounding(
+    side: Side,
+    price: f64,
+    limit: f64,
+    net_input: u128,
+    output: u128,
+) -> f64 {
+    let (net, out) = (net_input as f64, output as f64);
+    let rounding = (net - 1.0) / net * (out / (out + 1.0));
+    let within = match side {
+        Side::Buy => price > limit && price * rounding <= limit,
+        Side::Sell => price < limit && price >= limit * rounding,
+    };
+    if within { limit } else { price }
+}
+
 /// `2^96`, the scale of a `sqrtPriceX96`.
 pub const Q96: f64 = 79_228_162_514_264_337_593_543_950_336.0;
 
@@ -69,7 +109,24 @@ pub fn sqrt_price(sqrt_price_x96: &BigUint) -> f64 {
 /// Decimal scale factor from human price (`quote / base`) to raw pool price
 /// (`raw_token1 / raw_token0`): `10^(quote_decimals - base_decimals)`.
 pub fn raw_price_scale(base_decimals: u32, quote_decimals: u32) -> f64 {
-    10_f64.powi(quote_decimals as i32 - base_decimals as i32)
+    let diff = i64::from(quote_decimals) - i64::from(base_decimals);
+    match i32::try_from(diff) {
+        Ok(exp) => 10_f64.powi(exp),
+        Err(_) if diff > 0 => f64::INFINITY,
+        Err(_) => 0.0,
+    }
+}
+
+/// `currency1` per `currency0` in human units at a square-root raw price.
+/// `price_scale` is `10^(token0_decimals - token1_decimals)`, which
+/// `raw_price_scale(token1_decimals, token0_decimals)` gives.
+///
+/// The drawn book and the simulator's resting orders both price tick edges
+/// here, because crossing checks compare them exactly. An inverted pool's
+/// price is `1.0 /` this one.
+#[inline]
+pub fn token0_price(sqrt_price: f64, price_scale: f64) -> f64 {
+    sqrt_price * sqrt_price * price_scale
 }
 
 /// Convert a human price (`quote / base`) to the pool's raw price
@@ -126,6 +183,13 @@ pub fn price_to_sqrt_price_x96_word(
     biguint_to_word(&clamped)
 }
 
+/// A price this close to a tick, in ticks, is on it: one part in `10^9` of the
+/// price. The logarithm rounds by under `1e-6` ticks, and `sqrtPriceX96` is an
+/// integer, which rounds an edge by up to `5e-6` ticks near `MIN_TICK`.
+const TICK_TOLERANCE: f64 = 1e-5;
+
+/// The fractional tick of a human price. A price on a tick's edge gives that
+/// tick exactly, so `floor` and `ceil` both keep it.
 fn price_to_tick_f64(
     human_price: f64,
     token0_decimals: u32,
@@ -136,6 +200,10 @@ fn price_to_tick_f64(
     let tick_f = raw_price.ln() / 1.0001_f64.ln();
     if !tick_f.is_finite() {
         return Err(format!("price {human_price} out of tick range"));
+    }
+    let nearest = tick_f.round();
+    if (tick_f - nearest).abs() <= TICK_TOLERANCE {
+        return Ok(nearest);
     }
     Ok(tick_f)
 }
@@ -229,7 +297,7 @@ pub fn liquidity_for_base_quantity(
     if !base_quantity.is_finite() || base_quantity <= 0.0 {
         return Err(format!("invalid base quantity {base_quantity}"));
     }
-    if tick_lower >= tick_upper {
+    if tick_lower < MIN_TICK || tick_upper > MAX_TICK || tick_lower >= tick_upper {
         return Err(format!("invalid tick range [{tick_lower}, {tick_upper}]"));
     }
     let sqrt_l = sqrt_price(&sqrt_price_x96_at_tick(tick_lower));
@@ -238,7 +306,7 @@ pub fn liquidity_for_base_quantity(
     if denom <= 0.0 {
         return Err("degenerate tick range".to_owned());
     }
-    let raw_base = base_quantity * 10_f64.powi(named_base_decimals as i32);
+    let raw_base = base_quantity * raw_price_scale(0, named_base_decimals);
     let liquidity_f = if inverted {
         raw_base / denom
     } else {
@@ -257,7 +325,7 @@ pub fn human_to_raw(quantity: f64, decimals: u32) -> Result<u128, String> {
     if !quantity.is_finite() || quantity <= 0.0 {
         return Err(format!("invalid quantity {quantity}"));
     }
-    let raw = (quantity * 10_f64.powi(decimals as i32)).round();
+    let raw = (quantity * raw_price_scale(0, decimals)).round();
     if !raw.is_finite() || raw < 1.0 || raw > u128::MAX as f64 {
         return Err(format!("raw quantity {raw} out of u128 range"));
     }
@@ -266,7 +334,7 @@ pub fn human_to_raw(quantity: f64, decimals: u32) -> Result<u128, String> {
 
 /// Convert raw integer token units (`u128`) to human quantity (`f64`).
 pub fn raw_to_human(raw: u128, decimals: u32) -> f64 {
-    raw as f64 / 10_f64.powi(decimals as i32)
+    raw as f64 / raw_price_scale(0, decimals)
 }
 
 fn biguint_from_f64(value: f64) -> Option<BigUint> {
@@ -327,6 +395,37 @@ mod tests {
             snap_limit_range(Side::Sell, human_above, tick_spacing, 1, 18, 6, false).unwrap();
         assert_eq!(sl, k_tick + 10);
         assert_eq!(su, k_tick + 20);
+    }
+
+    #[test]
+    fn a_price_on_a_tick_edge_snaps_to_that_edge() {
+        for (d0, d1, inverted, center) in [
+            (18, 6, false, -323_220),
+            (6, 8, true, -69_060),
+            (6, 18, true, 243_000),
+            (18, 18, false, 0),
+            (18, 18, false, MAX_TICK / 60 * 60 - 12_000),
+            (18, 18, true, MIN_TICK / 60 * 60 + 12_000),
+        ] {
+            let price = |sqrt: f64| {
+                let price = token0_price(sqrt, raw_price_scale(d1, d0));
+                if inverted { 1.0 / price } else { price }
+            };
+            for tick in (center - 6_000..=center + 6_000).step_by(60) {
+                let edge = price(sqrt_price(&sqrt_price_x96_at_tick(tick)));
+                for side in [Side::Buy, Side::Sell] {
+                    let (lower, upper) =
+                        snap_limit_range(side, edge, 60, 1, d0, d1, inverted).unwrap();
+                    let near = if (side == Side::Buy) ^ inverted {
+                        upper
+                    } else {
+                        lower
+                    };
+                    assert_eq!(near, tick, "{side:?} {d0}/{d1} inverted={inverted}");
+                }
+                assert_eq!(price_to_tick(edge, d0, d1, inverted).unwrap(), tick);
+            }
+        }
     }
 
     #[test]
@@ -404,5 +503,16 @@ mod tests {
         assert_eq!((bl, bu), (k_tick + 10, k_tick + 20));
         let (sl, su) = snap_limit_range(Side::Sell, human_frac, 10, 1, 6, 8, true).unwrap();
         assert_eq!((sl, su), (k_tick - 10, k_tick));
+    }
+
+    #[test]
+    fn out_of_range_ticks_return_err_and_extreme_decimals_do_not_overflow() {
+        assert!(liquidity_for_base_quantity(1.0, MIN_TICK - 1, 0, 18, false).is_err());
+        assert!(liquidity_for_base_quantity(1.0, 0, MAX_TICK + 1, 18, false).is_err());
+        assert!(liquidity_for_base_quantity(10.0, 0, 1, u32::MAX, false).is_err());
+        assert!(human_to_raw(10.0, u32::MAX).is_err());
+        assert_eq!(raw_to_human(1, u32::MAX), 0.0);
+        assert_eq!(raw_price_scale(u32::MAX, 0), 0.0);
+        assert!(raw_price_scale(0, u32::MAX).is_infinite());
     }
 }

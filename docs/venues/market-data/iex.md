@@ -6,7 +6,7 @@ US equities market data on IEX recorded via Databento under venue ID `IEXG` (`IE
 | --- | --- |
 | **Products & IDs** | US equities, namespaced under `IEXG.DBMBP1.<symbol>` (e.g. `IEXG.DBMBP1.SPY`) |
 | **Book** | Top-of-book (`MBP-1`) on IEX TOPS (no L2/L3 depth schema available); not depth-capped |
-| **Trades vs. book** | **No local trade cleaning** — the Engine does not apply trades to the book |
+| **Trades vs. book** | **No local trade cleaning** — the Engine does not apply trades to the book. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): IEX has a similar program, in which hidden retail liquidity provider orders fill retail orders at the midpoint. We record no flag for their trades, so they reach Signals as ordinary trades |
 | **Per-event updates** | **No** — `IEXG.TOPS` (`MBP-1` + `Trades`) emits top-of-book changes and prints only; non-BBO book events produce no updates. |
 | **Same-event correlation** | In archive: **partial** (`flags` / `F_LAST` dropped; `sourceSequence` and `tsEventNs` archived on `Bbo` and `Trade` rows). Downstream (`MarketDataUpdate`): **no** (`sourceSequence` is not exposed; packets group by `tsRecvNs`). |
 | **Venue time ⇒ distinct event** | **Yes** on `tsEventNs` (single IEX matching engine). |
@@ -50,7 +50,6 @@ Other DBN schemas (`TBBO`, `BBO`, `OHLCV`, `Imbalance`, `Statistics`, `Status`) 
 - **One trade per message:** from `Trades`.
 - **Publishers:** `IEXG.TOPS` has a single publisher (publisher 38, IEX TOPS), so `trade_publishers` is empty in `crates/venues/src/databento.rs` and the instrument carries every trade.
 - **Side inference:** prints with side `N` (unattributed or hidden executions) are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule (whether the print price moved up or down from the prior trade). Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
-- **Simulation:** no queue model or trading adapter is wired in (`QueueModel::for_instrument` returns none for `SourceExchange::Other`).
 
 ### Clock and latency
 
@@ -62,6 +61,12 @@ Other DBN schemas (`TBBO`, `BBO`, `OHLCV`, `Imbalance`, `Statistics`, `Status`) 
 - **Seeding:** `MBP-1` needs no seeding — every book packet is a full top-1 image, so a Feed is complete from the first book packet; see [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
 - **Backfill:** historical windows can be backfilled from Databento's historical API (see [Backfill](#backfill)).
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). The simulator
+has no queue model for this feed. Recorded order priority alone does not enable
+simulated fills. The feed can still drive Signals in strategy simulation.
 
 ## Recording and Development
 

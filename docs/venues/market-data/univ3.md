@@ -7,13 +7,13 @@ On-chain concentrated-liquidity AMM feed for Uniswap v3 pools across supported E
 | **Products & IDs** | Multi-chain Uniswap v3 pools (`UNIV3.<chain ID>.<BASE><QUOTE>_<fee>`, e.g. `UNIV3.143.MONUSDC_3000`) |
 | **Chain & finality** | Ethereum (`1`), Monad (`143`), HyperEVM (`999`), Base (`8453`), Arbitrum One (`42161`), Elysium (`99901`) · `default` records **finalized** blocks; `proposed` publishes from proposed blocks |
 | **Book** | **Level** book drawn from pool state (1 level/tick out to 500 ticks either side, with `CurveRange` per level); two streams (`incremental` events + 1-minute `snapshot`s) |
-| **Trades vs. book** | **Same packet** — each `Swap` emits a `TradeUpdate` (signs flipped to swapper's side) followed by a `MultiLevelBookUpdate` |
+| **Trades vs. book** | **Same packet** — each `Swap` emits a `TradeUpdate` (signs flipped to swapper's side) followed by a `MultiLevelBookUpdate`. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none. The pool holds no orders |
 | **Per-event updates** | Yes for price/liquidity-moving pool logs — each `Swap`, `Mint`, and `Burn` archives 1:1 and emits updates when touching the ±500-tick window (non-book logs like `Collect`/`Flash` are omitted). |
 | **Same-event correlation** | Yes in Avro and on book updates via `(blockNumber, transactionIndex)` / `transactionHash` and `logIndex` (`BlockchainAttrs`); a `Swap`'s `TradeUpdate` carries no `BlockchainAttrs` and is paired positionally right before its `MultiLevelBookUpdate`. |
 | **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from batched `eth_getStorageAt` (auto-repairs on window-boundary mismatch); **backfillable** with an archive RPC endpoint |
-| **Simulation & trading** | CLMM fill model (no order-queue model) · [UNIV3 Order Entry](../order-entry/univ3.md) |
+| **Simulation & trading** | CLMM fill model (no FIFO queue or book lead) · [UNIV3 Order Entry](../order-entry/univ3.md) |
 | **Units** | Units of the named base (`token0`, or `token1` for an inverted pool; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — restart `monte-recorder-univ3` after editing `instruments` |
 
@@ -38,7 +38,7 @@ Shared on-chain recording behavior: [On-chain Recording Engine](../../reference/
 
 ### Book
 
-Pool state and tick math are the same in v3 and v4, so a v3 pool is drawn by the exact same code: one level per tick out to 500 ticks either side, priced at the tick's far edge net of the fee, with each level carrying the `CurveRange` it covers. See [How the Book Is Drawn](univ4.md#how-the-book-is-drawn) and [Curve Ranges and Exact Prices](univ4.md#curve-ranges-and-exact-prices).
+Pool state and tick math are the same in v3 and v4, so a v3 pool is drawn by the exact same code: one level per tick out to 500 ticks either side, priced at the tick's far edge before fees, with each level carrying the `CurveRange` it covers. See [How the Book Is Drawn](univ4.md#how-the-book-is-drawn) and [Curve Ranges and Exact Prices](univ4.md#curve-ranges-and-exact-prices).
 
 What differs from v4 is where the pool lives and what it logs: each v3 pool is its own contract, a swap is signed from the pool's side, liquidity changes are `Mint` and `Burn`, and the protocol's cut comes out of the pool's fee rather than on top of it.
 
@@ -49,7 +49,7 @@ Three pool events change the book:
 
 `Collect` (LP fee withdrawals), `Flash` (intra-transaction flash loans), and the oracle and protocol-fee events change no price or liquidity and are not recorded. A protocol-fee change does not reprice the book because v3 takes the protocol's cut from the pool's fee, so a swapper pays the pool's fee either way.
 
-- **Touch width:** on the 0.3% pool, the touch is about 61 bp wide (the fee on either side plus a tick).
+- **Touch width:** in continuous liquidity the best bid and ask are about one tick apart, or two at a tick boundary.
 - **Snapshots:** the recorder publishes a full book snapshot every minute.
 
 ### Trades and book alignment
@@ -79,6 +79,29 @@ Three pool events change the book:
 - At each window boundary (for recent blocks, under a 10 s engine deadline), verification reads only the pool's header and the bitmap words and ticks covering `tick ± 500` (`DEPTH_TICKS`), 100 slots per JSON-RPC batch (Monad's RPC refuses a batch of 1,000).
 - Only on a mismatch does it fetch the full pool state to repair the book. Old blocks are skipped, and RPC errors or timeouts are logged without stopping recording.
 - Over six hours of MON/USDC on 2026-11-29, no window boundary found a mismatch.
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock for
+backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The `Clmm` fill model uses neither a FIFO queue nor a book lead. Each swap prints
+before the updated curve in the same packet. IOC swaps walk the displayed tick
+levels. Resting range orders have no quantity ahead and fill when the updated curve
+crosses their price, for what traded past it. A swap's print fills nothing and
+removes no level: it covers the whole swap, and rounding to raw units can put a
+tiny swap's price several percent away from the pool's. The simulator prices each consumed part of a tick at
+the geometric mean of its starting and ending prices, up to the submitted limit.
+It reports fees separately. A fee change preserves the net base already
+consumed on bids. The simulator checks post-only submissions and replacements
+against the snapped range, using the pool tick and tick spacing carried by
+the best levels. A passive order fills at the near edge of its range, when price
+reaches that edge. The edge can be better than the submitted limit by up to one
+tick spacing. This approximates a live position, which fills gradually across
+its width, so its average price is further from the market, and which earns fees
+until it is removed.
+See [Uniswap pricing](univ4.md#using-pre-fee-prices).
 
 ## Recording and Development
 

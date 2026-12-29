@@ -145,11 +145,12 @@ fn random_run(seed: u64) {
                             }
                         }
                     }
-                    let batch = MultiLevelBookUpdate::new(1, batch);
+                    let mut batches = [(); 2].map(|()| MultiLevelBookUpdate::new(1, batch.clone()));
                     let gone = [
-                        near.apply_multi_level_book_update_uncrossed(&batch),
-                        whole.apply_multi_level_book_update_uncrossed(&batch),
+                        near.apply_multi_level_book_update_uncrossed(&mut batches[0]),
+                        whole.apply_multi_level_book_update_uncrossed(&mut batches[1]),
                     ];
+                    assert_eq!(batches[0], batches[1], "earlier quantities, case {case} step {step}");
                     removed += gone[1].len();
                     assert_eq!(gone[0], gone[1], "case {case} step {step}");
                     "a batch"
@@ -251,8 +252,13 @@ fn gapped(quantity: impl Fn(i64) -> f64 + Copy) -> Feed {
 
 #[track_caller]
 fn both(near: &mut Feed, whole: &mut Feed, updates: Vec<BookUpdate>, context: &str) {
-    let batch = MultiLevelBookUpdate::new(1, updates);
-    assert_eq!(near.apply_multi_level_book_update_uncrossed(&batch), whole.apply_multi_level_book_update_uncrossed(&batch), "{context}");
+    let mut batches = [(); 2].map(|()| MultiLevelBookUpdate::new(1, updates.clone()));
+    let gone = [
+        near.apply_multi_level_book_update_uncrossed(&mut batches[0]),
+        whole.apply_multi_level_book_update_uncrossed(&mut batches[1]),
+    ];
+    assert_eq!(gone[0], gone[1], "{context}");
+    assert_eq!(batches[0], batches[1], "earlier quantities: {context}");
     assert_first_levels(near, whole, context);
     assert_same_everywhere(near, whole, 999_000, 1_001_000, context);
 }
@@ -353,7 +359,7 @@ fn a_nan_price_while_the_base_waits_holds_the_side_whole() {
         let nan = BookUpdate::new(1, Side::Buy, f64::NAN, 0.0, 7.0);
         match batch {
             false => near.apply_book_update(&nan),
-            true => near.apply_multi_level_book_update(&MultiLevelBookUpdate::new(1, vec![nan.clone()])),
+            true => near.apply_multi_level_book_update(&mut MultiLevelBookUpdate::new(1, vec![nan.clone()])),
         }
         assert!(near.near_book_suspended() && near.near_book_pending() < 2 * (300 - NEAR.levels));
         assert!(near.buy_book().levels().len() >= 300 && near.sell_book().levels().len() == NEAR.levels);
@@ -476,7 +482,7 @@ fn a_nan_price_holds_the_side_whole_as_it_moves_even_a_whole_book() {
         assert!(!near.near_book_suspended() && near.buy_book().levels().len() == NEAR.levels);
         match batch {
             false => near.apply_book_update(&nan),
-            true => near.apply_multi_level_book_update(&MultiLevelBookUpdate::new(1, vec![nan.clone()])),
+            true => near.apply_multi_level_book_update(&mut MultiLevelBookUpdate::new(1, vec![nan.clone()])),
         }
         assert!(near.near_book_suspended());
         assert!(near.buy_book().levels().len() >= 300 && near.sell_book().levels().len() == NEAR.levels);

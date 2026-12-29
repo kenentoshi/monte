@@ -19,6 +19,7 @@
 //!   writes a 1-minute UTC book image for every seeded market.
 
 use crate::background_avro_writer::BackgroundAvroWriter;
+use crate::binance::FastGapLog as GapLog;
 use crate::level_events::{
     ArchivedTradeSide, Level, LevelChange, LevelPayload, TradeExtra, is_print,
 };
@@ -65,6 +66,8 @@ const KALSHI_DATA_DIR_NAME: &str = "kalshi";
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const MINUTE_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(60);
 const RESYNC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Old deltas ignored in a row before concluding that `seq` moved backwards.
+const MAX_REPEATED_DELTAS: u32 = 10;
 
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
@@ -320,6 +323,14 @@ struct KalshiTradeExtra {
 }
 
 impl TradeExtra for KalshiTradeExtra {
+    fn live_public_trade(
+        &self,
+        trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        (self.is_block_trade == Some(true))
+            .then_some(monte_feed::PublicTradeUpdate::KalshiBlock(trade))
+    }
+
     fn avro_fields(self) -> Vec<(String, Value)> {
         vec![(
             "isBlockTrade".to_owned(),
@@ -329,6 +340,28 @@ impl TradeExtra for KalshiTradeExtra {
             },
         )]
     }
+}
+
+// Stable codes in kalshi_market_event.avsc. Older archives lack this field.
+pub(crate) const VENUE_SNAPSHOT: i64 = 1;
+pub(crate) const MINUTE_SNAPSHOT: i64 = 2;
+pub(crate) const GAP_SNAPSHOT: i64 = 3;
+
+pub(crate) fn snapshot_update(
+    book: monte_feed::BookSnapshot,
+    kind: i64,
+) -> monte_feed::MarketDataUpdate {
+    use monte_feed::{GenericSourceEventType, MarketDataUpdate, SourceEventType};
+    if kind == MINUTE_SNAPSHOT {
+        return MarketDataUpdate::recorder_book_snapshot(book);
+    }
+    let empty_seed = kind == VENUE_SNAPSHOT && book.bids.is_empty() && book.asks.is_empty();
+    let mut update = MarketDataUpdate::book_snapshot(book);
+    if empty_seed {
+        update.header.source_event_type =
+            SourceEventType::Generic(GenericSourceEventType::EmptyBookSeed);
+    }
+    update
 }
 
 type KalshiPayload = LevelPayload<KalshiTradeExtra>;
@@ -346,7 +379,7 @@ struct KalshiEventRow {
 }
 
 impl KalshiEventRow {
-    fn into_avro_value(self, sequence_number: i64) -> Value {
+    fn into_avro_value(self, sequence_number: i64, snapshot_kind: i64) -> Value {
         let event_type = self.payload.event_type();
         Value::Record(vec![
             ("eventType".to_owned(), event_type),
@@ -370,17 +403,22 @@ impl KalshiEventRow {
             ),
             ("ticker".to_owned(), Value::String(self.ticker)),
             ("symbol".to_owned(), Value::String(self.symbol)),
+            ("snapshotKind".to_owned(), Value::Long(snapshot_kind)),
             ("payload".to_owned(), self.payload.to_avro()),
         ])
     }
 }
 
 struct MarketRuntime {
+    instrument: monte_core::InstrumentId,
     ticker: String,
     symbol: String,
     contract_size: f64,
     writer: BackgroundAvroWriter,
     book: KalshiLocalBook,
+    /// The last `seq` whose change the book did not take. An older snapshot
+    /// would seed a book without that change.
+    missed_seq: Option<i64>,
     live: LiveBatcher,
     archive_seq: i64,
 }
@@ -433,24 +471,71 @@ impl MarketRuntime {
             ),
         );
         Ok(Self {
+            instrument: monte_core::InstrumentId::from(format!(
+                "KALSHI.{}",
+                market.instrument_symbol
+            )),
             ticker: market.ticker.clone(),
             symbol: market.instrument_symbol.clone(),
             contract_size: market.contract_size,
             writer,
             book: KalshiLocalBook::default(),
+            missed_seq: None,
             live,
             archive_seq: 0,
         })
     }
 
     fn record_event(&mut self, row: KalshiEventRow) {
-        self.record_with_live_time(row.timestamp_ns, row.received_timestamp_ns, row);
+        let kind = if !matches!(row.payload, KalshiPayload::Snapshot { .. }) {
+            0
+        } else if self.book.seeded {
+            VENUE_SNAPSHOT
+        } else {
+            GAP_SNAPSHOT
+        };
+        self.record_with_live_time(row.timestamp_ns, row.received_timestamp_ns, row, kind);
     }
 
-    fn record_with_live_time(&mut self, event_ns: i64, live_rx_ns: i64, row: KalshiEventRow) {
-        let mut updates = row.payload.live_updates(ArchivedTradeSide::Aggressor);
+    fn record_with_live_time(
+        &mut self,
+        event_ns: i64,
+        live_rx_ns: i64,
+        row: KalshiEventRow,
+        kind: i64,
+    ) {
+        let mut updates = row.payload.live_updates_for(
+            ArchivedTradeSide::Aggressor,
+            &self.instrument,
+            live_rx_ns,
+            crate::replay::venue_time(event_ns, live_rx_ns),
+        );
         if (self.contract_size - 1.0).abs() > 1e-12 {
             scale_live_updates(&mut updates, self.contract_size);
+        }
+        // The compact snapshot envelope has no origin field. Preserve the
+        // distinction for minute images and valid empty venue seeds.
+        if let [LiveMarketDataUpdate::BookSnapshot { bids, asks }] = updates.as_mut_slice()
+            && (kind == MINUTE_SNAPSHOT
+                || (kind == VENUE_SNAPSHOT && bids.is_empty() && asks.is_empty()))
+        {
+            let levels = |side: &mut Vec<crate::live_publish::LiveBookLevel>| {
+                side.drain(..)
+                    .map(|l| monte_feed::FeedBookLevel::aggregate(l.price, l.quantity))
+                    .collect::<Vec<_>>()
+            };
+            let book = monte_feed::BookSnapshot::new(
+                live_rx_ns as u64,
+                self.instrument.clone(),
+                levels(bids),
+                levels(asks),
+            );
+            let mut update = snapshot_update(book, kind);
+            crate::replay::mark_venue_time(
+                std::slice::from_mut(&mut update),
+                crate::replay::venue_time(event_ns, live_rx_ns),
+            );
+            updates[0] = LiveMarketDataUpdate::Update(Box::new(update));
         }
         self.live
             .add(event_ns, live_rx_ns, row.source_sequence, updates);
@@ -458,7 +543,7 @@ impl MarketRuntime {
         let seq = self.archive_seq;
         self.archive_seq += 1;
         self.writer
-            .hold_with(rx_ns, move || row.into_avro_value(seq));
+            .hold_with(rx_ns, move || row.into_avro_value(seq, kind));
     }
 
     fn record_minute_snapshot(&mut self, now_ns: i64) {
@@ -478,7 +563,7 @@ impl MarketRuntime {
             symbol: self.symbol.clone(),
             payload: KalshiPayload::Snapshot { bids, asks },
         };
-        self.record_with_live_time(last_rx, last_rx, row);
+        self.record_with_live_time(last_rx, last_rx, row, MINUTE_SNAPSHOT);
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -519,12 +604,22 @@ fn scale_live_updates(updates: &mut [LiveMarketDataUpdate], contract_size: f64) 
             }
             LiveMarketDataUpdate::Trade {
                 price, quantity, ..
+            }
+            | LiveMarketDataUpdate::TimedTrade {
+                price, quantity, ..
             } => {
                 *price /= contract_size;
                 *quantity *= contract_size;
             }
-            LiveMarketDataUpdate::Update(_)
-            | LiveMarketDataUpdate::Status { .. }
+            LiveMarketDataUpdate::Update(update) => {
+                if let monte_feed::MarketDataUpdatePayload::PublicTrade(trade) = &mut update.payload
+                {
+                    let trade = trade.trade_update_mut();
+                    trade.price /= contract_size;
+                    trade.size *= contract_size;
+                }
+            }
+            LiveMarketDataUpdate::Status { .. }
             | LiveMarketDataUpdate::Scalar { .. }
             | LiveMarketDataUpdate::RowBoundary => {}
         }
@@ -627,6 +722,12 @@ struct App {
     signer: KalshiSigner,
     markets: HashMap<String, MarketRuntime>,
     last_seq_by_sid: HashMap<u64, i64>,
+    gap_log: GapLog,
+    repeat_log: GapLog,
+    /// Old deltas ignored since `seq` last advanced.
+    repeated_deltas: u32,
+    /// A snapshot was too old to seed its book, so another must be requested.
+    retry_snapshots: bool,
     orderbook_sid: Option<u64>,
     next_cmd_id: u64,
 }
@@ -659,6 +760,10 @@ impl App {
             signer,
             markets,
             last_seq_by_sid: HashMap::new(),
+            gap_log: GapLog::default(),
+            repeat_log: GapLog::default(),
+            repeated_deltas: 0,
+            retry_snapshots: false,
             orderbook_sid: None,
             next_cmd_id: 1,
         })
@@ -716,6 +821,15 @@ impl App {
                         } else if Instant::now() >= deadline {
                             bail!("Kalshi resync snapshot timed out after {RESYNC_TIMEOUT:?}");
                         }
+                    }
+                    // Retried here, at most once a second, so that old replies
+                    // cannot each trigger another request. The deadline is not
+                    // extended: if retries keep failing, the recorder restarts.
+                    if std::mem::take(&mut self.retry_snapshots)
+                        && self.markets.values().any(|rt| !rt.book.seeded)
+                    {
+                        self.request_resync_snapshots(&mut ws).await?;
+                        resync_deadline.get_or_insert(Instant::now() + RESYNC_TIMEOUT);
                     }
                     let now_ns = now_timestamp_ns()?;
                     for rt in self.markets.values_mut() {
@@ -841,19 +955,45 @@ impl App {
         }
         let event_ts_ns = env.sending_ts_ms.map(|ms| ms.saturating_mul(1_000_000));
 
-        // Sequence-gap tracking on orderbook_delta subscription.
+        // Sequence-gap tracking on orderbook_delta subscription. A message at or
+        // before the last `seq` is a repeat, not a gap, and never moves it back.
+        let mut repeated = false;
         if matches!(env.msg_type, "orderbook_snapshot" | "orderbook_delta") {
             if let Some(sid) = env.sid {
                 self.orderbook_sid = Some(sid);
                 if let Some(seq) = env.seq {
                     if let Some(&prev) = self.last_seq_by_sid.get(&sid) {
-                        if seq != prev + 1 {
+                        repeated = seq <= prev;
+                        if repeated {
+                            if let Some(repeats) = self.repeat_log.record(rx_ns) {
+                                eprintln!(
+                                    "Kalshi orderbook repeats={repeats} since last logged (latest sid={sid}: last seq {prev}, got {seq})"
+                                );
+                            }
+                            if env.msg_type == "orderbook_delta" {
+                                self.repeated_deltas += 1;
+                            }
+                        }
+                        // A long run of old deltas means the numbering restarted.
+                        // Ignoring them would freeze the books.
+                        let restarted = self.repeated_deltas >= MAX_REPEATED_DELTAS;
+                        if restarted {
                             eprintln!(
-                                "Kalshi orderbook seq gap on sid={sid}: expected {}, got {seq}; unseeding and requesting snapshot",
+                                "Kalshi orderbook seq restarted on sid={sid}: last {prev}, now {seq}; unseeding the books and requesting snapshots"
+                            );
+                            repeated = false;
+                        }
+                        let skipped = seq > prev.saturating_add(1);
+                        if skipped && let Some(gaps) = self.gap_log.record(rx_ns) {
+                            eprintln!(
+                                "Kalshi orderbook seq gaps={gaps} since last logged (latest sid={sid}: expected {}, got {seq}); each unseeds the books and requests snapshots",
                                 prev + 1
                             );
+                        }
+                        if skipped || restarted {
                             for rt in self.markets.values_mut() {
                                 rt.book.clear();
+                                rt.missed_seq = Some(seq);
                                 rt.record_event(KalshiEventRow {
                                     source_sequence: Some(seq),
                                     exchange_clock: None,
@@ -869,15 +1009,23 @@ impl App {
                                 });
                             }
                             self.last_seq_by_sid.insert(sid, seq);
+                            self.repeated_deltas = 0;
                             *need_resync = true;
                             if env.msg_type == "orderbook_delta" {
                                 return Ok(());
                             }
                         }
                     }
-                    self.last_seq_by_sid.insert(sid, seq);
+                    if !repeated {
+                        self.repeated_deltas = 0;
+                        self.last_seq_by_sid.insert(sid, seq);
+                    }
                 }
             }
+        }
+        // Deltas are signed, so applying one twice would corrupt the book.
+        if repeated && env.msg_type == "orderbook_delta" {
+            return Ok(());
         }
 
         let Some(raw) = env.msg else {
@@ -890,6 +1038,16 @@ impl App {
                 let Some(rt) = self.markets.get_mut(m.market_ticker) else {
                     return Ok(());
                 };
+                // An old snapshot can still reseed an empty book, but would
+                // take a seeded one back in time.
+                if repeated && rt.book.seeded {
+                    return Ok(());
+                }
+                // Unless it predates a change the empty book missed.
+                if repeated && env.seq < rt.missed_seq {
+                    self.retry_snapshots = true;
+                    return Ok(());
+                }
                 let bids = parse_price_qty_pairs(m.yes_dollars_fp.as_deref().unwrap_or(&[]), false)?;
                 let asks = parse_price_qty_pairs(m.no_dollars_fp.as_deref().unwrap_or(&[]), true)?;
                 rt.book.apply_snapshot_levels(bids, asks, rx_ns);
@@ -914,6 +1072,16 @@ impl App {
                 let Some(rt) = self.markets.get_mut(m.market_ticker) else {
                     return Ok(());
                 };
+                // An old snapshot can still reseed an empty book, but would
+                // take a seeded one back in time.
+                if repeated && rt.book.seeded {
+                    return Ok(());
+                }
+                // Unless it predates a change the empty book missed.
+                if repeated && env.seq < rt.missed_seq {
+                    self.retry_snapshots = true;
+                    return Ok(());
+                }
                 let bids = parse_price_qty_pairs(m.bids.as_deref().unwrap_or(&[]), false)?;
                 let asks = parse_price_qty_pairs(m.asks.as_deref().unwrap_or(&[]), false)?;
                 rt.book.apply_snapshot_levels(bids, asks, rx_ns);
@@ -939,6 +1107,7 @@ impl App {
                     return Ok(());
                 };
                 if !rt.book.seeded {
+                    rt.missed_seq = env.seq;
                     return Ok(());
                 }
                 let raw_ticks = parse_price_ticks(m.price_dollars).map_err(|e| anyhow!(e))?;
@@ -959,6 +1128,7 @@ impl App {
                             rt.ticker, m.delta_fp
                         );
                         rt.book.clear();
+                        rt.missed_seq = env.seq;
                         rt.record_event(KalshiEventRow {
                             source_sequence: env.seq,
                             exchange_clock: m.clock,
@@ -1001,6 +1171,7 @@ impl App {
                     return Ok(());
                 };
                 if !rt.book.seeded {
+                    rt.missed_seq = env.seq;
                     return Ok(());
                 }
                 let price_ticks = parse_price_ticks(m.price).map_err(|e| anyhow!(e))?;
@@ -1021,6 +1192,7 @@ impl App {
                             rt.ticker, m.delta
                         );
                         rt.book.clear();
+                        rt.missed_seq = env.seq;
                         rt.record_event(KalshiEventRow {
                             source_sequence: env.seq,
                             exchange_clock: None,
@@ -1266,19 +1438,181 @@ mod tests {
         rt.book.apply_delta(Side::Buy, 40000, 100, 200).unwrap();
         rt.record_minute_snapshot(60_000_000_000);
         assert_eq!(rt.live.pending_timestamps(), Some((200, 200)));
-        let [LiveMarketDataUpdate::BookSnapshot { bids, asks }] =
-            rt.live.pending_updates().unwrap()
-        else {
+        let [LiveMarketDataUpdate::Update(update)] = rt.live.pending_updates().unwrap() else {
             panic!("missing live snapshot")
         };
-        assert_eq!(bids[0].price, 40000.0);
-        assert!((asks[0].quantity - 0.0003).abs() < 1e-12);
+        assert!(update.is_recorder_book_snapshot());
+        let book = update.as_book_snapshot().unwrap();
+        assert_eq!(book.bids[0].price, 40000.0);
+        assert!((book.asks[0].quantity() - 0.0003).abs() < 1e-12);
         rt.flush().unwrap();
         rt.book.clear();
         rt.record_minute_snapshot(120_000_000_000);
         assert!(rt.live.pending_timestamps().is_none());
         rt.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seq_repeats_gaps_and_restarts() {
+        let dir =
+            std::env::temp_dir().join(format!("kalshi-seq-{}", now_timestamp_ns().unwrap()));
+        let schema =
+            Schema::parse_str(include_str!("../schemas/kalshi_market_event.avsc")).unwrap();
+        let config = Config {
+            category: KalshiCategory::Perp,
+            data_dir: dir.clone(),
+            ws_url: String::new(),
+            credentials: KalshiCredentials {
+                api_key_id: "test".into(),
+                // An Ed25519 key whose seed is 32 bytes of 7.
+                private_key_pem: format!(
+                    "-----BEGIN {0}-----\n{1}\n-----END {0}-----",
+                    "PRIVATE KEY", "MC4CAQAwBQYDK2VwBCIEIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH"
+                ),
+            },
+            run_seconds: None,
+            segment_duration: None,
+            initial_lookback: Duration::ZERO,
+            avro_codec: AvroCodecChoice::parse("zstandard").unwrap(),
+            markets: ["A", "B"]
+                .map(|ticker| MarketConfig {
+                    ticker: ticker.into(),
+                    instrument_symbol: ticker.into(),
+                    market_dir: ticker.into(),
+                    contract_size: 1.0,
+                    definition_json: "{}".into(),
+                })
+                .into(),
+        };
+        let mut app = App::from_config(config, Box::leak(Box::new(schema))).unwrap();
+        let snapshot = |seq: i64, ticker: &str, size: &str| {
+            format!(
+                r#"{{"type":"orderbook_snapshot","sid":1,"seq":{seq},"msg":{{"market_ticker":"{ticker}","bid":[["1.0000","{size}"]],"ask":[["2.0000","5.00"]]}}}}"#
+            )
+        };
+        let delta_for = |seq: i64, ticker: &str| {
+            format!(
+                r#"{{"type":"orderbook_delta","sid":1,"seq":{seq},"msg":{{"market_ticker":"{ticker}","price":"1.0000","delta":"1.00","side":"bid"}}}}"#
+            )
+        };
+        let delta = |seq: i64| delta_for(seq, "A");
+        // Handles a message; returns whether it asked for snapshots.
+        let send = |app: &mut App, text: String| {
+            let mut need_resync = false;
+            app.handle_text_frame(&text, now_timestamp_ns().unwrap(), 0, &mut need_resync)
+                .unwrap();
+            need_resync
+        };
+        let bid = |app: &App, ticker: &str| {
+            let (bids, _) = app.markets[ticker].book.snapshot_levels();
+            bids.first().map(|level| level.size)
+        };
+
+        assert!(!send(&mut app, snapshot(1, "A", "10.00")));
+        assert!(!send(&mut app, snapshot(2, "B", "20.00")));
+        assert!(!send(&mut app, delta(3)));
+        // A repeat and an older message change nothing, and 4 still follows 3.
+        assert!(!send(&mut app, delta(3)));
+        assert!(!send(&mut app, delta(2)));
+        assert!(!send(&mut app, snapshot(1, "A", "10.00")));
+        assert_eq!(bid(&app, "A"), Some(11.0));
+        assert!(!send(&mut app, delta(4)));
+        assert_eq!(bid(&app, "A"), Some(12.0));
+        assert_eq!(bid(&app, "B"), Some(20.0));
+
+        // 5 is missing: every book clears until its snapshot arrives.
+        assert!(send(&mut app, delta(6)));
+        assert_eq!((bid(&app, "A"), bid(&app, "B")), (None, None));
+        assert!(!send(&mut app, snapshot(7, "A", "30.00")));
+        // A reply that reuses an old seq still seeds an empty book.
+        assert!(!send(&mut app, snapshot(6, "B", "40.00")));
+        assert_eq!((bid(&app, "A"), bid(&app, "B")), (Some(30.0), Some(40.0)));
+        assert!(!send(&mut app, delta(8)));
+        assert_eq!(bid(&app, "A"), Some(31.0));
+
+        // 9 is missing, and B misses 11 while it waits for its snapshot. A
+        // snapshot from before 11 would leave that change out for good.
+        assert!(send(&mut app, delta(10)));
+        assert!(!send(&mut app, delta_for(11, "B")));
+        assert!(!send(&mut app, snapshot(10, "B", "40.00")));
+        assert_eq!(bid(&app, "B"), None);
+        assert!(app.retry_snapshots);
+        assert!(!send(&mut app, snapshot(12, "A", "50.00")));
+        assert!(!send(&mut app, snapshot(13, "B", "41.00")));
+        assert!(!send(&mut app, delta_for(14, "B")));
+        assert_eq!((bid(&app, "A"), bid(&app, "B")), (Some(50.0), Some(42.0)));
+
+        // Numbering restarts at 1. A run of old deltas clears the books, and
+        // the new numbering then works as usual.
+        let run = i64::from(MAX_REPEATED_DELTAS);
+        for seq in 1..run {
+            assert!(!send(&mut app, delta(seq)));
+        }
+        assert_eq!(bid(&app, "A"), Some(50.0));
+        assert!(send(&mut app, delta(run)));
+        assert_eq!((bid(&app, "A"), bid(&app, "B")), (None, None));
+        assert!(!send(&mut app, snapshot(run + 1, "A", "60.00")));
+        assert!(!send(&mut app, delta(run + 2)));
+        assert_eq!(bid(&app, "A"), Some(61.0));
+        // A new seq ends a run, so scattered repeats never clear the books.
+        for seq in run + 3..run * 3 {
+            assert!(!send(&mut app, delta(seq)));
+            assert!(!send(&mut app, delta(seq)));
+        }
+        assert!(bid(&app, "A").is_some());
+        app.close_all().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn live_block_trades_keep_their_flag_and_contract_units() {
+        use crate::live_consume::parse_market_data_envelope;
+        use crate::live_publish::{LiveEnvelopeMeta, encode_envelope_payload};
+        use monte_feed::{MarketDataUpdatePayload, PublicTradeUpdate};
+
+        for (symbol, price, contract_size) in [("TEST", 0.5, 1.0), ("PERP.BTCUSDP", 4.4948, 0.0001)]
+        {
+            for flag in [Some(true), Some(false), None] {
+                let payload = KalshiPayload::Trade {
+                    side: Side::Sell,
+                    price,
+                    size: 12.0,
+                    trade_id: "t".into(),
+                    extra: KalshiTradeExtra {
+                        is_block_trade: flag,
+                    },
+                };
+                let instrument = monte_core::InstrumentId::from(format!("KALSHI.{symbol}"));
+                let mut updates = payload.live_updates_for(
+                    ArchivedTradeSide::Aggressor,
+                    &instrument,
+                    1100,
+                    Some(1050),
+                );
+                scale_live_updates(&mut updates, contract_size);
+                let meta = LiveEnvelopeMeta::new("KALSHI", symbol, 1, "session", 1050, 1100);
+                let bytes = encode_envelope_payload(&meta, &updates, 1200).unwrap();
+                let packet = parse_market_data_envelope(&bytes)
+                    .unwrap()
+                    .unwrap()
+                    .packet
+                    .unwrap();
+                let update = &packet.updates()[0];
+                assert_eq!(update.instrument(), &instrument);
+                assert_eq!(
+                    matches!(
+                        update.payload,
+                        MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::KalshiBlock(_))
+                    ),
+                    flag == Some(true)
+                );
+                let trade = update.as_trade_update().unwrap();
+                assert_eq!(trade.price, price / contract_size);
+                assert_eq!(trade.size, 12.0 * contract_size);
+                assert_eq!(trade.side, Side::Sell);
+            }
+        }
     }
 
     #[test]
@@ -1364,7 +1698,7 @@ mod tests {
                 },
             },
         };
-        let value = row.into_avro_value(1);
+        let value = row.into_avro_value(1, 0);
         assert!(value.validate(&schema), "Kalshi Avro row must validate");
     }
 
@@ -1471,7 +1805,12 @@ mod tests {
                     symbol: ticker.to_owned(),
                     payload,
                 };
-                writer.append(row.into_avro_value(seq)).unwrap();
+                let kind = if matches!(row.payload, KalshiPayload::Snapshot { .. }) {
+                    VENUE_SNAPSHOT
+                } else {
+                    0
+                };
+                writer.append(row.into_avro_value(seq, kind)).unwrap();
                 seq += 1;
             };
 
@@ -1614,7 +1953,12 @@ mod tests {
                     symbol: symbol.to_owned(),
                     payload,
                 };
-                writer.append(row.into_avro_value(seq)).unwrap();
+                let kind = if matches!(row.payload, KalshiPayload::Snapshot { .. }) {
+                    VENUE_SNAPSHOT
+                } else {
+                    0
+                };
+                writer.append(row.into_avro_value(seq, kind)).unwrap();
                 seq += 1;
             };
 

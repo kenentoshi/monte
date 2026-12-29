@@ -6,13 +6,13 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 | --- | --- |
 | **Products & IDs** | Perpetuals (`LIGHTER.MONUSDCP`) and spot (`LIGHTER.WEETHUSDC`), addressed by numeric `market_index` |
 | **Book** | One full venue snapshot on subscribe (`subscribed/order_book`), then changed aggregate levels (`update/order_book`) arbitrated with per-nonce `ticker/{market_index}` BBO updates; capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **Trades lead** (within ~143 ms on BTC) — the Engine applies each trade to the book on arrival |
+| **Trades vs. book** | **Book leads** (`ticker` showed 84% of 1,390 trades first on 2026-12-26, by at most 13.7 ms in that sample) — the Engine does not subtract trades from the book. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **Yes for BBO and trades; no for deeper book** — `ticker` fires per matching-engine `nonce` on every BBO change, `trade` emits one row per fill, and `order_book` batches full-depth deltas every ~50 ms across `[begin_nonce, nonce]`. |
-| **Same-event correlation** | **Yes for trade vs. trade and book vs. book; no for book vs. trade** — trades archive `askOrderId`, `bidOrderId`, `askAccountId`, `bidAccountId`, and `txHash` (linking fills from the same aggressive taker order); `ticker` and `order_book` share `nonce` in `sourceSequence` (with `beginNonce` archived on `order_book`); trades do not carry book `nonce`. |
+| **Same-event correlation** | **Yes for trade vs. trade and book vs. book; no for book vs. trade** — trades archive `askOrderId`, `bidOrderId`, `askAccountId`, `bidAccountId`, and `txHash` (linking fills from the same aggressive taker order); `ticker` and `order_book` share `nonce` in `sourceSequence` (with `beginNonce` archived on `order_book`); Lighter also sends the `nonce` on each trade message, but the recorder does not archive it yet. |
 | **Venue time ⇒ distinct event** | **No** — 50 ms `order_book` deltas (`last_updated_at`) lag trades (`transaction_time`), both can fall back to message/receive time, and some trades carry timestamps seconds before arrival. |
-| **Clock** | Replay on receive time; venue timestamps and `nonce`/trade ID preserved (`supports_venue_time`: **no**) |
+| **Clock** | Replay on receive time; venue timestamps and `nonce`/trade ID preserved (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | No minute book snapshots — late joiners seed after 30 level updates; **live-only** (no backfill) |
-| **Simulation & trading** | `Levels` queue model (level changes, trades first, 0 book lead) · [Lighter Order Entry](../order-entry/lighter.md) *(perps only)* |
+| **Simulation & trading** | `Levels` queue model (level changes, 15 ms book lead) · [Lighter Order Entry](../order-entry/lighter.md) *(perps only)* |
 | **Units** | Base units (markets with size `multiplier != 1` are refused; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — editing `MARKET_DATA_RECORDED_INSTRUMENTS` adds new markets without a restart |
 | **Tardis support** | [Yes](tardis.md) |
@@ -20,7 +20,7 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 ::: warning Watch out
 - **No minute book snapshots (late joiners never get a full image):** Lighter sends a snapshot only on subscribe, so a consumer that joins later seeds from 30 level updates and never holds a book it can prove complete (slower and shallower in quiet markets).
 - **Zero-price deleveraging prints:** liquidations arrive in the same trade message as normal trades; deleveraging records (forced off-book position unwinds against profitable accounts when an insolvent account's losses exceed the insurance fund) arrive at price `0` and are archived but dropped by the normalizer so replay and live agree.
-- **Venue timestamps are not usable for venue-time simulation:** some trades' venue time is seconds before arrival rather than match time (`supports_venue_time: false`).
+- **Venue-time simulation:** the first batch can include trades from before the initial book snapshot. Measure steady-state delivery delay separately from that batch.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
 
@@ -45,15 +45,16 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 ### Trades and book alignment
 
 - **Trades & liquidations:** subscribed via `trade/{market_index}`. Several trades can arrive per message, with liquidations in the same message; the recorder archives both. The aggressor side comes from the maker side (a maker ask means a buy).
+- **Trade order.** Lighter can send trades newest first. Avro and NATS keep the exchange order, with the regular trade array followed by the liquidation array. The live and replay parsers combine both arrays from one message and apply trades by increasing numeric trade ID. For example, regular trades 14 and 12 with liquidation 13 reach the Engine as 12, 13, 14. The last trade price then reflects trade 14.
+- **Message boundaries.** One socket read can contain several messages. Avro marks the first retained trade of each message with `batchStart`. NATS separates adjacent messages with `RowBoundary`. A packet still triggers one strategy cycle. For older captures without markers, the parsers order consecutive identified trades within one receive time, which can include several messages. Book updates and trades without IDs stay in place and end the group.
 - **Deleveraging records:** forced off-book position unwinds during insolvencies arrive at a zero price. They are archived, but the normalizer drops any trade without a positive price and size so replay and the live stream agree; see [Trades](../../architecture/venue-book-messages.md#trades).
-- **Trades lead the book:** 2,589 of 2,592 matched BTC trades arrived before the book change that showed them (the change within 143 ms). On MON, the change often arrives in the same packet or within a few milliseconds; see [Handling Leading Trades](../../analysis/leading-trades.md).
-- **Engine adjustment:** the Engine applies each trade to the book as it arrives; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` with level changes, trades first, and zero book lead; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#lighter).
+- **The book leads:** `ticker` shows most trades before they arrive, so the Engine does not subtract them again. Monte's own recordings from before 2026-12-13 have no `ticker`, and trades led by up to 143 ms on BTC. Set `trades_lead_the_book: true` in `feed_settings` to replay them. This changes only the Engine's book: the simulator keeps its 15 ms book lead. The setting covers a whole run, so split a date range that spans 2026-12-13 into two runs. [Tardis](tardis.md) recordings can include `ticker` before that date. See [Handling Leading Trades](../../analysis/leading-trades.md#lighter-exact-batch-examples).
 
 ### Clock and latency
 
+- **Trade metadata.** New live trades carry `trade_id` and `trade_type`, so consumers can distinguish a regular trade from a liquidation. Replay reads the existing numeric trade ID from `sourceSequence` and the type from `tradeType`. Older live messages can omit both fields. The type does not change how the trade is applied.
 - **Replay clock:** runs on the recorder's receive time. Each row also preserves the venue's timestamp (for the book, `last_updated_at` in microseconds or the message's `timestamp` in milliseconds; for a trade, its `transaction_time`) and a source sequence (the book `nonce`, or the trade ID). See [Timestamps](../../concepts/timestamps.md).
-- **Venue time (`supports_venue_time: false`):** some trades' venue time is seconds before arrival rather than when they matched, so the simulator matches on receive time only; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **Venue time (`supports_venue_time: true`):** use the `ConstantVenue` latency model to match on venue time while the strategy stays on receive time. The simulator clamps late trades to the last venue time for the instrument. See [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 
@@ -62,6 +63,20 @@ Live-only full-book delta and trade feed for Lighter perpetual and spot markets.
 - **Disconnects:** the recorder exits with an error when the websocket closes, errors, or the venue sends a Close frame, so systemd restarts it. The restart resubscribes, bringing a new venue snapshot.
 - **No re-seed for late joiners:** because Lighter sends a snapshot only on subscribe and the recorder publishes no minute image, a consumer that joins later seeds from level updates and never holds a book it can prove complete; see [Feed Validity](../../architecture/feed-validity.md) and [Market Data Feeds](../../architecture/market-data-feeds.md).
 - **Feed validity:** a feed goes stale after 30 s without data.
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 15 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained book reductions as
+cancels, estimating how much canceled size was ahead. A trade within the lead that
+explains the reduction replaces that estimate.
+
+A crossing book update alone cannot fill an order with a pending cancel or modify. A
+trade still can. The first batch may include prints older than the initial snapshot.
+See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#lighter).
 
 ## Recording and Development
 

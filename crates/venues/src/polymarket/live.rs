@@ -23,7 +23,7 @@
 use super::orders::{PolymarketOrderTracker, WsOrderMessage, WsTradeMessage};
 use super::rest::{
     PolymarketMarketInfo, PolymarketRestClient, classify_cancel_reject, classify_submit_reject,
-    is_definitive_submit_reject,
+    is_definitive_submit_reject, is_unmatched_fak,
 };
 use super::signing::{
     AMOY_CHAIN_ID, POLYGON_CHAIN_ID, PolymarketApiCredentials, PolymarketSignatureType,
@@ -56,6 +56,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
 const WS_SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const HEARTBEAT_EXPIRY: Duration = Duration::from_secs(10);
 const FAILED_SETTLEMENT_GRACE: Duration = Duration::from_secs(90);
 const BALANCE_TOLERANCE: f64 = 1e-4;
 
@@ -218,6 +219,9 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
             cancel_resting_at_startup(&mut startup_cleaner, VENUE_NAME)
                 .map_err(|e| e.to_string())?;
 
+            // A fee endpoint outage must not prevent cleanup of stale orders.
+            let taker_fee = rt.block_on(rest.fetch_taker_fee(&info.definition.condition_id))?;
+
             // Capture session start timestamp (with 60s clock-skew buffer) for bounded
             // trade reconciliation on reconnect.
             let session_start_secs = SystemTime::now()
@@ -253,10 +257,11 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
                 config.token_id.clone(),
                 info.definition.condition_id.clone(),
             )
-            .with_owner(config.credentials.api_key.clone());
+            .with_owner(config.credentials.api_key.clone())
+            .with_taker_fee(taker_fee);
             tracker.seed_existing_trades(&existing_trades);
 
-            let worker = PolymarketWorker {
+            let mut worker = PolymarketWorker {
                 instrument: config.instrument,
                 ws_url,
                 rest,
@@ -272,10 +277,12 @@ pub(crate) fn connect_polymarket_live_venue_with_limits(
                 untimed: UntimedRequests::default(),
                 next_salt: initial_salt(),
                 heartbeat_id: None,
+                heartbeat_started: Instant::now(),
                 pending_ambiguous_submit: None,
                 limits,
             };
 
+            rt.block_on(worker.refresh_heartbeat())?;
             Ok((info, worker.run(socket, rx, output)))
         },
     )
@@ -375,6 +382,7 @@ struct PolymarketWorker {
     untimed: UntimedRequests,
     next_salt: u64,
     heartbeat_id: Option<String>,
+    heartbeat_started: Instant,
     pending_ambiguous_submit: Option<(monte_core::InternalOrderId, String)>,
     limits: RecoveryLimits,
 }
@@ -403,7 +411,7 @@ impl PolymarketWorker {
                 SessionEnd::Disconnected(reason) => {
                     eprintln!("{VENUE_NAME}: User WS disconnected ({reason}); recovering");
                     self.untimed.drain(&output);
-                    match self.recover(&mut commands, &output).await {
+                    match self.recover(&mut commands, &mut output).await {
                         Ok(Some(new_socket)) => {
                             socket = new_socket;
                         }
@@ -423,6 +431,23 @@ impl PolymarketWorker {
         }
     }
 
+    async fn refresh_heartbeat(&mut self) -> Result<(), String> {
+        if self.enable_heartbeats {
+            // Request start is a conservative lower bound on acceptance time.
+            let started = Instant::now();
+            let response = tokio::time::timeout(
+                HEARTBEAT_INTERVAL,
+                self.rest.post_heartbeat(self.heartbeat_id.as_deref()),
+            )
+            .await
+            .map_err(|_| "Polymarket heartbeat timed out".to_owned())?
+            .map_err(|err| format!("Polymarket heartbeat failed: {err}"))?;
+            self.heartbeat_id = Some(response.heartbeat_id);
+            self.heartbeat_started = started;
+        }
+        Ok(())
+    }
+
     async fn run_session(
         &mut self,
         socket: &mut Socket,
@@ -431,16 +456,33 @@ impl PolymarketWorker {
     ) -> SessionEnd {
         let mut ping_tick = interval(WS_PING_INTERVAL);
         ping_tick.tick().await;
-        let mut hb_tick = interval(HEARTBEAT_INTERVAL);
-        hb_tick.tick().await;
         let mut last_rx = Instant::now();
 
         loop {
+            // A REST command can block this loop longer than the registration
+            // lasts. A later successful heartbeat cannot undo a queued cancel-all.
+            let refresh_at = self.heartbeat_started + HEARTBEAT_INTERVAL;
+            let expires_at = self.heartbeat_started + HEARTBEAT_EXPIRY;
+            if self.enable_heartbeats && Instant::now() >= refresh_at {
+                if Instant::now() >= expires_at {
+                    return live_session::disconnected("heartbeat may have expired".to_owned());
+                }
+                match tokio::time::timeout_at(expires_at, self.refresh_heartbeat()).await {
+                    Ok(Ok(())) if Instant::now() < expires_at => continue,
+                    Ok(Err(err)) => return live_session::disconnected(err),
+                    _ => return live_session::disconnected("heartbeat renewal crossed expiry".to_owned()),
+                }
+            }
             tokio::select! {
                 cmd = commands.recv() => {
                     let Some(command) = cmd else {
                         return SessionEnd::Shutdown;
                     };
+                    // The worker may have been suspended while waiting in select.
+                    if self.enable_heartbeats && Instant::now() >= expires_at {
+                        live_session::reject_command_during_recovery(command, output, VENUE_NAME);
+                        return live_session::disconnected("heartbeat may have expired".to_owned());
+                    }
                     match self.handle_command(command, output).await {
                         Ok(None) => {}
                         Ok(Some(end)) => return end,
@@ -501,15 +543,7 @@ impl PolymarketWorker {
                         return live_session::disconnected(format!("PING failed: {err}"));
                     }
                 }
-                _ = hb_tick.tick(), if self.enable_heartbeats => {
-                    match self.rest.post_heartbeat(self.heartbeat_id.as_deref()).await {
-                        Ok(resp) => self.heartbeat_id = Some(resp.heartbeat_id),
-                        Err(err) => {
-                            self.heartbeat_id = None;
-                            return live_session::disconnected(format!("heartbeat failed: {err}"));
-                        }
-                    }
-                }
+                _ = tokio::time::sleep_until(refresh_at), if self.enable_heartbeats => {}
             }
         }
     }
@@ -590,13 +624,17 @@ impl PolymarketWorker {
                 }
             };
 
-        let quantized = match quantize_limit_order(
+        let mut quantized = quantize_limit_order(
             request.side,
             request.price,
             request.quantity,
             self.info.rounding,
             self.info.min_order_size,
-        ) {
+        );
+        if order_type_str == "FAK" {
+            quantized = quantized.and_then(|amounts| amounts.for_ioc(self.info.rounding));
+        }
+        let quantized = match quantized {
             Ok(q) => q,
             Err(reason) => {
                 output.emit(VenueEvent::local(OrderEvent::Rejected {
@@ -663,7 +701,7 @@ impl PolymarketWorker {
             Ok(resp) => {
                 self.untimed
                     .sent(output, [&internal_id], send_start, Some(send_done));
-                let events = self.tracker.on_post_order_response(&request, resp);
+                let events = self.tracker.on_post_order_response(&request, resp)?;
                 output.emit_all(events);
                 Ok(None)
             }
@@ -675,6 +713,14 @@ impl PolymarketWorker {
                 if let Some(status) = err.status
                     && is_definitive_submit_reject(status, &err.message)
                 {
+                    if is_unmatched_fak(&err.message) {
+                        output.emit(VenueEvent::local(OrderEvent::Expired {
+                            timestamp: send_done,
+                            internal_order_id: internal_id,
+                            transaction_hash: None,
+                        }));
+                        return Ok(None);
+                    }
                     let reason = classify_submit_reject(Some(status), &err.message);
                     output.emit(VenueEvent::local(OrderEvent::Rejected {
                         timestamp: send_done,
@@ -780,19 +826,12 @@ impl PolymarketWorker {
             Err(err) => {
                 let done = err.status.map(|_| send_done);
                 self.untimed.sent(output, ids.iter(), send_start, done);
-                self.tracker.clear_cancel_all_requested();
                 let reason = match err.status {
                     Some(status) => classify_cancel_reject(Some(status), &err.message),
                     None => RejectReason::NotSent(err.message),
                 };
-                for id in ids {
-                    output.emit(VenueEvent::local(OrderEvent::CancelRejected {
-                        timestamp: send_done,
-                        internal_order_id: id,
-                        reason: reason.clone(),
-                        transaction_hash: None,
-                    }));
-                }
+                let events = self.tracker.on_cancel_all_error(&ids, reason, send_done);
+                output.emit_all(events);
             }
         }
         Ok(())
@@ -859,6 +898,7 @@ impl PolymarketWorker {
         &mut self,
         output: &WorkerOutput,
         cancel_sent: &mut bool,
+        recovery: &mut crate::recovery::native::Recovery,
     ) -> Result<Option<String>, ExecutionError> {
         let market = &self.info.definition.condition_id;
         let token = &self.info.definition.token_id;
@@ -904,7 +944,7 @@ impl PolymarketWorker {
             };
             output.emit_all(
                 self.tracker
-                    .reconcile_order_status(&venue_id, record.as_ref()),
+                    .reconcile_order_status(&venue_id, record.as_ref())?,
             );
         }
 
@@ -924,15 +964,14 @@ impl PolymarketWorker {
             )));
         }
 
-        // Verify that an ambiguous submission left no live orders before
-        // reporting it as NotSent.
-        if self.pending_ambiguous_submit.is_some() {
+        // Even a successful cancel can race a placement on the old socket.
+        {
             match self.rest.get_open_orders(Some(market), Some(token)).await {
                 Ok(open) if open.is_empty() => {}
                 Ok(open) => {
                     *cancel_sent = false;
                     return Ok(Some(format!(
-                        "Polymarket reconnect still sees {} live venue order(s) after ambiguous submit",
+                        "Polymarket reconnect still sees {} live venue order(s) after cancellation",
                         open.len()
                     )));
                 }
@@ -953,7 +992,20 @@ impl PolymarketWorker {
             Err(err) => return Ok(Some(format!("Polymarket reconnect balance read: {err}"))),
         };
         let expected_balance = self.starting_balance + self.tracker.session_net_fill_qty();
-        if (actual_balance - expected_balance).abs() <= BALANCE_TOLERANCE {
+        if !recovery.orders_ready(self.tracker.exposure()?)? {
+            return Ok(Some("Polymarket recovery still owes order events".into()));
+        }
+        let book = crate::recovery::native::Book::swept(
+            self.tracker.has_open_orders() || self.tracker.oldest_failed_trade().is_some(),
+        );
+        if recovery.balance(
+            book,
+            "shares",
+            Ok(actual_balance),
+            expected_balance,
+            BALANCE_TOLERANCE,
+            false,
+        )? {
             return Ok(None);
         }
         Ok(Some(format!(
@@ -964,21 +1016,29 @@ impl PolymarketWorker {
     async fn recover(
         &mut self,
         commands: &mut mpsc::Receiver<WorkerCommand>,
-        output: &WorkerOutput,
+        output: &mut WorkerOutput,
     ) -> Result<Option<Socket>, ExecutionError> {
-        // Always reset the heartbeat chain so the recovered session starts fresh.
-        self.heartbeat_id = None;
-
         // Cancel resting orders on this market and poll until all fills, order
         // states, and on-chain CONDITIONAL balances settle.
         let mut settle_deadline = self.settlement_deadline(Instant::now() + self.limits.settle);
         let mut cancel_sent = false;
+        // The worker may extend settlement only for a failed trade. Its
+        // ordinary deadline still bounds every other retry.
+        let mut recovery = crate::recovery::native::Recovery::new(
+            VENUE_NAME,
+            settle_deadline + FAILED_SETTLEMENT_GRACE,
+            true,
+        )?;
+        recovery.watch(output, self.tracker.exposure()?);
 
         loop {
             if drain_commands_during_recovery(commands, output, VENUE_NAME) {
                 return Ok(None);
             }
-            let Some(reason) = self.poll_settlement(output, &mut cancel_sent).await? else {
+            let Some(reason) = self
+                .poll_settlement(output, &mut cancel_sent, &mut recovery)
+                .await?
+            else {
                 break;
             };
             settle_deadline = self.settlement_deadline(settle_deadline);
@@ -1031,10 +1091,16 @@ impl PolymarketWorker {
             Some(Err(err)) => return Err(ExecutionError::new(err)),
         };
 
+        // A User WS reconnect does not reset the API key's heartbeat.
+        self.refresh_heartbeat()
+            .await
+            .map_err(ExecutionError::new)?;
+        recovery.armed()?;
         if drain_commands_during_recovery(commands, output, VENUE_NAME) {
             return Ok(None);
         }
 
+        recovery.drained()?;
         Ok(Some(socket))
     }
 

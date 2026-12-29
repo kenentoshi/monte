@@ -3,6 +3,7 @@
 use super::config::BackfillConfig;
 use super::run_backfill;
 use crate::replay::HistoricalMarketDataReader;
+use crate::replay::fallback::missing_tardis_fallback_message;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use monte_core::{InstrumentId, Side};
@@ -675,29 +676,19 @@ async fn cross_colo_tardis_fallback_shifts_coinbase_receive_timestamps_for_tok()
     );
 }
 
-#[tokio::test]
-async fn mid_day_seed_snapshot_does_not_leak_future_delta() {
-    let tmp = TempDir::new("midday-no-lookahead");
+async fn replay_midday_book(
+    tag: &str,
+    l2_csv: &str,
+    write_start_ns: i64,
+    write_end_ns: i64,
+) -> Vec<monte_engine::MarketDataPacket> {
+    let tmp = TempDir::new(tag);
     let datasets_root = tmp.0.join("datasets");
     let market_data_root = tmp.0.join("market_data");
 
-    let day_start_us: i64 = 1_796_083_200_000_000;
-    let write_start_ns = (day_start_us + 10_000_000) * 1_000;
-    let write_end_ns = (day_start_us + 30_000_000) * 1_000;
-
-    // Pre-window bid is 100.0 @ 5.0; future delta at t+15s changes bid to 100.0 @ 9.0.
-    // The seed snapshot at write_start_ns MUST still show 5.0, not 9.0.
-    let l2_csv = format!(
-        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
-         binance,BTCUSDT,{t0},{t0},true,bid,100.0,5.0\n\
-         binance,BTCUSDT,{t0},{t0},true,ask,101.0,4.0\n\
-         binance,BTCUSDT,{t15},{t15},false,bid,100.0,9.0\n",
-        t0 = day_start_us + 1_000_000,
-        t15 = day_start_us + 15_000_000,
-    );
     write_gz(
         &datasets_root.join("binance/incremental_book_L2/2026/12/01/BTCUSDT.csv.gz"),
-        &l2_csv,
+        l2_csv,
     );
 
     let def = MarketDefinition {
@@ -723,13 +714,33 @@ async fn mid_day_seed_snapshot_does_not_leak_future_delta() {
     run_backfill(config).await.unwrap();
 
     let reader = HistoricalMarketDataReader::new(Some(market_data_root)).unwrap();
-    let packets = reader
+    reader
         .load_packets(
             &InstrumentId::new("BINANCE.BTCUSDT"),
             write_start_ns as u64,
             write_end_ns as u64,
         )
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn mid_day_seed_snapshot_does_not_leak_future_delta() {
+    let day_start_us: i64 = 1_796_083_200_000_000;
+    let write_start_ns = (day_start_us + 10_000_000) * 1_000;
+    let write_end_ns = (day_start_us + 30_000_000) * 1_000;
+
+    // Pre-window bid is 100.0 @ 5.0; future delta at t+15s changes bid to 100.0 @ 9.0.
+    // The seed snapshot at write_start_ns MUST still show 5.0, not 9.0.
+    let l2_csv = format!(
+        "exchange,symbol,timestamp,local_timestamp,is_snapshot,side,price,amount\n\
+         binance,BTCUSDT,{t0},{t0},true,bid,100.0,5.0\n\
+         binance,BTCUSDT,{t0},{t0},true,ask,101.0,4.0\n\
+         binance,BTCUSDT,{t15},{t15},false,bid,100.0,9.0\n",
+        t0 = day_start_us + 1_000_000,
+        t15 = day_start_us + 15_000_000,
+    );
+    let packets =
+        replay_midday_book("midday-no-lookahead", &l2_csv, write_start_ns, write_end_ns).await;
 
     let first_snap = packets
         .iter()
@@ -947,12 +958,37 @@ async fn primary_to_tardis_to_primary_splice_preserves_monotonicity_book_and_pro
     );
 }
 
+/// The recorded BYBIT.MONUSDTP segments end at 15:14:58.644 and start again at
+/// 15:15:00. Replay windows that meet at 15:15:00 each see part of that gap.
+#[test]
+fn rotation_gap_at_a_window_edge_needs_no_fallback() {
+    use crate::replay::HistoricalReplayRun;
+
+    const SECOND: u64 = 1_000_000_000;
+    const ROTATION: u64 = 1_782_659_700 * SECOND;
+    let no_fallback = TempDir::new("rotation-gap");
+    let replay = |end_ns| {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/market_data");
+        let reader = HistoricalMarketDataReader::new(Some(fixtures))?
+            .with_fallback_market_data_root(Some(no_fallback.0.clone()))
+            .with_target_colo(Some("tok".to_owned()));
+        let instrument = InstrumentId::new("BYBIT.MONUSDTP");
+        let run = HistoricalReplayRun::new(reader, [instrument], ROTATION - 60 * SECOND, end_ns)?
+            .with_end_coverage_required();
+        let mut stream = run.load_continuous_packet_stream(60 * SECOND)?;
+        let packets = stream.by_ref().count();
+        stream.take_error().map(|()| packets)
+    };
+    assert!(replay(ROTATION + 60 * SECOND).unwrap() > 0);
+    assert!(replay(ROTATION).unwrap() > 0);
+    // Nothing recorded reaches this end, so it is still a gap to fill.
+    let error = replay(ROTATION - SECOND).unwrap_err();
+    assert!(format!("{error:#}").contains("no primary or Tardis fallback archive covers"));
+}
+
 #[tokio::test]
 async fn mid_day_seed_snapshot_precedes_future_full_snapshot() {
-    let tmp = TempDir::new("mid-day-full-snap");
-    let datasets_root = tmp.0.join("datasets");
-    let market_data_root = tmp.0.join("market_data");
-
     // 2026-12-01 00:00:00 UTC.
     // Pre-window snapshot at +1s (bid=100.0), write window [10s, 30s),
     // first in-window L2 batch is a FULL snapshot (is_snapshot=true) at +15s (bid=200.0).
@@ -969,41 +1005,8 @@ async fn mid_day_seed_snapshot_precedes_future_full_snapshot() {
         t0 = day_start_us + 1_000_000,
         t15 = day_start_us + 15_000_000,
     );
-    write_gz(
-        &datasets_root.join("binance/incremental_book_L2/2026/12/01/BTCUSDT.csv.gz"),
-        &l2_csv,
-    );
-
-    let def = MarketDefinition {
-        schema_version: DEFINITION_SCHEMA_VERSION,
-        instrument: "BINANCE.BTCUSDT".to_owned(),
-        tardis_exchange: TardisExchange::Binance,
-        tardis_symbol: "BTCUSDT".to_owned(),
-        kind: MarketKind::Spot,
-        base: Some("BTC".to_owned()),
-        quote: Some("USDT".to_owned()),
-    };
-    let config = BackfillConfig::for_definition(
-        market_data_root.join("tardis"),
-        format!("file://{}", datasets_root.display()),
-        write_start_ns,
-        write_end_ns,
-        Some(Duration::from_secs(900)),
-        def,
-        false,
-        false,
-    )
-    .unwrap();
-    run_backfill(config).await.unwrap();
-
-    let reader = HistoricalMarketDataReader::new(Some(market_data_root)).unwrap();
-    let packets = reader
-        .load_packets(
-            &InstrumentId::new("BINANCE.BTCUSDT"),
-            write_start_ns as u64,
-            write_end_ns as u64,
-        )
-        .unwrap();
+    let packets =
+        replay_midday_book("mid-day-full-snap", &l2_csv, write_start_ns, write_end_ns).await;
 
     let snaps: Vec<_> = packets
         .iter()
@@ -1087,5 +1090,24 @@ async fn flush_trailing_snapshots_opens_final_partial_segment() {
     assert!(
         packets.iter().any(|p| p.timestamp() == t60),
         "expected trailing segment snapshot at t60"
+    );
+}
+
+#[test]
+fn backfill_command_covers_a_gap_within_one_second() {
+    let gap_start = 1_782_659_698_250_000_000;
+    let message = missing_tardis_fallback_message(
+        &InstrumentId::from("BYBIT.MONUSDTP"),
+        gap_start,
+        gap_start + 500_000_000,
+        Path::new("/data/trds"),
+    );
+    assert!(
+        message.contains("--start 2026-06-28T15:14:58.250Z "),
+        "{message}"
+    );
+    assert!(
+        message.contains("--end 2026-06-28T15:14:58.750Z "),
+        "{message}"
     );
 }

@@ -9,9 +9,13 @@ use monte_signals::{SignalRegistry, SignalValue};
 const QUOTED: &str = "KURU1.MONUSDC";
 const WHOLE: &str = "Microprice:whole";
 const WITHOUT_OURS: &str = "Microprice:without_ours";
+const MIDPOINT_WITHOUT_OURS: &str = "Midpoint:without_ours";
+const BEST_BID_WITHOUT_OURS: &str = "BookField:best_bid_without_ours";
+const DEPTH_PRICE_WITHOUT_OURS: &str = "PriceForNotional:without_ours";
 
 /// A quoter on KURU valued off REF's midpoint, with two microprices of
-/// KURU's book: one whole, one without our orders.
+/// KURU's book, one whole and one without our orders, and the midpoint, best
+/// bid and depth price without them.
 fn engine(feeds_show_own_orders: bool) -> StrategyEngine {
     let config = StrategyConfig::from_json(&format!(
         r#"
@@ -38,6 +42,28 @@ fn engine(feeds_show_own_orders: bool) -> StrategyEngine {
               "id": "{WITHOUT_OURS}",
               "type": "Microprice",
               "instrument": "{QUOTED}",
+              "exclude_own_orders": true
+            }},
+            {{
+              "id": "{MIDPOINT_WITHOUT_OURS}",
+              "type": "Midpoint",
+              "instrument": "{QUOTED}",
+              "exclude_own_orders": true
+            }},
+            {{
+              "id": "{BEST_BID_WITHOUT_OURS}",
+              "type": "BookField",
+              "instrument": "{QUOTED}",
+              "side": "bid",
+              "field": "price",
+              "level": 0,
+              "exclude_own_orders": true
+            }},
+            {{
+              "id": "{DEPTH_PRICE_WITHOUT_OURS}",
+              "type": "PriceForNotional",
+              "instrument": "{QUOTED}",
+              "target_notional": 100000,
               "exclude_own_orders": true
             }}
           ],
@@ -133,9 +159,18 @@ fn live_microprice_prices_the_book_without_our_resting_bid() {
 }
 
 #[test]
+fn our_best_bid_moves_no_price_read_without_it() {
+    let mut live = engine(true);
+    rest_our_bid_alone_at_the_best_bid(&mut live);
+    assert_eq!(value(&live, MIDPOINT_WITHOUT_OURS), 100.0);
+    assert_eq!(value(&live, BEST_BID_WITHOUT_OURS), 99.0);
+    assert!((value(&live, DEPTH_PRICE_WITHOUT_OURS) - 100.0).abs() < 1e-9);
+}
+
+#[test]
 fn our_cancelled_bid_counts_again_as_soon_as_the_cancel_is_confirmed() {
     let mut engine = engine(true);
-    rest_our_bid_alone_at_the_best_bid(&mut engine);
+    let bid = rest_our_bid_alone_at_the_best_bid(&mut engine);
     let cycle = engine.request_shutdown_cancels(4).unwrap();
     let cancel = cycle
         .order_requests
@@ -170,6 +205,9 @@ fn our_cancelled_bid_counts_again_as_soon_as_the_cancel_is_confirmed() {
         )
         .unwrap();
     assert!((value(&engine, WITHOUT_OURS) - value(&engine, WHOLE)).abs() < 1e-12);
+    // Our 1,000 at the bid are worth the whole 100,000 it sells.
+    let depth_price = (bid + 101.0) / 2.0;
+    assert!((value(&engine, DEPTH_PRICE_WITHOUT_OURS) - depth_price).abs() < 1e-9);
 }
 
 #[test]
@@ -330,4 +368,154 @@ fn book_packet_with_dirty_own_orders_propagates_once_matching_simulation() {
         value(&live, "EMA:microprice"),
         value(&sim, "EMA:microprice"),
     );
+}
+
+fn check_sync(engine: &mut StrategyEngine) {
+    engine.sync_resting_orders_if_dirty();
+    let runtime = &mut engine.strategy;
+    let manager = &engine.order_manager;
+    for slot in runtime.actors() {
+        let actor = slot.actor.id();
+        assert_eq!(
+            slot.resting_orders,
+            manager.resting_orders_for(actor, &slot.instrument)
+        );
+        assert_eq!(
+            slot.in_flight_ioc,
+            manager.in_flight_ioc_for(actor, &slot.instrument)
+        );
+    }
+    let incremental = runtime.own_venue_book_orders.take();
+    runtime.sync_own_venue_book_orders(manager);
+    assert_eq!(incremental, runtime.own_venue_book_orders);
+}
+
+#[test]
+fn incremental_sync_matches_full_across_actors_fills_iocs_and_rollback() {
+    let mut engine = engine(true);
+    let params = monte_actors::ActorParams::new(
+        "Quoter:other",
+        QUOTED,
+        10.0,
+        monte_actors::IterationLimits::quoter(1.0, 1.0, 0.0),
+        2.0,
+        0.0,
+        0.0,
+    );
+    engine.strategy.add_actor(ActorSlot::new(
+        Box::new(monte_actors::Quoter::new(params, 0.5)),
+        "Midpoint:fair",
+        QUOTED,
+        0.01,
+    ));
+    check_sync(&mut engine);
+    let submit = |actor: &str| OrderIntent::SubmitLimit {
+        actor_id: actor.into(),
+        instrument: QUOTED.into(),
+        side: Side::Buy,
+        price: 99.0,
+        quantity: 3.0,
+        post_only: true,
+    };
+    let values = engine.signal_snapshots();
+    let books = engine.aggregate_books();
+    let requests = engine
+        .apply_order_intents(vec![submit("Quoter:test"), submit("Quoter:other")], 1)
+        .unwrap();
+    assert!(matches!(engine.resting_order_sync, RestingOrderSync::Full));
+    check_sync(&mut engine);
+    for (i, request) in requests.iter().enumerate() {
+        engine
+            .apply_order_event(
+                OrderEvent::Accepted {
+                    timestamp: 2 + i as u64,
+                    internal_order_id: request.internal_order_id().clone(),
+                    venue_order_id: format!("v{i}").into(),
+                    transaction_hash: None,
+                },
+                None,
+                &values,
+                &books,
+            )
+            .unwrap();
+        check_sync(&mut engine);
+    }
+
+    let cancel = OrderIntent::Cancel {
+        actor_id: "Quoter:test".into(),
+        instrument: QUOTED.into(),
+        side: Side::Buy,
+    };
+    let unsent = engine
+        .apply_order_intents(vec![cancel, submit("Quoter:test")], 4)
+        .unwrap();
+    assert!(matches!(
+        engine.resting_order_sync,
+        RestingOrderSync::One {
+            refresh_book: false,
+            ..
+        }
+    ));
+    check_sync(&mut engine);
+    engine.revert_unsent_requests(&unsent);
+    assert!(matches!(engine.resting_order_sync, RestingOrderSync::Full));
+    check_sync(&mut engine);
+
+    engine
+        .apply_order_event(
+            OrderEvent::Filled {
+                timestamp: 5,
+                internal_order_id: requests[0].internal_order_id().clone(),
+                fill_id: "fill".into(),
+                liquidity: monte_execution::FillLiquidity::Passive,
+                side: Side::Buy,
+                price: 99.0,
+                quantity: 1.0,
+                fee_quote: 0.0,
+                transaction_hash: None,
+                left_book: false,
+            },
+            None,
+            &values,
+            &books,
+        )
+        .unwrap();
+    // A subsequent request must not erase the fill's pending book refresh.
+    let ioc = engine
+        .apply_order_intents(
+            vec![OrderIntent::SubmitIoc {
+                reduce_only: false,
+                actor_id: "Quoter:test".into(),
+                instrument: QUOTED.into(),
+                side: Side::Sell,
+                limit_price: 100.0,
+                quantity: 1.0,
+            }],
+            6,
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.resting_order_sync,
+        RestingOrderSync::One {
+            refresh_book: true,
+            ..
+        }
+    ));
+    check_sync(&mut engine);
+    assert_eq!(engine.strategy.actors()[0].in_flight_ioc.sell, 1.0);
+    engine
+        .apply_order_event(
+            OrderEvent::Rejected {
+                timestamp: 7,
+                internal_order_id: ioc[0].internal_order_id().clone(),
+                reason: monte_execution::RejectReason::VenueError("rejected".into()),
+                transaction_hash: None,
+            },
+            None,
+            &values,
+            &books,
+        )
+        .unwrap();
+    check_sync(&mut engine);
+    assert_eq!(engine.strategy.actors()[0].in_flight_ioc.sell, 0.0);
 }

@@ -1,20 +1,86 @@
 use crate::{MarketDataPacket, StrategyEngine, StrategyEngineCycle, StrategyEngineOrderEventCycle};
 use monte_core::{
-    ActionLifecycleTimestamps, BookEvent, InstrumentId, InternalOrderId,
+    ActionLifecycleTimestamps, BookEvent, InstrumentId, InternalOrderId, MarketDataTrigger,
     ResponseLifecycleTimestamps, SignalId, Timestamp, wall_timestamp_ns,
 };
 use monte_engine::MarketDataEngine;
 use monte_execution::{
-    ExecutionError, ExecutionVenue, OrderEvent, OrderManagerError, OrderRequest, TimedOrderEvent,
+    ExecutionError, ExecutionVenue, FundingPayment, OrderEvent, OrderManagerError, OrderRequest,
+    TimedOrderEvent,
 };
 use monte_feed::{BookUpdate, TradeUpdate};
 use monte_post_trade::{ActionRecord, ActionTriggerType, BboRecord, PostTradeSink};
 use monte_signals::{SignalNotification, SignalSnapshot};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// One replay packet drives all cases and their end-of-packet actions.
+/// Native archives identify the feed but have no publisher envelope.
+pub struct ReplayTrigger {
+    instrument: InstrumentId,
+    identity: std::cell::OnceCell<Arc<MarketDataTrigger>>,
+}
+
+impl ReplayTrigger {
+    pub fn from_packet(packet: &MarketDataPacket) -> Self {
+        Self {
+            instrument: packet.instrument().clone(),
+            identity: packet
+                .archived_trigger
+                .clone()
+                .map(Into::into)
+                .unwrap_or_default(),
+        }
+    }
+
+    fn attach(&self, records: &mut [ActionRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let trigger = self.identity.get_or_init(|| {
+            let exchange = self
+                .instrument
+                .as_str()
+                .split_once('.')
+                .map_or("", |(exchange, _)| exchange);
+            Arc::new(MarketDataTrigger {
+                exchange: exchange.to_owned(),
+                instrument: self.instrument.clone(),
+                channel: None,
+                publisher_session_id: None,
+                publisher_sequence: None,
+                source_sequence: None,
+            })
+        });
+        for record in records {
+            record.market_data_trigger = Some(trigger.clone());
+        }
+    }
+}
+
+fn attach_envelope(
+    records: &mut [ActionRecord],
+    trigger: impl FnOnce() -> Option<MarketDataTrigger>,
+) {
+    if !records.is_empty()
+        && let Some(trigger) = trigger()
+    {
+        let trigger = Arc::new(trigger);
+        for record in records {
+            record.market_data_trigger = Some(trigger.clone());
+        }
+    }
+}
+
+struct Dispatch {
+    timing: Option<ActionLifecycleTimestamps>,
+    sent: Result<(), monte_execution::BatchSendError>,
+}
 
 pub struct StrategyRunner<V, S> {
     pub engine: StrategyEngine,
+    snapshots: Vec<crate::engine::ActionSnapshot>,
     pub venue: V,
     pub post_trade_sink: S,
     wall_clock_lifecycle_timestamps: bool,
@@ -60,6 +126,40 @@ pub enum StrategyRunnerError<SinkError> {
     PostTrade(SinkError),
 }
 
+/// Successfully processed events and errors from a single venue poll.
+/// A cycle records accounting, not proof that its requests were sent.
+#[derive(Debug)]
+#[must_use]
+pub struct VenuePoll<SinkError> {
+    pub cycles: Vec<StrategyEngineOrderEventCycle>,
+    /// Funding counted by this poll.
+    pub funding: Vec<FundingPayment>,
+    pub errors: Vec<StrategyRunnerError<SinkError>>,
+}
+
+impl<E> VenuePoll<E> {
+    fn new() -> Self {
+        Self {
+            cycles: Vec::new(),
+            funding: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, result: Result<(), StrategyRunnerError<E>>) {
+        if let Err(error) = result {
+            self.errors.push(error);
+        }
+    }
+
+    fn into_result(self) -> Result<Vec<StrategyEngineOrderEventCycle>, StrategyRunnerError<E>> {
+        match self.errors.into_iter().next() {
+            Some(error) => Err(error),
+            None => Ok(self.cycles),
+        }
+    }
+}
+
 impl<SinkError> From<OrderManagerError> for StrategyRunnerError<SinkError> {
     fn from(error: OrderManagerError) -> Self {
         Self::Strategy(error)
@@ -86,6 +186,7 @@ where
             current_action_lifecycle_timestamps: ActionLifecycleTimestamps::default(),
             latest_market_data_source_ts_seen: None,
             latest_market_data_receive_ts_seen: None,
+            snapshots: Vec::new(),
             pending_action_records: BTreeMap::new(),
             pending_venue_time_responses: BTreeMap::new(),
         }
@@ -100,9 +201,7 @@ where
         instrument: impl Into<InstrumentId>,
         update: BookUpdate,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self.engine.on_book_update(instrument, update)?;
-        self.handle_market_data_cycle_outputs(&cycle)?;
-        Ok(cycle)
+        self.run_cycle(|engine| engine.on_book_update(instrument, update))
     }
 
     pub fn on_trade_update(
@@ -110,18 +209,14 @@ where
         instrument: impl Into<InstrumentId>,
         update: TradeUpdate,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self.engine.on_trade_update(instrument, update)?;
-        self.handle_market_data_cycle_outputs(&cycle)?;
-        Ok(cycle)
+        self.run_cycle(|engine| engine.on_trade_update(instrument, update))
     }
 
     pub fn on_market_data_packet(
         &mut self,
         packet: MarketDataPacket,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self.engine.on_market_data_packet(packet)?;
-        self.handle_market_data_cycle_outputs(&cycle)?;
-        Ok(cycle)
+        self.run_cycle(|engine| engine.on_market_data_packet(packet))
     }
 
     pub fn on_market_data_packet_with_action_lifecycle(
@@ -129,17 +224,30 @@ where
         packet: MarketDataPacket,
         lifecycle_timestamps: ActionLifecycleTimestamps,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let previous = self.current_action_lifecycle_timestamps;
-        self.current_action_lifecycle_timestamps = lifecycle_timestamps;
+        self.on_market_data_packet_with_trigger(packet, lifecycle_timestamps, || None)
+    }
+
+    /// Materialize the envelope identity only when a packet produces actions.
+    pub fn on_market_data_packet_with_trigger(
+        &mut self,
+        packet: MarketDataPacket,
+        lifecycle_timestamps: ActionLifecycleTimestamps,
+        trigger: impl FnOnce() -> Option<monte_post_trade::MarketDataTrigger>,
+    ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
         self.latest_market_data_source_ts_seen = lifecycle_timestamps
             .source_event_ts
             .or(self.latest_market_data_source_ts_seen);
         self.latest_market_data_receive_ts_seen = lifecycle_timestamps
             .packet_receive_ts
             .or(self.latest_market_data_receive_ts_seen);
-        let result = self.on_market_data_packet(packet);
+        let mut cycle = self.capture_actions(|engine| engine.on_market_data_packet(packet))?;
+        let previous = self.current_action_lifecycle_timestamps;
+        self.current_action_lifecycle_timestamps = lifecycle_timestamps;
+        let result =
+            self.dispatch_captured(&cycle.order_requests, &mut cycle.action_records, trigger);
         self.current_action_lifecycle_timestamps = previous;
-        result
+        result?;
+        Ok(cycle)
     }
 
     pub fn on_market_data_packet_with_start_time(
@@ -147,23 +255,26 @@ where
         packet: MarketDataPacket,
         start_ns: Timestamp,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self
+        let trigger = ReplayTrigger::from_packet(&packet);
+        let mut cycle = self
             .engine
             .on_market_data_packet_with_start_time(packet, start_ns)?;
+        trigger.attach(&mut cycle.action_records);
         self.handle_market_data_cycle_outputs(&cycle)?;
         Ok(cycle)
     }
 
-    pub fn on_shared_market_data_cycle(
+    pub fn on_shared_market_data_cycle<'a>(
         &mut self,
         timestamp: Timestamp,
         start_ns: Timestamp,
         signal_notifications: &[SignalNotification],
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
-        shared_market_data: &MarketDataEngine,
+        shared_market_data: impl Into<crate::SharedFeeds<'a>>,
+        trigger: &ReplayTrigger,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self.engine.on_shared_market_data_cycle(
+        let mut cycle = self.engine.on_shared_market_data_cycle(
             timestamp,
             start_ns,
             signal_notifications,
@@ -171,6 +282,7 @@ where
             books,
             shared_market_data,
         )?;
+        trigger.attach(&mut cycle.action_records);
         self.handle_market_data_cycle_outputs(&cycle)?;
         Ok(cycle)
     }
@@ -180,9 +292,7 @@ where
         timestamp: Timestamp,
         intervals_ns: &[Timestamp],
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self.engine.on_time_clock(timestamp, intervals_ns)?;
-        self.handle_market_data_cycle_outputs(&cycle)?;
-        Ok(cycle)
+        self.run_cycle(|engine| engine.on_time_clock(timestamp, intervals_ns))
     }
 
     /// A cycle for a deadline that came due with nothing else to run one;
@@ -192,9 +302,7 @@ where
         timestamp: Timestamp,
         trigger_type: ActionTriggerType,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self.engine.on_deadline(timestamp, trigger_type)?;
-        self.handle_market_data_cycle_outputs(&cycle)?;
-        Ok(cycle)
+        self.run_cycle(|engine| engine.on_deadline(timestamp, trigger_type))
     }
 
     pub fn on_shared_deadline_cycle(
@@ -222,9 +330,7 @@ where
         &mut self,
         timestamp: Timestamp,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self.engine.on_manual_control(timestamp)?;
-        self.handle_market_data_cycle_outputs(&cycle)?;
-        Ok(cycle)
+        self.run_cycle(|engine| engine.on_manual_control(timestamp))
     }
 
     pub fn on_time_clock_with_start_time(
@@ -240,14 +346,14 @@ where
         Ok(cycle)
     }
 
-    pub fn on_shared_time_clock_cycle(
+    pub fn on_shared_time_clock_cycle<'a>(
         &mut self,
         timestamp: Timestamp,
         start_ns: Timestamp,
         signal_notifications: &[SignalNotification],
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
-        shared_market_data: &MarketDataEngine,
+        shared_market_data: impl Into<crate::SharedFeeds<'a>>,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
         let cycle = self.engine.on_shared_time_clock_cycle(
             timestamp,
@@ -271,6 +377,7 @@ where
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
         shared_market_data: &MarketDataEngine,
+        trigger: Option<&ReplayTrigger>,
     ) -> Result<(), StrategyRunnerError<S::Error>> {
         let prior_order_request_count = cycle.order_requests.len();
         let prior_action_record_count = cycle.action_records.len();
@@ -284,6 +391,9 @@ where
             books,
             shared_market_data,
         )?;
+        if let Some(trigger) = trigger {
+            trigger.attach(&mut cycle.action_records[prior_action_record_count..]);
+        }
         self.send_requests_and_write_action_records(
             &cycle.order_requests[prior_order_request_count..],
             &cycle.action_records[prior_action_record_count..],
@@ -317,9 +427,36 @@ where
         timestamp: Timestamp,
         trigger: ActionTriggerType,
     ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self
-            .engine
-            .cancel_all_for_invalid_feed(timestamp, trigger)?;
+        self.cancel_all_for_invalid_feed_with_trigger(timestamp, trigger, || None)
+    }
+
+    pub fn cancel_all_for_invalid_feed_with_trigger(
+        &mut self,
+        timestamp: Timestamp,
+        trigger: ActionTriggerType,
+        envelope: impl FnOnce() -> Option<MarketDataTrigger>,
+    ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
+        let mut cycle =
+            self.capture_actions(|engine| engine.cancel_all_for_invalid_feed(timestamp, trigger))?;
+        self.dispatch_captured(&cycle.order_requests, &mut cycle.action_records, envelope)?;
+        Ok(cycle)
+    }
+
+    /// [`StrategyEngine::cancel_all_for_invalid_feed_with_context`], sent and
+    /// recorded.
+    pub fn cancel_all_for_invalid_feed_with_context(
+        &mut self,
+        timestamp: Timestamp,
+        trigger: ActionTriggerType,
+        fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        books: &BTreeMap<InstrumentId, BookEvent>,
+    ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
+        let cycle = self.engine.cancel_all_for_invalid_feed_with_context(
+            timestamp,
+            trigger,
+            fair_values,
+            books,
+        )?;
         self.handle_market_data_cycle_outputs(&cycle)?;
         Ok(cycle)
     }
@@ -328,8 +465,8 @@ where
         &mut self,
         event: OrderEvent,
     ) -> Result<StrategyEngineOrderEventCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self.engine.on_order_event(event)?;
-        self.handle_order_event_cycle_outputs(&cycle)?;
+        let mut cycle = self.capture_actions(|engine| engine.on_order_event(event))?;
+        self.handle_order_event_cycle_outputs(&mut cycle)?;
         Ok(cycle)
     }
 
@@ -339,10 +476,10 @@ where
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
         books: &BTreeMap<InstrumentId, BookEvent>,
     ) -> Result<StrategyEngineOrderEventCycle, StrategyRunnerError<S::Error>> {
-        let cycle = self
-            .engine
-            .on_order_event_with_context(event, fair_values, books)?;
-        self.handle_order_event_cycle_outputs(&cycle)?;
+        let mut cycle = self.capture_actions(|engine| {
+            engine.on_order_event_with_context(event, fair_values, books)
+        })?;
+        self.handle_order_event_cycle_outputs(&mut cycle)?;
         Ok(cycle)
     }
 
@@ -354,7 +491,9 @@ where
         events: Vec<OrderEvent>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, StrategyRunnerError<S::Error>> {
         let timed_events = events.into_iter().map(TimedOrderEvent::untimed).collect();
-        self.on_timed_order_events(timed_events, None)
+        let mut poll = VenuePoll::new();
+        self.apply_timed_order_events(timed_events, None, &mut poll);
+        poll.into_result()
     }
 
     pub fn on_order_events_with_context(
@@ -364,20 +503,23 @@ where
         books: &BTreeMap<InstrumentId, BookEvent>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, StrategyRunnerError<S::Error>> {
         let timed_events = events.into_iter().map(TimedOrderEvent::untimed).collect();
-        self.on_timed_order_events(timed_events, Some((fair_values, books)))
+        let mut poll = VenuePoll::new();
+        self.apply_timed_order_events(timed_events, Some((fair_values, books)), &mut poll);
+        poll.into_result()
     }
 
     /// Every event of a group is applied before the Actors run once; the
     /// responses are then written in order, each with its own timing.
-    fn on_timed_order_events(
+    fn apply_timed_order_events(
         &mut self,
         timed_events: Vec<TimedOrderEvent>,
         context: Option<(
             &BTreeMap<SignalId, SignalSnapshot>,
             &BTreeMap<InstrumentId, BookEvent>,
         )>,
-    ) -> Result<Vec<StrategyEngineOrderEventCycle>, StrategyRunnerError<S::Error>> {
-        let mut cycles = Vec::with_capacity(timed_events.len());
+        poll: &mut VenuePoll<S::Error>,
+    ) {
+        poll.cycles.reserve(timed_events.len());
         for group in self.seen_together(timed_events) {
             let (events, timings): (Vec<_>, Vec<_>) = group
                 .into_iter()
@@ -388,31 +530,40 @@ where
                     )
                 })
                 .unzip();
-            let group_cycles = match context {
-                Some((fair_values, books)) => {
-                    self.engine
-                        .on_timed_order_events_with_context(events, fair_values, books)?
+            // Once a group fails, the remaining events still belong to us,
+            // but the position may be incomplete. Only account for them.
+            let group_cycles = match self.capture_actions(|engine| {
+                engine.process_order_group(events, context, poll.errors.is_empty())
+            }) {
+                Ok(cycles) => cycles,
+                Err(failure) => {
+                    poll.errors.push(failure.error.into());
+                    failure.cycles
                 }
-                None => self.engine.on_timed_order_events(events)?,
             };
-            for (index, (cycle, (timing, venue_ts_follows))) in
-                group_cycles.iter().zip(timings).enumerate()
-            {
-                let timing = self.complete_response_timing(timing);
-                if let Err(error) = self.handle_order_event_cycle_outputs_with_timing(
-                    cycle,
-                    timing,
-                    venue_ts_follows,
-                ) {
-                    for remaining in group_cycles[index + 1..].iter().rev() {
-                        self.engine.revert_unsent_requests(&remaining.order_requests);
-                    }
-                    return Err(error);
+            for (mut cycle, (timing, follows)) in group_cycles.into_iter().zip(timings) {
+                // Failed events occupy their timing slot, not a returned cycle.
+                if cycle.response_order_event.is_none() {
+                    continue;
                 }
+                let timing = self.complete_response_timing(timing);
+                if poll.errors.is_empty() {
+                    poll.record(
+                        self.handle_order_event_cycle_outputs_with_timing(
+                            &mut cycle, timing, follows,
+                        ),
+                    );
+                } else {
+                    // A previous response write may have failed before the
+                    // group's final cycle, which owns all its requests.
+                    self.revert_captured(&mut cycle);
+                    poll.record(
+                        self.write_order_event_cycle_post_trade_records(&cycle, timing, follows),
+                    );
+                }
+                poll.cycles.push(cycle);
             }
-            cycles.extend(group_cycles);
         }
-        Ok(cycles)
     }
 
     /// `events` split into the groups the strategy sees at once: one, from a
@@ -437,7 +588,31 @@ where
     pub fn poll_venue(
         &mut self,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, StrategyRunnerError<S::Error>> {
-        self.poll_venue_inner(None)
+        self.poll_venue_inner(None).into_result()
+    }
+
+    /// Like `poll_venue`, but also expose applied cycles when a poll fails.
+    /// A preflight failure leaves the queue for shutdown. After draining,
+    /// account for every remaining event without trading after an error.
+    pub fn poll_venue_all(&mut self) -> VenuePoll<S::Error> {
+        let mut poll = self.poll_venue_inner(None);
+        // The Result API preserves the engine's grouped error. Here callers
+        // can inspect each failure individually, in venue order.
+        if !poll.errors.is_empty() {
+            let errors = std::mem::take(&mut poll.errors);
+            for error in errors {
+                match error {
+                    StrategyRunnerError::Strategy(OrderManagerError::MultipleOrderErrors(
+                        group,
+                    )) => {
+                        poll.errors
+                            .extend(group.into_iter().map(StrategyRunnerError::Strategy));
+                    }
+                    other => poll.errors.push(other),
+                }
+            }
+        }
+        poll
     }
 
     pub fn poll_venue_with_context(
@@ -446,6 +621,7 @@ where
         books: &BTreeMap<InstrumentId, BookEvent>,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, StrategyRunnerError<S::Error>> {
         self.poll_venue_inner(Some((fair_values, books)))
+            .into_result()
     }
 
     fn poll_venue_inner(
@@ -454,26 +630,130 @@ where
             &BTreeMap<SignalId, SignalSnapshot>,
             &BTreeMap<InstrumentId, BookEvent>,
         )>,
-    ) -> Result<Vec<StrategyEngineOrderEventCycle>, StrategyRunnerError<S::Error>> {
+    ) -> VenuePoll<S::Error> {
+        let mut poll = VenuePoll::new();
         // Before the health check: a venue that has failed can still have
         // timed requests whose records are waiting.
-        self.write_ready_deferred_action_records()?;
-        self.write_venue_timed_responses()?;
-        self.venue.check_health()?;
-        let mut cycles = Vec::new();
+        let ready = self
+            .write_ready_deferred_action_records()
+            .and_then(|()| self.write_venue_timed_responses())
+            .and_then(|()| self.venue.check_health().map_err(Into::into));
+        if let Err(error) = ready {
+            poll.errors.push(error);
+            return poll;
+        }
+        poll.funding = self.count_funding();
         let timed_events = self.venue.poll_with_timing();
         // With no events there is nothing to write records ahead of and nothing
         // sent, so the read above covers this poll.
         if !timed_events.is_empty() {
             // A timing that arrived since that read can be for one of these
             // events, and its action record goes before the event's response.
-            self.write_ready_deferred_action_records()?;
-            cycles = self.on_timed_order_events(timed_events, context)?;
-            self.write_ready_deferred_action_records()?;
-            self.write_venue_timed_responses()?;
+            poll.record(self.write_ready_deferred_action_records());
+            let health = self.venue.check_health();
+            let healthy = health.is_ok();
+            poll.record(health.map_err(Into::into));
+            self.apply_timed_order_events(timed_events, context, &mut poll);
+            poll.record(self.write_ready_deferred_action_records());
+            poll.record(self.write_venue_timed_responses());
+            if !healthy {
+                return poll;
+            }
         }
-        self.venue.check_health()?;
-        Ok(cycles)
+        poll.record(self.venue.check_health().map_err(Into::into));
+        poll
+    }
+
+    /// Count the funding the venue settled. It reaches PnL at the next mark.
+    fn count_funding(&mut self) -> Vec<FundingPayment> {
+        let payments = self.venue.poll_funding();
+        for payment in &payments {
+            self.engine.strategy.state.apply_funding(payment.quote);
+        }
+        payments
+    }
+
+    /// Account for all delivered events, even after a worker latches failure.
+    /// Shutdown may send explicit cancels but must never run Actors on a fill.
+    pub fn drain_for_shutdown(
+        &mut self,
+    ) -> Result<Vec<StrategyEngineOrderEventCycle>, StrategyRunnerError<S::Error>> {
+        self.count_funding();
+        let events = self.venue.poll_with_timing();
+        // A broken sink or a bad event must not suppress later fills.
+        let mut result = self.write_ready_deferred_action_records();
+        result = result.and(self.write_venue_timed_responses());
+        let mut cycles = Vec::with_capacity(events.len());
+        for event in events {
+            let cycle = match self.engine.absorb_order_event(event.event) {
+                Ok(cycle) => cycle,
+                Err(error) => {
+                    result = result.and(Err(error.into()));
+                    continue;
+                }
+            };
+            let timing = self.complete_response_timing(event.timing);
+            result = result.and(self.write_order_event_cycle_post_trade_records(
+                &cycle,
+                timing,
+                event.venue_ts_follows,
+            ));
+            cycles.push(cycle);
+        }
+        result.map(|()| cycles)
+    }
+
+    pub(crate) fn run_cycle(
+        &mut self,
+        run: impl FnOnce(&mut StrategyEngine) -> Result<StrategyEngineCycle, OrderManagerError>,
+    ) -> Result<StrategyEngineCycle, StrategyRunnerError<S::Error>> {
+        let mut cycle = self.capture_actions(run)?;
+        self.dispatch_captured(&cycle.order_requests, &mut cycle.action_records, || None)?;
+        Ok(cycle)
+    }
+
+    fn capture_actions<T>(&mut self, run: impl FnOnce(&mut StrategyEngine) -> T) -> T {
+        self.snapshots.clear();
+        self.engine.action_snapshots = Some(std::mem::take(&mut self.snapshots));
+        let result = run(&mut self.engine);
+        // Restore eager engine semantics even on a rejected packet.
+        self.snapshots = self.engine.action_snapshots.take().unwrap();
+        result
+    }
+
+    // VenuePoll returns applied cycles even when writing a response failed.
+    // Preserve their decision records before rolling back unsent orders.
+    fn revert_captured(&mut self, cycle: &mut StrategyEngineOrderEventCycle) {
+        if !cycle.order_requests.is_empty() && !self.snapshots.is_empty() {
+            cycle.action_records = self.engine.build_captured_actions(
+                &cycle.order_requests,
+                &self.snapshots,
+                #[cfg(feature = "profiling")]
+                false,
+            );
+        }
+        self.engine.revert_unsent_requests(&cycle.order_requests);
+    }
+
+    fn dispatch_captured(
+        &mut self,
+        requests: &[OrderRequest],
+        records: &mut Vec<ActionRecord>,
+        envelope: impl FnOnce() -> Option<MarketDataTrigger>,
+    ) -> Result<(), StrategyRunnerError<S::Error>> {
+        let dispatch = self.dispatch(requests, Send::Batch);
+        // In a group only the final event has orders. Earlier cycles still
+        // poll for timings, leaving the group's snapshots for the final one.
+        if !requests.is_empty() {
+            *records = self.engine.build_captured_actions(
+                requests,
+                &self.snapshots,
+                #[cfg(feature = "profiling")]
+                true,
+            );
+            attach_envelope(records, envelope);
+        }
+        self.finish_dispatch(requests, records, dispatch)
     }
 
     /// Take everything the venue still has to report, even one that has
@@ -534,7 +814,7 @@ where
 
     fn handle_order_event_cycle_outputs(
         &mut self,
-        cycle: &StrategyEngineOrderEventCycle,
+        cycle: &mut StrategyEngineOrderEventCycle,
     ) -> Result<(), StrategyRunnerError<S::Error>> {
         let timing = self.complete_response_timing(ResponseLifecycleTimestamps::default());
         self.handle_order_event_cycle_outputs_with_timing(cycle, timing, false)
@@ -542,7 +822,7 @@ where
 
     fn handle_order_event_cycle_outputs_with_timing(
         &mut self,
-        cycle: &StrategyEngineOrderEventCycle,
+        cycle: &mut StrategyEngineOrderEventCycle,
         response_timing: ResponseLifecycleTimestamps,
         venue_ts_follows: bool,
     ) -> Result<(), StrategyRunnerError<S::Error>> {
@@ -552,10 +832,10 @@ where
             venue_ts_follows,
         );
         if let Err(error) = pre_send_result {
-            self.engine.revert_unsent_requests(&cycle.order_requests);
+            self.revert_captured(cycle);
             return Err(error);
         }
-        self.send_requests_and_write_action_records(&cycle.order_requests, &cycle.action_records)?;
+        self.dispatch_captured(&cycle.order_requests, &mut cycle.action_records, || None)?;
         Ok(())
     }
 
@@ -632,39 +912,62 @@ where
         records: &[ActionRecord],
         send: Send,
     ) -> Result<(), StrategyRunnerError<S::Error>> {
-        let mut records = records.to_vec();
-        if self.wall_clock_lifecycle_timestamps
-            || self.current_action_lifecycle_timestamps != ActionLifecycleTimestamps::default()
-        {
-            let decision_ts = wall_timestamp_ns();
-            for record in &mut records {
-                record.lifecycle_timestamps = self.current_action_lifecycle_timestamps;
-                record.lifecycle_timestamps.decision_ts = Some(decision_ts);
-            }
+        let dispatch = self.dispatch(requests, send);
+        self.finish_dispatch(requests, records, dispatch)
+    }
+
+    fn dispatch(&mut self, requests: &[OrderRequest], send: Send) -> Dispatch {
+        let mut timing = self.current_action_lifecycle_timestamps;
+        let timed = !requests.is_empty()
+            && (self.wall_clock_lifecycle_timestamps
+                || timing != ActionLifecycleTimestamps::default());
+        if timed {
+            timing.decision_ts = Some(wall_timestamp_ns());
         }
-        let defer_action_records = self.venue.defers_action_records_until_timing();
-        for request in requests {
-            if let Some(record) = records.iter_mut().find(|record| {
-                record.internal_order_id.as_ref() == Some(request.internal_order_id())
-            }) {
-                if self.wall_clock_lifecycle_timestamps {
-                    record.lifecycle_timestamps.action_enqueue_ts = Some(wall_timestamp_ns());
-                }
-                if defer_action_records {
-                    if let Some(internal_order_id) = record.internal_order_id.clone() {
-                        self.pending_action_records
-                            .entry(internal_order_id)
-                            .or_default()
-                            .push_back(record.clone());
-                    }
-                }
-            }
+        if timed && self.wall_clock_lifecycle_timestamps {
+            timing.action_enqueue_ts = Some(wall_timestamp_ns());
         }
         let sent = match send {
             Send::Batch => self.venue.send_batch(requests),
             Send::Shutdown => self.venue.send_shutdown_cancels(requests),
         };
+        Dispatch {
+            timing: timed.then_some(timing),
+            sent,
+        }
+    }
+
+    // Only this runner polls the venue. Register records before polling, even
+    // on partial failure, so the rollback below removes only unsent actions.
+    fn finish_dispatch(
+        &mut self,
+        requests: &[OrderRequest],
+        records: &[ActionRecord],
+        Dispatch { timing, sent }: Dispatch,
+    ) -> Result<(), StrategyRunnerError<S::Error>> {
+        let batch_records = records;
+        let mut records = records.to_vec();
+        if let Some(timing) = timing {
+            for record in &mut records {
+                record.lifecycle_timestamps = timing;
+            }
+        }
+        let defer_action_records = self.venue.defers_action_records_until_timing();
+        if defer_action_records {
+            for record in records.drain(..) {
+                if let Some(id) = record.internal_order_id.clone() {
+                    self.pending_action_records
+                        .entry(id)
+                        .or_default()
+                        .push_back(record);
+                }
+            }
+        }
         if let Err(error) = sent {
+            #[expect(
+                clippy::mutable_key_type,
+                reason = "Only the immutable ID’s text rendering is cached"
+            )]
             let mut sent_counts: BTreeMap<&InternalOrderId, usize> = BTreeMap::new();
             for id in &error.sent_internal_order_ids {
                 *sent_counts.entry(id).or_default() += 1;
@@ -690,7 +993,12 @@ where
                     }
                     // Only this request's record: an earlier one for the
                     // same order may still wait for its timing.
-                    if let Some(queue) = self.pending_action_records.get_mut(id) {
+                    if defer_action_records
+                        && batch_records
+                            .iter()
+                            .any(|r| r.internal_order_id.as_ref() == Some(id))
+                        && let Some(queue) = self.pending_action_records.get_mut(id)
+                    {
                         queue.pop_back();
                         if queue.is_empty() {
                             self.pending_action_records.remove(id);
@@ -801,6 +1109,10 @@ where
     }
 }
 
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Only the immutable ID’s text rendering is cached"
+)]
 fn consume_sent_id(
     sent_counts: &mut BTreeMap<&InternalOrderId, usize>,
     id: &InternalOrderId,

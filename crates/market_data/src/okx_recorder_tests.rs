@@ -118,13 +118,11 @@ fn a_close_frame_on_one_category_ends_the_recorder() {
         &["BTC-USDT", "BTC-USDT-SWAP"],
         &socket.url,
         None,
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("closed");
-            assert!(
-                error.to_string().contains("websocket closed by the venue"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "websocket closed by the venue",
+        ),
     );
 }
 
@@ -286,17 +284,16 @@ fn reloading_config_does_not_reclaim_the_archive() {
         "ws://unused",
         None,
         |_| {
-            let config = runtime.block_on(Config::from_env()).expect("startup");
+            let (config, _) = crate::test_env::startup_and_reload(
+                || runtime.block_on(Config::from_env()),
+                |config| &config.data_dir,
+            );
             let names: Vec<&str> = config
                 .markets
                 .iter()
                 .map(|market| market.instrument_symbol.as_str())
                 .collect();
             assert_eq!(names, ["BTCUSDT", "BTCUSDTP"]);
-            crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-            runtime
-                .block_on(Config::from_env())
-                .expect("a config reload while this process holds the archive");
         },
     );
 }
@@ -350,20 +347,7 @@ fn book_messages_older_than_lookback_are_not_dropped() {
             run_until_done(&runtime, run_from_env).expect_err("closed");
             let files = segment_files(&root.join("market_data/okx/swap/events/BTC-USDT-SWAP"));
             assert_eq!(files.len(), 1, "{files:?}");
-            let reader = apache_avro::Reader::new(fs_file(&files[0])).unwrap();
-            let event_types: Vec<String> = reader
-                .map(|row| match row.unwrap() {
-                    apache_avro::types::Value::Record(fields) => fields
-                        .into_iter()
-                        .find(|(name, _)| name == "eventType")
-                        .and_then(|(_, value)| match value {
-                            apache_avro::types::Value::Enum(_, label) => Some(label),
-                            _ => None,
-                        })
-                        .expect("eventType enum"),
-                    other => panic!("expected record, got {other:?}"),
-                })
-                .collect();
+            let event_types = crate::test_env::segment_event_types(&files[0]);
             assert_eq!(
                 event_types,
                 vec!["Snapshot".to_string(), "L2Update".to_string()],
@@ -551,6 +535,19 @@ async fn interactive_okx_split_socket(
     url
 }
 
+/// Wait until the recorder has handled every frame sent on `ws` so far. It
+/// handles a lane's frames in order, so its pong follows them.
+async fn until_read(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+    ws.send(Message::Ping(b"read".to_vec().into())).await.unwrap();
+    loop {
+        match ws.next().await.expect("the recorder is connected").unwrap() {
+            Message::Pong(payload) if payload == b"read".as_slice() => return,
+            Message::Text(text) => assert_eq!(text.as_str(), "ping"),
+            _ => {}
+        }
+    }
+}
+
 async fn recv_client_json(
     ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
 ) -> JsonValue {
@@ -599,7 +596,7 @@ fn public_books_subscribes_to_bbo_tbt_and_arbitrates_touch_over_books() {
                     ))
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                until_read(&mut deep_ws).await;
 
                 // 10 ms `bbo-tbt` at seqId=105 + stale `bbo-tbt` at seqId=104 on fast lane
                 for msg in [
@@ -627,7 +624,7 @@ fn public_books_subscribes_to_bbo_tbt_and_arbitrates_touch_over_books() {
                         .await
                         .unwrap();
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                until_read(&mut fast_ws).await;
 
                 // 100 ms `books` update at seqId=110 on deep lane reconciles:
                 // 100.0 removed, 99.0=4.0, 100.5 gone.
@@ -649,7 +646,7 @@ fn public_books_subscribes_to_bbo_tbt_and_arbitrates_touch_over_books() {
                     ))
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                until_read(&mut deep_ws).await;
 
                 deep_ws.send(Message::Close(None)).await.unwrap();
                 while deep_ws.next().await.is_some() {}
@@ -698,6 +695,13 @@ fn public_books_subscribes_to_bbo_tbt_and_arbitrates_touch_over_books() {
 
             let files = segment_files(&root.join("market_data/okx/spot/events/BTC-USDT"));
             assert_eq!(files.len(), 1, "{files:?}");
+            let raw = crate::test_env::archived_rows(&files[0]);
+            assert_eq!(raw[0]["sourceChannel"], "books");
+            assert_eq!(raw[0]["previousFinalUpdateId"], -1);
+            assert_eq!(raw[1]["sourceChannel"], "bbo-tbt");
+            assert!(raw[1]["previousFinalUpdateId"].is_null());
+            assert_eq!(raw[2]["sourceChannel"], "books");
+            assert_eq!(raw[2]["previousFinalUpdateId"], 100);
             let rows = read_archived_book_rows(&files[0]);
             assert_eq!(
                 rows,
@@ -779,17 +783,17 @@ fn live_and_replay_parity_for_merged_books_and_bbo_tbt_swap() {
                     .send(Message::Text(snapshot.to_string().into()))
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                until_read(&mut deep_ws).await;
                 fast_ws
                     .send(Message::Text(bbo.to_string().into()))
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                until_read(&mut fast_ws).await;
                 deep_ws
                     .send(Message::Text(books_reconcile.to_string().into()))
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                until_read(&mut deep_ws).await;
                 deep_ws.send(Message::Close(None)).await.unwrap();
                 while deep_ws.next().await.is_some() {}
                 let _ = fast_ws.send(Message::Close(None)).await;
@@ -809,20 +813,9 @@ fn live_and_replay_parity_for_merged_books_and_bbo_tbt_swap() {
             let before_ns = now_timestamp_ns().unwrap() - 60_000_000_000;
             run_until_done(&runtime, run_from_env).expect_err("closed");
             let after_ns = now_timestamp_ns().unwrap() + 60_000_000_000;
-            std::thread::sleep(Duration::from_millis(300));
 
             let instrument = monte_core::InstrumentId::from("OKX.BTCUSDTP");
-            let envelopes: Vec<_> = payloads
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|payload| {
-                    crate::live_consume::parse_market_data_envelope(payload)
-                        .ok()
-                        .flatten()
-                })
-                .filter(|envelope| envelope.meta.instrument == instrument)
-                .collect();
+            let envelopes = crate::test_env::captured_envelopes(&payloads, instrument.as_str(), 3);
             let live: Vec<_> = envelopes
                 .into_iter()
                 .filter_map(|envelope| envelope.packet)
@@ -865,6 +858,98 @@ fn live_and_replay_parity_for_merged_books_and_bbo_tbt_swap() {
 }
 
 #[test]
+fn an_rpi_print_leaves_the_visible_book_alone_live_and_in_replay() {
+    use crate::test_env::{captured_envelopes, capturing_nats};
+    use monte_core::Side;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // One order: both fills share a venue time.
+    let ts = chrono::Utc::now().timestamp_millis().to_string();
+    let buy = |price: &str, source: &str| {
+        json!({
+            "arg": {"channel": "trades", "instId": "BTC-USDT"},
+            "data": [{
+                "instId": "BTC-USDT", "tradeId": price, "px": price, "sz": "1", "side": "buy",
+                "ts": ts,
+                "count": "1", "source": source
+            }]
+        })
+    };
+    let snapshot = book("BTC-USDT");
+    let trades = [buy("0.1999", "1"), buy("0.2001", "0")];
+    let ws_url = runtime.block_on(interactive_okx_split_socket(
+        move |mut fast_ws, _fast_sub, mut deep_ws, _deep_sub| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                deep_ws
+                    .send(Message::Text(snapshot.to_string().into()))
+                    .await
+                    .unwrap();
+                until_read(&mut deep_ws).await;
+                for trade in trades {
+                    fast_ws
+                        .send(Message::Text(trade.to_string().into()))
+                        .await
+                        .unwrap();
+                    until_read(&mut fast_ws).await;
+                }
+                deep_ws.send(Message::Close(None)).await.unwrap();
+                while deep_ws.next().await.is_some() {}
+                let _ = fast_ws.send(Message::Close(None)).await;
+            })
+        },
+    ));
+    let (nats_url, payloads) = capturing_nats();
+
+    with_okx_vars(
+        &runtime,
+        "okx_rpi_print",
+        &["BTC-USDT"],
+        &ws_url,
+        Some("spot"),
+        &[("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))],
+        |root| {
+            let before_ns = now_timestamp_ns().unwrap() - 60_000_000_000;
+            run_until_done(&runtime, run_from_env).expect_err("closed");
+            let after_ns = now_timestamp_ns().unwrap() + 60_000_000_000;
+
+            let instrument = monte_core::InstrumentId::from("OKX.BTCUSDT");
+            let live: Vec<_> = captured_envelopes(&payloads, instrument.as_str(), 3)
+                .into_iter()
+                .filter_map(|envelope| envelope.packet)
+                .collect();
+            let replayed =
+                crate::replay::HistoricalMarketDataReader::new(Some(root.join("market_data")))
+                    .unwrap()
+                    .load_packets(&instrument, before_ns as u64, after_ns as u64)
+                    .unwrap();
+
+            // The trades match in full, venue time included.
+            assert_eq!(live[1..], replayed[1..]);
+            for packets in [live, replayed] {
+                crate::test_env::assert_one_aggressor_order(&instrument, &packets, 2);
+                let mut engine = monte_engine::MarketDataEngine::from_signal_configs(
+                    &[],
+                    vec![instrument.clone()],
+                    &monte_signals::SignalRegistry::new(),
+                )
+                .unwrap();
+                let mut touch = Vec::new();
+                for packet in packets {
+                    for update in packet.into_updates() {
+                        engine.on_update(update);
+                    }
+                    touch.push((
+                        engine.book_quantity_at(&instrument, Side::Buy, 0.2),
+                        engine.book_quantity_at(&instrument, Side::Sell, 0.2001),
+                    ));
+                }
+                assert_eq!(touch, [(2.0, 3.0), (2.0, 3.0), (2.0, 2.0)]);
+            }
+        },
+    );
+}
+
+#[test]
 fn books_sequence_gap_emits_unseed_marker_and_resubscribes_books() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let deep_ops = std::sync::Arc::new(std::sync::Mutex::new(Vec::<JsonValue>::new()));
@@ -897,7 +982,7 @@ fn books_sequence_gap_emits_unseed_marker_and_resubscribes_books() {
                     ))
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                until_read(&mut deep_ws).await;
 
                 // bbo-tbt at seqId=102 on fast lane
                 fast_ws
@@ -916,7 +1001,7 @@ fn books_sequence_gap_emits_unseed_marker_and_resubscribes_books() {
                     ))
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                until_read(&mut fast_ws).await;
 
                 // Gap on deep lane (prevSeqId=105 != 100)
                 deep_ws
@@ -973,7 +1058,7 @@ fn books_sequence_gap_emits_unseed_marker_and_resubscribes_books() {
                         .await
                         .unwrap();
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                until_read(&mut fast_ws).await;
 
                 // Send fresh snapshot at seqId=125 on deep lane
                 deep_ws
@@ -994,7 +1079,7 @@ fn books_sequence_gap_emits_unseed_marker_and_resubscribes_books() {
                     ))
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                until_read(&mut deep_ws).await;
 
                 // Post-recovery bbo-tbt at seqId=126 on fast lane
                 fast_ws
@@ -1013,7 +1098,7 @@ fn books_sequence_gap_emits_unseed_marker_and_resubscribes_books() {
                     ))
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                until_read(&mut fast_ws).await;
 
                 deep_ws.send(Message::Close(None)).await.unwrap();
                 // Drain any unexpected control frames on fast_ws until it closes.
@@ -1655,7 +1740,8 @@ fn closing_either_fast_or_deep_lane_ends_the_recorder_with_monotonic_timestamps(
                         ))
                         .await
                         .unwrap();
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    until_read(&mut deep_ws).await;
+                    until_read(&mut fast_ws).await;
                     if close_fast {
                         fast_ws.send(Message::Close(None)).await.unwrap();
                         while fast_ws.next().await.is_some() {}

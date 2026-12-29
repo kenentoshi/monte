@@ -23,6 +23,7 @@ use crate::live_publish::{
 };
 use crate::local_book::LocalBook;
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
+use crate::recorder_output;
 use crate::recorder_common::{
     IMAGE_TICK, ShutdownSignal, next_image_ns, now_timestamp_ns, optional_string_value,
     periodic_images_enabled,
@@ -778,27 +779,15 @@ impl App {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 }
 
@@ -975,7 +964,12 @@ impl MarketRuntime {
         book_hash: Option<String>,
         payload: PolymarketPayload,
     ) {
-        let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
+        let updates = payload.live_updates_for(
+            ArchivedTradeSide::Aggressor,
+            self.live.instrument_id(),
+            live_received_timestamp_ns,
+            crate::replay::venue_time(live_timestamp_ns, live_received_timestamp_ns),
+        );
         let sequence_number =
             self.live
                 .add(live_timestamp_ns, live_received_timestamp_ns, None, updates);

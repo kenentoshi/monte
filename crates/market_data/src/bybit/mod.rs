@@ -24,6 +24,7 @@ use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
+use crate::recorder_output;
 use crate::recorder_common::{
     IMAGE_TICK, ShutdownSignal, WsStr, json_scalar_to_string, next_image_ns, normalize_symbol,
     now_timestamp_ns, optional_bool_value, optional_long_value, optional_string_value,
@@ -659,29 +660,17 @@ impl CategoryApp {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     /// Publishes every market's gathered live envelope, then queues the
     /// archive rows held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 
     /// Route on a few fields read without building the message, then
@@ -1259,7 +1248,6 @@ fn subscription_arg_batches(args: &[String]) -> impl Iterator<Item = &[String]> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::level_events::LevelChange;
     use std::fs;
 
     #[test]
@@ -1291,26 +1279,8 @@ mod tests {
                 update_id: Some(7),
                 book_depth: Some(50),
                 payload: BybitPayload::Snapshot {
-                    bids: vec![
-                        Level {
-                            price: 100.0,
-                            size: 2.0,
-                        },
-                        Level {
-                            price: 99.5,
-                            size: 0.25,
-                        },
-                    ],
-                    asks: vec![
-                        Level {
-                            price: 100.0,
-                            size: 2.0,
-                        },
-                        Level {
-                            price: 99.5,
-                            size: 0.25,
-                        },
-                    ],
+                    bids: crate::test_env::sample_levels(),
+                    asks: crate::test_env::sample_levels(),
                 },
             },
             BybitEvent {
@@ -1322,18 +1292,7 @@ mod tests {
                 update_id: Some(7),
                 book_depth: Some(1000),
                 payload: BybitPayload::L2Update {
-                    changes: vec![
-                        LevelChange {
-                            side: Side::Buy,
-                            price: 100.0,
-                            size: 0.0,
-                        },
-                        LevelChange {
-                            side: Side::Sell,
-                            price: 101.0,
-                            size: 3.5,
-                        },
-                    ],
+                    changes: crate::test_env::sample_level_changes(),
                 },
             },
             BybitEvent {
@@ -1491,12 +1450,11 @@ mod tests {
 
     #[test]
     fn recorded_events_match_the_schema() {
-        let schema =
-            Schema::parse_str(include_str!("../../schemas/bybit_market_event.avsc")).unwrap();
-        for (sequence_number, event) in sample_events().into_iter().enumerate() {
-            let value = event.to_avro(sequence_number as i64);
-            assert!(value.validate(&schema), "{value:?}");
-        }
+        crate::test_env::assert_event_schema(
+            include_str!("../../schemas/bybit_market_event.avsc"),
+            sample_events(),
+            BybitEvent::to_avro,
+        );
     }
 }
 

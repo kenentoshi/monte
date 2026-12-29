@@ -226,7 +226,7 @@ mod tests {
                             1 => updates.sort_by(|a, b| b.price.total_cmp(&a.price)),
                             _ => {}
                         }
-                        feed.apply_multi_level_book_update(&MultiLevelBookUpdate::new(1, updates));
+                        feed.apply_multi_level_book_update(&mut MultiLevelBookUpdate::new(1, updates));
                         "a batch"
                     }
                     10 => {
@@ -300,7 +300,7 @@ mod tests {
                     cases.push((
                         format!("a batch, reversed {reversed}, the other side between {between}"),
                         side,
-                        Box::new(move |feed: &mut Feed| feed.apply_multi_level_book_update(&batch)),
+                        Box::new(move |feed: &mut Feed| feed.apply_multi_level_book_update(&mut batch.clone())),
                     ));
                 }
             }

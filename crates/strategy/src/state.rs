@@ -59,12 +59,23 @@ pub struct StrategyMetrics {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StrategyState {
+    /// Quote from fills: sells add, buys and fees subtract.
     pub quote_pnl: f64,
+    /// Funding settled on perpetual positions, in quote: positive when
+    /// received, negative when paid. Kept apart from `quote_pnl` so fill
+    /// quote still reconciles with the fills; PnL counts both.
+    pub funding_quote: f64,
+    /// Interest settled on Pendle yield tokens (`YT`), in quote: positive when
+    /// received, negative when paid. PnL counts it, as it does funding.
+    pub yield_quote: f64,
     pub starting_position_fair_value: f64,
     pub starting_position_value: f64,
     pub launch_fair_value_initialized: bool,
     pub high_water_mark: f64,
     pub mode: StrategyMode,
+    /// In `Stopped` only because `ReducePosition` ran out of position to
+    /// reduce. Any later request for a mode, even `Stopped`, clears it.
+    stopped_when_flat: bool,
     pub drawdown_params: DrawdownParams,
     pub max_short_position: Option<f64>,
     pub pnl_marks_valid_since: Option<Timestamp>,
@@ -120,11 +131,14 @@ impl StrategyState {
     ) -> Self {
         Self {
             quote_pnl: 0.0,
+            funding_quote: 0.0,
+            yield_quote: 0.0,
             starting_position_fair_value: initial_fair_value,
             starting_position_value,
             launch_fair_value_initialized: true,
             high_water_mark: 0.0,
             mode: StrategyMode::Normal,
+            stopped_when_flat: false,
             drawdown_params,
             max_short_position: None,
             pnl_marks_valid_since: None,
@@ -136,11 +150,14 @@ impl StrategyState {
     pub fn waiting_for_initial_fair_value(drawdown_params: DrawdownParams) -> Self {
         Self {
             quote_pnl: 0.0,
+            funding_quote: 0.0,
+            yield_quote: 0.0,
             starting_position_fair_value: 0.0,
             starting_position_value: 0.0,
             launch_fair_value_initialized: false,
             high_water_mark: 0.0,
             mode: StrategyMode::Normal,
+            stopped_when_flat: false,
             drawdown_params,
             max_short_position: None,
             pnl_marks_valid_since: None,
@@ -163,7 +180,8 @@ impl StrategyState {
         if !self.launch_fair_value_initialized {
             return 0.0;
         }
-        self.quote_pnl + position_value - self.starting_position_value
+        self.quote_pnl + self.funding_quote + self.yield_quote + position_value
+            - self.starting_position_value
     }
 
     pub fn mark_to_position_value_at(
@@ -178,7 +196,8 @@ impl StrategyState {
         } else {
             starting_position_value
         };
-        let pnl = self.quote_pnl + position_value - candidate_starting_value;
+        let pnl = self.quote_pnl + self.funding_quote + self.yield_quote + position_value
+            - candidate_starting_value;
         if !representative_fair_value.is_finite()
             || !position_value.is_finite()
             || !starting_position_value.is_finite()
@@ -230,13 +249,11 @@ impl StrategyState {
     /// marks have not been valid for the resume delay comes back paused.
     /// Runs after the PnL marks, so they see the mode an operator set.
     pub fn apply_trading_hours(&mut self, timestamp: Timestamp) {
+        let marks_ready = self.pnl_marks_ready(timestamp);
         let Some(clock) = &mut self.trading_hours else {
             return;
         };
         let open = clock.open_at(timestamp);
-        let marks_ready = self.pnl_marks_valid_since.is_some_and(|valid_since| {
-            timestamp.saturating_sub(valid_since) >= self.drawdown_params.pnl_mark_resume_delay_ns
-        });
         let mode = match (open, self.mode) {
             (false, StrategyMode::Normal | StrategyMode::NormalPaused) => {
                 StrategyMode::NormalOutsideTradingHours
@@ -252,7 +269,7 @@ impl StrategyState {
             (true, StrategyMode::ReducePositionOutsideTradingHours) => {
                 StrategyMode::ReducePositionPaused
             }
-            (_, mode) => mode,
+            _ => return,
         };
         self.set_mode_with(mode, || {
             if open {
@@ -287,6 +304,19 @@ impl StrategyState {
         }
     }
 
+    /// Apply a funding payment settled on a perpetual position, in quote:
+    /// positive when the strategy receives it, negative when it pays it. It
+    /// counts in PnL, and so in the drawdown modes, from the next mark.
+    pub fn apply_funding(&mut self, funding_quote: f64) {
+        self.funding_quote += funding_quote;
+    }
+
+    /// Apply interest settled on a yield token, in quote, as
+    /// [`Self::apply_funding`] does a funding payment.
+    pub fn apply_yield(&mut self, yield_quote: f64) {
+        self.yield_quote += yield_quote;
+    }
+
     pub fn reset_to_normal(&mut self) {
         self.set_mode(StrategyMode::Normal, "reset to normal");
     }
@@ -299,6 +329,7 @@ impl StrategyState {
     /// [`Self::set_mode`], building the reason only if the mode changes: for
     /// callers that run every cycle and would otherwise format one each time.
     pub fn set_mode_with(&mut self, mode: StrategyMode, reason: impl FnOnce() -> String) {
+        self.stopped_when_flat = false;
         if mode == self.mode {
             return;
         }
@@ -313,6 +344,41 @@ impl StrategyState {
         self.mode = mode;
     }
 
+    /// Move `ReducePosition` to `Stopped` because it has nothing left to
+    /// reduce; see [`Self::resume_reducing_after_reversal`].
+    pub(crate) fn stop_when_flat(&mut self, reason: String) {
+        self.set_mode(StrategyMode::Stopped, reason);
+        self.stopped_when_flat = true;
+    }
+
+    /// The venue took back a fill, which can reopen the position whose closing
+    /// moved the strategy to `Stopped`. Return it to `ReducePosition`, paused
+    /// or outside trading hours as those rules require, so it closes the
+    /// position again. If nothing tradable reopened, the next cycle moves it
+    /// back to `Stopped`. A stop for any other reason stands.
+    pub(crate) fn resume_reducing_after_reversal(&mut self, timestamp: Timestamp) {
+        if !self.stopped_when_flat || self.mode != StrategyMode::Stopped {
+            return;
+        }
+        let mode = if self.pnl_marks_ready(timestamp) {
+            StrategyMode::ReducePosition
+        } else {
+            StrategyMode::ReducePositionPaused
+        };
+        self.set_mode(
+            mode,
+            "venue reversed a fill after the strategy stopped flat",
+        );
+        self.apply_trading_hours(timestamp);
+    }
+
+    /// Whether the PnL marks have been valid for the resume delay.
+    fn pnl_marks_ready(&self, timestamp: Timestamp) -> bool {
+        self.pnl_marks_valid_since.is_some_and(|valid_since| {
+            timestamp.saturating_sub(valid_since) >= self.drawdown_params.pnl_mark_resume_delay_ns
+        })
+    }
+
     /// The mode changes since the last call, oldest first.
     pub fn take_mode_changes(&mut self) -> Vec<ModeChange> {
         self.mode_changes.drain(..).collect()
@@ -322,7 +388,7 @@ impl StrategyState {
         let mode = match self.mode {
             StrategyMode::Normal => StrategyMode::NormalPaused,
             StrategyMode::ReducePosition => StrategyMode::ReducePositionPaused,
-            mode => mode,
+            _ => return,
         };
         self.set_mode(mode, "PnL marks invalid");
     }
@@ -350,7 +416,7 @@ impl StrategyState {
         let mode = match self.mode {
             StrategyMode::NormalPaused => StrategyMode::Normal,
             StrategyMode::ReducePositionPaused => StrategyMode::ReducePosition,
-            mode => mode,
+            _ => return,
         };
         self.set_mode(mode, "PnL marks valid again");
     }

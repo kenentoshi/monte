@@ -267,6 +267,7 @@ mod tests {
                 kuru2: None,
             },
             kuru2_intent: None,
+            relay_fees: Default::default(),
         }
     }
 

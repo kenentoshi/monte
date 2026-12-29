@@ -570,9 +570,9 @@ impl Gate {
         self.rest.cancel_all_open_orders().await?;
         let mut ended = HashSet::new();
         for cloid in unsettled.iter() {
-            let gone = match self.rest.query_order(cloid).await? {
-                Some(order) => matches!(
-                    order.status.as_str(),
+            let gone = match self.rest.order_status(cloid).await? {
+                Some(status) => matches!(
+                    status.as_str(),
                     "FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED"
                 ),
                 // Not there yet, or never: past the time Binance still takes

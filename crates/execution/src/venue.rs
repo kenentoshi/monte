@@ -28,6 +28,16 @@ pub struct VenueTime {
     pub venue_ts: Option<Timestamp>,
 }
 
+/// Funding a venue settled on our perpetual position. It belongs to no order,
+/// so it is not an [`OrderEvent`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FundingPayment {
+    pub instrument: InstrumentId,
+    /// Positive when we receive it, negative when we pay it.
+    pub quote: f64,
+    pub timestamp: Timestamp,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimedActionLifecycle {
     pub internal_order_id: InternalOrderId,
@@ -65,6 +75,7 @@ pub trait ExecutionVenue {
     /// with [`crate::Replacement`]; the default sends the cancel, then the
     /// submit, and their events arrive as for any cancel and submit.
     fn replace(&mut self, request: ReplaceOrderRequest) -> Result<(), ExecutionError> {
+        request.submit.validate_post_only()?;
         self.cancel(request.cancel)?;
         self.submit(request.submit)
     }
@@ -91,6 +102,10 @@ pub trait ExecutionVenue {
     }
     /// Venue times for responses reported with `venue_ts_follows`.
     fn poll_venue_times(&mut self) -> Vec<VenueTime> {
+        Vec::new()
+    }
+    /// Funding settled since the last poll, each payment once.
+    fn poll_funding(&mut self) -> Vec<FundingPayment> {
         Vec::new()
     }
     fn check_health(&mut self) -> Result<(), ExecutionError> {
@@ -147,6 +162,9 @@ pub trait ExecutionVenue {
                 return Err(error);
             }
             sent_internal_order_ids.extend(ids);
+        }
+        if rest.is_empty() {
+            return Ok(());
         }
         self.send_batch(&rest).map_err(|mut error| {
             sent_internal_order_ids.append(&mut error.sent_internal_order_ids);
@@ -218,6 +236,7 @@ impl RecordingExecutionVenue {
 
 impl ExecutionVenue for RecordingExecutionVenue {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
+        request.validate_post_only()?;
         self.requests.push(OrderRequest::Submit(request));
         Ok(())
     }
@@ -228,6 +247,7 @@ impl ExecutionVenue for RecordingExecutionVenue {
     }
 
     fn replace(&mut self, request: ReplaceOrderRequest) -> Result<(), ExecutionError> {
+        request.submit.validate_post_only()?;
         self.requests.push(OrderRequest::Replace(request));
         Ok(())
     }

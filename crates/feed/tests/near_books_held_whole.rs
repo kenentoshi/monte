@@ -99,7 +99,7 @@ fn a_batch_with_a_curve_holds_its_side_whole() {
         ],
     );
     let gone =
-        [&mut near, &mut whole].map(|feed| feed.apply_multi_level_book_update_uncrossed(&batch));
+        [&mut near, &mut whole].map(|feed| feed.apply_multi_level_book_update_uncrossed(&mut batch.clone()));
     assert_eq!(gone[0], gone[1]);
     assert_eq!(
         near.buy_book().curves().get(at(999_995)),
@@ -274,7 +274,7 @@ fn other_settings_keep_the_same_book() {
         ];
         let batch = MultiLevelBookUpdate::new(1, updates);
         let gone = [&mut *near, &mut whole]
-            .map(|feed| feed.apply_multi_level_book_update_uncrossed(&batch));
+            .map(|feed| feed.apply_multi_level_book_update_uncrossed(&mut batch.clone()));
         assert_eq!(gone[0], gone[1]);
         for (shown, all) in [
             (near.buy_book().levels(), whole.buy_book().levels()),

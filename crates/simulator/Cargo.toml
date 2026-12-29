@@ -14,7 +14,11 @@ monte-core.workspace = true
 monte-engine.workspace = true
 monte-execution.workspace = true
 monte-feed.workspace = true
+monte-venues.workspace = true
 libm.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+monte-actors.workspace = true

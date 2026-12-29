@@ -7,10 +7,7 @@
 //! from Pendle's public REST API (`GET /v1/{chainId}/markets/{address}`) so
 //! recording works across every Pendle EVM chain without an archive RPC.
 
-use crate::evm::chains::{
-    ARBITRUM_CHAIN_ID, BASE_CHAIN_ID, ETHEREUM_CHAIN_ID, HYPEREVM_CHAIN_ID, MONAD_CHAIN_ID,
-    require_chain,
-};
+use crate::evm::chains::require_chain;
 use crate::evm::hex::{address_hex, parse_address, parse_contract_address};
 use crate::market_rest::{DistinctNames, get_json, instrument_symbol};
 use crate::pendle::definition::{
@@ -22,6 +19,9 @@ use std::collections::BTreeMap;
 
 /// The instrument ID prefix for Pendle Limit Order Book markets.
 pub const VENUE: &str = "PENDLELOB";
+/// Deterministic CREATE2 `PendleLimitRouter` contract address across all
+/// supported Pendle EVM chains.
+pub const LIMIT_ROUTER: &str = "0x000000000000c9b3e2c3ec88b1b4c0cd853f4321";
 /// Default Pendle V2 Core REST base URL.
 pub const DEFAULT_REST_URL: &str = "https://api-v2.pendle.finance/core";
 /// Default Pendle V2 Engine.IO v4 / Socket.IO WebSocket URL.
@@ -31,20 +31,15 @@ pub const SOCKET_IO_NAMESPACE: &str = "/pendle-v2";
 /// Default implied-APY precision bucket (`10^-3%` = `0.001%` = `0.1 bp` APY).
 pub const DEFAULT_PRECISION_DECIMAL: i8 = 3;
 /// Minimum allowed `precisionDecimal` on Pendle's order-book rooms.
-pub const MIN_PRECISION_DECIMAL: i8 = -3;
+pub const MIN_PRECISION_DECIMAL: i8 = 0;
 /// Maximum allowed `precisionDecimal` on Pendle's order-book rooms.
 pub const MAX_PRECISION_DECIMAL: i8 = 3;
 /// Bumped when [`MarketDefinition`] changes shape.
 pub const DEFINITION_SCHEMA_VERSION: u32 = 1;
 
-/// EVM mainnet chains supported by Pendle's Limit Order Book API.
-pub const SUPPORTED_CHAINS: &[u64] = &[
-    ETHEREUM_CHAIN_ID,
-    MONAD_CHAIN_ID,
-    HYPEREVM_CHAIN_ID,
-    BASE_CHAIN_ID,
-    ARBITRUM_CHAIN_ID,
-];
+/// EVM mainnet chains supported by Pendle's Limit Order Book API
+/// (matching `PENDLE` AMM's supported chain set).
+pub const SUPPORTED_CHAINS: &[u64] = crate::pendle::SUPPORTED_CHAINS;
 
 /// One requested Pendle LOB instrument to resolve at recorder startup.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +59,7 @@ pub struct MarketDefinition {
     pub schema_version: u32,
     /// `PENDLELOB.<chain_id>.<PT|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>`.
     pub instrument: String,
-    /// EIP-155 chain ID (`1`, `143`, `999`, `8453`, `42161`).
+    /// EIP-155 chain ID (`1`, `56`, `143`, `196`, `999`, `4663`, `8453`, `9745`, `42161`).
     pub chain_id: u64,
     /// Whether this instrument tracks the market's `PT` or `YT` book.
     pub token_kind: PendleTokenKind,
@@ -92,7 +87,7 @@ pub struct MarketDefinition {
     pub accounting_asset_decimals: u8,
     /// Market maturity timestamp in Unix seconds.
     pub expiry: u64,
-    /// Socket.IO room precision bucket (`-3..=3`, default `3` = `0.001%` APY).
+    /// Socket.IO room precision bucket (`0..=3`, default `3` = `0.001%` APY).
     pub precision_decimal: i8,
 }
 
@@ -127,6 +122,59 @@ pub fn socket_room(chain_id: u64, market_address: &str, precision_decimal: i8) -
     )
 }
 
+/// Parse the token kind (`PT` or `YT`) and `00:00:00 UTC` expiry timestamp (in
+/// Unix seconds) encoded in a `PENDLELOB.<chain_id>.<PT|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>`
+/// instrument ID.
+pub fn parse_instrument_expiry_and_kind(instrument: &str) -> Option<(PendleTokenKind, u64)> {
+    let rest = instrument.strip_prefix("PENDLELOB.")?;
+    let (chain_str, body) = rest.split_once('.')?;
+    if chain_str.is_empty() || !chain_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (kind_str, after_kind) = body.split_once('_')?;
+    let kind = match kind_str {
+        "PT" => PendleTokenKind::Pt,
+        "YT" => PendleTokenKind::Yt,
+        _ => return None,
+    };
+    let (before_addr, addr6) = after_kind.rsplit_once('_')?;
+    if addr6.len() != 6 || !addr6.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (asset, date_str) = before_addr.rsplit_once('_')?;
+    if asset.is_empty() {
+        return None;
+    }
+    let expiry_s = parse_ddmmmyyyy_utc_seconds(date_str)?;
+    Some((kind, expiry_s))
+}
+
+fn parse_ddmmmyyyy_utc_seconds(raw: &str) -> Option<u64> {
+    if raw.len() != 9 || !raw.is_ascii() {
+        return None;
+    }
+    let day: u32 = raw[0..2].parse().ok()?;
+    let month: u32 = match &raw[2..5] {
+        "JAN" => 1,
+        "FEB" => 2,
+        "MAR" => 3,
+        "APR" => 4,
+        "MAY" => 5,
+        "JUN" => 6,
+        "JUL" => 7,
+        "AUG" => 8,
+        "SEP" => 9,
+        "OCT" => 10,
+        "NOV" => 11,
+        "DEC" => 12,
+        _ => return None,
+    };
+    let year: i32 = raw[5..9].parse().ok()?;
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?;
+    let dt = date.and_hms_opt(0, 0, 0)?;
+    u64::try_from(dt.and_utc().timestamp()).ok()
+}
+
 /// Check that `chain_id` is one of [`SUPPORTED_CHAINS`] and registered in `KNOWN_CHAINS`.
 pub fn validate_chain(chain_id: u64) -> Result<&'static crate::evm::chains::ChainSpec, String> {
     if !SUPPORTED_CHAINS.contains(&chain_id) {
@@ -142,7 +190,7 @@ pub fn validate_chain(chain_id: u64) -> Result<&'static crate::evm::chains::Chai
     require_chain(VENUE, chain_id)
 }
 
-/// Check that `precision_decimal` lies in `[-3, 3]`.
+/// Check that `precision_decimal` lies in `[0, 3]`.
 pub fn validate_precision(precision_decimal: i8) -> Result<i8, String> {
     if !(MIN_PRECISION_DECIMAL..=MAX_PRECISION_DECIMAL).contains(&precision_decimal) {
         return Err(format!(
@@ -366,6 +414,10 @@ pub async fn resolve_markets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evm::chains::{
+        ARBITRUM_CHAIN_ID, BSC_CHAIN_ID, ETHEREUM_CHAIN_ID, MONAD_CHAIN_ID, PLASMA_CHAIN_ID,
+        ROBINHOOD_CHAIN_ID, XLAYER_CHAIN_ID,
+    };
 
     const SUSDE_MARKET: &str = "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b";
 
@@ -462,6 +514,76 @@ mod tests {
     }
 
     #[test]
+    fn resolves_all_nine_supported_chains_with_native_fallback_and_mixed_decimals() {
+        use crate::evm::chains::{BASE_CHAIN_ID, HYPEREVM_CHAIN_ID};
+        use std::collections::BTreeSet;
+
+        let mut instruments = BTreeSet::new();
+        let mut dirs = BTreeSet::new();
+        let mut rooms = BTreeSet::new();
+        for (cid, expected_native) in [
+            (ETHEREUM_CHAIN_ID, "ETH"),
+            (BSC_CHAIN_ID, "BNB"),
+            (MONAD_CHAIN_ID, "MON"),
+            (XLAYER_CHAIN_ID, "OKB"),
+            (HYPEREVM_CHAIN_ID, "HYPE"),
+            (ROBINHOOD_CHAIN_ID, "ETH"),
+            (BASE_CHAIN_ID, "ETH"),
+            (PLASMA_CHAIN_ID, "XPL"),
+            (ARBITRUM_CHAIN_ID, "ETH"),
+        ] {
+            let mut api = sample_api();
+            api.chain_id = cid;
+            api.accounting_asset.address =
+                "0x0000000000000000000000000000000000000000".to_owned();
+            api.accounting_asset.symbol = String::new();
+            let def = resolve(
+                cid,
+                SUSDE_MARKET,
+                PendleTokenKind::Pt,
+                DEFAULT_PRECISION_DECIMAL,
+                &api,
+            )
+            .unwrap();
+            assert_eq!(
+                def.instrument,
+                format!("PENDLELOB.{cid}.PT_SUSDE_28JAN2027_9BF15C")
+            );
+            assert_eq!(def.accounting_asset_symbol, expected_native, "chain {cid}");
+            assert!(instruments.insert(def.instrument.clone()));
+            assert!(dirs.insert(def.market_dir()));
+            assert!(rooms.insert(def.socket_room()));
+        }
+
+        // X Layer mixed sy=18 / pt=6 / accountingAsset=6 (sUSDat).
+        let mut xlayer_mixed = sample_api();
+        xlayer_mixed.chain_id = XLAYER_CHAIN_ID;
+        xlayer_mixed.address = "0x56d13f02c0b6610c84f0306a074eb00a79de567a".to_owned();
+        xlayer_mixed.sy.symbol = "SY-sUSDat".to_owned();
+        xlayer_mixed.sy.decimals = 18;
+        xlayer_mixed.pt.symbol = "PT-sUSDat-24JUN2027".to_owned();
+        xlayer_mixed.pt.decimals = 6;
+        xlayer_mixed.yt.decimals = 6;
+        xlayer_mixed.accounting_asset.symbol = "USDat".to_owned();
+        xlayer_mixed.accounting_asset.decimals = 6;
+        xlayer_mixed.expiry = "2027-06-24T00:00:00.000Z".to_owned();
+        let xlayer_def = resolve(
+            XLAYER_CHAIN_ID,
+            "0x56d13f02c0b6610c84f0306a074eb00a79de567a",
+            PendleTokenKind::Yt,
+            3,
+            &xlayer_mixed,
+        )
+        .unwrap();
+        assert_eq!(
+            xlayer_def.instrument,
+            "PENDLELOB.196.YT_SUSDAT_24JUN2027_56D13F"
+        );
+        assert_eq!(xlayer_def.sy_decimals, 18);
+        assert_eq!(xlayer_def.pt_decimals, 6);
+    }
+
+    #[test]
     fn rejects_non_whitelisted_bad_precision_bad_chain_and_decimal_mismatch() {
         let mut not_wl = sample_api();
         not_wl.is_whitelisted_limit_order = false;
@@ -537,6 +659,40 @@ mod tests {
         map.insert("extra".to_owned(), serde_json::Value::Bool(true));
         assert!(
             serde_json::from_value::<MarketDefinition>(serde_json::Value::Object(map)).is_err()
+        );
+    }
+
+    #[test]
+    fn parses_instrument_expiry_and_kind_and_rejects_invalid_ids() {
+        assert_eq!(
+            parse_instrument_expiry_and_kind("PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C"),
+            Some((PendleTokenKind::Pt, 1_801_094_400))
+        );
+        assert_eq!(
+            parse_instrument_expiry_and_kind("PENDLELOB.1.YT_REUSD_20MAY2027_081E16"),
+            Some((PendleTokenKind::Yt, 1_810_771_200))
+        );
+        assert_eq!(
+            parse_instrument_expiry_and_kind("PENDLELOB.1.PT_WETH_29FEB2028_ABCDEF"),
+            Some((PendleTokenKind::Pt, 1_835_395_200))
+        );
+        // Invalid calendar date (2027 is not a leap year)
+        assert_eq!(
+            parse_instrument_expiry_and_kind("PENDLELOB.1.PT_WETH_29FEB2027_ABCDEF"),
+            None
+        );
+        // Wrong venue or malformed suffix
+        assert_eq!(
+            parse_instrument_expiry_and_kind("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"),
+            None
+        );
+        assert_eq!(
+            parse_instrument_expiry_and_kind("PENDLELOB.143.PT_SUSDE_28JAN2027_123"),
+            None
+        );
+        assert_eq!(
+            parse_instrument_expiry_and_kind("PENDLELOB.143.LP_SUSDE_28JAN2027_9BF15C"),
+            None
         );
     }
 }

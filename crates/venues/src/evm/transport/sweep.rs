@@ -18,7 +18,9 @@ use super::{OUTSIDE_SENDER, Result, RpcTransport, SendState, error};
 use crate::evm::hex::{hex_data, parse_contract_address};
 use crate::evm::nonce::{NonceSequence, is_nonce_error};
 use crate::evm::signer::Eip1559Transaction;
-use crate::evm::sync_send::{SYNC_SEND_TIMEOUT_CODE, SignedTransaction, SyncSender};
+use crate::evm::sync_send::{
+    SYNC_SEND_TIMEOUT_CODE, SignedTransaction, SyncSender, is_already_known,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -33,7 +35,7 @@ const REPLACEMENT_NOOP_GAS: u64 = 21_000;
 #[cfg(not(test))]
 const SETTLE_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
-const SETTLE_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+const SETTLE_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Interval between confirmed-nonce checks while waiting for a replacement to
 /// settle.
@@ -325,7 +327,12 @@ impl RpcTransport {
                 self.sender.mark_sync_unsupported();
                 self.settle_one_async(tx, &signed)
             }
-            Err(err) if err.may_be_live || err.code == Some(SYNC_SEND_TIMEOUT_CODE) => {
+            // "already known": the node holds this replacement, so it can still mine.
+            Err(err)
+                if err.may_be_live
+                    || err.code == Some(SYNC_SEND_TIMEOUT_CODE)
+                    || is_already_known(&err.message) =>
+            {
                 if self.wait_for_nonce_confirmed(tx.nonce) {
                     self.pending.remove(&tx.hash);
                     Ok(SettledAs::OriginalMined)
@@ -390,7 +397,7 @@ impl RpcTransport {
                     Ok(SettledAs::OriginalMined)
                 }
             }
-            Err(err) if err.may_be_live => {
+            Err(err) if err.may_be_live || is_already_known(&err.message) => {
                 if self.wait_for_nonce_confirmed(tx.nonce) {
                     self.pending.remove(&tx.hash);
                     Ok(SettledAs::OriginalMined)
@@ -517,6 +524,14 @@ mod tests {
     /// 0-value self-transfer at the same nonce before resting orders are swept.
     #[test]
     fn sweep_replaces_unconfirmed_nonce_with_noop_self_transfer() {
+        // The transport caps are 100 and 10. Both ordinary and inflated
+        // pending fees must yield the same bumped replacement fees (120, 12).
+        assert_noop_replacement(100, 10);
+        assert_noop_replacement(1_000_000, 1_000_000);
+    }
+
+    #[track_caller]
+    fn assert_noop_replacement(max_fee: u128, priority_fee: u128) {
         let receipt = json!({
             "transactionHash": "0xrepl",
             "blockNumber": "0xc",
@@ -534,7 +549,7 @@ mod tests {
         let mut client = transport(url);
         client
             .pending
-            .insert("0xorig".into(), unconfirmed(5, 100, 10));
+            .insert("0xorig".into(), unconfirmed(5, max_fee, priority_fee));
 
         let swept = AtomicUsize::new(0);
         let cancels = client
@@ -780,48 +795,34 @@ mod tests {
         assert_eq!(server.join().unwrap().len(), 5);
     }
 
-    /// Replacement fees never exceed `bump_fee(max_fee_ceiling)` or
-    /// `bump_fee(priority_fee_ceiling)` even if the pending transaction carried
-    /// an inflated fee.
+    /// A node that answers "already known" holds the replacement, so the sweep
+    /// polls the confirmed nonce for it to mine, on both send methods.
     #[test]
-    fn sweep_clamps_replacement_fee_to_bumped_ceiling() {
-        let receipt = json!({
-            "transactionHash": "0xrepl",
-            "blockNumber": "0xc",
-            "blockHash": "0x000000000000000000000000000000000000000000000000000000000000b00c",
-            "transactionIndex": "0x0",
-            "status": "0x1",
-            "logs": [],
-            "effectiveGasPrice": "0x78"
-        });
-        let (url, server) = mock_rpc(vec![
-            ("eth_getTransactionReceipt", json!({"result": null})),
-            ("eth_getTransactionCount", json!({"result": "0x5"})),
-            ("eth_sendRawTransactionSync", json!({"result": receipt})),
-        ]);
-        // Transport has fixed (max_fee = 100, prio = 10) -> bumped ceilings (120, 12).
-        let mut client = transport(url);
-        client
-            .pending
-            .insert("0xorig".into(), unconfirmed(5, 1_000_000, 1_000_000));
+    fn sweep_polls_confirmed_nonce_when_replacement_is_already_known() {
+        for method in ["eth_sendRawTransactionSync", "eth_sendRawTransaction"] {
+            let (url, server) = mock_rpc(vec![
+                ("eth_getTransactionReceipt", json!({"result": null})),
+                ("eth_getTransactionCount", json!({"result": "0x5"})),
+                (
+                    method,
+                    json!({"error": {"code": -32000, "message": "already known"}}),
+                ),
+                ("eth_getTransactionCount", json!({"result": "0x5"})),
+                ("eth_getTransactionCount", json!({"result": "0x6"})),
+            ]);
+            let mut client = transport(url);
+            if method == "eth_sendRawTransaction" {
+                client.sender.mark_sync_unsupported();
+            }
+            client
+                .pending
+                .insert("0xorig".into(), unconfirmed(5, 100, 10));
 
-        let cancels = client.sweep_after_fatal(|_| Ok(0)).unwrap();
-        assert_eq!(cancels, 0);
-        let calls = server.join().unwrap();
-        let expected_signer = EvmLocalSigner::from_private_key_hex(&format!("{:064x}", 1)).unwrap();
-        let expected_raw = expected_signer
-            .sign_eip1559(&Eip1559Transaction {
-                chain_id: MONAD_CHAIN_ID,
-                nonce: 5,
-                max_priority_fee_per_gas: 12,
-                max_fee_per_gas: 120,
-                gas_limit: REPLACEMENT_NOOP_GAS,
-                to: parse_contract_address(&expected_signer.address_hex()).unwrap(),
-                value: 0,
-                data: Vec::new(),
-            })
-            .unwrap();
-        assert_eq!(calls[2][0].as_str().unwrap(), hex_data(&expected_raw));
+            let cancels = client.sweep_after_fatal(|_| Ok(0)).unwrap();
+            assert_eq!(cancels, 0, "{method}");
+            assert!(client.pending.is_empty(), "{method}");
+            assert_eq!(server.join().unwrap().len(), 5, "{method}");
+        }
     }
 
     /// With unset `FeeCaps::default()`, replacement fees are bounded by

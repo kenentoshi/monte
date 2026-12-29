@@ -149,8 +149,10 @@ impl TestRecorder {
 
     /// One trade frame.
     pub fn trades(&mut self, trades: &[TestTrade], received_ns: i64) -> Result<()> {
+        // The parser hands trades on as Bitget sends them, newest first.
         let trades = trades
             .iter()
+            .rev()
             .map(|trade| ParsedTrade {
                 venue_symbol: SYMBOL.to_owned(),
                 timestamp_ns: trade.venue_ms * 1_000_000,
@@ -159,6 +161,7 @@ impl TestRecorder {
                 price: trade.price,
                 size: trade.size,
                 trade_id: trade.id.to_string(),
+                rpi: None,
             })
             .collect();
         self.app

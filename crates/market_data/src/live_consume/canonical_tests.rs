@@ -21,7 +21,7 @@ fn hand_read_matches_serde(payload: &[u8]) -> bool {
         let serde = format!("{:?}", parse_venue_envelope_in_two_passes(payload));
         let one_pass = format!("{:?}", parse_venue_envelope(payload));
         let hand_read = canonical::parse_envelope(payload)
-            .map(|hand_read| format!("{:?}", venue_envelope(hand_read)));
+            .map(|hand_read| format!("{:?}", venue_envelope(hand_read, None)));
         let matches = one_pass == serde && hand_read.as_ref().is_none_or(|h| *h == serde);
         if !matches && unix_time_ms() != start_ms {
             continue;
@@ -40,6 +40,20 @@ fn envelope(updates: &str) -> Vec<u8> {
         r#"{{"schema_version":1,"feed_id":"BINANCE.BTCUSDTP.default","exchange":"BINANCE","instrument":"BTCUSDTP","market_type":"usdm","channel":"default","publisher_sequence":7,"publisher_session_id":"s","packet_type":"Data","event_ts_ns":10,"received_ts_ns":11,"normalized_ts_ns":10,"source":{{"source_sequence":12}},"updates":[{updates}],"published_ts_ns":13}}"#
     )
     .into_bytes()
+}
+
+#[test]
+fn envelope_keeps_source_sequence_separate_from_publisher_and_trade_ids() {
+    let payload =
+        envelope(r#"{"price":1.0,"quantity":2.0,"side":"buy","trade_id":17,"type":"Trade"}"#);
+    for parsed in [
+        parse_venue_envelope(&payload),
+        parse_venue_envelope_in_two_passes(&payload),
+    ] {
+        let meta = parsed.unwrap().unwrap().meta;
+        assert_eq!(meta.publisher_sequence, Some(7));
+        assert_eq!(meta.source_sequence, Some(12));
+    }
 }
 
 /// Every shape the exchange recorders write is read by hand, alone and
@@ -215,6 +229,7 @@ fn numbers_read_by_hand_are_serdes_to_the_bit() {
         "1705.59",
         "9007199254740993",
         "9007199254740993.0",
+        "27884.653331999998",
         "18446744073709551615",
         "18446744073709551616",
         "1844674407370955161.5",
@@ -439,7 +454,7 @@ fn two_rows_deltas_stay_two_level_batches_on_the_fast_path() {
         String::from_utf8_lossy(&payload)
     );
 
-    let fast_parsed = venue_envelope(canonical::parse_envelope(&payload).unwrap())
+    let fast_parsed = venue_envelope(canonical::parse_envelope(&payload).unwrap(), None)
         .unwrap()
         .unwrap();
     let serde_parsed = parse_venue_envelope_in_two_passes(&payload)
@@ -457,7 +472,7 @@ fn two_rows_deltas_stay_two_level_batches_on_the_fast_path() {
         vec![LiveMarketDataUpdate::RowBoundary],
     );
     assert!(hand_read_matches_serde(&boundary_only));
-    let parsed_boundary = venue_envelope(canonical::parse_envelope(&boundary_only).unwrap())
+    let parsed_boundary = venue_envelope(canonical::parse_envelope(&boundary_only).unwrap(), None)
         .unwrap()
         .unwrap();
     assert!(parsed_boundary.packet.is_none());
@@ -655,3 +670,169 @@ fn atlas_source_sequence_trade_id_and_venue_time_match_across_canonical_and_serd
     assert!(parse_venue_envelope_in_two_passes(&dup).is_err());
 }
 
+/// A trade with a venue time beside deltas stays on the hand-read path, for
+/// venues with a trade type of their own too, and any spelling of a whole
+/// update gives what serde gives.
+#[test]
+fn whole_trades_and_the_deltas_beside_them_are_read_by_hand() {
+    use monte_feed::{BybitTradeUpdate, MarketDataUpdate, PublicTradeUpdate, TradeUpdate};
+    let delta = r#"{"price":1.0,"qty_after":2.0,"side":"buy","type":"BookDelta"}"#;
+    let entry = |update: &MarketDataUpdate| {
+        format!(
+            r#"{{"type":"MarketDataUpdate","update":{}}}"#,
+            serde_json::to_string(update).unwrap()
+        )
+    };
+    let reads = |entry: &str| {
+        let alone = hand_read_matches_serde(&envelope(entry));
+        for updates in [
+            format!("{entry},{delta}"),
+            format!("{delta},{entry}"),
+            format!("{delta},{entry},{entry},{delta},{delta}"),
+        ] {
+            assert_eq!(hand_read_matches_serde(&envelope(&updates)), alone, "{updates}");
+        }
+        alone
+    };
+    let trade = |side| TradeUpdate::new(11, side, 61174.9, 0.001);
+    let mut plain = Vec::new();
+    for instrument in ["GATE.BTCUSDTP", "DATABENTO.X", "XNAS.DBMBO.AAPL", "NOWHERE.X"] {
+        for side in [monte_core::Side::Buy, monte_core::Side::Sell] {
+            let mut update = MarketDataUpdate::trade_update(instrument, trade(side));
+            assert!(reads(&entry(&update)));
+            update.header.venue_timestamp_ns = Some(10);
+            assert!(reads(&entry(&update)));
+            plain.push(entry(&update));
+            update.header.source_sequence = Some(5);
+            assert!(reads(&entry(&update)));
+        }
+    }
+    let mut bybit = MarketDataUpdate::public_trade_update(
+        "BYBIT.BTCUSDTP",
+        PublicTradeUpdate::Bybit(BybitTradeUpdate {
+            trade_update: trade(monte_core::Side::Buy),
+            block_trade: None,
+            rpi: Some(true),
+        }),
+    );
+    bybit.header.venue_timestamp_ns = Some(10);
+    assert!(reads(&entry(&bybit)));
+
+    let plain = &plain[0];
+    let edit = |from: &str, to: &str| {
+        let edited = plain.replacen(from, to, 1);
+        assert_ne!(&edited, plain);
+        edited
+    };
+    // Serde reads these in place.
+    for entry in [
+        edit(r#""price":61174.9"#, r#""price":-1.0"#),
+        edit(r#""price":61174.9"#, r#""price":1e23"#),
+        edit(r#""timestamp":11"#, r#""timestamp":12"#),
+        edit(r#""source_exchange":"Gate""#, r#""source_exchange":"Okx""#),
+        edit(r#""venue_timestamp_ns":10"#, r#""venue_timestamp_ns":null"#),
+        edit(r#""venue_timestamp_ns":10"#, r#""venue_timestamp_ns":10,"later":[1]"#),
+        edit(r#""price":61174.9"#, r#""price": 61174.9"#),
+    ] {
+        assert!(reads(&entry), "{entry}");
+    }
+    // These leave the envelope to serde, which rejects some.
+    for entry in [
+        edit(r#""timestamp_ns":11"#, r#""timestamp_ns":-11"#),
+        edit(r#""timestamp_ns":11"#, r#""timestamp_ns":011"#),
+        edit(r#""source_exchange":"Gate""#, r#""source_exchange":"Gone""#),
+        edit(r#""side":"buy""#, r#""side":"middle""#),
+        edit("}}}}}", "}}}}"),
+        edit("}}}}}", "}}}}}}"),
+        edit("}}}}}", r#"}}}},"extra":1}"#),
+        edit("}}}}}", "}}}} }"),
+    ] {
+        assert!(!reads(&entry), "{entry}");
+    }
+}
+
+#[test]
+fn trade_batches_are_ordered_independently_and_legacy_streams_are_untouched() {
+    use monte_engine::{MarketDataUpdatePayload, PublicTradeUpdate};
+    let boundary = r#"{"type":"RowBoundary"}"#;
+    let trade = |id| {
+        format!(
+            r#"{{"price":{id}.0,"quantity":1.0,"side":"buy","trade_id":"{id}","trade_ts_ns":10,"type":"Trade"}}"#
+        )
+    };
+    for venue in ["BITGET", "CDC", "EXTENDED"] {
+        for (wire, expected) in [
+            (
+                format!(
+                    "{boundary},{},{},{boundary},{},{}",
+                    trade(12),
+                    trade(9),
+                    trade(5),
+                    trade(4)
+                ),
+                vec![9, 12, 4, 5],
+            ),
+            (format!("{},{}", trade(9), trade(4)), vec![9, 4]),
+            (
+                format!("{boundary},{},{}", trade(9), trade(4)).replace(r#","trade_ts_ns":10"#, ""),
+                vec![9, 4],
+            ),
+        ] {
+            let bytes = String::from_utf8(envelope(&wire))
+                .unwrap()
+                .replace("BINANCE", venue);
+            assert!(hand_read_matches_serde(bytes.as_bytes()));
+            let packet = parse_venue_envelope(bytes.as_bytes())
+                .unwrap()
+                .unwrap()
+                .packet
+                .unwrap();
+            let prices: Vec<_> = packet
+                .updates()
+                .iter()
+                .map(|update| match &update.payload {
+                    MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t)) => {
+                        t.price as u64
+                    }
+                    _ => panic!("expected trade"),
+                })
+                .collect();
+            assert_eq!(prices, expected, "{venue}");
+        }
+    }
+}
+
+#[test]
+fn crypto_com_batches_correct_both_envelope_times() {
+    let trade = |id: &str, ts: i64, price| LiveMarketDataUpdate::TimedTrade {
+        side: LiveSide::Buy,
+        price,
+        quantity: 1.0,
+        trade_id: id.into(),
+        trade_ts_ns: ts,
+    };
+    for (a, b, expected) in [
+        (trade("9", 8, 1.0), trade("42", 7, 2.0), [2.0, 1.0]),
+        (trade("42", 7, 1.0), trade("9", 8, 2.0), [1.0, 2.0]),
+        (trade("10", 8, 1.0), trade("9", 8, 2.0), [2.0, 1.0]),
+        (trade("b", 8, 1.0), trade("a", 8, 2.0), [2.0, 1.0]),
+    ] {
+        let wire =
+            crate::live_publish::encode_live_updates(&[LiveMarketDataUpdate::RowBoundary, a, b])
+                .unwrap();
+        let bytes = String::from_utf8(envelope(&wire[1..wire.len() - 1]))
+            .unwrap()
+            .replace("BINANCE", "CDC");
+        assert!(hand_read_matches_serde(bytes.as_bytes()));
+        let parsed = parse_venue_envelope(bytes.as_bytes()).unwrap().unwrap();
+        assert_eq!(parsed.meta.event_ts_ns, Some(8));
+        assert_eq!(parsed.meta.normalized_ts_ns, Some(8));
+        let packet = parsed.packet.unwrap();
+        let prices: Vec<_> = packet
+            .updates()
+            .iter()
+            .map(|u| u.as_trade_update().unwrap().price)
+            .collect();
+        assert_eq!(prices, expected);
+    }
+}

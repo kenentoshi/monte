@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Callable
@@ -21,6 +22,7 @@ from monte.market_data.sync import (
     build_database_upload_plan,
     build_fetch_partition_plan,
     build_manifest_upload_plan,
+    execute_manifest_upload_plan,
     build_status_update_script,
     build_upload_plan,
     build_upload_candidate_query_script,
@@ -28,7 +30,9 @@ from monte.market_data.sync import (
     execute_upload_plan,
     execute_fetch_plan,
     main,
+    merge_manifest,
 )
+from tests.market_data_fixture import segment_entry, write_file, write_manifest
 
 
 class MarketDataSyncTests(unittest.TestCase):
@@ -49,20 +53,20 @@ class MarketDataSyncTests(unittest.TestCase):
             root = Path(tmp)
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
-            closed = self._write_file(
+            closed = write_file(
                 market_data_root / "kuru" / "incremental" / "addr" / "2026" / "06" / "20" / "100_200.avro",
                 b"closed",
             )
-            active = self._write_file(
+            active = write_file(
                 market_data_root / "kuru" / "incremental" / "addr" / "2026" / "06" / "20" / "300.avro",
                 b"active",
             )
             manifest = catalog_root / "KURU" / "MONUSDC" / "default" / "2026-06-20" / "manifest.json"
-            self._write_manifest(
+            write_manifest(
                 manifest,
                 [
-                    self._segment(market_data_root, closed, 100, 200, True),
-                    self._segment(market_data_root, active, 300, None, False),
+                    segment_entry(market_data_root, closed, 100, 200, True),
+                    segment_entry(market_data_root, active, 300, None, False),
                 ],
             )
 
@@ -88,14 +92,14 @@ class MarketDataSyncTests(unittest.TestCase):
             root = Path(tmp)
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
-            active = self._write_file(
+            active = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "300.avro",
                 b"active",
             )
             manifest = catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json"
-            self._write_manifest(
+            write_manifest(
                 manifest,
-                [self._segment(market_data_root, active, 300, None, False)],
+                [segment_entry(market_data_root, active, 300, None, False)],
             )
 
             plan = build_upload_plan(
@@ -113,14 +117,14 @@ class MarketDataSyncTests(unittest.TestCase):
             root = Path(tmp)
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
-            closed = self._write_file(
+            closed = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "100_200.avro",
                 b"closed",
             )
             manifest = catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json"
-            self._write_manifest(
+            write_manifest(
                 manifest,
-                [self._segment(market_data_root, closed, 100, 200, True)],
+                [segment_entry(market_data_root, closed, 100, 200, True)],
             )
             state_path = root / "upload-state.json"
             state = UploadState()
@@ -149,19 +153,19 @@ class MarketDataSyncTests(unittest.TestCase):
             root = Path(tmp)
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
-            first = self._write_file(
+            first = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "100_200.avro",
                 b"first",
             )
-            second = self._write_file(
+            second = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "200_300.avro",
                 b"second",
             )
-            self._write_manifest(
+            write_manifest(
                 catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json",
                 [
-                    self._segment(market_data_root, first, 100, 200, True),
-                    self._segment(market_data_root, second, 200, 300, True),
+                    segment_entry(market_data_root, first, 100, 200, True),
+                    segment_entry(market_data_root, second, 200, 300, True),
                 ],
             )
 
@@ -181,14 +185,14 @@ class MarketDataSyncTests(unittest.TestCase):
             root = Path(tmp)
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
-            closed = self._write_file(
+            closed = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "100_200.avro",
                 b"closed",
             )
             manifest = catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json"
-            self._write_manifest(
+            write_manifest(
                 manifest,
-                [self._segment(market_data_root, closed, 100, 200, True)],
+                [segment_entry(market_data_root, closed, 100, 200, True)],
             )
             state = UploadState()
             state.mark_uploaded(
@@ -199,10 +203,10 @@ class MarketDataSyncTests(unittest.TestCase):
                 ).actions[0],
                 uploaded_at_ns=123,
             )
-            self._write_file(closed, b"changed")
-            self._write_manifest(
+            write_file(closed, b"changed")
+            write_manifest(
                 manifest,
-                [self._segment(market_data_root, closed, 100, 200, True)],
+                [segment_entry(market_data_root, closed, 100, 200, True)],
             )
 
             plan = build_upload_plan(
@@ -221,13 +225,13 @@ class MarketDataSyncTests(unittest.TestCase):
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
             state_path = root / "upload-state.json"
-            closed = self._write_file(
+            closed = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "100_200.avro",
                 b"closed",
             )
-            self._write_manifest(
+            write_manifest(
                 catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json",
-                [self._segment(market_data_root, closed, 100, 200, True)],
+                [segment_entry(market_data_root, closed, 100, 200, True)],
             )
             state = UploadState()
             plan = build_upload_plan(
@@ -259,19 +263,19 @@ class MarketDataSyncTests(unittest.TestCase):
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
             state_path = root / "upload-state.json"
-            first = self._write_file(
+            first = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "100_200.avro",
                 b"first",
             )
-            second = self._write_file(
+            second = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "200_300.avro",
                 b"second",
             )
-            self._write_manifest(
+            write_manifest(
                 catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json",
                 [
-                    self._segment(market_data_root, first, 100, 200, True),
-                    self._segment(market_data_root, second, 200, 300, True),
+                    segment_entry(market_data_root, first, 100, 200, True),
+                    segment_entry(market_data_root, second, 200, 300, True),
                 ],
             )
             state = UploadState()
@@ -310,7 +314,7 @@ class MarketDataSyncTests(unittest.TestCase):
             state_path = root / "upload-state.json"
             segments = []
             for idx in range(5):
-                seg = self._write_file(
+                seg = write_file(
                     market_data_root
                     / "coinbase"
                     / "events"
@@ -322,9 +326,9 @@ class MarketDataSyncTests(unittest.TestCase):
                     f"seg-{idx}".encode("utf-8"),
                 )
                 segments.append(
-                    self._segment(market_data_root, seg, idx * 100, (idx + 1) * 100, True)
+                    segment_entry(market_data_root, seg, idx * 100, (idx + 1) * 100, True)
                 )
-            self._write_manifest(
+            write_manifest(
                 catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json",
                 segments,
             )
@@ -366,19 +370,19 @@ class MarketDataSyncTests(unittest.TestCase):
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
             state_path = root / "upload-state.json"
-            first = self._write_file(
+            first = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "100_200.avro",
                 b"first",
             )
-            second = self._write_file(
+            second = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "200_300.avro",
                 b"second",
             )
-            self._write_manifest(
+            write_manifest(
                 catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json",
                 [
-                    self._segment(market_data_root, first, 100, 200, True),
-                    self._segment(market_data_root, second, 200, 300, True),
+                    segment_entry(market_data_root, first, 100, 200, True),
+                    segment_entry(market_data_root, second, 200, 300, True),
                 ],
             )
             plan = build_upload_plan(
@@ -441,7 +445,7 @@ class MarketDataSyncTests(unittest.TestCase):
             state_path = root / "upload-state.json"
             segments = []
             for idx in range(4):
-                seg = self._write_file(
+                seg = write_file(
                     market_data_root
                     / "coinbase"
                     / "events"
@@ -453,9 +457,9 @@ class MarketDataSyncTests(unittest.TestCase):
                     f"seg-{idx}".encode("utf-8"),
                 )
                 segments.append(
-                    self._segment(market_data_root, seg, idx * 100, (idx + 1) * 100, True)
+                    segment_entry(market_data_root, seg, idx * 100, (idx + 1) * 100, True)
                 )
-            self._write_manifest(
+            write_manifest(
                 catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json",
                 segments,
             )
@@ -531,14 +535,36 @@ class MarketDataSyncTests(unittest.TestCase):
             leftover = [p.name for p in root.iterdir() if p.name.endswith(".tmp")]
             self.assertEqual(leftover, [])
 
+    def test_merged_manifests_compare_segments_of_one_stream(self) -> None:
+        def manifest(*rows: tuple[str, int, int]) -> dict[str, object]:
+            return {
+                "instrument_id": "KURU1.MONUSDC",
+                "generated_at": "now",
+                "segments": [
+                    {
+                        "path": f"kuru/{stream}/0xabc/2026/06/28/{start}_{end}.avro",
+                        "start_ns": start,
+                        "end_ns": end,
+                        "closed": True,
+                    }
+                    for stream, start, end in rows
+                ],
+            }
+
+        remote = manifest(("incremental", 0, 15), ("incremental", 15, 30), ("snapshot", 0, 30))
+        merged = merge_manifest(remote, manifest(("incremental", 0, 15), ("snapshot", 0, 30)))
+        self.assertEqual(merged["segment_count"], 3)
+        with self.assertRaisesRegex(ValueError, "incremental/0xabc/2026/06/28/15_30.avro"):
+            merge_manifest(remote, manifest(("incremental", 20, 40)))
+
     def test_database_upload_plan_uses_object_keys_and_skips_bad_local_files(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             rel_good = "coinbase/events/MON-USD/2026/06/20/100_200.avro"
             rel_wrong_size = "coinbase/events/MON-USD/2026/06/20/200_300.avro"
             rel_missing = "coinbase/events/MON-USD/2026/06/20/300_400.avro"
-            good = self._write_file(root / rel_good, b"closed")
-            wrong_size = self._write_file(root / rel_wrong_size, b"bad")
+            good = write_file(root / rel_good, b"closed")
+            wrong_size = write_file(root / rel_wrong_size, b"bad")
 
             plan = build_database_upload_plan(
                 rows=[
@@ -579,8 +605,8 @@ class MarketDataSyncTests(unittest.TestCase):
             root = Path(tmp).resolve()
             rel_good = "coinbase/events/MON-USD/2026/06/20/100_200.avro"
             rel_wrong_hash = "coinbase/events/MON-USD/2026/06/20/200_300.avro"
-            good = self._write_file(root / rel_good, b"closed")
-            wrong_hash = self._write_file(root / rel_wrong_hash, b"secret")
+            good = write_file(root / rel_good, b"closed")
+            wrong_hash = write_file(root / rel_wrong_hash, b"secret")
 
             plan = build_database_upload_plan(
                 rows=[
@@ -610,9 +636,9 @@ class MarketDataSyncTests(unittest.TestCase):
             base = Path(tmp)
             market_data_root = base / "market_data"
             market_data_root.mkdir()
-            secrets = self._write_file(base / "secrets.env", b"PRIVATE_KEY=1")
+            secrets = write_file(base / "secrets.env", b"PRIVATE_KEY=1")
             rel = "coinbase/events/MON-USD/2026/06/20/100_200.avro"
-            good = self._write_file(market_data_root / rel, b"closed")
+            good = write_file(market_data_root / rel, b"closed")
             symlink_rel = "coinbase/events/MON-USD/2026/06/20/200_300.avro"
             symlink_path = market_data_root / symlink_rel
             symlink_path.symlink_to(secrets)
@@ -696,7 +722,7 @@ class MarketDataSyncTests(unittest.TestCase):
                 "a/b/c/../../../../../../etc/cron.d/x",
                 "coinbase/events/MON-USD/2026/06/20/../escape.avro",
             ):
-                self._write_manifest(
+                write_manifest(
                     manifest,
                     [
                         {
@@ -731,7 +757,7 @@ class MarketDataSyncTests(unittest.TestCase):
         rows = []
         for index in range(count):
             rel = f"coinbase/events/MON-USD/2026/06/20/{index}.avro"
-            local_path = self._write_file(root / rel, b"closed")
+            local_path = write_file(root / rel, b"closed")
             rows.append(
                 DatabaseSegmentRow(
                     local_path=str(local_path),
@@ -829,6 +855,51 @@ class MarketDataSyncTests(unittest.TestCase):
             uploaded_script = Path(db_calls[1][-1]).read_text(encoding="utf-8")
             self.assertNotIn(plan.actions[1].object_key, uploaded_script)
 
+    def test_execute_database_upload_plan_leaves_a_segment_replaced_meanwhile_pending(self) -> None:
+        with (
+            TemporaryDirectory() as tmp,
+            contextlib.closing(sqlite3.connect(":memory:", check_same_thread=False)) as db,
+        ):
+            plan = self._database_upload_plan(Path(tmp), 2)
+            same, replaced = plan.actions
+            db.create_function("now", 0, lambda: "now")
+            db.execute(
+                "CREATE TABLE market_data_segments "
+                "(object_key, sha256, status, uploaded_at, updated_at)"
+            )
+            db.executemany(
+                "INSERT INTO market_data_segments (object_key, sha256) VALUES (?, ?)",
+                [(action.object_key, action.sha256) for action in plan.actions],
+            )
+
+            def copy(argv: list[str]) -> subprocess.CompletedProcess[str]:
+                if argv[3] == replaced.remote_path:
+                    # Ingestion registers the replacement while the old file is copied.
+                    db.execute(
+                        "UPDATE market_data_segments SET sha256 = 'new', status = 'upload_pending' "
+                        "WHERE object_key = ?",
+                        [replaced.object_key],
+                    )
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            def psql(argv: list[str], *, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                db.executescript(Path(argv[-1]).read_text(encoding="utf-8"))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            execute_database_upload_plan(
+                plan,
+                database_url="postgresql://user:pass@example.com/db",
+                runner=copy,
+                db_runner=psql,
+                concurrency=1,
+            )
+
+            rows = db.execute("SELECT object_key, status, uploaded_at FROM market_data_segments")
+            self.assertEqual(
+                sorted(rows),
+                [(same.object_key, "uploaded", "now"), (replaced.object_key, "upload_pending", None)],
+            )
+
     def test_database_upload_sql_helpers(self) -> None:
         query = build_upload_candidate_query_script(
             csv_path="/tmp/segments.csv",
@@ -838,7 +909,7 @@ class MarketDataSyncTests(unittest.TestCase):
             limit=10,
         )
         update = build_status_update_script(
-            object_keys=["fal/market-data/v1/a.avro", "fal/market-data/v1/o'b.avro"],
+            segments=[("fal/market-data/v1/a.avro", "aa"), ("fal/market-data/v1/o'b.avro", "bb")],
             status="uploaded",
             table_name="analytics.market_data_segments",
         )
@@ -851,7 +922,8 @@ class MarketDataSyncTests(unittest.TestCase):
         self.assertEqual(query.count("\n"), 1)
         self.assertIn("uploaded_at = now()", update)
         self.assertIn(
-            "object_key IN ('fal/market-data/v1/a.avro', 'fal/market-data/v1/o''b.avro')",
+            "(object_key, sha256) IN (VALUES ('fal/market-data/v1/a.avro', 'aa'), "
+            "('fal/market-data/v1/o''b.avro', 'bb'))",
             update,
         )
 
@@ -859,7 +931,7 @@ class MarketDataSyncTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             manifest = root / "catalog" / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json"
-            self._write_manifest(manifest, [])
+            write_manifest(manifest, [])
 
             plan = build_manifest_upload_plan(
                 catalog_root=root / "catalog",
@@ -873,6 +945,29 @@ class MarketDataSyncTests(unittest.TestCase):
                 "hetzner:team-bucket/fal/catalog/v1/COINBASE/MONUSD/default/2026-06-20/manifest.json",
             )
 
+    def test_manifest_upload_copies_the_catalog_in_one_command(self) -> None:
+        with TemporaryDirectory() as tmp:
+            catalog = Path(tmp)
+            store = ObjectStore.for_colo("hetzner:team-bucket", "fal")
+            commands: list[list[str]] = []
+
+            def upload() -> None:
+                plan = build_manifest_upload_plan(catalog_root=catalog, store=store)
+                execute_manifest_upload_plan(plan, runner=commands.append)
+
+            upload()
+            self.assertEqual(commands, [])
+
+            for day in ("2026-06-20", "2026-06-21"):
+                write_manifest(catalog / "COINBASE/MONUSD/default" / day / "manifest.json", [])
+            upload()
+            (command,) = commands
+            self.assertEqual(command[:2], ["rclone", "copy"])
+            self.assertEqual(command[-2:], [tmp, "hetzner:team-bucket/fal/catalog/v1"])
+            # Only manifests, and only those whose contents differ.
+            self.assertIn("--checksum", command)
+            self.assertEqual(command[command.index("--include") + 1], "manifest.json")
+
     def test_fetch_partition_plan_uses_local_manifest_and_missing_segments(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -880,7 +975,7 @@ class MarketDataSyncTests(unittest.TestCase):
             catalog_root = root / "catalog"
             relative = "coinbase/events/MON-USD/2026/06/20/100_200.avro"
             manifest = catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json"
-            self._write_manifest(
+            write_manifest(
                 manifest,
                 [
                     {
@@ -922,7 +1017,7 @@ class MarketDataSyncTests(unittest.TestCase):
             )
 
             # A sidecar already here is not fetched again.
-            self._write_file(market_data_root / "coinbase/events/MON-USD/legacy-market.json", b"{}")
+            write_file(market_data_root / "coinbase/events/MON-USD/legacy-market.json", b"{}")
             plan = build_fetch_partition_plan(
                 market_data_root=market_data_root,
                 catalog_root=catalog_root,
@@ -931,7 +1026,7 @@ class MarketDataSyncTests(unittest.TestCase):
             )
             self.assertEqual([action.kind for action in plan.actions], ["download_segment"])
 
-            self._write_file(market_data_root / relative, b"closed")
+            write_file(market_data_root / relative, b"closed")
             plan = build_fetch_partition_plan(
                 market_data_root=market_data_root,
                 catalog_root=catalog_root,
@@ -947,9 +1042,9 @@ class MarketDataSyncTests(unittest.TestCase):
             catalog_root = root / "catalog"
             relative = "coinbase/events/MON-USD/2026/06/20/100_200.avro"
             manifest = catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json"
-            self._write_file(market_data_root / "coinbase/events/MON-USD/legacy-market.json", b"{}")
-            self._write_file(market_data_root / relative, b"short")
-            self._write_manifest(
+            write_file(market_data_root / "coinbase/events/MON-USD/legacy-market.json", b"{}")
+            write_file(market_data_root / relative, b"short")
+            write_manifest(
                 manifest,
                 [
                     {
@@ -975,7 +1070,7 @@ class MarketDataSyncTests(unittest.TestCase):
             mock_sha256.assert_not_called()
 
             # Missing byte_size still falls through to file_sha256.
-            self._write_manifest(
+            write_manifest(
                 manifest,
                 [
                     {
@@ -1028,7 +1123,7 @@ class MarketDataSyncTests(unittest.TestCase):
             )
 
             def publish(relatives: list[str]) -> None:
-                self._write_manifest(
+                write_manifest(
                     remote_manifest,
                     [
                         {"path": relative, "source_stream": "events", "closed": True,
@@ -1039,7 +1134,7 @@ class MarketDataSyncTests(unittest.TestCase):
 
             def fake_rclone(argv: list[str]) -> subprocess.CompletedProcess[str]:
                 if argv[1] == "copyto" and argv[2].endswith("manifest.json"):
-                    self._write_file(Path(argv[-1]), remote_manifest.read_bytes())
+                    write_file(Path(argv[-1]), remote_manifest.read_bytes())
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 if argv[1] == "copyto":
                     targets = [Path(argv[-1])]
@@ -1047,7 +1142,7 @@ class MarketDataSyncTests(unittest.TestCase):
                     names = Path(argv[argv.index("--files-from-raw") + 1]).read_text().split()
                     targets = [Path(argv[-1]) / name for name in names]
                 for target in targets:
-                    self._write_file(target, str(target.relative_to(root / "market_data")).encode())
+                    write_file(target, str(target.relative_to(root / "market_data")).encode())
                 return subprocess.CompletedProcess(argv, 0, "", "")
 
             def fetch(*extra: str) -> int:
@@ -1060,7 +1155,7 @@ class MarketDataSyncTests(unittest.TestCase):
                     ])
                 return json.loads(output.getvalue())["completed_actions"]
 
-            self._write_file(root / "market_data/coinbase/events/MON-USD/legacy-market.json", b"{}")
+            write_file(root / "market_data/coinbase/events/MON-USD/legacy-market.json", b"{}")
             # A fresh host has no manifest yet: one run fetches it and its segments.
             publish([first])
             self.assertEqual(fetch(), 2)
@@ -1085,7 +1180,7 @@ class MarketDataSyncTests(unittest.TestCase):
             catalog_root = root / "catalog"
             relative = "coinbase/events/MON-USD/2026/06/20/100_200.avro"
             manifest = catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json"
-            self._write_manifest(
+            write_manifest(
                 manifest,
                 [
                     {
@@ -1142,7 +1237,7 @@ class MarketDataSyncTests(unittest.TestCase):
                 f"coinbase/events/MON-USD/2026/06/20/{start}_{start + 100}.avro"
                 for start in (100, 200, 300)
             ]
-            self._write_manifest(
+            write_manifest(
                 catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json",
                 [
                     {
@@ -1155,7 +1250,7 @@ class MarketDataSyncTests(unittest.TestCase):
                 ],
             )
             # The sidecar is already here, so the plan is only segments.
-            self._write_file(market_data_root / "coinbase/events/MON-USD/legacy-market.json", b"{}")
+            write_file(market_data_root / "coinbase/events/MON-USD/legacy-market.json", b"{}")
             plan = build_fetch_partition_plan(
                 market_data_root=market_data_root,
                 catalog_root=catalog_root,
@@ -1202,13 +1297,13 @@ class MarketDataSyncTests(unittest.TestCase):
             root = Path(tmp)
             market_data_root = root / "market_data"
             catalog_root = root / "catalog"
-            closed = self._write_file(
+            closed = write_file(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "100_200.avro",
                 b"closed",
             )
-            self._write_manifest(
+            write_manifest(
                 catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json",
-                [self._segment(market_data_root, closed, 100, 200, True)],
+                [segment_entry(market_data_root, closed, 100, 200, True)],
             )
 
             stdout = io.StringIO()
@@ -1234,48 +1329,6 @@ class MarketDataSyncTests(unittest.TestCase):
             self.assertEqual(payload["actions"][1]["kind"], "upload_manifest")
             self.assertTrue(payload["actions"][0]["remote_path"].startswith("hetzner:team-bucket/tok/market-data/v1/"))
             self.assertTrue(payload["actions"][1]["remote_path"].startswith("hetzner:team-bucket/tok/catalog/v1/"))
-
-    @staticmethod
-    def _write_file(path: Path, body: bytes) -> Path:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(body)
-        return path
-
-    @staticmethod
-    def _write_manifest(path: Path, segments: list[dict[str, object]]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "exchange": path.parts[-5],
-                    "instrument": path.parts[-4],
-                    "channel": path.parts[-3],
-                    "date": path.parts[-2],
-                    "segments": segments,
-                }
-            ),
-            encoding="utf-8",
-        )
-
-    @staticmethod
-    def _segment(
-        market_data_root: Path,
-        path: Path,
-        start_ns: int,
-        end_ns: int | None,
-        closed: bool,
-    ) -> dict[str, object]:
-        body = path.read_bytes()
-        return {
-            "path": path.relative_to(market_data_root).as_posix(),
-            "source_stream": "events",
-            "start_ns": start_ns,
-            "end_ns": end_ns,
-            "closed": closed,
-            "byte_size": len(body),
-            "sha256": hashlib.sha256(body).hexdigest(),
-        }
 
 
 if __name__ == "__main__":

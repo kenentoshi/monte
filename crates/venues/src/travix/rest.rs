@@ -131,6 +131,12 @@ impl RestClient {
             .await
             .map_err(|err| format!("Travix POST /api/v1/order: {}", err.without_url()))?;
         let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            // The status alone settles the submit even if reading the body fails.
+            return Ok(Err(RejectReason::Reconnecting(
+                "Travix submit refused (HTTP 401)".to_owned(),
+            )));
+        }
         let body = resp
             .text()
             .await
@@ -222,6 +228,24 @@ impl RestClient {
         Err("Travix GET /api/v1/order exceeded 20-page (2000-order) pagination limit".to_string())
     }
 
+    /// Recent terminal evidence only. Failure to find an order on this page
+    /// says nothing about whether it was placed or how it ended.
+    pub(super) async fn order_history(
+        &self,
+        token: &str,
+        pair: &str,
+    ) -> Result<Vec<super::orders::WsOrderUpdate>, String> {
+        #[derive(Deserialize)]
+        struct History {
+            error: Option<ApiError>,
+            orders: Vec<super::orders::WsOrderUpdate>,
+        }
+        let path = format!("/api/v1/order/history?pair_name={pair}&limit=100");
+        let history: History = self.get_json(&path, "GET /api/v1/order/history", token).await?;
+        check_error("GET /api/v1/order/history", history.error.as_ref())?;
+        Ok(history.orders)
+    }
+
     pub(crate) async fn recent_trades(
         &self,
         token: &str,
@@ -287,6 +311,9 @@ fn parse_order_response(
     status: reqwest::StatusCode,
     body: &str,
 ) -> Result<Result<OrderAck, RejectReason>, String> {
+    if status.is_server_error() {
+        return Err(format!("Travix {context} HTTP {status}: outcome unknown"));
+    }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Ok(Err(RejectReason::RateLimited(format!(
             "Travix {context} HTTP 429: {body}"
@@ -300,10 +327,11 @@ fn parse_order_response(
             && !err.is_ok()
         {
             if is_auth_error(err.code, &err.message) {
-                return Err(format!(
-                    "Travix {context} auth error {}: {}",
-                    err.code, err.message
-                ));
+                let message = format!("Travix {context} auth error {}: {}", err.code, err.message);
+                if context.starts_with("POST ") {
+                    return Ok(Err(RejectReason::Reconnecting(message)));
+                }
+                return Err(message);
             }
             return Ok(Err(classify_reject(err.code, &err.message)));
         }
@@ -460,6 +488,8 @@ pub(crate) struct OpenOrderRecord {
     pub(crate) pair_name: String,
     #[serde(default, alias = "contractPairId", alias = "pairId", alias = "pair_id")]
     pub(crate) contract_pair_id: Option<i64>,
+    #[serde(default, alias = "filled_qty", alias = "filledQty", alias = "filledQuantity")]
+    pub(crate) filled_quantity: Option<String>,
 }
 
 impl OpenOrderRecord {
@@ -735,4 +765,10 @@ pub(crate) fn format_wallet_balances(
             kind: "position".into(),
         },
     ])
+}
+
+#[test]
+fn server_error_with_a_json_error_requires_recovery() {
+    let body = r#"{"error":{"code":500,"message":"unavailable"}}"#;
+    assert!(parse_order_response("POST /api/v1/order", reqwest::StatusCode::BAD_GATEWAY, body).is_err());
 }

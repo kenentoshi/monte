@@ -17,12 +17,12 @@ mod tests;
 
 use crate::background_avro_writer::BackgroundAvroWriter;
 use crate::config_refresh::{recv_refresh, spawn_config_watcher};
-use crate::level_events::ArchivedTradeSide;
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
 use crate::local_book::{PrevSequenceCheck, SequencedLocalBook};
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
+use crate::recorder_output;
 use crate::recorder_common::{
     IMAGE_TICK, ShutdownSignal, next_image_ns, now_timestamp_ns, optional_long_value,
     periodic_images_enabled,
@@ -545,6 +545,10 @@ impl App {
         trades: Vec<ParsedTrade>,
         received_timestamp_ns: i64,
     ) -> Result<()> {
+        // Entries may name their own instrument. Each market needs its own
+        // boundary even if several appear in the same trade message.
+        let single = trades.len() == 1;
+        let mut started = std::collections::HashSet::new();
         for trade in trades {
             if trade.timestamp_ns < self.min_event_timestamp_ns {
                 continue;
@@ -562,7 +566,9 @@ impl App {
                     price: trade.price,
                     size: trade.size,
                     trade_id: trade.trade_id,
-                    extra: (),
+                    extra: crate::level_events::TradeBatchStart(
+                        single || started.insert(trade.instrument_name),
+                    ),
                 },
             )?;
         }
@@ -594,27 +600,15 @@ impl App {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 }
 
@@ -735,7 +729,10 @@ impl MarketRuntime {
         source_sequence: Option<i64>,
         payload: CdcPayload,
     ) -> Result<()> {
-        let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
+        if payload.starts_trade_batch() {
+            self.live.mark_raw_trade_batch(live_received_timestamp_ns);
+        }
+        let updates = payload.live_batch_updates(timestamp_ns);
         let sequence_number = self.live.add(
             live_timestamp_ns,
             live_received_timestamp_ns,

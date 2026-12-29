@@ -4,6 +4,8 @@ pub(crate) mod bybit;
 pub(crate) mod clmm;
 pub(crate) mod coinbase;
 pub(crate) mod crystal;
+pub(crate) mod edgex;
+pub use edgex::EdgeXVenueConfig;
 pub(crate) mod extended;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;
@@ -13,6 +15,7 @@ pub(crate) mod kuru;
 pub(crate) mod lighter;
 pub(crate) mod okx;
 pub(crate) mod polymarket;
+mod ondo;
 pub(crate) mod qfex;
 pub(crate) mod travix;
 
@@ -51,7 +54,7 @@ pub use kalshi::{
 };
 pub use kraken::{DEFAULT_KRAKEN_API_KEY_ENV, KrakenVenueConfig};
 pub use kuru::KuruVenueConfig;
-pub use lighter::{LighterNetworkConfig, LighterVenueConfig};
+pub use lighter::{LighterApiKey, LighterKeyRole, LighterNetworkConfig, LighterVenueConfig};
 pub use okx::{
     DEFAULT_OKX_API_KEY_ENV, DEFAULT_OKX_API_PASSPHRASE_ENV, DEFAULT_OKX_API_SECRET_ENV,
     OkxNetworkConfig, OkxVenueConfig,
@@ -61,5 +64,6 @@ pub use polymarket::{
     DEFAULT_POLYMARKET_API_SECRET_ENV, PolymarketNetworkConfig, PolymarketSignatureTypeConfig,
     PolymarketVenueConfig,
 };
+pub use ondo::OndoVenueConfig;
 pub use qfex::{DEFAULT_QFEX_API_KEY_ENV, DEFAULT_QFEX_API_SECRET_ENV, QfexVenueConfig};
 pub use travix::{TravixNetworkConfig, TravixVenueConfig};

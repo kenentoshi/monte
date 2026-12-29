@@ -43,21 +43,27 @@ NATIVE_ID_RECORDERS: dict[str, dict[str, type]] = {
     "binance_recorder": {"category": str, "symbol": str},
     "bitget_recorder": {"category": str, "symbol": str},
     "bybit_recorder": {"category": str, "symbol": str},
+    "bullet_recorder": {"symbol": str},
     "gate_recorder": {"category": str, "symbol": str},
+    "ondo_recorder": {"market": str},
+    "ondo_all_recorder": {"market": str},
+    "gum_recorder": {"symbol": str},
     "kucoin_recorder": {"category": str, "symbol": str},
     "okx_recorder": {"inst_id": str},
     "cdc_recorder": {"instrument_name": str},
     "coinbase_recorder": {"product_id": str},
+    "kraken_futures_recorder": {"pair": str},
     "kraken_recorder": {"pair": str},
     "polymarket_recorder": {"token_id": str},
     "kalshi_recorder": {"category": str, "ticker": str},
     "upbit_recorder": {"market": str},
+    "edgex_recorder": {"contract_id": str},
     "extended_recorder": {"market": str},
     "lighter_recorder": {"market_index": int},
+    "aster_recorder": {"symbol": str},
     "atlas_recorder": {"market_id": int},
     "qfex_recorder": {"symbol": str},
-    # Ondo Perps native market, e.g. "XAU-USD.P".
-    "ondo_recorder": {"market": str},
+    "phoenix_recorder": {"symbol": str},
     "travix_recorder": {"symbol": str},
     "databento_recorder": {"raw_symbol": str},
     "pyth_recorder": {"pyth_lazer_id": int},
@@ -112,6 +118,19 @@ def _valid_native_id(value: Any, kind: type) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
+def _check_phoenix_entry(name: str, item: dict[str, Any]) -> None:
+    """A Phoenix entry's optional ``asset_id`` is a ``u32``, as the recorder
+    reads it."""
+    if ASSET_ID_KEY not in item:
+        return
+    asset_id = item[ASSET_ID_KEY]
+    if not _valid_native_id(asset_id, int) or asset_id > _U32_MAX:
+        raise ValueError(
+            f"recorder {name}: invalid instrument {item!r}; "
+            f"asset_id must be an integer from 0 to {_U32_MAX}"
+        )
+
+
 # An entry may name its market for a reader, such as ``"KURU2.MONUSDC"`` beside
 # an address. Recorders ignore it; it is never checked against the market.
 COMMENT_KEY = "comment"
@@ -124,6 +143,10 @@ ROUTER_ADDRESS_KEY = "router_address"
 KIND_KEY = "kind"
 PRECISION_DECIMAL_KEY = "precision_decimal"
 POOL_MANAGER_ADDRESS_KEY = "pool_manager_address"
+# A Phoenix entry may pin the listing's asset ID, so a relisted symbol fails
+# to resolve instead of recording the new market under the old name.
+ASSET_ID_KEY = "asset_id"
+_U32_MAX = 2**32 - 1
 _EXPECTED_INSTRUMENT_RECORDERS = {
     "univ3_recorder",
     "univ4_recorder",
@@ -169,6 +192,8 @@ def parse_instruments(name: str, binary: str, value: Any) -> tuple[Any, ...]:
         optional_keys.add(FACTORY_ADDRESS_KEY)
     if binary in _POOL_MANAGER_ADDRESS_RECORDERS:
         optional_keys.add(POOL_MANAGER_ADDRESS_KEY)
+    if binary == "phoenix_recorder":
+        optional_keys.add(ASSET_ID_KEY)
     if binary == "pendle_recorder":
         optional_keys.update(_PENDLE_EXTRA_KEYS)
     elif binary == "pendle_lob_recorder":
@@ -208,6 +233,8 @@ def parse_instruments(name: str, binary: str, value: Any) -> tuple[Any, ...]:
             _check_univ4_pool_id(name, item)
         elif binary == "slipstream_recorder":
             _check_slipstream_entry(name, item)
+        elif binary == "phoenix_recorder":
+            _check_phoenix_entry(name, item)
         elif binary in ("pendle_recorder", "pendle_lob_recorder"):
             if binary == "pendle_recorder":
                 _check_pendle_entry(name, item)
@@ -248,8 +275,8 @@ def parse_instruments(name: str, binary: str, value: Any) -> tuple[Any, ...]:
 
 
 _SUPPORTED_SLIPSTREAM_CHAINS = frozenset({8453, 99901})
-_SUPPORTED_PENDLE_CHAINS = frozenset({143})
-_SUPPORTED_PENDLE_LOB_CHAINS = frozenset({1, 143, 999, 8453, 42161})
+_SUPPORTED_PENDLE_CHAINS = frozenset({1, 56, 143, 196, 999, 4663, 8453, 9745, 42161})
+_SUPPORTED_PENDLE_LOB_CHAINS = frozenset({1, 56, 143, 196, 999, 4663, 8453, 9745, 42161})
 _PENDLE_KINDS = frozenset({"pt", "yt", "both"})
 _EVM_ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 

@@ -1956,7 +1956,7 @@ function simulationEventRank(event) {{
   if (event.kind === "response") {{
     const responseType = String(event.record?.response_type || "");
     if (responseType === "accepted") return 1;
-    if (responseType === "cancel_accepted") return 4;
+    if (responseType.startsWith("cancel_")) return 4;
     return 1;
   }}
   if (event.kind === "fill") return 2;
@@ -2195,9 +2195,21 @@ function simulationOrderState(frame) {{
       const responseType = String(record.response_type || "");
       if (responseType === "accepted") {{
         applyAcceptedToOrder(activeOrders, record);
-      }} else if (responseType === "cancel_accepted") {{
+      }} else if (["cancel_accepted", "rejected", "expired"].includes(responseType)) {{
         const internalOrderId = internalOrderText(record);
         if (internalOrderId) activeOrders.delete(internalOrderId);
+      }} else if (responseType === "cancel_rejected") {{
+        const internalOrderId = internalOrderText(record);
+        // Pending fill orders are already off the book when the cancel is rejected.
+        if (["order already filled", "canceled modify version awaiting fills"].includes(record.response_detail)) {{
+          activeOrders.delete(internalOrderId);
+          continue;
+        }}
+        const order = activeOrders.get(internalOrderId);
+        if (order) {{
+          order.pending_cancel = false;
+          order.status = order.acknowledged ? "resting" : "pending_submit";
+        }}
       }}
       continue;
     }}
@@ -2540,8 +2552,7 @@ function timelineVisibleValueRange() {{
   }}
   const finiteValues = values.filter(value => Number.isFinite(value));
   if (!finiteValues.length) return {{ minValue: timelineModel.minValue, maxValue: timelineModel.maxValue }};
-  let minValue = Math.min(...finiteValues);
-  let maxValue = Math.max(...finiteValues);
+  let [minValue, maxValue] = valueRange(finiteValues);
   if (minValue === maxValue) {{
     const bump = timelineBasePriceTickSize();
     minValue -= bump;
@@ -2551,7 +2562,7 @@ function timelineVisibleValueRange() {{
 }}
 
 function timelinePriceDecimals() {{
-  return Math.max(0, Math.min(8, timelineModel?.priceDecimals ?? 8));
+  return Math.max(0, timelineModel?.priceDecimals ?? 8);
 }}
 
 function timelineBasePriceTickSize() {{
@@ -2626,7 +2637,7 @@ function timelinePath(samples, key, minValue, maxValue) {{
 
 function formatTimelineValue(value) {{
   if (!Number.isFinite(value)) return "";
-  const decimals = Math.abs(value) >= 1 ? 4 : 8;
+  const decimals = Math.abs(value) >= 1 ? 4 : priceKeyDecimals;
   return value.toFixed(decimals).replace(/0+$/, "").replace(/\\.$/, "");
 }}
 
@@ -2661,6 +2672,18 @@ function buildTimelineFillSamples(samples, instrument) {{
   }}).filter(Boolean);
 }}
 
+/// The least and greatest value; a long trace has too many to spread into
+/// Math.min and Math.max.
+function valueRange(values) {{
+  let least = Infinity;
+  let greatest = -Infinity;
+  for (const value of values) {{
+    least = Math.min(least, value);
+    greatest = Math.max(greatest, value);
+  }}
+  return [least, greatest];
+}}
+
 function buildTimelineModel(instrument) {{
   const valuationSignal = topLevelSignals()[0] || null;
   const samples = [];
@@ -2686,8 +2709,7 @@ function buildTimelineModel(instrument) {{
   const values = samples.flatMap(sample => [sample.bid, sample.ask, sample.valuation])
     .filter(value => Number.isFinite(value));
   if (!samples.length || !values.length) return {{ samples: [] }};
-  let minValue = Math.min(...values);
-  let maxValue = Math.max(...values);
+  let [minValue, maxValue] = valueRange(values);
   if (minValue === maxValue) {{
     const bump = Math.max(Math.abs(minValue) * 0.001, 0.000001);
     minValue -= bump;

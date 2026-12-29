@@ -1,9 +1,0 @@
-{
-  "private": true,
-  "license": "Apache-2.0",
-  "type": "module",
-  "scripts": {
-    "build": "node scripts/write-config.mjs",
-    "test": "node --test tests/*.test.mjs && node --check ../../crates/live_viewer/src/ui/strategy_chart.js && node --check main.js && node --check market-filters.js && node --check scripts/write-config.mjs"
-  }
-}

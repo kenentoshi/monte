@@ -11,8 +11,9 @@ import csv
 import unittest
 
 from monte.signal_sampling import SignalSampling, SignalSamplingSpec, TradeSampler
-from monte.signals import BookField, PriceForNotional, PriceForSize, TradeAttrImpulse
+from monte.signals import PriceForNotional, PriceForSize
 from tests.signal_sampling_fixture import assert_matches_fixture
+from tests.venue_sampling import book_level_fields, trade_fields
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 EXPECTED = FIXTURES / 'bybit_monusdtp_book_depth_limit_2026-06-28_145100_152100.csv'
@@ -34,12 +35,8 @@ def book_depth_limit_signals():
             invalid_if_out_of_size=False, max_depth_bps=depth,
         ))
     return [
-        BookField(INSTRUMENT, 'bid', 'price', 0),
-        BookField(INSTRUMENT, 'bid', 'quantity', 0),
-        BookField(INSTRUMENT, 'ask', 'quantity', 0),
-        BookField(INSTRUMENT, 'ask', 'price', 0),
-        TradeAttrImpulse(INSTRUMENT, 'signed_quantity'),
-        TradeAttrImpulse(INSTRUMENT, 'price'),
+        *book_level_fields(INSTRUMENT),
+        *trade_fields(INSTRUMENT),
         *walks,
     ]
 
@@ -52,6 +49,8 @@ def sample_book_depth_limit(output_path: Path, signals) -> None:
         start_ts='2026-06-28T14:51:00 GMT',
         end_ts='2026-06-28T15:21:00 GMT',
         output_path=str(output_path), output_format='csv',
+        # The unbounded walks read every level.
+        feed_settings={INSTRUMENT: {'max_book_depth_bps': 0}},
     )
     SignalSampling.run(spec, env={'MARKET_DATA_ROOT': FIXTURES / 'market_data'})
 

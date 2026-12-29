@@ -88,7 +88,10 @@ impl LiveVenue for TakenVenue {
         self.state().closed += 1;
     }
 
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
+    fn sweep_after_shutdown(
+        &mut self,
+        _unresolved: Option<&BTreeSet<InstrumentId>>,
+    ) -> Result<Option<String>, CliError> {
         self.state().sent.push("sweep");
         Ok(None)
     }

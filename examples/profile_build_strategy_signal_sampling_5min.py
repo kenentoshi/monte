@@ -141,7 +141,7 @@ def main() -> int:
 
     signal_sampling_command = _join_remote_commands_in_dir(
         str(remote_sampling.config.repo_path),
-        [remote_sampling._remote_signal_sampling_command(remote_spec_path)],
+        [remote_sampling._remote_signal_sampling_command(remote_spec_path, remote_output_path)],
     )
     _, timing = run_phase(
         "remote_signal_sampling",
@@ -164,6 +164,12 @@ def main() -> int:
             stderr_bytes=0,
         )
     )
+
+    _, timing = run_phase(
+        "remote_cleanup",
+        remote_sampling._ssh_argv(f"rm -rf -- {remote_dir!r}"),
+    )
+    timings.append(timing)
 
     print("\nphase,seconds,stdout_bytes,stderr_bytes")
     for timing in timings:

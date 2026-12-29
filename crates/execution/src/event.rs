@@ -10,8 +10,49 @@ pub enum FillLiquidity {
     Unknown,
 }
 
+/// A trade on a terminal venue order with ambiguous request attribution.
+/// The adapter must verify that all candidates have the same price and
+/// original quantity in venue units before emitting this event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupFill {
+    pub candidates: Vec<InternalOrderId>,
+    pub venue_order_id: VenueOrderId,
+    pub fill_id: String,
+    pub liquidity: FillLiquidity,
+    pub side: Side,
+    pub price: f64,
+    pub quantity: f64,
+    pub fee_quote: f64,
+    pub transaction_hash: Option<String>,
+}
+
+impl GroupFill {
+    /// Only for terminal orders whose fills have been reconciled by venue ID.
+    /// The accounting ID cannot be mistaken for an individual request nonce.
+    pub fn into_event(mut self, timestamp: Timestamp) -> OrderEvent {
+        self.candidates.sort_unstable();
+        OrderEvent::GroupFill {
+            timestamp,
+            internal_order_id: self.accounting_id(),
+            fill: Box::new(self),
+        }
+    }
+
+    pub(crate) fn accounting_id(&self) -> InternalOrderId {
+        let first = self.candidates.first().map_or("", |id| id.as_str());
+        let prefix = first.rsplit_once('|').map_or(first, |(prefix, _)| prefix);
+        format!("{prefix}|group-{}", self.venue_order_id).into()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum OrderEvent {
+    /// Input only. The manager returns a Filled event on a closed accounting record.
+    GroupFill {
+        timestamp: Timestamp,
+        internal_order_id: InternalOrderId,
+        fill: Box<GroupFill>,
+    },
     Accepted {
         timestamp: Timestamp,
         internal_order_id: InternalOrderId,
@@ -52,6 +93,20 @@ pub enum OrderEvent {
         /// rather than fill it.
         left_book: bool,
     },
+    /// The venue cancelled a trade it had already reported as a fill. The
+    /// side, price, quantity and fee are the original fill's: applying this
+    /// takes them back out of position, cash and fees. The order's status and
+    /// remaining quantity do not change.
+    FillReversed {
+        timestamp: Timestamp,
+        internal_order_id: InternalOrderId,
+        /// The ID of the fill being reversed.
+        fill_id: String,
+        side: Side,
+        price: f64,
+        quantity: f64,
+        fee_quote: f64,
+    },
     Expired {
         timestamp: Timestamp,
         internal_order_id: InternalOrderId,
@@ -74,7 +129,10 @@ pub enum OrderEvent {
 impl OrderEvent {
     pub fn internal_order_id(&self) -> &InternalOrderId {
         match self {
-            Self::Accepted {
+            Self::GroupFill {
+                internal_order_id, ..
+            }
+            | Self::Accepted {
                 internal_order_id, ..
             }
             | Self::Rejected {
@@ -89,6 +147,9 @@ impl OrderEvent {
             | Self::Filled {
                 internal_order_id, ..
             }
+            | Self::FillReversed {
+                internal_order_id, ..
+            }
             | Self::Expired {
                 internal_order_id, ..
             }
@@ -100,11 +161,13 @@ impl OrderEvent {
 
     pub fn timestamp(&self) -> Timestamp {
         match self {
-            Self::Accepted { timestamp, .. }
+            Self::GroupFill { timestamp, .. }
+            | Self::Accepted { timestamp, .. }
             | Self::Rejected { timestamp, .. }
             | Self::CancelAccepted { timestamp, .. }
             | Self::CancelRejected { timestamp, .. }
             | Self::Filled { timestamp, .. }
+            | Self::FillReversed { timestamp, .. }
             | Self::Expired { timestamp, .. }
             | Self::AmendCapacity { timestamp, .. } => *timestamp,
         }
@@ -112,11 +175,13 @@ impl OrderEvent {
 
     pub fn set_timestamp(&mut self, timestamp: Timestamp) {
         match self {
-            Self::Accepted { timestamp: at, .. }
+            Self::GroupFill { timestamp: at, .. }
+            | Self::Accepted { timestamp: at, .. }
             | Self::Rejected { timestamp: at, .. }
             | Self::CancelAccepted { timestamp: at, .. }
             | Self::CancelRejected { timestamp: at, .. }
             | Self::Filled { timestamp: at, .. }
+            | Self::FillReversed { timestamp: at, .. }
             | Self::Expired { timestamp: at, .. }
             | Self::AmendCapacity { timestamp: at, .. } => *at = timestamp,
         }

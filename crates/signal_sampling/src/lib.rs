@@ -9,20 +9,20 @@ mod lookaheads;
 mod process;
 mod profile;
 mod run;
+mod sample_output;
 mod samplers;
 mod trace;
 mod util;
 
 use anyhow::{Context, Result};
-use cli::{Args, create_temp_output_file, resolve_output_path};
+use cli::{Args, create_sample_output, create_temp_output_file, resolve_output_path};
 use monte_config::SignalSamplingConfig;
 use monte_core::build_info::{ExtensionBuildInfo, startup_line_with_extension};
 use monte_signals::SignalRegistry;
 use run::HistoricalSignalSamplingRun;
-use std::io::{BufWriter, Write as _};
+use sample_output::OutputFormat;
+use std::io::Write as _;
 use trace::HistoricalSignalTraceRun;
-
-const CSV_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// Short git commit hash (with `-dirty` suffix if workspace sources differ
 /// from `HEAD`, or `unknown` outside a git checkout) of the `monte` repository
@@ -62,9 +62,21 @@ fn run_cli_inner(
     );
     let spec_json = args.read_spec()?;
     let validation = registry.validation_registry();
-    let config = SignalSamplingConfig::from_json_with_registry(&spec_json, &validation)?;
+    let mut config = SignalSamplingConfig::from_json_with_registry(&spec_json, &validation)?;
+    args.apply_format(&mut config);
     let output_path = resolve_output_path(args.output_path, &config)?;
 
+    if !args.additional.is_empty() {
+        anyhow::ensure!(!args.trace_json, "--also-sample cannot be combined with --trace-json");
+        return run::shared::write_shared(
+            config,
+            output_path,
+            args.additional,
+            args.format,
+            args.market_data_root,
+            registry,
+        );
+    }
     if args.trace_json {
         let mut run = HistoricalSignalTraceRun::new_with_registry(
             config,
@@ -81,16 +93,13 @@ fn run_cli_inner(
         drop(file);
         guard.persist(&output_path)?;
     } else {
+        let format = OutputFormat::from_config(&config)?;
         let mut run =
             HistoricalSignalSamplingRun::new_with_registry(config, args.market_data_root, registry)?;
-        let (file, guard) = create_temp_output_file(&output_path)?;
-        let mut writer = BufWriter::with_capacity(CSV_WRITE_BUFFER_BYTES, file);
-        run.write_csv(&mut writer)?;
-        writer
-            .flush()
-            .with_context(|| format!("failed to write {}", output_path.display()))?;
-        drop(writer);
-        guard.persist(&output_path)?;
+        let mut output = create_sample_output(&output_path, format)?;
+        run.write_samples(output.sink())?;
+        output.finish()?;
+        output.persist()?;
         #[cfg(feature = "profiling")]
         if let Some(summary) = run.profiling_summary() {
             eprintln!("{summary}");

@@ -264,7 +264,7 @@ showed up right away:
    bid add immediately lifts `Microprice(t)` above `Midpoint(t)` toward the
    ask, so when the book later rebalances around an unchanged midpoint,
    `Microprice(t + h) - Microprice(t)` mechanically reverts downward. Switching
-   to `Microprice(t + h) - Midpoint(t)` (the forward markout mark relative to
+   to `Microprice(t + h) - Midpoint(t)` (the forward default mark relative to
    current midpoint) fixed the coupling and restored positive signs.
 
 2. **Bad OOS MSE came from thin-book denominator spikes.**
@@ -475,8 +475,8 @@ strategy simulation decides whether a bot can monetize it:
   alongside your existing features, simulate it in `strategy_simulation` on
   unseen days, **re-optimize the strategy parameters** (such as
   `baseline_edge_bps`, skew, and order sizing) for the new valuation, and
-  compare its net PnL and fill markouts (`Microprice` with
-  `exclude_own_orders=true`) against what you had before. A sharper, faster
+  compare its net PnL and fill markouts (on the same PnL
+  mark) against what you had before. A sharper, faster
   valuation dodges toxic fills (fills where the market immediately moves
   against you) better and can often quote tighter to capture more volume at
   stronger markouts, so comparing only under the old strategy's edge settings
@@ -526,7 +526,7 @@ depth as positive book OFI, double-counting `TradePacketAccumulatorImpulse`.
 Venues also deliver trades and book updates in different orders (see
 [Handling Leading Trades](../analysis/leading-trades.md)):
 
-1. **Leading-trade venues (`BINANCE`, `BYBIT`, `OKX`, `LIGHTER`, `KRAKEN`):**
+1. **Leading-trade venues (`BYBIT`, `OKX`, `KRAKEN`):**
    `MarketDataEngine` runs `Feed::apply_trade_impact` before
    `on_trade_update`, fires a synthetic book callback (`is_synthetic = true`),
    and 5–80 ms later the venue sends the real book update showing the same
@@ -534,8 +534,8 @@ Venues also deliver trades and book updates in different orders (see
 2. **Order-by-order venues (`KURU2`, `CRYSTAL`):** a
    `TradeOrderUpdate` runs `on_book_update` (removing the filled order) and
    `on_trade_update` in the same packet.
-3. **Non-leading-trade aggregate venues (`COINBASE`):** `apply_trade_impact`
-   is off; book updates and trade prints arrive independently.
+3. **Non-leading-trade aggregate venues (`BINANCE`, `COINBASE`, `LIGHTER`):**
+   `apply_trade_impact` is off; book updates and trade prints arrive independently.
 
 Blindly subtracting `trade_ofi` in `on_trade_update` while ignoring synthetic
 book callbacks double-subtracts trades on leading-trade venues. Instead,
@@ -686,8 +686,8 @@ Getting the Signal into the library is the halfway mark. From here, run a full
 valuation fit with `passive_ofi_features` included alongside your existing
 candidate features, simulate the resulting valuation in `strategy_simulation`
 on unseen days, re-optimize the strategy's parameters (like edge and skew) for
-the new valuation, and compare its markouts (`Microprice` with
-`exclude_own_orders=true`) and net PnL against what you had before.
+the new valuation, and compare its markouts (on the same PnL mark)
+and net PnL against what you had before.
 
 ---
 
@@ -704,7 +704,7 @@ the new valuation, and compare its markouts (`Microprice` with
       that fails to generalize across instruments.
 - [ ] Run a full valuation fit with the new Signal, simulate on unseen days,
       re-optimize strategy parameters for the new valuation, and compare PnL
-      and markouts (`Microprice` with `exclude_own_orders=true`) against your
+      and markouts (on the same PnL mark) against your
       prior strategy.
 - [ ] Handle every venue archetype, document parameters under
       [Signal Library](../signals/README.md), add unit tests and a ≥200-row

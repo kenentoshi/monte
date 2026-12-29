@@ -19,7 +19,7 @@ use monte_config::SignalConfig;
 use monte_core::SignalId;
 
 use crate::{
-    BuildError, Dependency, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue,
+    BuildError, Dependency, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, ValueType,
     required_id, required_signal_id_param,
 };
 
@@ -70,6 +70,10 @@ impl Signal for PreviousPacketSignal {
     fn on_after_packet(&mut self, _ctx: &SignalContext) -> SignalUpdate {
         let next = self.pending_is_valid.then(|| self.pending_value.clone());
         self.set_value_and_validity(next)
+    }
+
+    fn value_type(&self, ctx: &SignalContext) -> ValueType {
+        ctx.dependency_value_type(&self.input_signal)
     }
 
     fn value(&self) -> SignalValue {

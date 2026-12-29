@@ -28,7 +28,11 @@ deployed from it as it is.
    export MONTE_CONTROL_REPO=~/git/monte-control
    ```
 
-3. List your colos in `deploy/colos.csv`.
+3. List your colos in `deploy/colos.csv`. For consistency with the examples,
+   use `fal` for Falkenstein, `tok` for Tokyo, `nova` for Northern Virginia
+   and `lon` for London. Tardis fallback recognizes all four as replay
+   destinations. Choose a distinct name for any other location and reserve `trds`
+   for the Tardis archive.
 4. For each host, rename or copy a folder under `deploy/hosts/` and replace
    its example values: `host`, `repo_url`, and the services config's `colo`
    and `recorders`. Copy `deploy/rclone.conf.example` to `deploy/rclone.conf`

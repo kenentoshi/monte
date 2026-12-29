@@ -5,8 +5,9 @@
 //! so exchange parsing and book reconstruction stay consistent.
 
 mod atlas;
+mod avro_layout;
 pub(crate) mod based;
-mod binance;
+pub(crate) mod binance;
 pub(crate) mod binance_book;
 mod bitget;
 mod bybit;
@@ -17,13 +18,11 @@ pub(crate) mod continuation;
 mod databento;
 mod extended;
 pub mod fallback;
-mod gate;
 pub(crate) mod generic;
 pub(crate) mod hellotrade;
 pub(crate) mod hyperliquid;
 mod kalshi;
 mod kraken;
-mod kucoin;
 mod kuru;
 pub(crate) mod level_archive;
 mod level_avro_fast;
@@ -31,22 +30,29 @@ mod lighter;
 mod okx;
 pub(crate) mod onchain;
 mod ondo;
+mod ondo_layout;
 mod pendle_lob;
+mod phoenix;
 mod polymarket;
 #[cfg(feature = "profiling")]
 mod profile;
 mod pyth;
 mod qfex;
+mod sequenced;
 mod receive_time;
 pub(crate) mod recorded_markets;
 pub(crate) mod segments;
 mod size_rules;
 mod tardis;
+mod tardis_prefetch;
 mod travix;
 mod upbit;
 
 #[cfg(feature = "profiling")]
 pub(crate) use profile::{HistoricalReplayProfile, record_replay_avro_read, replay_profile_start};
+
+#[cfg(test)]
+pub(crate) use databento::{check_databento_events, check_databento_snapshots};
 
 /// For the Binance recorder's replay-seeding test.
 #[cfg(test)]
@@ -61,8 +67,13 @@ pub(crate) use bybit::load_test_packets as load_bybit_test_packets;
 #[cfg(test)]
 pub(crate) use kraken::load_test_packets as load_kraken_test_packets;
 
+pub use tardis_prefetch::tardis_prefetch_coverage;
 pub use generic::{HistoricalArchiveSource, HistoricalFeedSource};
-pub use size_rules::{RecordedSizeRules, recorded_base_asset, recorded_size_rules, units_per_step};
+pub use size_rules::{
+    RecordedSizeRules, RecordedTicks, recorded_base_asset, recorded_kraken_futures_definition,
+    recorded_phoenix_size_rules, recorded_size_rules, size_units_for_step,
+    units_per_step,
+};
 
 use crate::aftermath_perps::replay::AftermathPerpsHistoricalSource;
 use crate::crystal::replay::CrystalHistoricalSource;
@@ -83,23 +94,24 @@ use coinbase::CoinbaseHistoricalSource;
 use continuation::ReplayContinuation;
 use databento::DatabentoHistoricalSource;
 use extended::ExtendedHistoricalSource;
-use gate::GateHistoricalSource;
 use generic::GenericHistoricalSource;
 use hellotrade::HelloTradeHistoricalSource;
 use hyperliquid::HyperliquidHistoricalSource;
 use kalshi::KalshiHistoricalSource;
 use kraken::KrakenHistoricalSource;
-use kucoin::KucoinHistoricalSource;
 use kuru::KuruHistoricalSource;
 use lighter::LighterHistoricalSource;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use okx::OkxHistoricalSource;
 use ondo::OndoHistoricalSource;
+use ondo_layout::{OndoLayout, ondo_layout};
 use pendle_lob::PendleLobHistoricalSource;
+use phoenix::PhoenixHistoricalSource;
 use polymarket::PolymarketHistoricalSource;
 use pyth::PythHistoricalSource;
 use qfex::QfexHistoricalSource;
+use sequenced::SequencedSource;
 use receive_time::ReceiveClock;
 use tardis::TardisHistoricalSource;
 use travix::TravixHistoricalSource;
@@ -249,6 +261,27 @@ impl Iterator for HistoricalReplayPacketStream {
 /// to keep loading off the consumer's path while it works on the current
 /// window, so memory stays a few windows per feed.
 const WINDOWS_READ_AHEAD: usize = 2;
+
+// A backwards step cannot overtake the packet ahead of it in file order.
+// Once that packet wins the head-to-head merge, every following packet at
+// or below its timestamp wins too. Include even packets filtered out after
+// the merge. The caller compares window indices before these keys.
+fn feed_merge_keys(
+    packets: Vec<MarketDataPacket>,
+    first: bool,
+    start: Timestamp,
+    end: Timestamp,
+) -> Vec<(Timestamp, MarketDataPacket)> {
+    let mut latest = Timestamp::MIN;
+    packets
+        .into_iter()
+        .filter_map(|packet| {
+            let timestamp = packet.timestamp();
+            latest = latest.max(timestamp);
+            ((first || timestamp >= start) && timestamp < end).then_some((latest, packet))
+        })
+        .collect()
+}
 
 /// The windows a continuous replay reads, in order: `chunk_ns` long from
 /// `init_ns`, the last one cut at `end_ns`.
@@ -573,6 +606,37 @@ impl HistoricalMarketDataReader {
         matches!(self.feed_sources.get(instrument), Some(HistoricalFeedSource { source: HistoricalArchiveSource::External, .. }))
     }
 
+    /// The tick sizes recorded in the archives this reader replays
+    /// `instrument` from over `[start_ns, end_ns)`. External and Tardis
+    /// archives record none.
+    pub fn recorded_ticks(
+        &self,
+        instrument: &InstrumentId,
+        start_ns: Timestamp,
+        end_ns: Timestamp,
+    ) -> Result<RecordedTicks> {
+        if self.is_external(instrument)
+            || tardis::find_tardis_market_dir(&self.market_data_root, instrument)?.is_some()
+        {
+            return Ok(RecordedTicks::default());
+        }
+        let mut ticks = size_rules::recorded_tick_sizes(
+            &self.market_data_root,
+            instrument.as_str(),
+            start_ns,
+            end_ns,
+        )?;
+        if !ticks.sizes.is_empty() && self.fallback_shift_ns(instrument).is_some() {
+            ticks.partial |= fallback::has_fallback_span(
+                &self.market_data_root,
+                instrument,
+                start_ns,
+                end_ns,
+            )?;
+        }
+        Ok(ticks)
+    }
+
     fn fallback_shift_ns(&self, instrument: &InstrumentId) -> Option<i64> {
         self.fallback_market_data_root.as_deref()?;
         match self.target_colo.as_deref() {
@@ -813,13 +877,23 @@ impl HistoricalMarketDataReader {
         } else {
             match exchange {
                 "KURU1" => load!(KuruHistoricalSource),
+                "ASTER" => load!(SequencedSource::single("aster", exchange)),
+                "BULLET" => load!(SequencedSource::perps("bullet", exchange)),
+                "EDGEX" => load!(SequencedSource::perps("edgex", exchange)),
+                "GUM" => load!(SequencedSource::perps("gum", exchange)),
+                "GATE" => load!(SequencedSource::both("gate", exchange)),
+                "KUCOIN" => load!(SequencedSource::both("kucoin", exchange)),
             "EXTENDED" => load!(ExtendedHistoricalSource),
             "ATLAS" => load!(AtlasHistoricalSource),
             "LIGHTER" => load!(LighterHistoricalSource),
             "HELLOTRADE" => load!(HelloTradeHistoricalSource),
             "PENDLELOB" => load!(PendleLobHistoricalSource),
+            "PHOENIX" => load!(PhoenixHistoricalSource),
             "QFEX" => load!(QfexHistoricalSource),
-            "ONDO" => load!(OndoHistoricalSource),
+            "ONDO" => match ondo_layout(&self.market_data_root, instrument.as_str())? {
+                OndoLayout::Perps => load!(SequencedSource::perps("ondo", exchange)),
+                OndoLayout::AllMarkets => load!(OndoHistoricalSource),
+            },
             "KALSHI" => load!(KalshiHistoricalSource),
             "TRAVIX" => TravixHistoricalSource.load_packets(
                 &self.market_data_root,
@@ -922,27 +996,7 @@ impl HistoricalMarketDataReader {
                 #[cfg(feature = "profiling")]
                 profile.as_deref_mut(),
             ),
-            "GATE" => GateHistoricalSource.load_packets(
-                &self.market_data_root,
-                instrument,
-                start_ns,
-                end_ns,
-                require_end_coverage,
-                continuation.as_deref_mut(),
-                #[cfg(feature = "profiling")]
-                profile.as_deref_mut(),
-            ),
             "KRAKEN" => KrakenHistoricalSource.load_packets(
-                &self.market_data_root,
-                instrument,
-                start_ns,
-                end_ns,
-                require_end_coverage,
-                continuation.as_deref_mut(),
-                #[cfg(feature = "profiling")]
-                profile.as_deref_mut(),
-            ),
-            "KUCOIN" => KucoinHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
                 start_ns,
@@ -1171,6 +1225,24 @@ impl HistoricalReplayRun {
             #[cfg(feature = "profiling")]
             true,
         )
+    }
+
+    /// Stream one feed independently, retaining each packet's position in
+    /// the receive-time merge. For equal keys the configured feed order wins.
+    /// End coverage is checked by the reader on the final window.
+    pub fn load_continuous_feed_windows(
+        &self,
+        chunk_ns: Timestamp,
+    ) -> Result<impl Iterator<Item = Result<Vec<(Timestamp, MarketDataPacket)>>> + use<>> {
+        if self.instruments.len() != 1 || chunk_ns == 0 {
+            bail!("feed windows require one instrument and a positive chunk_ns");
+        }
+        let readers = WindowReaders::spawn(self, chunk_ns)?;
+        let windows = replay_windows(self.init_ns, self.end_ns, chunk_ns);
+        Ok(windows.enumerate().map(move |(index, (start, end))| {
+            let load = readers.next_window()?.pop().expect("one feed");
+            Ok(feed_merge_keys(load.packets, index == 0, start, end))
+        }))
     }
 
     /// Read bounded windows while preserving each feed's parser and book state,
@@ -1635,6 +1707,40 @@ mod tests {
         );
         assert_eq!(replay_incremental_start_ns(seed, 5), 0);
         assert_eq!(replay_incremental_start_ns(None, 123), 123);
+    }
+
+    #[test]
+    fn independent_feed_keys_reproduce_the_filtered_packet_merge() {
+        let feed = |instrument: &str, times: &[Timestamp]| {
+            times
+                .iter()
+                .map(|&time| {
+                    MarketDataPacket::trade_update(
+                        InstrumentId::from(instrument),
+                        TradeUpdate::new(time, Side::Buy, 100.0, 1.0),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let feeds = vec![
+            feed("EX.A", &[30, 20, 40, 80, 25]),
+            feed("EX.B", &[20, 30, 15, 45]),
+            feed("EX.C", &[10, 40, 35]),
+        ];
+        let expected: Vec<_> = HistoricalReplayPacketStream::new(feeds.clone())
+            .filter(|p| (15..50).contains(&p.timestamp()))
+            .collect();
+        let mut keyed = Vec::new();
+        for (i, packets) in feeds.into_iter().enumerate() {
+            for (key, packet) in feed_merge_keys(packets, false, 15, 50) {
+                keyed.push(((key, i), packet));
+            }
+        }
+        keyed.sort_by_key(|(key, _)| *key);
+        assert_eq!(
+            keyed.into_iter().map(|(_, p)| p).collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]

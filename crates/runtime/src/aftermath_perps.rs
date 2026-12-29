@@ -17,7 +17,6 @@ use monte_config::{
 };
 use monte_execution::ExecutionError;
 use monte_market_data::aftermath_perps::fetch_market_definition;
-use monte_market_data::replay::units_per_step;
 use monte_strategy::OrderSizeRules;
 use monte_venues::sui::chain::objects::{MAINNET_GRAPHQL, ObjectReader};
 use monte_venues::sui::chain::{AftermathStreamConfig, SuiFeedMode};
@@ -198,13 +197,7 @@ pub fn build_aftermath_perps_live_venue(
     venue_config: &VenueConfig,
 ) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
     let venue = aftermath_perps_venue_config(venue_config)?;
-    let instrument = venue
-        .instrument
-        .clone()
-        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-    let tick_size = venue
-        .tick_size
-        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    let (instrument, tick_size) = crate::instrument_and_tick_size(venue_config)?;
     let ioc_mode = match venue.ioc_order_type {
         AftermathIocOrderType::Ioc => IocOrderMode::ImmediateOrCancel,
         AftermathIocOrderType::Fok => IocOrderMode::FillOrKill,
@@ -387,12 +380,7 @@ pub fn build_aftermath_perps_live_venue(
             market.grid.tick_size
         ),
     })?;
-    let lot_step = market.grid.lot_size as f64 / 1e9;
-    let order_rules = OrderSizeRules {
-        size_units: units_per_step(lot_step),
-        min_quantity: lot_step,
-        min_notional: 0.0,
-    };
+    let order_rules = crate::order_rules::aftermath_order_rules(&market);
 
     let submit_policy = if venue.submit_enabled {
         SubmitPolicy::Enabled

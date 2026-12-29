@@ -8,27 +8,10 @@
 //! `books` state separately so every `books` update with `seqId >= last_bbo_seq`
 //! reconciles all touched levels with zero drift.
 
+use crate::bbo_overlay::{PriceKey, reconcile_side};
 use crate::level_events::{Level, LevelChange};
 use monte_core::Side;
 use std::collections::{BTreeMap, HashMap};
-
-/// Total-order wrapper for positive finite `f64` prices used as `BTreeMap` keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct PriceKey(u64);
-
-impl PriceKey {
-    fn from_f64(price: f64) -> Option<Self> {
-        if !price.is_finite() || price <= 0.0 {
-            return None;
-        }
-        // IEEE-754 bit order is strictly monotonic for positive finite f64s.
-        Some(Self(price.to_bits()))
-    }
-
-    fn to_f64(self) -> f64 {
-        f64::from_bits(self.0)
-    }
-}
 
 /// Freshness tag comparing `books` and `bbo-tbt` updates.
 ///
@@ -313,47 +296,22 @@ impl OkxBookMerger {
         let mut changes = Vec::new();
 
         if full_is_fresh {
-            // Reconcile every key touched by this delta or any intervening
-            // `bbo-tbt` update so `merged` equals `full` with zero drift.
-            touched_bids.extend(self.dirty_bids.drain().map(|(k, _)| k));
-            touched_bids.sort_unstable_by(|a, b| b.cmp(a));
-            touched_bids.dedup();
-            for key in touched_bids {
-                let target = self.full_bids.get(&key).copied().unwrap_or(0.0);
-                let current = self.merged_bids.get(&key).copied().unwrap_or(0.0);
-                if target != current {
-                    if target > 0.0 {
-                        self.merged_bids.insert(key, target);
-                    } else {
-                        self.merged_bids.remove(&key);
-                    }
-                    changes.push(LevelChange {
-                        side: Side::Buy,
-                        price: key.to_f64(),
-                        size: target,
-                    });
-                }
-            }
-
-            touched_asks.extend(self.dirty_asks.drain().map(|(k, _)| k));
-            touched_asks.sort_unstable();
-            touched_asks.dedup();
-            for key in touched_asks {
-                let target = self.full_asks.get(&key).copied().unwrap_or(0.0);
-                let current = self.merged_asks.get(&key).copied().unwrap_or(0.0);
-                if target != current {
-                    if target > 0.0 {
-                        self.merged_asks.insert(key, target);
-                    } else {
-                        self.merged_asks.remove(&key);
-                    }
-                    changes.push(LevelChange {
-                        side: Side::Sell,
-                        price: key.to_f64(),
-                        size: target,
-                    });
-                }
-            }
+            reconcile_side(
+                Side::Buy,
+                &self.full_bids,
+                &mut self.merged_bids,
+                &mut self.dirty_bids,
+                touched_bids,
+                &mut changes,
+            );
+            reconcile_side(
+                Side::Sell,
+                &self.full_asks,
+                &mut self.merged_asks,
+                &mut self.dirty_asks,
+                touched_asks,
+                &mut changes,
+            );
         } else {
             // A newer `bbo-tbt` already updated top-of-book. Reconcile deeper
             // levels strictly behind the current BBO (requiring an existing

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+import csv
 from io import StringIO
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ from unittest import mock
 from monte._cargo import SIGNAL_SAMPLING_BINARY_ENV
 from monte.signal_sampling.signal_viewer_sim import (
     DEFAULT_CACHE_ROOT,
+    _is_fill_row,
     build_simulation_viewer_request,
     focus_simulation_viewer_request,
     main,
@@ -156,6 +158,13 @@ class SignalViewerSimTests(unittest.TestCase):
         self.assertEqual(rows[0]["transaction_hash"], "")
         self.assertEqual(rows[1]["internal_order_id"], "228")
 
+    def test_only_fills_are_listed_from_a_combined_responses_file(self) -> None:
+        """Runs from before fills.csv have every response in responses.csv."""
+        run = self.REPO_ROOT / "tests/fixtures/simulations/univ4_monusdc_500_2026-11-29_074510_080000"
+        with (run / "responses.csv").open(encoding="utf-8") as handle:
+            kinds = {row["response_type"] for row in csv.DictReader(handle) if not _is_fill_row(row)}
+        self.assertEqual(kinds, {"accepted", "rejected", "cancel_accepted", "expired"})
+
     def test_list_fills_cli_prints_json_and_exits_without_server(self) -> None:
         buffer = StringIO()
 
@@ -246,6 +255,95 @@ class SignalViewerSimTests(unittest.TestCase):
             self.assertEqual(request.responses_csv, run / "responses.csv")
             self.assertEqual(request.fills_csv, run / "fills.csv")
             self.assertTrue(simulation_fill_rows(request))
+
+    def test_replay_uses_the_strategys_feed_settings(self) -> None:
+        shown = {
+            "COINBASE.MONUSD": {"max_book_depth_bps": 500},
+            "KURU2.MONUSDC": {"archive_source": "external", "archive_channel": "bbo"},
+        }
+        with TemporaryDirectory() as root:
+            run = self._copied_run(Path(root), ())
+            path = run / "strategy.json"
+            strategy = json.loads(path.read_text())
+            strategy["feed_settings"] = {**shown, "OKX.MONUSDT": {"max_book_depth_bps": 0}}
+            path.write_text(json.dumps(strategy))
+            with (
+                mock.patch(
+                    "monte.signal_sampling.signal_viewer._builder.build_viewer_trace",
+                    side_effect=RuntimeError("stop"),
+                ) as build,
+                self.assertRaisesRegex(RuntimeError, "stop"),
+            ):
+                main([str(run), "--no-cache"])
+        spec = build.call_args.kwargs["spec_payload"]
+        self.assertEqual(spec["feed_settings"], shown)
+        # The replay refuses settings for an instrument without a feed.
+        self.assertLessEqual(shown.keys(), {feed["instrument"] for feed in spec["feeds"]})
+
+    def test_cloud_fetch_reads_the_colo_it_is_given(self) -> None:
+        sim_viewer = "monte.signal_sampling.signal_viewer_sim"
+        with (
+            mock.patch(f"{sim_viewer}.build_signal_viewer") as build,
+            mock.patch(f"{sim_viewer}._block_until_interrupted"),
+        ):
+            main([str(self.SIM_RUN), "--no-cache", "--source-from-cloud", "--colo", "tok"])
+        self.assertEqual(build.call_args.kwargs["colo"], "tok")
+        self.assertEqual(build.call_args.kwargs["market_data_root"], Path("/data/market_data/tok"))
+
+    def test_selected_colo_overrides_saved_tree_and_warns(self) -> None:
+        with TemporaryDirectory() as root:
+            run = self._copied_run(Path(root), ("actions", "fills"))
+            path = run / "simulation.json"
+            spec = json.loads(path.read_text())
+            spec["market_data_root"] = "/data/market_data/fal"
+            path.write_text(json.dumps(spec))
+            local = build_simulation_viewer_request(run)
+            self.assertEqual(local.market_data_root, Path("/data/market_data/fal"))
+            with self.assertWarnsRegex(UserWarning, "fal.*tok"):
+                selected = build_simulation_viewer_request(run, colo="tok")
+            summary = request_summary(selected)
+            self.assertEqual(summary["colo"], "tok")
+            self.assertEqual(summary["market_data_root"], "/data/market_data/tok")
+
+    def test_explicit_market_data_root_must_match_selected_colo(self) -> None:
+        request = build_simulation_viewer_request(
+            self.SIM_RUN, colo="tok", market_data_root="/custom/tok"
+        )
+        self.assertEqual(request.market_data_root, Path("/custom/tok"))
+        with self.assertRaisesRegex(ValueError, "--market-data-root"):
+            build_simulation_viewer_request(
+                self.SIM_RUN, colo="tok", market_data_root="/custom/fal"
+            )
+
+    def test_relative_root_uses_callers_directory_for_replay_and_cache(self) -> None:
+        def request_in(directory: Path):
+            with mock.patch("os.getcwd", return_value=str(directory)):
+                return build_simulation_viewer_request(
+                    self.SIM_RUN, colo="tok", market_data_root="recordings/tok"
+                )
+
+        first = request_in(Path("/first"))
+        second = request_in(Path("/second"))
+        self.assertEqual(first.market_data_root, Path("/first/recordings/tok"))
+        self.assertNotEqual(simulation_trace_cache_path(first), simulation_trace_cache_path(second))
+
+    def test_switching_colos_does_not_serve_cached_trace(self) -> None:
+        viewer = "monte.signal_sampling.signal_viewer_sim"
+        with TemporaryDirectory() as root:
+            fal = build_simulation_viewer_request(self.SIM_RUN, colo="fal")
+            simulation_trace_cache_path(fal, cache_root=root).touch()
+            args = [str(self.SIM_RUN), "--cache-root", root, "--source-from-cloud"]
+            with (
+                mock.patch(f"{viewer}.serve_signal_viewer_trace") as serve,
+                mock.patch(f"{viewer}._block_until_interrupted"),
+                mock.patch(f"{viewer}.build_signal_viewer", side_effect=RuntimeError("build")),
+            ):
+                main([*args, "--colo", "fal"])
+                serve.assert_called_once()
+                with self.assertRaisesRegex(RuntimeError, "build"):
+                    main([*args, "--colo", "tok"])
+                with self.assertRaisesRegex(ValueError, "--colo"):
+                    main(args)
 
     def test_focus_window_accepts_iso_timestamp(self) -> None:
         request = build_simulation_viewer_request(

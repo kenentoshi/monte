@@ -13,9 +13,10 @@ use super::{
     MAX_READ_FAILURES, NOT_FOUND_GRACE_MS, Now, PUSH_TIMEOUT_MS, SENT_TIMEOUT_MS, Tif, WS_CATEGORY,
     Watch, cancel_rejected,
 };
+use crate::recovery::live::Execution;
 use crate::worker::Stamp;
-use monte_core::{Side, VenueOrderId};
-use monte_execution::{ExecutionError, FillLiquidity, OrderEvent, RejectReason};
+use monte_core::Side;
+use monte_execution::{ExecutionError, FillLiquidity, RejectReason};
 use serde::{Deserialize, Deserializer, de::Visitor};
 use serde_json::{Value, json, value::RawValue};
 use std::{borrow::Cow, fmt};
@@ -236,7 +237,7 @@ impl BitgetOrders {
                     msg: frame.msg.text().to_owned(),
                 }));
             }
-            ("trade" | "error", _) => self.on_answer(&frame),
+            ("trade" | "error", _) => self.on_answer(&frame)?,
             ("", "order") => {
                 for row in parse::<Option<Vec<OrderRow<'_>>>>(data)?.unwrap_or_default() {
                     self.apply_order(&row, Origin::Push)?;
@@ -252,7 +253,7 @@ impl BitgetOrders {
         Ok(None)
     }
 
-    fn on_answer(&mut self, frame: &WsFrame<'_>) {
+    fn on_answer(&mut self, frame: &WsFrame<'_>) -> Checked {
         let error = frame.event.text() == "error";
         let (id, code, msg) = (frame.id.text(), frame.code.text(), frame.msg.text());
         let at = Stamp::from_ms(frame.ts.ms(), self.now.wall);
@@ -265,7 +266,7 @@ impl BitgetOrders {
             (None, _) => {}
             (Some(InFlight::Place(cloid)), refusal) => {
                 let line = line(&cloid).or(lines.first());
-                self.on_place_answer(&cloid, line, refusal, at);
+                self.on_place_answer(&cloid, line, refusal, at)?;
             }
             (Some(InFlight::Cancel(cloid)), refusal) => {
                 self.on_cancel_answer(&cloid, refusal, at);
@@ -302,6 +303,7 @@ impl BitgetOrders {
                 }
             }
         }
+        Ok(())
     }
 
     fn on_place_answer(
@@ -310,24 +312,26 @@ impl BitgetOrders {
         line: Option<&ReplyArg<'_>>,
         refusal: Option<(&str, &str)>,
         at: Stamp,
-    ) {
+    ) -> Checked {
         let order = self.orders.get_mut(cloid);
-        let Some(order) = order.filter(|order| !order.terminal) else {
-            return;
+        let Some(order) = order.filter(|order| !order.live.complete()) else {
+            return Ok(());
         };
         if let Some(refusal) = refusal {
-            let placed = order.accepted || order.counted_steps() > 0 || order.ending.is_some();
+            let placed = order.live.accepted() || order.counted_steps() > 0 || order.live.ending();
             if placed || code_kind(refusal.0) == CodeKind::Unknown {
                 order.placing = false;
                 order.watch.look_up(self.now, true);
             } else {
-                self.reject(cloid, classify(refusal), at, None);
+                self.reject(cloid, classify(refusal), at)?;
             }
-            return;
+            return Ok(());
         }
         order.placing = false;
         order.acked_at_ms = Some(self.now.mono_ms);
-        order.name(line.map_or("", |line| line.order_id.text()));
+        order
+            .live
+            .bind(line.map_or("", |line| line.order_id.text()))?;
         if order.tif == Tif::Gtc {
             let created = line.and_then(|line| line.c_time.ms());
             let at = created.map_or(at, |ms| Stamp::from_ms(Some(ms), self.now.wall));
@@ -337,6 +341,7 @@ impl BitgetOrders {
             // push accepts or refuses the order.
             self.retry_deferred_cancel(cloid);
         }
+        Ok(())
     }
 
     /// The order is on Bitget's books, or was.
@@ -345,18 +350,10 @@ impl BitgetOrders {
             return;
         };
         let pending_answer = std::mem::take(&mut order.placing);
-        if order.tif == Tif::Ioc || order.filled_steps == order.quantity_steps {
+        if order.live.ioc() || order.live.executed() == order.live.quantity() {
             order.awaiting_end_ms.get_or_insert(self.now.mono_ms);
         }
-        if !std::mem::replace(&mut order.accepted, true) {
-            let venue_order_id = order.order_id.as_deref().unwrap_or(cloid);
-            self.events.push(at.event(OrderEvent::Accepted {
-                timestamp: at.timestamp(),
-                internal_order_id: order.internal_order_id.clone(),
-                venue_order_id: VenueOrderId::from(venue_order_id),
-                transaction_hash: None,
-            }));
-        }
+        order.live.accept(cloid, at, &mut self.events);
         if pending_answer {
             self.forget_requests(cloid, true, false);
         }
@@ -378,11 +375,11 @@ impl BitgetOrders {
             return;
         };
         let is_amending = order.is_amending();
-        let id = &order.internal_order_id;
+        let id = order.live.id().clone();
         let cancel = &mut order.cancel;
         let early = std::mem::take(&mut cancel.early);
         cancel.state = CancelState::None;
-        if order.terminal || order.ending.is_some() {
+        if order.live.complete() || order.live.ending() {
             // Its ending answers the manager.
             return;
         }
@@ -409,10 +406,10 @@ impl BitgetOrders {
             }
             // Which of the modify's two orders it filled as is not known yet.
             CodeKind::NotFound if is_amending => order.watch.look_up(self.now, true),
-            CodeKind::NotFound if order.accepted => {
+            CodeKind::NotFound if order.live.accepted() => {
                 if order.om_pending_fill_ms.is_none() {
                     order.om_pending_fill_ms = Some(self.now.mono_ms);
-                    let event = cancel_rejected(at, id, RejectReason::OrderAlreadyFilled);
+                    let event = cancel_rejected(at, &id, RejectReason::OrderAlreadyFilled);
                     self.events.push(event);
                 }
                 order.watch.look_up(self.now, true);
@@ -431,9 +428,10 @@ impl BitgetOrders {
             }
             _ if is_amending => self.refuse_cancel_of_child(cloid, classify(refusal), at),
             _ => {
-                order.om_cancel_pending = false;
+                order.live.cancel_refused();
                 order.cancel_named_parent = false;
-                self.events.push(cancel_rejected(at, id, classify(refusal)));
+                self.events
+                    .push(cancel_rejected(at, &id, classify(refusal)));
             }
         }
     }
@@ -490,17 +488,19 @@ impl BitgetOrders {
             return Ok(false);
         }
         let updated = row.updated_time.ms();
-        if order.terminal || order.ending.is_some() {
-            // Active again: an older state, as from another connection, is
-            // ignored; a newer one is checked over REST, and fatal if confirmed.
-            let stale = updated
-                .zip(order.ended_updated_ms)
-                .is_some_and(|(at, end)| at <= end);
-            if !active || stale {
+        order.live.bind(row.order_id.text())?;
+        let filled = match self.units.parse_steps(row.cum_exec_qty.text()) {
+            Ok(filled) => filled,
+            Err(error) => bail!("Bitget order {cloid} cumExecQty: {error}"),
+        };
+        let at = Stamp::from_ms(updated, self.now.wall);
+        if order.live.complete() || order.live.ending() {
+            let late = order.live.closure().classify(active, filled, at)?;
+            if late != crate::recovery::live::Late::Verify {
                 return Ok(false);
             }
             if origin == Origin::Rest {
-                let id = &order.internal_order_id;
+                let id = order.live.id();
                 bail!("Bitget order {id} ({cloid}) is {text:?} after it ended");
             }
             order.watch.look_up(self.now, true);
@@ -509,13 +509,8 @@ impl BitgetOrders {
             }
             return Ok(false);
         }
-        order.name(row.order_id.text());
-        let filled = match self.units.parse_steps(row.cum_exec_qty.text()) {
-            Ok(filled) => filled,
-            Err(error) => bail!("Bitget order {cloid} cumExecQty: {error}"),
-        };
         let created = Stamp::from_ms(row.created_time.ms().or(updated), self.now.wall);
-        if filled > order.reported_steps {
+        if filled > order.live.reported() {
             order.reported_ms = self.now.mono_ms;
         }
         let seen = AmendRow {
@@ -529,18 +524,20 @@ impl BitgetOrders {
             // A modify not written yet comes too late.
             let order = self.orders.get_mut(cloid);
             if let Some(order) = order.filter(|order| order.queued_amend.is_some()) {
-                order.om_cancel_pending = true;
+                order.live.cancel();
                 self.drop_queued_amend(cloid, None);
             }
         }
-        if !self.on_amend_row(cloid, seen) {
+        if !self.on_amend_row(cloid, seen)? {
             return Ok(false);
         }
         let Some(order) = self.orders.get_mut(cloid) else {
             return Ok(false);
         };
         if active {
-            order.reported_steps = order.reported_steps.max(filled);
+            order
+                .live
+                .report(cloid, filled, None, None, &mut self.events)?;
             let recancel = origin == Origin::Rest
                 && std::mem::take(&mut order.watch.doubtful)
                 && !order.cancelling();
@@ -551,20 +548,22 @@ impl BitgetOrders {
             self.recheck_queued_amend(cloid);
             return Ok(true);
         }
-        let at = Stamp::from_ms(updated, self.now.wall);
         let reason = row.cancel_reason.text().to_ascii_lowercase();
-        let unseen = filled == 0 && !order.accepted && order.tif == Tif::PostOnly;
+        let unseen = filled == 0 && !order.live.accepted() && order.tif == Tif::PostOnly;
         if unseen && reason.contains("post_only") {
             let reason = format!("Bitget cancelled post-only order: {reason}");
             let reason = RejectReason::PostOnlyWouldCross(reason);
-            self.reject(cloid, reason, at, updated);
+            self.reject(cloid, reason, at)?;
             return Ok(false);
         }
-        order.ended_updated_ms = updated;
-        order.reported_steps = filled;
-        order.ending = Some(at);
-        self.accept(cloid, created);
-        self.try_finish(cloid)?;
+        order
+            .live
+            .report(cloid, filled, Some(at), Some(created), &mut self.events)?;
+        if order.live.complete() {
+            self.finish_order(cloid);
+        } else {
+            self.accept(cloid, created);
+        }
         Ok(false)
     }
 
@@ -592,8 +591,8 @@ impl BitgetOrders {
                 "Bitget fill {exec_id} is of an order this strategy did not place: {cloid:?}"
             );
         };
-        if order.terminal {
-            let id = &order.internal_order_id;
+        if order.live.complete() {
+            let id = order.live.id();
             bail!("Bitget fill {exec_id} of order {id} ({cloid}) came after it ended");
         }
         let quantity = row.exec_qty.text();
@@ -602,31 +601,41 @@ impl BitgetOrders {
             _ => bail!("Bitget fill {exec_id} has an invalid execQty {quantity:?}"),
         };
         let at = Stamp::from_ms(row.time_ms(), self.now.wall);
-        if order.order_id.is_none() {
-            order.name(row.order_id.text());
+        order.live.bind(row.order_id.text())?;
+        if let Some((_, previous, _)) = order.unpriced.iter().find(|fill| fill.0 == exec_id)
+            && *previous != steps
+        {
+            bail!("Bitget fill {exec_id} changed quantity");
         }
         let Some(fee) = row.fee(&self.units.quote)? else {
             if origin == Origin::Rest {
                 bail!("Bitget fill {exec_id} came over REST without its feeDetail");
             }
             if !order.unpriced.iter().any(|fill| fill.0 == exec_id) {
+                let counted = order
+                    .counted_steps()
+                    .checked_add(steps)
+                    .ok_or_else(|| ExecutionError::new("Bitget fill overflow"))?;
+                order
+                    .live
+                    .report(cloid, counted, None, None, &mut self.events)?;
                 order
                     .unpriced
                     .push((exec_id.to_owned(), steps, self.now.mono_ms));
                 order.watch.look_up(self.now, false);
                 self.accept(cloid, at);
             }
-            return self.try_finish(cloid);
+            return Ok(());
         };
         let price = row.exec_price.text().parse().unwrap_or(f64::NAN);
         if !price.is_finite() || price <= 0.0 {
             bail!("Bitget fill {exec_id} has an invalid execPrice {price}");
         }
-        let signed = match (row.side.text(), order.side) {
+        let signed = match (row.side.text(), order.live.side()) {
             ("buy", Side::Buy) => i128::from(steps),
             ("sell", Side::Sell) => -i128::from(steps),
             (side, own) => {
-                let id = &order.internal_order_id;
+                let id = order.live.id();
                 bail!("Bitget fill {exec_id} has side {side:?}; order {id} is {own:?}");
             }
         };
@@ -634,37 +643,50 @@ impl BitgetOrders {
         let Some(order) = self.orders.get_mut(cloid) else {
             return Ok(());
         };
-        let id = order.internal_order_id.clone();
-        let limit_steps = order.fill_limit_steps();
-        order.filled_steps += steps;
-        if order.filled_steps > limit_steps {
-            bail!("Bitget fill {exec_id} takes order {id} past its size");
+        let other = order
+            .unpriced
+            .iter()
+            .filter(|f| f.0 != exec_id)
+            .map(|f| f.1)
+            .sum::<u64>();
+        if other > 0 {
+            let counted = order
+                .live
+                .executed()
+                .saturating_add(steps)
+                .saturating_add(other);
+            order
+                .live
+                .report(cloid, counted, None, None, &mut self.events)?;
         }
+        order.live.execute_in_place(
+            cloid,
+            Execution {
+                id: exec_id.to_owned(),
+                steps,
+                side: order.live.side(),
+                price,
+                quantity: self.units.steps_to_base(i128::from(steps)),
+                fee_quote: fee,
+                at,
+                liquidity: match &*row.trade_scope.text().to_ascii_lowercase() {
+                    "maker" => FillLiquidity::Passive,
+                    "taker" => FillLiquidity::Aggressive,
+                    _ => FillLiquidity::Unknown,
+                },
+            },
+            &mut self.events,
+        )?;
         order.unpriced.retain(|fill| fill.0 != exec_id);
         order.exec_ids.push(exec_id.to_owned());
-        let left_book = order.filled_steps == limit_steps;
-        let side = order.side;
         self.seen_exec_ids.insert(exec_id.to_owned());
         self.position_steps += signed;
-        self.accept(cloid, at);
-        self.events.push(at.event(OrderEvent::Filled {
-            timestamp: at.timestamp(),
-            internal_order_id: id,
-            fill_id: exec_id.to_owned(),
-            liquidity: match &*row.trade_scope.text().to_ascii_lowercase() {
-                "maker" => FillLiquidity::Passive,
-                "taker" => FillLiquidity::Aggressive,
-                _ => FillLiquidity::Unknown,
-            },
-            side,
-            price,
-            quantity: self.units.steps_to_base(i128::from(steps)),
-            fee_quote: fee,
-            transaction_hash: None,
-            left_book,
-        }));
+        if !order.live.complete() {
+            self.accept(cloid, at);
+        }
         self.recheck_amend(cloid);
-        self.try_finish(cloid)
+        self.finish_order(cloid);
+        Ok(())
     }
 
     /// The watchdog, once a second: look up what has gone unanswered, retry
@@ -677,14 +699,14 @@ impl BitgetOrders {
         let orders = &self.orders;
         self.active.retain(|cloid| {
             let order = orders.get(cloid);
-            order.is_some_and(|order| !order.terminal || !order.watch.is_idle())
+            order.is_some_and(|order| !order.live.complete() || !order.watch.is_idle())
         });
         // Taken while scanned: nothing below adds to it.
         let active = std::mem::take(&mut self.active);
         self.forget_settled_amends();
         for cloid in &active {
             let order = self.orders.get_mut(cloid);
-            let Some(order) = order.filter(|order| !order.terminal) else {
+            let Some(order) = order.filter(|order| !order.live.complete()) else {
                 continue;
             };
             if order.is_amend_overdue(now) {
@@ -702,22 +724,22 @@ impl BitgetOrders {
             };
             let recancel = past(order.cancel.retry_due_ms, 0);
             let unpriced_ms = order.unpriced.first().map(|fill| fill.2);
-            let unpushed = (!order.accepted && past(order.acked_at_ms, PUSH_TIMEOUT_MS))
-                || (order.ending.is_none() && past(order.awaiting_end_ms, PUSH_TIMEOUT_MS));
+            let unpushed = (!order.live.accepted() && past(order.acked_at_ms, PUSH_TIMEOUT_MS))
+                || (!order.live.ending() && past(order.awaiting_end_ms, PUSH_TIMEOUT_MS));
             let doubtful = placement_lost
                 || cancel_lost
                 || cancel_silent
                 || unpushed
                 || amend_doubted_ms.is_some();
-            let missing = order.reported_steps > order.counted_steps();
+            let missing = order.live.reported() > order.counted_steps();
             let wanted = doubtful
                 || unpriced_ms.is_some()
                 || (missing && past(Some(order.reported_ms), PUSH_TIMEOUT_MS));
             let unresolved = order.placing
-                || (!order.accepted && order.acked_at_ms.is_some())
-                || order.om_cancel_pending
+                || (!order.live.accepted() && order.acked_at_ms.is_some())
+                || order.wants_cancel()
                 || order.is_amending()
-                || order.ending.is_some();
+                || order.live.ending();
             let watch = &mut order.watch;
             if wanted {
                 watch.since_ms.get_or_insert(t);
@@ -786,7 +808,7 @@ impl BitgetOrders {
             return Ok(false);
         };
         let believed = now.mono_ms >= order.sent_at_ms.unwrap_or(0) + NOT_FOUND_GRACE_MS;
-        let was_placed = order.accepted || order.counted_steps() > 0;
+        let was_placed = order.live.accepted() || order.counted_steps() > 0;
         let watch = &mut order.watch;
         watch.in_flight = false;
         let failures = std::mem::take(&mut watch.failures) + 1;
@@ -796,15 +818,12 @@ impl BitgetOrders {
                 self.apply_fills(cloid, fills)?;
                 return Ok(open);
             }
-            Ok(_) if order.terminal => *watch = Watch::default(),
+            Ok(_) if order.live.complete() => *watch = Watch::default(),
             Ok(_) if !believed => watch.back_off(now),
             Ok(_) if !recovery => self.recover(format!("Bitget has no order {cloid}")),
             Ok(_) if was_placed => bail!("Bitget's acknowledged order {cloid} vanished"),
-            Ok(_) => {
-                let reason = "Bitget order not found after reconnect".to_owned();
-                let reason = RejectReason::NotSent(reason);
-                self.reject(cloid, reason, Stamp::Local(now.wall), None);
-            }
+            // A missing row cannot settle a placement with an unknown outcome.
+            Ok(_) => {}
             // Read again next round.
             Err(_) if recovery => {}
             Err(error) if failures >= MAX_READ_FAILURES => {
@@ -839,11 +858,11 @@ impl BitgetOrders {
             self.on_fill(row, Origin::Rest)?;
         }
         if let Some(order) = self.orders.get_mut(cloid) {
-            let short = order.ending.is_some() && order.counted_steps() < order.reported_steps;
+            let short = order.live.ending() && order.counted_steps() < order.live.reported();
             if short || !order.unpriced.is_empty() {
                 order.watch.back_off(self.now);
             }
         }
-        self.try_finish(cloid)
+        Ok(())
     }
 }

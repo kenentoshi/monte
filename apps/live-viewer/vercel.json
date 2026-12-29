@@ -1,7 +1,0 @@
-{
-  "buildCommand": "npm run build",
-  "outputDirectory": ".",
-  "framework": null,
-  "installCommand": "npm install",
-  "cleanUrls": true
-}

@@ -6,7 +6,7 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
 | --- | --- |
 | **Products & IDs** | Spot (`BYBIT.MONUSDT`) and linear perpetuals (`BYBIT.MONUSDTP`) |
 | **Book** | Merged from 4 depths (`orderbook.1`, `50`, `200`, `1000` at 10 / 20 / 100 / 200 ms) plus 1-minute full book images (since 2026-10-29); capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival |
+| **Trades vs. book** | **Trades lead** — the Engine applies each trade except block and RPI prints to the book on arrival. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): flagged on spot and futures, and the recorded book leaves RPI orders out |
 | **Per-event updates** | **No** for book (merges time-conflated depths: `orderbook.1` / SBE `ob.rpi.1.sbe` at 10 ms, `orderbook.50` / SBE `ob.50.sbe` at 20 ms, `orderbook.200` at 100 ms, `orderbook.1000` at 200 ms, suppressing empty merged diffs); **Yes** for trades (`publicTrade` / SBE `publicTrade.sbe` emit one row per fill). |
 | **Same-event correlation** | **Yes for trades; partial for book** — both book depths and trades archive Bybit's cross-sequence `seq` in `sourceSequence`, so equal `seq` links fills from the same matching-engine cross event (and matches book `seq` when not skipped by 10–200 ms conflation, though intermediate trades usually have `trade.seq < book.seq`). |
 | **Venue time ⇒ distinct event** | **No** — conflated book updates carry one `cts` (falling back to publish `ts`; synthetic minute images use receive time), and hybrid SBE-fast (µs) + JSON-deep (ms) modes record different timestamp precisions across lanes. |
@@ -18,6 +18,7 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
 | **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
+- Block and RPI prints reach trade signals in live trading and replay. They leave visible depth unchanged. In simulation, an RPI print [fills only orders priced better than it](../../concepts/simulator-fill-model/level-venues.md#off-book-trades) and clears the queue ahead of them; a block print fills nothing and moves no queue. Prints without either flag retain normal book impact. Every Bybit recording has both flags, except [Tardis backfills](tardis.md#trades-and-book-alignment).
 - **No Retail Price Improvement (RPI) orders:** none of the recorded depths include `orderbook.rpi` (and SBE `ob.rpi.1.sbe` drops its RPI fields, recording only normal bid/ask liquidity). RPI accounts for up to half the best-level size on BTC/ETH spot and most of it on MON, but fills only against retail orders from Bybit's own interface and cannot be taken by API orders.
 - **Pre-2026-10-29 recordings used `orderbook.50` alone with no minute images:** replay outside 15 minutes of a subscribe builds its book from level updates (`LEVEL_UPDATES_TO_SEED`) rather than seeding from a full image.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
@@ -56,7 +57,6 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
   - 502 of 523 matched spot `BTCUSDT` trades and 3,211 of 3,491 perpetual ones arrived before the book change that showed them, with changes following within 31 ms (measured on 50-level recordings before the merged recorder).
   - In an earlier sample of 100 MON perp trades, 96 led the book, with exact-batch matches following at a median of 8 ms.
   - Accordingly, `SourceExchange::trades_lead_the_book` is `true`, so the Engine applies each trade to its book on arrival; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md#bybit-exact-batch-examples).
-- **Simulation:** uses `QueueModel::Levels` of changes with zero book lead (`QueueModel::for_instrument`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#bybit-spot-and-perpetual).
 
 ### Clock and latency
 
@@ -77,6 +77,18 @@ Live-only merged multi-depth level-book and trade feed for Bybit spot and linear
 | --- | --- |
 | **2026-10-29** | Recorded `orderbook.50` alone (one venue snapshot on subscribe, then level changes every 20 ms) with no multi-depth merging and no minute book images. |
 
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+The merged book combines changes over 10–200 ms. Several trades can advance the
+queue before a single book update shows their combined effect. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#bybit-spot-and-perpetual).
+
 ## Recording and Development
 
 Shared recorder runtime settings, supervision, and spool rules: [Live Recording Setup](../../operations/recorder-setup/README.md).
@@ -91,7 +103,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
     "name": "bybit-perp",
     "binary": "bybit_recorder",
     "extra_env": {
-      "BYBIT_CATEGORY": "linear"
+      "BYBIT_CATEGORY": "perp"
     },
     "instruments": [
       { "category": "linear", "symbol": "MONUSDT" },
@@ -116,7 +128,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
 
   | Variable | Default | Notes |
   | --- | --- | --- |
-  | `BYBIT_CATEGORY` | *(none)* | `spot` or `linear`; required per production unit |
+  | `BYBIT_CATEGORY` | *(none)* | `spot` or `perp`; required per production unit |
   | `BYBIT_ORDERBOOK_DEPTHS` | `1,50,200,1000` | Comma-separated depths to merge (`1`, `50`, `200`, `1000`); see `crates/market_data/src/bybit/merged_book.rs` |
   | `BYBIT_SPOT_WS_URL` | `wss://stream.bybit.com/v5/public/spot` | Spot WebSocket URL (used for deep lane, and fast lane when SBE is unset) |
   | `BYBIT_LINEAR_WS_URL` | `wss://stream.bybit.com/v5/public/linear` | Linear perpetual WebSocket URL (`BYBIT_PERP_WS_URL` alias) |

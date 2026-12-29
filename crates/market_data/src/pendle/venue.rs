@@ -193,7 +193,13 @@ impl PendleVenue {
 
         for indices in by_pool.into_values() {
             let rep = &self.pools[indices[0]];
-            let current_py_index = state.books[indices[0]].pool().py_index;
+            // From maturity on, the first index call settles YT interest even
+            // when the index has not moved. Archive every one.
+            let current_py_index = if timestamp_ns >= rep.expiry * 1_000_000_000 {
+                0
+            } else {
+                state.books[indices[0]].pool().py_index
+            };
             let events = match correlate_pool_block_logs(
                 &rep.market_address,
                 &rep.yt_address,
@@ -476,6 +482,18 @@ impl OnchainVenue for PendleVenue {
         Some(MarketDataUpdate::recorder_book_snapshot(snapshot))
     }
 
+    fn live_scalars(
+        &self,
+        state: &PendleStates,
+        market: usize,
+        timestamp_ns: i64,
+    ) -> Vec<MarketDataUpdate> {
+        let Ok(timestamp_ns) = u64::try_from(timestamp_ns) else {
+            return Vec::new();
+        };
+        Vec::from_iter(state.books[market].index_update(timestamp_ns))
+    }
+
     /// Reconcile each unique pool against `readState(router)` + `YT.pyIndexCurrent()`.
     ///
     /// Runs both live (full reserve + dynamic fee + `pyIndex` check and held-pool
@@ -550,10 +568,10 @@ impl OnchainVenue for PendleVenue {
                 } else {
                     continue;
                 };
-                if let Some(update) = state.books[index].refresh(repaired, timestamp_ns, at.number)
-                {
-                    outcome.updates.push((index, update));
-                }
+                let updates = state.books[index].reconcile(repaired, timestamp_ns, at.number);
+                outcome
+                    .updates
+                    .extend(updates.into_iter().map(|update| (index, update)));
                 state.held[index] = false;
                 outcome.state_changed = true;
             }

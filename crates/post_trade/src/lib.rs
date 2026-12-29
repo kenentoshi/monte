@@ -97,12 +97,19 @@ pub enum ActionTriggerType {
     /// A feed's book crossed (best bid above best ask), so every open order
     /// was cancelled.
     CrossedBook,
+    /// A feed whose book the strategy needs lost it after having one, as
+    /// after an empty snapshot, so every open order was cancelled.
+    UnseededFeed,
     /// Live only: a feed lost messages on the way here, so its book may be
     /// wrong and every open order was cancelled.
     FeedGap,
     /// A paused strategy's PnL marks stayed valid for the resume delay, so it
     /// resumed at that deadline with nothing else to run a cycle.
     PnlMarkResume,
+    Funding,
+    /// Simulation only: a Pendle yield token paid interest or a Pendle
+    /// instrument matured.
+    Yield,
     /// The strategy's trading hours opened or closed, so it ran a cycle at
     /// that boundary with nothing else to run one.
     TradingHours,
@@ -121,6 +128,8 @@ pub enum ActionTriggerType {
     CancelAccepted,
     CancelRejected,
     Fill,
+    /// Live only: the venue cancelled a trade it had reported as a fill.
+    FillReversed,
     Expired,
 }
 
@@ -131,7 +140,8 @@ impl ActionTriggerType {
             OrderEvent::Rejected { .. } => Self::Rejected,
             OrderEvent::CancelAccepted { .. } => Self::CancelAccepted,
             OrderEvent::CancelRejected { .. } => Self::CancelRejected,
-            OrderEvent::Filled { .. } => Self::Fill,
+            OrderEvent::GroupFill { .. } | OrderEvent::Filled { .. } => Self::Fill,
+            OrderEvent::FillReversed { .. } => Self::FillReversed,
             // What it leaves is the Actor's business only once that is nothing,
             // which the order manager reports as an expiry.
             OrderEvent::Expired { .. } | OrderEvent::AmendCapacity { .. } => Self::Expired,
@@ -225,6 +235,8 @@ impl DecisionContextRecord {
     }
 }
 
+pub use monte_core::MarketDataTrigger;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionRecord {
     pub timestamp: Timestamp,
@@ -237,6 +249,9 @@ pub struct ActionRecord {
     pub strategy_mode: RecordStrategyMode,
     pub action_type: ActionType,
     pub trigger_type: ActionTriggerType,
+    /// Envelope that drove this packet cycle, shared by all actions in the cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data_trigger: Option<std::sync::Arc<MarketDataTrigger>>,
     pub internal_order_id: Option<InternalOrderId>,
     pub venue_order_id: Option<VenueOrderId>,
     /// For a modify, the order it replaces; `internal_order_id` is the new order
@@ -249,6 +264,9 @@ pub struct ActionRecord {
     pub quantity: Option<f64>,
     pub order_type: Option<OrderType>,
     pub time_in_force: Option<TimeInForce>,
+    /// Requested on submit or replacement, or copied from the live order on cancel.
+    #[serde(default)]
+    pub post_only: Option<bool>,
     pub position_instr: f64,
     pub fair_value_signal_id: SignalId,
     pub fair_value: f64,
@@ -296,6 +314,7 @@ impl ActionRecord {
                     ActionType::Submit
                 },
                 trigger_type,
+                market_data_trigger: None,
                 internal_order_id: Some(request.internal_order_id.clone()),
                 venue_order_id: None,
                 parent_internal_order_id: None,
@@ -305,6 +324,7 @@ impl ActionRecord {
                 quantity: Some(request.quantity),
                 order_type: Some(request.order_type),
                 time_in_force: Some(request.time_in_force),
+                post_only: Some(request.post_only),
                 position_instr: context.position_instr,
                 fair_value_signal_id: context.fair_value_signal_id,
                 fair_value: context.fair_value,
@@ -327,6 +347,7 @@ impl ActionRecord {
                     strategy_mode: context.strategy_mode,
                     action_type: ActionType::Cancel,
                     trigger_type,
+                    market_data_trigger: None,
                     internal_order_id: Some(request.internal_order_id.clone()),
                     venue_order_id: request.venue_order_id.clone(),
                     parent_internal_order_id: None,
@@ -336,6 +357,7 @@ impl ActionRecord {
                     quantity: order_quantity,
                     order_type,
                     time_in_force,
+                    post_only: live_order.map(|order| order.post_only),
                     position_instr: context.position_instr,
                     fair_value_signal_id: context.fair_value_signal_id,
                     fair_value: context.fair_value,
@@ -354,6 +376,7 @@ impl ActionRecord {
                 strategy_mode: context.strategy_mode,
                 action_type: ActionType::Modify,
                 trigger_type,
+                market_data_trigger: None,
                 internal_order_id: Some(request.submit.internal_order_id.clone()),
                 venue_order_id: request.cancel.venue_order_id.clone(),
                 parent_internal_order_id: Some(request.cancel.internal_order_id.clone()),
@@ -363,6 +386,7 @@ impl ActionRecord {
                 quantity: Some(request.submit.quantity),
                 order_type: Some(request.submit.order_type),
                 time_in_force: Some(request.submit.time_in_force),
+                post_only: Some(request.submit.post_only),
                 position_instr: context.position_instr,
                 fair_value_signal_id: context.fair_value_signal_id,
                 fair_value: context.fair_value,
@@ -384,6 +408,11 @@ pub struct FillRecord {
     pub actor_id: ActorId,
     pub actor_type: String,
     pub internal_order_id: InternalOrderId,
+    /// The venue order is known but the individual modify is ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_venue_order_id: Option<VenueOrderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_members: Option<Box<[InternalOrderId]>>,
     /// The venue's own id for this fill, unique within the venue.
     pub fill_id: String,
     /// The transaction the fill happened in, on an on-chain venue. One
@@ -435,6 +464,11 @@ impl FillRecord {
             actor_id: order.actor_id.clone(),
             actor_type: context.actor_type,
             internal_order_id: internal_order_id.clone(),
+            group_venue_order_id: order
+                .group_members
+                .as_ref()
+                .and(order.venue_order_id.clone()),
+            group_members: order.group_members.clone(),
             fill_id: fill_id.clone(),
             transaction_hash: transaction_hash.clone(),
             liquidity: *liquidity,
@@ -617,6 +651,18 @@ mod tests {
         let record = ActionRecord::from_order_request(&request, context);
 
         assert_eq!(record.action_type, ActionType::Submit);
+        assert_eq!(record.post_only, Some(false));
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            legacy.as_object_mut().unwrap().remove("post_only"),
+            Some(false.into())
+        );
+        assert_eq!(
+            serde_json::from_value::<ActionRecord>(legacy)
+                .unwrap()
+                .post_only,
+            None
+        );
         assert_eq!(record.trigger_type, ActionTriggerType::MarketData);
         assert_eq!(record.prod_strategy_id, 42);
         assert_eq!(record.price, Some(99.98));
@@ -678,6 +724,7 @@ mod tests {
         );
 
         assert_eq!(record.action_type, ActionType::Cancel);
+        assert_eq!(record.post_only, Some(live_order.post_only));
         assert_eq!(record.trigger_type, ActionTriggerType::MarketData);
         assert_eq!(record.price, Some(99.0));
         assert_eq!(record.quantity, Some(900.0));
@@ -722,6 +769,7 @@ mod tests {
         );
 
         assert_eq!(record.action_type, ActionType::Modify);
+        assert_eq!(record.post_only, Some(true));
         assert_eq!(record.trigger_type, ActionTriggerType::MarketData);
         assert_eq!(record.internal_order_id, Some(child));
         assert_eq!(
@@ -759,6 +807,7 @@ mod tests {
         );
         let mut writer = JsonlPostTradeWriter::new(Vec::new());
 
+        assert_eq!(action.post_only, None);
         writer.write_action(action).unwrap();
         let output = String::from_utf8(writer.into_inner()).unwrap();
 

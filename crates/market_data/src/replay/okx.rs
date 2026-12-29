@@ -12,7 +12,7 @@ use super::recorded_markets::find_market_dir;
 
 const ARCHIVE: LevelArchive = LevelArchive {
     trade_side: ArchivedTradeSide::Aggressor,
-    // The venue's trades all printed on the book.
+    // Preserve RPI prints for signals. Their flag excludes book impact.
     book_trade_type: None,
     // It snapshots only on subscribe.
     seeds_from_snapshot: false,
@@ -64,22 +64,13 @@ mod tests {
 
     #[test]
     fn a_sidecar_names_a_market_recorded_before_headers() {
-        let root = std::env::temp_dir().join(format!("okx_sidecar_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        crate::replay::recorded_markets::write_legacy_market(
-            &root.join("okx/swap/events/MON-USDT-SWAP"),
+        crate::replay::recorded_markets::assert_legacy_market_dir(
             "okx",
+            "okx/swap/events/MON-USDT-SWAP",
             "OKX.MONUSDTP",
             serde_json::json!({"category": "swap", "inst_id": "MON-USDT-SWAP"}),
-            serde_json::json!({}),
+            &["OKX.MONUSDT", "OKX_SWAP.MONUSDT"],
+            market_dir,
         );
-        assert_eq!(
-            market_dir(&root, &InstrumentId::from("OKX.MONUSDTP")).unwrap(),
-            root.join("okx/swap/events/MON-USDT-SWAP")
-        );
-        for other in ["OKX.MONUSDT", "OKX_SWAP.MONUSDT"] {
-            assert!(market_dir(&root, &InstrumentId::from(other)).is_err());
-        }
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

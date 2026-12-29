@@ -127,7 +127,20 @@ impl OrderUnits {
         if !value.is_finite() || value < 0.0 {
             return Err(format!("invalid price {text:?}"));
         }
-        Ok((value / self.price_step.value()).round() as u64)
+        Ok(self.price_to_ticks(value))
+    }
+
+    /// A price of `ticks` counted in the ticks of `from`, counted in these.
+    /// `None` if the price is not on this grid.
+    pub(crate) fn convert_ticks(&self, ticks: u64, from: &Self) -> Option<u64> {
+        let price = ticks as f64 * from.price_step.value();
+        self.format_price(price).ok()?;
+        Some(self.price_to_ticks(price))
+    }
+
+    /// The nearest tick to a price.
+    pub(crate) fn price_to_ticks(&self, price: f64) -> u64 {
+        (price / self.price_step.value()).round() as u64
     }
 
     /// Convert a decimal quantity string from Binance into integer steps.
@@ -239,6 +252,15 @@ mod tests {
         ));
         assert_eq!(units.format_quantity(10.0).unwrap(), (10, "10".to_owned()));
         assert_eq!(units.signed_qty_to_string(-10), "-10");
+    }
+
+    #[test]
+    fn a_price_is_recounted_in_new_ticks_only_if_it_lies_on_them() {
+        let units = |tick| OrderUnits::from_definition(&def(tick, "1", None, None)).unwrap();
+        let (coarse, fine) = (units("0.1"), units("0.01"));
+        assert_eq!(fine.convert_ticks(804_722, &coarse), Some(8_047_220));
+        assert_eq!(coarse.convert_ticks(8_047_220, &fine), Some(804_722));
+        assert_eq!(coarse.convert_ticks(8_047_229, &fine), None);
     }
 
     #[test]

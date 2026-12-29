@@ -29,10 +29,14 @@ fn error(event: &str, code: &str) -> Value {
 
 impl Split {
     fn start(change: impl FnOnce(&mut Config, &mut Timing)) -> Self {
+        Self::with(|config, timing, _| change(config, timing))
+    }
+
+    fn with(change: impl FnOnce(&mut Config, &mut Timing, &mut RecoveryLimits)) -> Self {
         let fake = Fake::start(|_| {});
-        let live = Live::start(&fake, |config, timing| {
+        let live = Live::with(&fake, |config, timing, limits| {
             split(config, timing);
-            change(config, timing);
+            change(config, timing, limits);
         });
         let mut live = live.unwrap();
         live.place("warm");
@@ -112,10 +116,13 @@ impl Split {
         for n in 0.. {
             let id = format!("{id}{n}");
             self.submit(&id, Side::Buy, false);
-            let (accepted, refused) = (format!("{id} accepted"), format!("{id} rejected NotSent"));
+            let accepted = format!("{id} accepted");
+            // Not sent while its connection is down, or refused by a session
+            // that is recovering (`live_session::reject_command_during_recovery`).
+            let refused = ["NotSent", "Reconnecting"].map(|why| format!("{id} rejected {why}"));
             until("an answer", || {
                 self.poll();
-                self.saw(&accepted) || self.saw(&refused)
+                self.saw(&accepted) || refused.iter().any(|refused| self.saw(refused))
             });
             if self.saw(&accepted) {
                 break;
@@ -135,6 +142,29 @@ impl Split {
 
     fn saw(&self, event: &str) -> bool {
         self.live.seen.iter().any(|seen| seen == event)
+    }
+
+    /// Write a reduce-only order `r` on the urgent connection, unanswered, and
+    /// lose that connection; the others trade on without recovering.
+    fn lose_a_reduce_only_placement(&mut self) {
+        let urgent = self.urgent;
+        self.fake.state().mute.push((urgent, "place-order"));
+        self.submit("r", Side::Sell, true);
+        self.fake
+            .wait("the order", |state| state.sent(urgent, "place-order") == 1);
+        self.fake.close(urgent);
+        self.fake.wait_conns(4);
+        self.place_once_back("meanwhile");
+        assert_eq!(self.recoveries(), 0);
+    }
+
+    /// How many reduce-only placements Bitget was sent.
+    fn reduce_only_placements(&self) -> usize {
+        let state = self.fake.state();
+        let placed = state.frames.iter().filter(|(_, name, _)| name == "place-order");
+        placed
+            .filter(|(_, _, frame)| frame["args"][0]["reduceOnly"] == "yes")
+            .count()
     }
 
     /// How often the whole session recovered: only that cancels everything on
@@ -593,37 +623,55 @@ fn trading_connections_that_stay_down_recover_the_session() {
 }
 
 /// A reduce-only order written just before its connection is lost, which never
-/// reached Bitget: it is not sent again, and once Bitget has had its five
-/// seconds to know it, recovery says it was not placed. All three connections
-/// are new after that.
+/// reached Bitget: it is not sent again, and that Bitget does not know it, also
+/// after its five seconds, does not say it was never placed. Recovery ends on
+/// its deadline, and the switch stays armed for an order that may yet rest.
 #[test]
 fn a_placement_lost_with_its_connection_is_never_sent_twice() {
-    let mut s = Split::start(|_, _| {});
-    s.fake.state().mute.push((s.urgent, "place-order"));
-    s.submit("r", Side::Sell, true);
-    let urgent = s.urgent;
+    let mut s = Split::with(|_, _, limits| limits.settle = ms(6_000));
+    s.lose_a_reduce_only_placement();
     s.fake
-        .wait("the order", |state| state.sent(urgent, "place-order") == 1);
-    s.fake.close(s.urgent);
-    s.fake.wait_conns(4);
-    s.place_once_back("meanwhile");
-    assert_eq!(s.recoveries(), 0);
-    s.live.wait("r rejected NotSent");
-    assert_eq!(s.recoveries(), 1);
-    let reduce_only = |state: &State| {
-        let frames = state.frames.iter();
-        let placed = frames.filter(|(_, name, _)| name == "place-order");
-        placed
-            .filter(|(_, _, frame)| frame["args"][0]["reduceOnly"] == "yes")
-            .count()
+        .wait("a recovery", |state| state.called(CANCEL_ALL) == 1);
+    s.live.fails("recovery deadline exceeded");
+    assert_eq!(s.live.fatal().fatal_kind(), FatalKind::Transport);
+    s.poll();
+    let told = s.live.seen.iter().filter(|seen| seen.starts_with("r "));
+    assert_eq!(told.collect::<Vec<_>>(), [""; 0]);
+    assert_eq!(s.reduce_only_placements(), 1);
+    let fake = s.fake;
+    drop(s.live);
+    let countdowns = fake.calls(COUNTDOWN);
+    assert!(countdowns.iter().all(|call| call["countdown"] != "0"));
+}
+
+/// The same order, which Bitget says during that recovery it had after all and
+/// has cancelled: recovery ends with all three connections new, having refused
+/// what it was asked meanwhile, and they take orders again.
+#[test]
+fn a_lost_placement_found_cancelled_recovers_all_three_connections() {
+    let mut s = Split::start(|_, _| {});
+    s.lose_a_reduce_only_placement();
+    s.fake
+        .wait("a recovery", |state| state.called(CANCEL_ALL) == 1);
+    s.submit("early", Side::Buy, false);
+    s.live.wait("early rejected Reconnecting");
+    let lost = {
+        let state = s.fake.state();
+        let mut frames = state.frames.iter();
+        let placed = frames.find(|(_, _, frame)| frame["args"][0]["reduceOnly"] == "yes");
+        placed.unwrap().2["args"][0]["clientOid"].clone()
     };
-    assert_eq!(reduce_only(&s.fake.state()), 1);
+    let row = order(lost.as_str().unwrap(), "cancelled", "0", 1);
+    s.fake.state().orders.push(row);
+    s.live.wait("r expired");
+    assert!(!s.saw("r rejected NotSent"));
     s.fake.wait_conns(7);
     // Not before recovery is over, which refuses all it is asked.
     s.place_once_back("recovered");
+    assert_eq!(s.reduce_only_placements(), 1);
     s.submit("r2", Side::Sell, true);
     s.live.wait("r2 accepted");
-    assert_eq!(s.conns(), 7);
+    assert_eq!((s.conns(), s.recoveries()), (7, 1));
     s.live.healthy();
 }
 

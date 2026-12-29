@@ -14,7 +14,7 @@ use monte_config::SignalConfig;
 use monte_core::SignalId;
 
 use crate::{
-    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, required_id,
+    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, ValueType, required_id,
 };
 
 #[derive(Clone, Debug)]
@@ -39,6 +39,10 @@ impl Signal for NowSignal {
 
     fn on_now_changed(&mut self, ctx: &SignalContext) -> SignalUpdate {
         self.set_value_and_validity(Some(SignalValue::Integer(i128::from(ctx.now_ns()))))
+    }
+
+    fn value_type(&self, _ctx: &SignalContext) -> ValueType {
+        ValueType::Integer
     }
 
     fn value(&self) -> SignalValue {

@@ -2,15 +2,16 @@ use crate::background_avro_writer::BackgroundAvroWriter;
 use crate::config_refresh::{recv_refresh, spawn_config_watcher};
 use crate::level_events::{ArchivedTradeSide, Level, LevelChange, LevelPayload, TradeExtra};
 use crate::live_publish::{
-    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
+    BestEffortNatsPublisher, BookSource, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
 use crate::okx_book_merger::{IncrementalBookSeq, MergeOutcome, OkxBookMerger, SeqCheck};
 use crate::recorded_instruments::{RECORDED_INSTRUMENTS_ENV, load_recorded};
+use crate::recorder_output;
 use crate::recorder_common::{
     AvroCodecChoice, ShutdownSignal, WsLevel, env_var_any, initial_lookback_env,
-    market_data_root_env, now_timestamp_ns, optional_long_value, parse_decimal_f64,
-    parse_segment_duration_env, raw_field, raw_str, rest_client, run_seconds_env,
-    timestamp_ms_to_ns,
+    market_data_root_env, now_timestamp_ns, optional_bool_value, optional_long_value,
+    parse_decimal_f64, parse_segment_duration_env, raw_field, raw_str, rest_client,
+    run_seconds_env, timestamp_ms_to_ns,
 };
 use crate::recorder_websocket::{
     DEFAULT_SILENCE_LIMIT, ReadyFrames, ReceiveClock, RecorderWebSocket, connect_websocket,
@@ -570,29 +571,17 @@ impl CategoryApp {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     /// Publishes every market's gathered live envelope, then queues the
     /// archive rows held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
@@ -655,9 +644,15 @@ impl CategoryApp {
             let ts_ms = parse_i64_str(&book.timestamp_ms)?;
             let timestamp_ns = timestamp_ms_to_ns(VENUE, ts_ms)?;
             let source_sequence = json_i64(book.sequence_id.as_ref());
+            let prev_sequence = json_i64(book.prev_sequence_id.as_ref());
             // Unlike trades, book snapshots and updates are not dropped as
             // older than the lookback: a consumer applies each update to the
             // book the records before it built.
+            let mut source = Some(BookSource {
+                source_channel: book_channel_name(channel),
+                previous_final_update_id: prev_sequence,
+                ..Default::default()
+            });
             let (payload, event_source_sequence) = match market.book_state {
                 BookState::Merged(ref mut merger) => {
                     let outcome = if channel == BBO_CHANNEL {
@@ -667,7 +662,6 @@ impl CategoryApp {
                     } else {
                         let bids = levels_from_ws(book.bids, "book bid")?;
                         let asks = levels_from_ws(book.asks, "book ask")?;
-                        let prev_sequence = json_i64(book.prev_sequence_id.as_ref());
                         match message.action.as_deref().unwrap_or("snapshot") {
                             "snapshot" => {
                                 self.resubscribe_books.retain(|id| id != &inst_id);
@@ -698,6 +692,7 @@ impl CategoryApp {
                             (OkxPayload::L2Update { changes }, source_sequence)
                         }
                         MergeOutcome::SequenceGap { expected, got } => {
+                            source = None;
                             market.consecutive_gaps += 1;
                             if market.consecutive_gaps >= MAX_CONSECUTIVE_GAPS {
                                 bail!(
@@ -724,7 +719,6 @@ impl CategoryApp {
                     }
                 }
                 BookState::Incremental(ref mut seq) => {
-                    let prev_sequence = json_i64(book.prev_sequence_id.as_ref());
                     match message.action.as_deref().unwrap_or("snapshot") {
                         "snapshot" => {
                             self.resubscribe_books.retain(|id| id != &inst_id);
@@ -741,6 +735,7 @@ impl CategoryApp {
                             }
                             SeqCheck::DropUnseeded => continue,
                             SeqCheck::Gap { expected, got } => {
+                                source = None;
                                 market.consecutive_gaps += 1;
                                 if market.consecutive_gaps >= MAX_CONSECUTIVE_GAPS {
                                     bail!(
@@ -780,6 +775,7 @@ impl CategoryApp {
                 inst_id,
                 symbol: market.config.symbol.clone(),
                 source_sequence: event_source_sequence,
+                source,
                 payload,
             })?;
         }
@@ -805,6 +801,7 @@ impl CategoryApp {
                 inst_id,
                 symbol: market.config.symbol.clone(),
                 source_sequence: None,
+                source: None,
                 payload: OkxPayload::Trade {
                     side: side_from_okx_code(&trade.side)?,
                     price: parse_decimal_f64(VENUE, &trade.price, "trade price")?,
@@ -812,6 +809,7 @@ impl CategoryApp {
                     trade_id: trade.trade_id,
                     extra: OkxTradeExtra {
                         count: trade.count.as_deref().map(parse_i64_str).transpose()?,
+                        rpi: trade.source.map(|source| source == "1"),
                     },
                 },
             })?;
@@ -980,11 +978,12 @@ impl MarketRuntime {
             event.received_timestamp_ns,
             venue_ts,
         );
-        self.live.add(
+        self.live.add_with_book_source(
             event.timestamp_ns,
             event.received_timestamp_ns,
             event.source_sequence,
             updates,
+            event.source,
         )
     }
 }
@@ -1174,11 +1173,14 @@ fn parse_book_channel(value: &str) -> Result<String> {
     }
 }
 
+fn book_channel_name(channel: &str) -> Option<&'static str> {
+    ["books", "books5", "bbo-tbt", "books50-l2-tbt", "books-l2-tbt"]
+        .into_iter()
+        .find(|name| *name == channel)
+}
+
 fn is_book_channel(channel: &str) -> bool {
-    matches!(
-        channel,
-        "books" | "books5" | "bbo-tbt" | "books50-l2-tbt" | "books-l2-tbt"
-    )
+    book_channel_name(channel).is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1219,6 +1221,7 @@ struct OkxEvent {
     inst_id: String,
     symbol: String,
     source_sequence: Option<i64>,
+    source: Option<BookSource>,
     payload: OkxPayload,
 }
 
@@ -1232,6 +1235,16 @@ impl OkxEvent {
             (
                 "sourceSequence".to_string(),
                 optional_long_value(self.source_sequence),
+            ),
+            (
+                "previousFinalUpdateId".to_string(),
+                optional_long_value(self.source.and_then(|s| s.previous_final_update_id)),
+            ),
+            (
+                "sourceChannel".to_string(),
+                crate::recorder_common::optional_string_value(
+                    self.source.and_then(|s| s.source_channel).map(str::to_owned),
+                ),
             ),
             ("timestampNs".to_string(), Value::Long(self.timestamp_ns)),
             (
@@ -1254,11 +1267,15 @@ type OkxPayload = LevelPayload<OkxTradeExtra>;
 #[derive(Clone)]
 struct OkxTradeExtra {
     count: Option<i64>,
+    rpi: Option<bool>,
 }
 
 impl TradeExtra for OkxTradeExtra {
     fn avro_fields(self) -> Vec<(String, Value)> {
-        vec![("count".to_string(), optional_long_value(self.count))]
+        vec![
+            ("count".to_string(), optional_long_value(self.count)),
+            ("rpi".to_string(), optional_bool_value(self.rpi)),
+        ]
     }
 
     fn live_public_trade(
@@ -1269,6 +1286,7 @@ impl TradeExtra for OkxTradeExtra {
             monte_feed::OkxTradeUpdate {
                 trade_update: trade,
                 count: self.count.and_then(|c| u32::try_from(c).ok()),
+                rpi: self.rpi,
             },
         ))
     }
@@ -1343,6 +1361,8 @@ struct WsTrade {
     timestamp_ms: String,
     #[serde(default)]
     count: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
 }
 
 /// One background rotating writer for a OKX market.
@@ -1583,6 +1603,7 @@ mod tests {
             inst_id: "MON-USDT-SWAP".to_string(),
             symbol: "MONUSDT".to_string(),
             source_sequence: Some(12345),
+            source: None,
             payload: OkxPayload::L2Update {
                 changes: vec![LevelChange {
                     side: Side::Sell,
@@ -1633,27 +1654,10 @@ mod tests {
                 inst_id: "MON-USDT-SWAP".to_string(),
                 symbol: "MONUSDT".to_string(),
                 source_sequence: Some(42),
+                source: None,
                 payload: OkxPayload::Snapshot {
-                    bids: vec![
-                        Level {
-                            price: 100.0,
-                            size: 2.0,
-                        },
-                        Level {
-                            price: 99.5,
-                            size: 0.25,
-                        },
-                    ],
-                    asks: vec![
-                        Level {
-                            price: 100.0,
-                            size: 2.0,
-                        },
-                        Level {
-                            price: 99.5,
-                            size: 0.25,
-                        },
-                    ],
+                    bids: crate::test_env::sample_levels(),
+                    asks: crate::test_env::sample_levels(),
                 },
             },
             OkxEvent {
@@ -1663,19 +1667,9 @@ mod tests {
                 inst_id: "MON-USDT-SWAP".to_string(),
                 symbol: "MONUSDT".to_string(),
                 source_sequence: Some(42),
+                source: None,
                 payload: OkxPayload::L2Update {
-                    changes: vec![
-                        LevelChange {
-                            side: Side::Buy,
-                            price: 100.0,
-                            size: 0.0,
-                        },
-                        LevelChange {
-                            side: Side::Sell,
-                            price: 101.0,
-                            size: 3.5,
-                        },
-                    ],
+                    changes: crate::test_env::sample_level_changes(),
                 },
             },
             OkxEvent {
@@ -1685,12 +1679,16 @@ mod tests {
                 inst_id: "MON-USDT-SWAP".to_string(),
                 symbol: "MONUSDT".to_string(),
                 source_sequence: Some(42),
+                source: None,
                 payload: OkxPayload::Trade {
                     side: Side::Sell,
                     price: 100.5,
                     size: 1.5,
                     trade_id: "t1".to_string(),
-                    extra: OkxTradeExtra { count: Some(3) },
+                    extra: OkxTradeExtra {
+                        count: Some(3),
+                        rpi: None,
+                    },
                 },
             },
         ]
@@ -1698,11 +1696,11 @@ mod tests {
 
     #[test]
     fn recorded_events_match_the_schema() {
-        let schema = Schema::parse_str(include_str!("../schemas/okx_market_event.avsc")).unwrap();
-        for (sequence_number, event) in sample_events().into_iter().enumerate() {
-            let value = event.to_avro(sequence_number as i64);
-            assert!(value.validate(&schema), "{value:?}");
-        }
+        crate::test_env::assert_event_schema(
+            include_str!("../schemas/okx_market_event.avsc"),
+            sample_events(),
+            OkxEvent::to_avro,
+        );
     }
 
     #[test]

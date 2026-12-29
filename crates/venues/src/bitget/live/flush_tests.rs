@@ -8,7 +8,7 @@ use crate::bitget::order_tests::{INSTRUMENT, SYMBOL, brief, order, push};
 use futures_util::StreamExt;
 use monte_core::{ActorId, OrderType, Side, TimeInForce};
 use monte_execution::{
-    CancelOrderRequest, ExecutionVenue, ReplaceOrderRequest, SubmitOrderRequest,
+    CancelOrderRequest, ExecutionVenue, FatalKind, ReplaceOrderRequest, SubmitOrderRequest,
 };
 use std::os::fd::AsRawFd;
 use tokio::net::{TcpListener, TcpStream};
@@ -265,8 +265,9 @@ fn a_long_queue_leaves_sixteen_frames_a_write() {
 }
 
 /// A failed write leaves its whole batch in doubt, in flight and not timed as
-/// sent, and what was not taken yet queued. Recovery then answers every order:
-/// the strategy hears once of each.
+/// sent, and what was not taken yet queued. Recovery refuses the orders never
+/// taken. Those in doubt it leaves undecided, also once Bitget has had its five
+/// seconds to know them, and ends on its deadline.
 #[test]
 fn a_failed_write_leaves_its_batch_in_doubt_and_the_rest_unsent() {
     let mut venue = with_session(async |session, mut venue| {
@@ -281,12 +282,16 @@ fn a_failed_write_leaves_its_batch_in_doubt_and_the_rest_unsent() {
         assert!(session.orders.has_unconfirmed_placement());
         venue.ends_silent().await;
 
-        session
-            .recover("the write failed".to_owned())
-            .await
-            .unwrap();
+        session.limits.settle = Duration::from_secs(6);
+        let end = session.recover("the write failed".to_owned()).await;
+        let Err(SessionEnd::Fatal { error, .. }) = end else {
+            panic!("recovery came to {end:?}");
+        };
+        assert_eq!(error.fatal_kind(), FatalKind::Transport);
+        assert!(error.to_string().contains("recovery deadline exceeded"));
         assert_eq!((session.in_flight(), session.unsent()), (0, 0));
-        assert!(!session.orders.has_open_orders());
+        assert_eq!(session.orders.written_orders().count(), 16);
+        assert!(session.orders.has_unconfirmed_placement());
     });
     let mut timed = venue.poll_action_lifecycle_timestamps();
     let (in_doubt, unsent) = timed.split_at_mut(16);
@@ -298,10 +303,9 @@ fn a_failed_write_leaves_its_batch_in_doubt_and_the_rest_unsent() {
     assert!(unsent.iter().all(|t| t.timing.send_start_ts.is_none()));
     let mut events = events(&mut venue);
     events.sort();
-    let mut refused: Vec<_> = (0..20)
+    let refused: Vec<_> = (16..20)
         .map(|id| format!("o{id} rejected NotSent"))
         .collect();
-    refused.sort();
     assert_eq!(events, refused);
 }
 

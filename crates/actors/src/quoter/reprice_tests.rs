@@ -327,6 +327,7 @@ fn resting(side: Side, price: f64, remaining_quantity: f64) -> RestingOrder {
 fn intents(quoter: &Quoter, order: &RestingOrder) -> Vec<OrderIntent> {
     let instrument = quoter.params.instrument.clone();
     let context = ActorContext {
+        edge_signal: None,
         instrument_position: 0.0,
         net_exposure: None,
         effective_position: 0.0,
@@ -354,7 +355,7 @@ fn intents(quoter: &Quoter, order: &RestingOrder) -> Vec<OrderIntent> {
         side_submits_muted: [false, false],
     };
     let mut intents = Vec::new();
-    quoter.quote_side(&context, order.side, 2.0, &mut intents);
+    quoter.quote_side(&context, order.side, 2.0, 2.0, &mut intents);
     intents
 }
 

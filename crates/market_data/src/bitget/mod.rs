@@ -19,6 +19,7 @@
 //! Trades missed while disconnected or stopped are fetched later over REST,
 //! into a dataset of their own (see [`trade_backfill`]).
 
+pub(crate) mod book;
 mod config;
 #[cfg(test)]
 mod lane_tests;
@@ -47,7 +48,7 @@ use crate::merged_book::{DepthSpec, MergedBook, MergedUpdate};
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
 use crate::recorder_common::{
     IMAGE_TICK, ShutdownSignal, next_image_ns, now_timestamp_ns, optional_long_value,
-    periodic_images_enabled,
+    optional_string_value, periodic_images_enabled,
 };
 use crate::recorder_lanes::{Lane, LaneEvent, limit_write, next_event, stopped, unless_stopped};
 use crate::recorder_websocket::{Handled, skip_interval};
@@ -59,7 +60,9 @@ use dotenvy::dotenv;
 use futures_util::{Sink, SinkExt, future::try_join_all};
 use monte_feed::BookContent;
 use monte_venues::bitget::{self, Category};
-use parse::{BitgetPayload, BookUpdate, ParsedMessage, ParsedTrade, parse_message};
+use parse::{
+    BitgetPayload, BitgetTradeExtra, BookUpdate, ParsedMessage, ParsedTrade, parse_message,
+};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -906,7 +909,8 @@ impl CategoryApp {
     ) -> Result<()> {
         let mut gaps = Vec::new();
         let mut paused = Vec::new();
-        for trade in trades {
+        // Bitget sends the newest trade first.
+        for trade in trades.into_iter().rev() {
             if trade.timestamp_ns < self.min_event_timestamp_ns {
                 continue;
             }
@@ -926,7 +930,12 @@ impl CategoryApp {
                 price: trade.price,
                 size: trade.size,
                 trade_id: trade.trade_id,
-                extra: (),
+                extra: BitgetTradeExtra {
+                    // Archived oldest first, as these rows always were, so
+                    // replay has no batch to turn round.
+                    batch_start: false,
+                    rpi: trade.rpi,
+                },
             };
             if market.withholds_live_trades() {
                 if !std::mem::replace(&mut market.live_trades_paused, true) {
@@ -1269,8 +1278,17 @@ impl MarketRuntime {
         content: Option<BookContent>,
     ) -> Result<()> {
         // A trade's `timestamp_ns` is the time Bitget matched it.
-        let updates =
-            payload.live_updates_at(ArchivedTradeSide::Aggressor, Some(venue_ms(timestamp_ns)));
+        // A Retail Price Improvement trade names its kind, as replay does.
+        let updates = if payload.is_rpi_trade() {
+            payload.live_updates_for(
+                ArchivedTradeSide::Aggressor,
+                self.live.instrument_id(),
+                live_received_timestamp_ns,
+                crate::replay::venue_time(timestamp_ns, live_received_timestamp_ns),
+            )
+        } else {
+            payload.live_updates_at(ArchivedTradeSide::Aggressor, Some(venue_ms(timestamp_ns)))
+        };
         let sequence_number = self.live.add_row(
             live_timestamp_ns,
             live_received_timestamp_ns,
@@ -1314,6 +1332,13 @@ impl MarketRuntime {
                     "sourceSequence".to_string(),
                     optional_long_value(source_sequence),
                 ),
+                // Of raw depth rows only: these depths are merged already.
+                (
+                    "previousFinalUpdateId".to_string(),
+                    optional_long_value(None),
+                ),
+                ("bookMode".to_string(), optional_string_value(None)),
+                ("sourceChannel".to_string(), optional_string_value(None)),
                 (
                     "eventTimestampNs".to_string(),
                     optional_long_value(event_timestamp_ns),

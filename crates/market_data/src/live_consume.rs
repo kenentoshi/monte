@@ -15,6 +15,7 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod bitget;
 mod canonical;
 #[cfg(test)]
 mod canonical_tests;
@@ -32,6 +33,7 @@ mod row_times_tests;
 mod scratch_fast;
 #[cfg(test)]
 mod scratch_fast_tests;
+pub mod subjects;
 mod wire;
 pub use permissions::{PermissionDenials, PermissionsViolation};
 #[cfg(feature = "profiling")]
@@ -39,6 +41,10 @@ pub use scratch_fast::counts::{WireUpdateBufferCounts, wire_update_buffer_counts
 pub(crate) use row_times::{DEPTH_INVALIDATION, FULL_SNAPSHOT, SYNTHETIC_IMAGE};
 pub use row_times::trade_ts_misaligned_total;
 use row_times::RowTimes;
+pub use subjects::{
+    FeedSubjectOverride, ResolvedSubjects, SubjectCheckPolicy, check_configured_subjects,
+    default_subject_for_instrument, resolve_subjects,
+};
 use wire::{FlatLevel, FlatUpdate, OnePassUpdate, WireEnvelope, WireUpdate};
 
 /// How long the rest of a message may take once its `MSG` line has been read.
@@ -64,6 +70,12 @@ pub struct ParsedEnvelope {
     pub packet: Option<MarketDataPacket>,
 }
 
+impl ParsedEnvelope {
+    pub fn as_feed_health_ref(&self) -> monte_engine::live_feed_health::FeedEnvelopeRef<'_> {
+        self.meta.as_feed_health_ref()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EnvelopeMeta {
     pub feed_id: String,
@@ -71,12 +83,48 @@ pub struct EnvelopeMeta {
     pub instrument: InstrumentId,
     pub channel: String,
     pub market_type: Option<String>,
+    /// Exchange sequence on the wire envelope, independent of publisher sequencing.
+    pub source_sequence: Option<u64>,
     pub publisher_sequence: Option<u64>,
     pub publisher_session_id: Option<String>,
     pub event_ts_ns: Option<u64>,
     pub received_ts_ns: Option<u64>,
     pub normalized_ts_ns: Option<u64>,
     pub published_ts_ns: Option<u64>,
+}
+
+impl EnvelopeMeta {
+    pub fn as_feed_health_ref(&self) -> monte_engine::live_feed_health::FeedEnvelopeRef<'_> {
+        monte_engine::live_feed_health::FeedEnvelopeRef {
+            instrument: &self.instrument,
+            publisher_sequence: self.publisher_sequence,
+            publisher_session_id: self.publisher_session_id.as_deref(),
+            event_ts_ns: self.event_ts_ns,
+        }
+    }
+
+    /// Use the canonical instrument prefix for both live triggers and archive
+    /// partitions. The wire exchange can still carry an older venue name.
+    pub(crate) fn canonical_exchange_and_symbol(&self) -> (String, &str) {
+        let instrument = self.instrument.as_str();
+        let (exchange, symbol) = instrument
+            .split_once('.')
+            .filter(|(exchange, symbol)| !exchange.is_empty() && !symbol.is_empty())
+            .unwrap_or((self.exchange.as_str(), instrument));
+        (exchange.to_ascii_uppercase(), symbol)
+    }
+
+    /// Build the identity shared by actions from this envelope.
+    pub fn market_data_trigger(&self) -> monte_core::MarketDataTrigger {
+        monte_core::MarketDataTrigger {
+            exchange: self.canonical_exchange_and_symbol().0,
+            instrument: self.instrument.clone(),
+            channel: Some(self.channel.clone()),
+            publisher_session_id: self.publisher_session_id.clone(),
+            publisher_sequence: self.publisher_sequence,
+            source_sequence: self.source_sequence,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -791,8 +839,49 @@ pub fn market_data_subject_for_instrument(instrument: &InstrumentId, channel: &s
     }
 }
 
+/// One decoder per subscription loop. A feed's overlapping depths must
+/// survive between envelopes, without leaking into another consumer.
+#[derive(Default)]
+pub struct MarketDataParser {
+    bitget: std::collections::HashMap<(InstrumentId, String), bitget::Stream>,
+}
+
+impl MarketDataParser {
+    pub fn parse(&mut self, payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
+        scale_envelope(parse_stream(payload, Some(self))?)
+    }
+
+    pub(crate) fn parse_unscaled(&mut self, payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
+        validate_unscaled(parse_stream(payload, Some(self))?)
+    }
+}
+
+/// For independent envelopes. Use a persistent [MarketDataParser] for live streams.
 pub fn parse_market_data_envelope(payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
-    let Some(mut envelope) = parse_venue_envelope(payload)? else {
+    scale_envelope(parse_venue_envelope(payload)?)
+}
+
+/// A validated single Binance recorder image for feed health checks only.
+/// Contains one level per side. If the filter keeps this packet, decode the
+/// original payload with parse_market_data_envelope before applying it.
+pub fn recorder_image_preview(payload: &[u8]) -> Option<ParsedEnvelope> {
+    if payload.len() < 32 * 1024 {
+        return None;
+    }
+    let wire = canonical::preview(payload)?;
+    if wire.exchange.as_deref() != Some("BINANCE") || wire.received_ts_ns.is_none() {
+        return None;
+    }
+    let envelope = scale_envelope(venue_envelope(wire, None).ok()?).ok()??;
+    let packet = envelope.packet.as_ref()?;
+    (packet.instrument() == &envelope.meta.instrument
+        && packet.updates().len() == 1
+        && packet.updates()[0].is_recorder_book_snapshot())
+    .then_some(envelope)
+}
+
+fn scale_envelope(parsed: Option<ParsedEnvelope>) -> Result<Option<ParsedEnvelope>> {
+    let Some(mut envelope) = parsed else {
         return Ok(None);
     };
     if let Some(packet) = envelope.packet.take() {
@@ -806,10 +895,14 @@ pub fn parse_market_data_envelope(payload: &[u8]) -> Result<Option<ParsedEnvelop
 /// Parse a live envelope into normalized updates without applying consumer
 /// quantity scaling. Used by archivers so on-disk archives retain venue units
 /// and replay applies scaling exactly once.
+#[cfg(test)]
 pub(crate) fn parse_unscaled_market_data_envelope(
     payload: &[u8],
 ) -> Result<Option<ParsedEnvelope>> {
-    let envelope = parse_venue_envelope(payload)?;
+    validate_unscaled(parse_venue_envelope(payload)?)
+}
+
+fn validate_unscaled(envelope: Option<ParsedEnvelope>) -> Result<Option<ParsedEnvelope>> {
     if let Some(ParsedEnvelope { meta, packet: Some(packet) }) = &envelope {
         validate_archive_instrument(packet.updates(), &meta.instrument)?;
     }
@@ -847,11 +940,18 @@ fn required_header(value: Option<String>, name: &str) -> Result<String> {
 }
 
 fn parse_venue_envelope(payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
+    parse_stream(payload, None)
+}
+
+fn parse_stream(
+    payload: &[u8],
+    parser: Option<&mut MarketDataParser>,
+) -> Result<Option<ParsedEnvelope>> {
     // An exchange recorder's envelope is read by hand, nearly every other
     // envelope parses in one pass, and one that does neither, for any reason,
     // gets the parse that reads every shape and reports the error.
     if let Some(envelope) = canonical::parse_envelope(payload) {
-        return venue_envelope(envelope);
+        return venue_envelope(envelope, parser);
     }
     let envelope = match serde_json::from_slice::<WireEnvelope<Vec<OnePassUpdate>>>(payload) {
         Ok(envelope) => {
@@ -860,17 +960,23 @@ fn parse_venue_envelope(payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
         Err(_) => serde_json::from_slice(payload).context("invalid market data envelope")?,
     };
     canonical::report_unexpected_fallback(&envelope, payload);
-    venue_envelope(envelope)
+    venue_envelope(envelope, parser)
 }
 
 /// [`parse_venue_envelope`] without the one-pass parse, which must always
 /// give the same result.
 #[cfg(test)]
 fn parse_venue_envelope_in_two_passes(payload: &[u8]) -> Result<Option<ParsedEnvelope>> {
-    venue_envelope(serde_json::from_slice(payload).context("invalid market data envelope")?)
+    venue_envelope(
+        serde_json::from_slice(payload).context("invalid market data envelope")?,
+        None,
+    )
 }
 
-fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<ParsedEnvelope>> {
+fn venue_envelope(
+    envelope: WireEnvelope<Vec<WireUpdate>>,
+    parser: Option<&mut MarketDataParser>,
+) -> Result<Option<ParsedEnvelope>> {
     if envelope.is_heartbeat() {
         return Ok(None);
     }
@@ -890,7 +996,10 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
     // ordering in production and another in research: the recorder's receive
     // time, for an on-chain venue too, whose recorder also archives it on each
     // row (see `replay::receive_time`). Block time is the fallback.
-    let envelope_source_sequence = envelope.source.and_then(|source| source.source_sequence);
+    let envelope_source_sequence = envelope
+        .source
+        .as_ref()
+        .and_then(|source| source.source_sequence);
     // Match `replay::venue_time`: a recorder writes `received_ts_ns` as
     // `event_ts_ns` when the venue sent no timestamp (e.g. unseed snapshots).
     let venue_ts_ns = event_ts_ns.filter(|ts| Some(*ts) != received_ts_ns);
@@ -899,16 +1008,23 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
         .or(event_ts_ns)
         .or(published_ts_ns)
         .unwrap_or_else(|| unix_time_ms().saturating_mul(1_000_000));
-    let updates = envelope
+    let mut updates = envelope
         .updates
         .ok_or_else(|| anyhow!("market data envelope must contain an updates array"))?;
 
-    let meta = EnvelopeMeta {
+    // Strategies use the final normalized event's time, which can differ
+    // from the last raw row when the exchange sends newest first.
+    let instrument = instrument_id;
+    let ordered_ts_ns = order_raw_trade_batches(&instrument, &mut updates);
+    let event_ts_ns = ordered_ts_ns.or(event_ts_ns);
+    let normalized_ts_ns = ordered_ts_ns.or(normalized_ts_ns);
+    let mut meta = EnvelopeMeta {
         feed_id,
         exchange,
-        instrument: instrument_id,
+        instrument,
         channel,
         market_type: envelope.market_type,
+        source_sequence: envelope_source_sequence,
         publisher_sequence: envelope.publisher_sequence,
         publisher_session_id: envelope.publisher_session_id,
         event_ts_ns,
@@ -917,6 +1033,28 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
         published_ts_ns,
     };
 
+    if meta.exchange.eq_ignore_ascii_case("BITGET") {
+        let rows = envelope.source.map(|s| s.book_rows).unwrap_or_default();
+        if let Some(parser) = parser {
+            let stream = parser
+                .bitget
+                .entry((meta.instrument.clone(), meta.feed_id.clone()))
+                .or_default();
+            if stream.already_seen(&meta) {
+                return Ok(None);
+            }
+            if let Err(error) = stream.apply(&mut meta, timestamp_ns, rows, &mut updates) {
+                // A partially applied message is no longer a safe seed.
+                *stream = Default::default();
+                return Err(error);
+            }
+        } else {
+            ensure!(
+                !rows.iter().any(|r| r.book_mode.is_some()),
+                "Bitget depth rows require a persistent MarketDataParser"
+            );
+        }
+    }
     if updates.is_empty() {
         return Ok(Some(ParsedEnvelope { meta, packet: None }));
     }
@@ -947,18 +1085,68 @@ pub(crate) fn decode_wire_updates(
     timestamp_ns: Timestamp,
 ) -> Result<Vec<MarketDataUpdate>> {
     let exact_levels = instrument.as_str().starts_with("PENDLELOB.");
-    let updates = if let Some(updates) = canonical::parse_updates(updates_json.as_bytes(), exact_levels) {
-        updates
-    } else {
-        match serde_json::from_str::<Vec<OnePassUpdate>>(updates_json) {
-            Ok(updates) => updates.into_iter().map(|update| update.0).collect(),
-            Err(_) => serde_json::from_str::<Vec<WireUpdate>>(updates_json)
-                .context("invalid canonical wire updates JSON")?,
-        }
-    };
+    let mut updates =
+        if let Some(updates) = canonical::parse_updates(updates_json.as_bytes(), exact_levels) {
+            updates
+        } else {
+            match serde_json::from_str::<Vec<OnePassUpdate>>(updates_json) {
+                Ok(updates) => updates.into_iter().map(|update| update.0).collect(),
+                Err(_) => serde_json::from_str::<Vec<WireUpdate>>(updates_json)
+                    .context("invalid canonical wire updates JSON")?,
+            }
+        };
+    order_raw_trade_batches(instrument, &mut updates);
     let decoded = decode_wire_update_list(updates, instrument, timestamp_ns, None, None, &mut RowTimes::default())?;
     validate_archive_instrument(&decoded, instrument)?;
     Ok(decoded)
+}
+
+fn order_raw_trade_batches(instrument: &InstrumentId, updates: &mut [WireUpdate]) -> Option<u64> {
+    let source = SourceExchange::from_instrument(instrument);
+    if !crate::trade_order::uses_raw_batches(&source) {
+        return None;
+    }
+    // Only new publishers send a leading boundary and per-trade execution
+    // times. A book boundary or an already normalized archive is not a batch.
+    let mut last_ts = None;
+    for rows in updates
+        .split_mut(|row| matches!(row, WireUpdate::Flat(FlatUpdate::RowBoundary)))
+        .skip(1)
+    {
+        // Bitget sends its trades whole, each with its own venue time.
+        let count = rows
+            .iter()
+            .take_while(|row| match row {
+                WireUpdate::Flat(FlatUpdate::Trade { trade_ts_ns, .. }) => trade_ts_ns.is_some(),
+                WireUpdate::Update(update) => update.as_trade_update().is_some(),
+                _ => false,
+            })
+            .count();
+        fn key(row: &WireUpdate) -> (i64, Option<&crate::trade_order::TradeText>) {
+            match row {
+                WireUpdate::Flat(FlatUpdate::Trade {
+                    parsed_trade_id,
+                    trade_ts_ns: Some(ts),
+                    ..
+                }) => (*ts, parsed_trade_id.as_deref()),
+                WireUpdate::Update(update) => {
+                    let header = &update.header;
+                    let ts = header.venue_timestamp_ns.unwrap_or(header.timestamp_ns);
+                    (ts as i64, None)
+                }
+                _ => unreachable!("timed trade prefix"),
+            }
+        }
+        crate::trade_order::order_batch(&source, &mut rows[..count], key);
+        // Only Crypto.com needs its time inferred from the ordered prints.
+        // Bitget and Extended include filtered trades in the envelope time.
+        last_ts = if source == SourceExchange::Cdc && count == rows.len() {
+            rows.last().and_then(|row| u64::try_from(key(row).0).ok())
+        } else {
+            None
+        };
+    }
+    last_ts
 }
 
 fn decode_wire_update_list(
@@ -990,6 +1178,8 @@ fn decode_drained_updates(
     times: &mut RowTimes,
 ) -> Result<Vec<MarketDataUpdate>> {
     let source = SourceExchange::from_instrument(instrument);
+    let lighter = source == SourceExchange::Lighter;
+    let mut batch_start = 0;
     let seq_gated = source.trades_lead_the_book_by_sequence();
     let onchain = source.is_onchain();
     let out_len = decode_fast::output_len(updates.as_slice());
@@ -1031,16 +1221,31 @@ fn decode_drained_updates(
                 price,
                 quantity,
                 trade_id,
-                trade_id_core_seq,
+                parsed_trade_id,
+                trade_ts_ns,
             }) => {
+                // As `replay::venue_time`: a time equal to the receive time is
+                // a recorder's stand-in for one the venue did not send.
+                let header_ts_ns = trade_ts_ns
+                    .and_then(|ts| Timestamp::try_from(ts).ok())
+                    .filter(|ts| *ts != timestamp_ns);
+                // Only a trade without its own time has one in `trade_ts_ms`.
+                let match_ts_ns = match trade_ts_ns {
+                    Some(_) => header_ts_ns,
+                    None => times.next_trade(),
+                };
                 let mut u = MarketDataUpdate::trade_update(
                     instrument.clone(),
                     TradeUpdate::new(timestamp_ns, side, price, quantity)
-                        .with_venue_time(times.next_trade())
+                        .with_venue_time(match_ts_ns)
                         .with_trade_id(trade_id),
                 );
+                u.header.venue_timestamp_ns = header_ts_ns;
                 if seq_gated {
-                    u.header.source_sequence = trade_id_core_seq.or(envelope_source_sequence);
+                    u.header.source_sequence = parsed_trade_id
+                        .as_ref()
+                        .and_then(|id| crate::atlas::parse_trade_core_seq(id.as_str()))
+                        .or(envelope_source_sequence);
                     u.header.venue_timestamp_ns = venue_ts_ns;
                 }
                 (Some(u), Vec::new())
@@ -1111,6 +1316,12 @@ fn decode_drained_updates(
                 update.set_timestamp(timestamp_ns);
             }
         }
+        // A row boundary or a status marker leaves nothing here. Finish the
+        // message before it, whose end is about to be lost.
+        if lighter && single.is_none() && normalized.is_empty() {
+            order_lighter_trades(&mut parsed_updates[batch_start..]);
+            batch_start = parsed_updates.len();
+        }
         if let Some(update) = single {
             parsed_updates.push(update);
         }
@@ -1130,7 +1341,19 @@ fn decode_drained_updates(
     if let Some(out_len) = out_len {
         decode_fast::check_len("updates", parsed_updates.len(), out_len);
     }
+    if lighter {
+        order_lighter_trades(&mut parsed_updates[batch_start..]);
+    }
     Ok(parsed_updates)
+}
+
+pub(crate) fn order_lighter_trades(updates: &mut [MarketDataUpdate]) {
+    crate::level_events::order_lighter_trades(updates, |update| match &update.payload {
+        monte_feed::MarketDataUpdatePayload::PublicTrade(
+            monte_feed::PublicTradeUpdate::Lighter(trade),
+        ) => trade.trade_id,
+        _ => None,
+    });
 }
 
 fn flat_levels(levels: Vec<FlatLevel>) -> Vec<FeedBookLevel> {
@@ -2300,5 +2523,100 @@ mod tests {
             .as_scalar_update()
             .expect("expected scalar update");
         assert_eq!(scalar.value, None);
+    }
+
+    fn auth_server(
+        listener: std::net::TcpListener,
+        info: &'static str,
+        no_auth_user: bool,
+    ) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            writer.write_all(info.as_bytes()).unwrap();
+            let mut connect = String::new();
+            if reader.read_line(&mut connect).unwrap_or(0) == 0 {
+                return connect;
+            }
+            let anonymous = !connect.contains(r#""user""#) && !connect.contains("auth_token");
+            if connect.contains(r#""user":"bot","pass":"pw""#) || (anonymous && no_auth_user) {
+                writer.write_all(b"PONG\r\n").unwrap();
+            } else {
+                writer
+                    .write_all(b"-ERR 'Authorization Violation'\r\n")
+                    .unwrap();
+            }
+            let mut rest = String::new();
+            while reader.read_line(&mut rest).is_ok_and(|read| read > 0) {}
+            connect
+        })
+    }
+
+    const AUTH_INFO: &str = "INFO {\"auth_required\":true}\r\n";
+
+    fn fake_auth_server(
+        info: &'static str,
+        no_auth_user: bool,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        (host, auth_server(listener, info, no_auth_user))
+    }
+
+    #[test]
+    fn a_client_authenticates_with_the_credentials_in_its_url() {
+        let (host, server) = fake_auth_server(AUTH_INFO, false);
+        let addr =
+            crate::live_publish::nats_addr_from_url(&format!("nats://bot:pw@{host}")).unwrap();
+        NatsClient::connect(&addr, "test", &[]).unwrap();
+        let connect = server.join().unwrap();
+        assert!(connect.contains(r#""user":"bot","pass":"pw""#), "{connect}");
+    }
+
+    #[test]
+    fn wrong_credentials_fail_to_connect_without_printing_them() {
+        let (host, server) = fake_auth_server(AUTH_INFO, false);
+        let error = NatsClient::connect(&format!("bot:wrong-secret@{host}"), "t", &[])
+            .err()
+            .expect("rejected credentials fail the connect");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("rejected this client's authentication"),
+            "{message}"
+        );
+        assert!(!message.contains("wrong-secret"), "{message}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_requires_auth_fails_a_client_without_credentials() {
+        let (host, server) = fake_auth_server(AUTH_INFO, false);
+        let error = NatsClient::connect(&host, "t", &[])
+            .err()
+            .expect("no credentials fail the connect");
+        assert!(format!("{error:#}").contains("requires credentials"));
+        drop(error);
+        assert!(server.join().unwrap().starts_with("CONNECT "));
+    }
+
+    #[test]
+    fn a_no_auth_user_server_accepts_a_client_without_credentials() {
+        let (host, server) = fake_auth_server(AUTH_INFO, true);
+        NatsClient::connect(&host, "t", &[]).unwrap();
+        let connect = server.join().unwrap();
+        assert!(!connect.contains("pass"), "{connect}");
+    }
+
+    #[test]
+    fn a_server_that_requires_tls_gets_no_credentials() {
+        let (host, server) = fake_auth_server("INFO {\"tls_required\":true}\r\n", false);
+        let error = NatsClient::connect(&format!("bot:pw-secret@{host}"), "t", &[])
+            .err()
+            .expect("a TLS server is refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("requires TLS"), "{message}");
+        drop(error);
+        assert_eq!(server.join().unwrap(), "", "the client sent nothing");
     }
 }

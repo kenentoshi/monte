@@ -96,12 +96,13 @@ Options:
 | `binary_path` | Use a prebuilt `signal_sampling` binary or command. |
 | `book_depth` | Book levels recorded for every book. If omitted, traded books (instruments the strategy places orders on) get `traded_book_depth` (default 20) and reference books (other venues feeding cross-venue signals) get `reference_book_depth` (default 8). Traded books are those named by `traded_instruments`, else those in the simulation CSVs, else the first instrument. |
 | `actions_csv` | Overlay a strategy simulation's `actions.csv`. When neither `responses_csv` nor `fills_csv` is given, responses load from a sibling `responses.csv`, and fills from a sibling `fills.csv`, or failing that `responses.csv` (from runs before simulations wrote fills separately). |
-| `responses_csv` | Overlay a simulation's `responses.csv` (accepts and cancel accepts). |
+| `responses_csv` | Overlay all non-fill responses from a simulation's `responses.csv`, including rejections and expirations. |
 | `fills_csv` | Overlay a simulation's fills: a `fills.csv`, or a `responses.csv` with `fill` rows. Once `responses_csv` or `fills_csv` is given, only the files given are read, so a stale CSV beside `actions_csv` is never picked up. |
-| `source_from_cloud=True` | Fetch the required partitions from object storage first, using the same manifest and rclone-backed fetch path as the historical research tooling. |
+| `feed_settings` | Replay with a strategy's [per-instrument Feed settings](../concepts/strategies/config.md#feed-settings). The simulation helper below reads them from the run's strategy file. |
+| `source_from_cloud=True` | Fetch the required partitions from object storage first, using the same manifest and rclone-backed fetch path as the historical research tooling. With `archive_source: "external"` and no `archive_channel`, the viewer lists the remote catalog and selects the external `default` channel or the only external channel. If several channels exist without a default, set `archive_channel` explicitly. |
 | `remote` | rclone remote, for example `hetzner:your-bucket-name`. Defaults to `MARKET_DATA_RCLONE_REMOTE`, else a temporary rclone S3 config built from `MARKET_DATA_S3_*`. |
 | `colo` | Whose recordings to read, such as `fal`. Required with `source_from_cloud`. Without `market_data_root`, reads `/data/market_data/{colo}`. |
-| `catalog_root` | Local cache for fetched partition manifests. Defaults to `MARKET_DATA_CATALOG_ROOT`, else the colo's tree beside the market data's: `/data/monte-catalog/{colo}` for `/data/market_data/{colo}`. |
+| `catalog_root` | Local cache for fetched partition manifests. The viewer appends `/{colo}` to this directory or `MARKET_DATA_CATALOG_ROOT` unless it already ends in the selected colo. By default, `/data/market_data/{colo}` uses `/data/monte-catalog/{colo}`. |
 | `open_browser=False` | Print the URL without opening a browser. |
 | `block=False` | Return a `SignalViewerServer` instead of blocking. |
 
@@ -174,7 +175,7 @@ start stays the `init` time so stateful Signals warm up first:
 
 ```sh
 PYTHONPATH=src python3 scripts/signal_sampling/signal_viewer_sim.py kuru2_monusdc_20261204 \
-  --around-fill 44 --before 1s --after 250ms --port 8765
+  --around-fill 203 --before 1s --after 250ms --port 8765
 ```
 
 The viewer reads the simulation `actions.csv`, `responses.csv`, and

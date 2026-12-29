@@ -6,7 +6,7 @@ US equities market data on Cboe BZX (BATS) recorded via Databento under venue ID
 | --- | --- |
 | **Products & IDs** | US equities, namespaced by subscription: `BATS.DBMBP10.SPY`, `BATS.DBMBO.SPY` |
 | **Book** | 10-level images (`MBP-10`) or full L3 order-by-order (`MBO` + 1-minute snapshots); not depth-capped |
-| **Trades vs. book** | **No local trade cleaning** — the Engine does not apply trades to the book (`MBO` carries trades inline) |
+| **Trades vs. book** | **No local trade cleaning** — the Engine does not apply trades to the book (`MBO` carries trades inline). [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none. Cboe offers RPI orders on BYX and EDGX, not on this exchange (BZX) |
 | **Per-event updates** | **Yes** for `MBO` (full L3 order-by-order on `BATS.PITCH`; `Fill` archived only); **No** for `MBP-10` (top 10 levels + trades only). |
 | **Same-event correlation** | In archive: **yes** for `MBO` (`flags` preserves `F_LAST`, plus `sourceSequence` and `tsEventNs`); **partial** for `MBP-10` (`flags` dropped; `sourceSequence` and `tsEventNs` archived). Downstream (`MarketDataUpdate`): **no** (`flags` and `sourceSequence` are not exposed; packets group by `tsRecvNs`). |
 | **Venue time ⇒ distinct event** | **Yes** on `tsEventNs` (single Cboe BZX matching engine; excludes `F_SNAPSHOT` seed records). |
@@ -65,7 +65,6 @@ Live gateway-to-host delivery latency has not yet been benchmarked.
 - **One trade per message:** from `Trades` (`MBP-10`) or inline `Action::Trade` (`MBO`). `MBO` `Action::Fill` records are archived but ignored downstream because Databento already pairs each fill with a `Cancel` for book removal and a `Trade` for the execution print.
 - **Publishers:** `BATS.PITCH` has a single publisher (publisher 5, Cboe BZX Depth), so `trade_publishers` is empty in `crates/venues/src/databento.rs` and the instrument carries every trade.
 - **Side inference:** prints with side `N` (unattributed or hidden executions) are archived raw; live and replay infer `Buy`/`Sell` from the current BBO, falling back to the tick rule (whether the print price moved up or down from the prior trade). Prints without positive price and size are dropped (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
-- **Simulation:** no queue model or trading adapter is wired in (`QueueModel::for_instrument` returns none for `SourceExchange::Other` and `SourceExchange::DatabentoMbo`).
 
 ### Clock and latency
 
@@ -80,6 +79,12 @@ Live gateway-to-host delivery latency has not yet been benchmarked.
 - **Backfill fills gaps:** any recorder downtime can be backfilled from Databento's historical API (see [Backfill](#backfill)).
 - **Unresolved symbols:** the live recorder exits with an error if any configured symbol fails to map within 60 s.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). The simulator
+has no queue model for this feed. Recorded order priority alone does not enable
+simulated fills. The feed can still drive Signals in strategy simulation.
 
 ## Recording and Development
 

@@ -194,6 +194,9 @@ impl SharedState {
         state.status.connection = "connected".to_owned();
         state.status.message = "receiving market data".to_owned();
         state.status.updated_unix_ms = unix_time_ms();
+        for instrument in update.cleared_books {
+            state.books.remove(&instrument);
+        }
         for book in update.books {
             state.books.insert(book.instrument.clone(), book);
         }
@@ -513,6 +516,10 @@ pub(crate) struct ViewerStrategy {
     pub(crate) gas_spent_mon: Option<f64>,
     #[serde(default)]
     pub(crate) markouts: Vec<ViewerStrategyMarkout>,
+    /// Instrument to the signal its positions and markouts are marked to.
+    /// Empty from a bot that predates reporting it.
+    #[serde(default)]
+    pub(crate) pnl_mark_signals: BTreeMap<String, String>,
     /// A publisher that predates feed validity reports nothing here, and a
     /// strategy it runs is not being held back, so the default is valid.
     #[serde(default = "feeds_valid_default")]
@@ -575,6 +582,7 @@ pub(crate) struct StrategyLogUpdate {
 pub(crate) struct AppliedEnvelope {
     pub(crate) feeds: Vec<ViewerFeed>,
     pub(crate) books: Vec<ViewerBook>,
+    pub(crate) cleared_books: Vec<String>,
     pub(crate) trades: Vec<LadderTrade>,
 }
 

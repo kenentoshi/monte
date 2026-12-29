@@ -36,6 +36,13 @@ impl RetiredOids {
             .get(&oid)
             .is_some_and(|&retired| wire.is_none_or(|wire| wire == retired))
     }
+
+    /// Whether `oid` ended here under a cloid other than `wire`.
+    pub(super) fn contradicts(&self, oid: u64, wire: Option<Cloid>) -> bool {
+        self.wires
+            .get(&oid)
+            .is_some_and(|&retired| wire.is_some_and(|wire| wire != retired))
+    }
 }
 
 #[cfg(test)]

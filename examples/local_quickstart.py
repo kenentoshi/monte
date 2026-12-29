@@ -48,6 +48,7 @@ from monte.signals import (
     Signal,
 )
 from monte.strategy import (
+    ConstantReceive,
     Quoter,
     SimulationCase,
     SimulationOutput,
@@ -88,7 +89,7 @@ def build_candidate_signals() -> tuple[Signal, OrderedDict[str, Signal]]:
             candidates[f"{venue_key}_midpoint"] = Midpoint(instrument)
         for qty in DEPTH_QUANTITIES:
             candidates[f"{venue_key}_pfs_{qty // 1000}k"] = PriceForSize(
-                instrument, target_qty=qty
+                instrument, target_qty=qty, max_depth_bps=200
             )
 
     return target_midpoint, candidates
@@ -343,8 +344,9 @@ def run_quickstart(out_dir: Path) -> dict[str, object]:
         end_ns=TEST_END_NS,
         simulator=SimulatorConfig(
             instrument=TRADED_INSTRUMENT,
-            submit_latency_to_md_ms=400,
-            cancel_latency_to_md_ms=400,
+            latency_model=ConstantReceive(
+                alo_submit_ms=400, non_alo_submit_ms=400, cancel_ms=400
+            ),
         ),
         instruments=[*REFERENCE_INSTRUMENTS.values(), TRADED_INSTRUMENT],
         tick_sizes={TRADED_INSTRUMENT: 0.000001},
@@ -398,7 +400,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Directory for generated samples, valuation.json, and simulation outputs.",
     )
     args = parser.parse_args(argv)
-    run_quickstart(args.out)
+    # Resolve here: simulation specs resolve relative paths against other
+    # directories (strategy_path against the spec's own directory, outputs
+    # against the repo root), so a relative --out would point elsewhere.
+    run_quickstart(args.out.resolve())
     return 0
 
 

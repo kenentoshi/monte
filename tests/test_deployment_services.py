@@ -177,7 +177,8 @@ class DeploymentServicesTests(unittest.TestCase):
             )
             self.assertIn("scripts/market_data/metadata_db.py export-manifests", manifest_script)
             self.assertIn("scripts/market_data/sync.py upload-manifests", manifest_script)
-            self.assertIn("MONTE_MANIFEST_DATE", manifest_script)
+            self.assertIn("DAYS=(--updated-days 7)", manifest_script)
+            self.assertIn('DAYS=(--date "$MONTE_MANIFEST_DATE")', manifest_script)
             self.assertEqual(manifest_script.count("--colo fal"), 2)
             self.assertNotIn("prefix", manifest_script)
             manifest_timer = (
@@ -629,16 +630,54 @@ class DeploymentServicesTests(unittest.TestCase):
                 {"instruments": [{"coin": "xyz:ANT"}, {"coin": "@107"}]},
             )
 
+    def test_two_stream_venues_limit_markets_per_connection(self) -> None:
+        def validate(venue, count):
+            config = DeploymentConfig.from_dict({
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [{
+                    "name": venue, "binary": f"{venue}_recorder",
+                    "instruments": [{"symbol": f"TEST{i}"} for i in range(count)],
+                }],
+            })
+            return validate_deployment(config, repo_root=".")
+
+        for venue, limit in (("aster", 100), ("bullet", 500), ("gum", 100)):
+            with self.subTest(venue=venue):
+                self.assertEqual(validate(venue, limit), [])
+                self.assertIn(f"{limit} markets", " ".join(validate(venue, limit + 1)))
+
+    def test_gum_markets_must_share_one_unit(self) -> None:
+        config = DeploymentConfig.from_dict({
+            "repo_path": "/srv/monte", "colo": "fal",
+            "recorders": [
+                {"name": f"gum-{symbol.lower()}", "binary": "gum_recorder",
+                 "instruments": [{"symbol": symbol}]}
+                for symbol in ("BTC", "ETH")
+            ],
+        })
+        errors = validate_deployment(config, repo_root=".")
+        self.assertEqual(
+            errors,
+            ["gum-btc and gum-eth both record GUM. Combine their instruments in one unit."],
+        )
+
     def test_resolving_recorders_take_their_venues_native_ids(self) -> None:
         for binary, valid, invalid in (
             ("cdc_recorder", {"instrument_name": "BTC_USD"}, {"instrument_name": ""}),
             ("coinbase_recorder", {"product_id": "MON-USD"}, {"product_id": 1}),
             ("kraken_recorder", {"pair": "BTC/USD"}, {"pair": ""}),
+            ("kraken_futures_recorder", {"pair": "PF_XBTUSD"}, {"pair": ""}),
             ("polymarket_recorder", {"token_id": "6356300951"}, {"token_id": ""}),
             ("upbit_recorder", {"market": "KRW-BTC"}, {"market": ""}),
+            ("edgex_recorder", {"contract_id": "30000001"}, {"contract_id": ""}),
             ("extended_recorder", {"market": "BTC-USD"}, {"market": ""}),
+            ("ondo_recorder", {"market": "BTC-USD.P"}, {"market": ""}),
+            ("aster_recorder", {"symbol": "BTCUSDT"}, {"symbol": ""}),
+            ("bullet_recorder", {"symbol": "BTC-USD"}, {"symbol": ""}),
+            ("gum_recorder", {"symbol": "BTC"}, {"symbol": ""}),
             ("qfex_recorder", {"symbol": "AAPL-USD"}, {"symbol": ""}),
-            ("ondo_recorder", {"market": "XAU-USD.P"}, {"symbol": "XAU-USD.P"}),
+            ("ondo_all_recorder", {"market": "XAU-USD.P"}, {"symbol": "XAU-USD.P"}),
+            ("phoenix_recorder", {"symbol": "SOL"}, {"symbol": ""}),
             ("kalshi_recorder", {"category": "event", "ticker": "KXBTC-26DEC31-T100000"}, {"category": "event", "ticker": ""}),
             ("lighter_recorder", {"market_index": 91}, {"market_index": "91"}),
             ("databento_recorder", {"raw_symbol": "SPY"}, {"symbol": "SPY"}),
@@ -669,6 +708,21 @@ class DeploymentServicesTests(unittest.TestCase):
                     ],
                 }
             )
+    def test_a_phoenix_entry_may_pin_a_u32_asset_id(self) -> None:
+        def recorder(instrument: dict) -> dict:
+            return {
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [{"name": "unit", "binary": "phoenix_recorder", "instruments": [instrument]}],
+            }
+
+        for asset_id in (0, 7, 2**32 - 1):
+            entry = {"symbol": "SNDK", "asset_id": asset_id}
+            self.assertEqual(DeploymentConfig.from_dict(recorder(entry)).recorders[0].instruments, (entry,))
+        for asset_id in (-1, 2**32, True, "7", 7.0):
+            with self.subTest(asset_id=asset_id):
+                with self.assertRaisesRegex(ValueError, "recorder unit: .*instrument"):
+                    DeploymentConfig.from_dict(recorder({"symbol": "SNDK", "asset_id": asset_id}))
+
     def test_onchain_recorders_list_market_addresses_or_ids(self) -> None:
         for binary, good, bad in (
             ("kuru_recorder", {"market_address": "0x065c"}, {"address": "0x065c"}),
@@ -1019,6 +1073,56 @@ class DeploymentServicesTests(unittest.TestCase):
                     ],
                 }
             )
+        # Every supported Pendle EVM chain is accepted in its own per-chain recorder unit.
+        for cid, market_addr, pt_exp, yt_exp in (
+            (1, "0x643c3a3ba7af0151ad7e1ab5873a32aa197fd0a2", "PENDLE.1.PT_SUSDE_25FEB2027_643C3A", "PENDLE.1.YT_SUSDE_25FEB2027_643C3A"),
+            (56, "0x3974b474f33e00fe177b54206726a8d33fc87a57", "PENDLE.56.PT_CLISBNB_15APR2027_3974B4", "PENDLE.56.YT_CLISBNB_15APR2027_3974B4"),
+            (196, "0x56d13f02c0b6610c84f0306a074eb00a79de567a", "PENDLE.196.PT_SUSDAT_24JUN2027_56D13F", "PENDLE.196.YT_SUSDAT_24JUN2027_56D13F"),
+            (999, "0x697dd29eed8e926205a08400a60d1578154c1a60", "PENDLE.999.PT_KHYPE_25MAR2027_697DD2", "PENDLE.999.YT_KHYPE_25MAR2027_697DD2"),
+            (4663, "0xc2b89e6eca583e2c232201ac557e9be58af55f4c", "PENDLE.4663.PT_USDG_25MAR2027_C2B89E", "PENDLE.4663.YT_USDG_25MAR2027_C2B89E"),
+            (8453, "0x5ef74e56579561dd9b724eb0ee4de4d386765aec", "PENDLE.8453.PT_REUSD_11MAR2027_5EF74E", "PENDLE.8453.YT_REUSD_11MAR2027_5EF74E"),
+            (9745, "0xdb96b529d19ff4a7d711e6e082172c77cfe88ed8", "PENDLE.9745.PT_SUSDE_28JAN2027_DB96B5", "PENDLE.9745.YT_SUSDE_28JAN2027_DB96B5"),
+            (42161, "0xf86119a39f8654f38acbbd5488bd83f3f51983c8", "PENDLE.42161.PT_SUSDAI_25FEB2027_F86119", "PENDLE.42161.YT_SUSDAI_25FEB2027_F86119"),
+        ):
+            DeploymentConfig.from_dict(
+                {
+                    "repo_path": "/srv/monte",
+                    "colo": "fal",
+                    "recorders": [
+                        {
+                            "name": f"pendle-{cid}",
+                            "binary": "pendle_recorder",
+                            "instruments": [
+                                {
+                                    "chain_id": cid,
+                                    "market_address": market_addr,
+                                    "kind": "both",
+                                    "expected_pt_instrument": pt_exp,
+                                    "expected_yt_instrument": yt_exp,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+        # Mixing multiple chains in a single on-chain pendle_recorder unit is refused.
+        with self.assertRaisesRegex(ValueError, "one recorder records one chain"):
+            DeploymentConfig.from_dict(
+                {
+                    "repo_path": "/srv/monte",
+                    "colo": "fal",
+                    "recorders": [
+                        {
+                            "name": "pendle-mixed",
+                            "binary": "pendle_recorder",
+                            "instruments": [
+                                susde,
+                                {"chain_id": 1, "market_address": "0x643c3a3ba7af0151ad7e1ab5873a32aa197fd0a2"},
+                            ],
+                        }
+                    ],
+                }
+            )
         for invalid_entry, expected_msg in (
             *(
                 (
@@ -1034,7 +1138,12 @@ class DeploymentServicesTests(unittest.TestCase):
                     "SUSDE_28JAN2027_ABCDEF",
                 )
             ),
-            ({**susde, "chain_id": 1}, "chain_id must be one of 143"),
+            ({**susde, "chain_id": 10143}, "chain_id must be one of 1, 56, 143, 196, 999, 4663, 8453, 9745, 42161"),
+            ({**susde, "chain_id": 99901}, "chain_id must be one of 1, 56, 143, 196, 999, 4663, 8453, 9745, 42161"),
+            (
+                {**susde, "chain_id": 56, "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
+                r"expected_pt_instrument must match PENDLE\.56\.PT_",
+            ),
             ({**susde, "kind": "lp"}, "kind must be one of"),
             (
                 {**susde, "kind": "both", "expected_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C"},
@@ -1087,6 +1196,24 @@ class DeploymentServicesTests(unittest.TestCase):
                     }
                 )
 
+    def test_kraken_futures_archive_requires_one_writer(self) -> None:
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": name,
+                        "binary": "kraken_futures_recorder",
+                        "instruments": [{"pair": pair}],
+                    }
+                    for name, pair in [("btc", "PF_XBTUSD"), ("eth", "PF_ETHUSD")]
+                ],
+            }
+        )
+        errors = validate_deployment(config, repo_root=Path(__file__).resolve().parents[1])
+        self.assertTrue(any("both record KRAKEN" in error for error in errors), errors)
+
     def test_pendle_lob_split_sides_share_precision(self) -> None:
         from monte.deployment.recorded_instruments import parse_instruments
 
@@ -1125,6 +1252,30 @@ class DeploymentServicesTests(unittest.TestCase):
                                 "expected_yt_instrument": "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
                             },
                             arb,
+                            {
+                                "chain_id": 56,
+                                "market_address": "0x3974b474f33e00fe177b54206726a8d33fc87a57",
+                                "expected_pt_instrument": "PENDLELOB.56.PT_CLISBNB_15APR2027_3974B4",
+                                "expected_yt_instrument": "PENDLELOB.56.YT_CLISBNB_15APR2027_3974B4",
+                            },
+                            {
+                                "chain_id": 196,
+                                "market_address": "0x56d13f02c0b6610c84f0306a074eb00a79de567a",
+                                "expected_pt_instrument": "PENDLELOB.196.PT_SUSDAT_24JUN2027_56D13F",
+                                "expected_yt_instrument": "PENDLELOB.196.YT_SUSDAT_24JUN2027_56D13F",
+                            },
+                            {
+                                "chain_id": 4663,
+                                "market_address": "0xc2b89e6eca583e2c232201ac557e9be58af55f4c",
+                                "expected_pt_instrument": "PENDLELOB.4663.PT_USDG_25MAR2027_C2B89E",
+                                "expected_yt_instrument": "PENDLELOB.4663.YT_USDG_25MAR2027_C2B89E",
+                            },
+                            {
+                                "chain_id": 9745,
+                                "market_address": "0xdb96b529d19ff4a7d711e6e082172c77cfe88ed8",
+                                "expected_pt_instrument": "PENDLELOB.9745.PT_SUSDE_28JAN2027_DB96B5",
+                                "expected_yt_instrument": "PENDLELOB.9745.YT_SUSDE_28JAN2027_DB96B5",
+                            },
                         ],
                     },
                 ],
@@ -1158,8 +1309,48 @@ class DeploymentServicesTests(unittest.TestCase):
                     ],
                 }
             )
+        # Same market_address on ALL 9 chains simultaneously in ONE pendle_lob_recorder with
+        # distinct precision_decimal per chain is valid, and same address across 9 per-chain
+        # pendle_recorder units is valid.
+        all_9 = (1, 56, 143, 196, 999, 4663, 8453, 9745, 42161)
+        shared_addr = "0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b"
+        same_addr_lob = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "pendle-lob-all9",
+                        "binary": "pendle_lob_recorder",
+                        "instruments": [
+                            {
+                                "chain_id": cid,
+                                "market_address": ("0x" + shared_addr[2:].upper()) if idx % 2 else shared_addr,
+                                "precision_decimal": -3 + (idx % 7),
+                            }
+                            for idx, cid in enumerate(all_9)
+                        ],
+                    },
+                    *[
+                        {
+                            "name": f"pendle-amm-{cid}",
+                            "binary": "pendle_recorder",
+                            "instruments": [{"chain_id": cid, "market_address": shared_addr}],
+                        }
+                        for cid in all_9
+                    ],
+                ],
+            }
+        )
+        self.assertEqual(validate_deployment(same_addr_lob, repo_root=root), [])
+
         for invalid_entry, expected_msg in (
-            ({**susde, "chain_id": 10143}, r"chain_id must be one of 1, 143, 999, 8453, 42161"),
+            ({**susde, "chain_id": 10143}, r"chain_id must be one of 1, 56, 143, 196, 999, 4663, 8453, 9745, 42161"),
+            ({**susde, "chain_id": 99901}, r"chain_id must be one of 1, 56, 143, 196, 999, 4663, 8453, 9745, 42161"),
+            (
+                {**susde, "chain_id": 196, "expected_pt_instrument": "PENDLELOB.4663.PT_SUSDE_28JAN2027_9BF15C"},
+                r"expected_pt_instrument must match PENDLELOB\.196\.PT_",
+            ),
             ({**susde, "precision_decimal": 4}, r"precision_decimal must be an integer between -3 and 3"),
             ({**susde, "precision_decimal": -4}, r"precision_decimal must be an integer between -3 and 3"),
             ({**susde, "precision_decimal": True}, r"precision_decimal must be an integer between -3 and 3"),
@@ -1258,6 +1449,30 @@ class DeploymentServicesTests(unittest.TestCase):
                 sorted(path.name for path in instruments_dir.iterdir()),
                 ["coinbase.json", "kuru2.json"],
             )
+
+    def test_lighter_recorder_waits_out_the_websocket_rate_limit_window(self) -> None:
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte",
+                "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "lighter",
+                        "binary": "lighter_recorder",
+                        "instruments": [{"market_index": 91}],
+                    },
+                    {
+                        "name": "coinbase",
+                        "binary": "coinbase_recorder",
+                        "instruments": [{"product_id": "MON-USD"}],
+                    },
+                ],
+            }
+        )
+
+        lighter, coinbase = config.recorders
+        self.assertIn("\nRestartSec=65\n", recorder_unit(config, lighter))
+        self.assertIn("\nRestartSec=5\n", recorder_unit(config, coinbase))
 
     def test_an_entry_may_name_its_market_in_a_comment(self) -> None:
         recorder = {"name": "kuru2", "binary": "kuru2_recorder"}
@@ -1405,10 +1620,25 @@ class DeploymentServicesTests(unittest.TestCase):
         # category for both units: the last one written wins and one category
         # goes unrecorded.
         self.assertNotIn("BINANCE_CATEGORY", env_example(config))
-        self.assertIn("SEGMENT_SECONDS=900", env_example(config))
         for category in ("spot", "perp"):
             service = next(s for s in config.recorders if s.name == f"binance-{category}")
             self.assertIn(f"Environment=BINANCE_CATEGORY={category}", recorder_unit(config, service))
+
+    def test_the_shared_env_file_does_not_override_any_recorders_settings(self) -> None:
+        config = DeploymentConfig.from_file(
+            Path(__file__).resolve().parents[1]
+            / "control-repo-example/deploy/hosts/fal0/production-services.json"
+        )
+        shared = dict(
+            line.split("=", 1)
+            for line in env_example(config).splitlines()
+            if not line.startswith("#")
+        )
+        for service in config.recorders:
+            for key, value in service.extra_env.items():
+                self.assertEqual(shared.get(key, value), value, f"{service.name} {key}")
+        # Only some recorders set it, and the rest must not get it.
+        self.assertNotIn("START_BLOCK", shared)
 
     def test_the_shared_env_file_leaves_the_databento_dataset_to_each_unit(self) -> None:
         names = {"EQUS.MINI": "databento", "XNAS.BASIC": "databento-xnasb"}
@@ -1464,6 +1694,7 @@ class DeploymentServicesTests(unittest.TestCase):
         # would otherwise hide instruments whose files are on this host.
         self.assertIn("--status closed_local", script)
         self.assertIn("--status upload_pending", script)
+        self.assertIn("--status uploading", script)
         self.assertIn('--catalog-root "$DISCOVERY_ROOT"', script)
         self.assertIn('DISCOVERY_ROOT="$CATALOG_ROOT"', script)
         # A failed instrument skips; computed rows still upload, and the
@@ -1517,7 +1748,7 @@ class DeploymentServicesTests(unittest.TestCase):
             result = subprocess.run(
                 ["bash", str(script)],
                 env={
-                    "PATH": "/usr/bin:/bin",
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "MONTE_STATS_DATE": "2026-10-15",
                     "MARKET_DATA_SEGMENTS_DATABASE_URL": "postgresql://example",
                 },
@@ -1581,7 +1812,11 @@ class DeploymentServicesTests(unittest.TestCase):
     def _run_stats_job(self, script: Path, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["bash", str(script)],
-            env={"PATH": "/usr/bin:/bin", "MONTE_STATS_DATE": "2026-10-15", **env},
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "MONTE_STATS_DATE": "2026-10-15",
+                **env,
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -1942,6 +2177,7 @@ class SegmentCompactionDeploymentTests(unittest.TestCase):
         self.assertIn("Environment=MARKET_DATA_SEGMENT_SPOOL=/data/monte-compaction-spool", unit)
         self.assertIn("Environment=AVRO_ZSTD_LEVEL=3", unit)
         self.assertNotIn("/data/monte-segment-spool", unit)
+        self.assertNotIn("MARKET_DATA_SEGMENT_SPOOL", env_example(config))
         with TemporaryDirectory() as tmp:
             written = generate_deployment(config, tmp)
             path = Path(tmp) / "systemd" / "monte-segment-compactor.service"
@@ -2138,6 +2374,17 @@ class CpuIsolationTests(unittest.TestCase):
         errors = self.errors(self.config(None, [by_hand]))
         self.assertTrue(any("sets MARKET_DATA_PIN_CPU" in e for e in errors), errors)
 
+    def test_every_recorder_listed_as_busy_polling_reads_the_settings(self) -> None:
+        from monte.deployment.cpu_isolation import BUSY_POLL_RECORDERS
+
+        bins = self.REPO_ROOT / "crates/market_data_recorder/src/bin"
+        on_the_feed_thread = {
+            path.stem
+            for path in bins.glob("*_recorder.rs")
+            if "feed_thread::run(" in path.read_text(encoding="utf-8")
+        }
+        self.assertEqual(on_the_feed_thread ^ BUSY_POLL_RECORDERS, set())
+
     def test_malformed_settings_are_refused_when_read(self) -> None:
         for bad in ("7", True, -1):
             with self.assertRaisesRegex(ValueError, "busy_poll_cpu"):
@@ -2174,10 +2421,6 @@ class ColosFileTests(unittest.TestCase):
             'colo_abbrev,description\nfal,"Falkenstein, Germany"\n\nnyc2,New York\n'
         )
         self.assertEqual(read_colos(path), {"fal": "Falkenstein, Germany", "nyc2": "New York"})
-
-    def test_the_checked_in_example_is_valid(self) -> None:
-        example = Path(__file__).resolve().parents[1] / "control-repo-example" / "deploy" / "colos.csv"
-        self.assertEqual(list(read_colos(example)), ["fal", "tok"])
 
     def test_every_services_config_in_the_example_control_repo_validates(self) -> None:
         example = Path(__file__).resolve().parents[1] / "control-repo-example"

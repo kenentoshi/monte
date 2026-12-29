@@ -16,12 +16,11 @@ Live trading on **Based** (**Atlas** on LayerZero's Zero chain) over Based's Bin
 | **Startup** | Cancels own symbol's resting orders; refuses to start if orders rest on another symbol |
 | **Shutdown** | `DELETE /fapi/v1/allOpenOrders` for the symbol, disarm `countdownCancelAll(0)` only after a clean sweep, `DELETE /fapi/v1/listenKey` (`shutdown_grace_secs`: `10` s) |
 | **Dead-man switch** | Perp: `POST /fapi/v1/countdownCancelAll` (30 s horizon, refreshed every 15 s, before/after 23 h rotation, and at end of recovery) |
-| **Reconnect & recovery** | Re-sync time, open fresh `listenKey` WS, cancel-all on symbol, poll `GET /fapi/v1/order` + paginated `userTrades`, confirm position/balance, re-arm dead-man switch |
+| **Reconnect & recovery** | Refresh the listen key. On disconnect, RecoveryManager cancels orders on the symbol and checks fills, an empty book and the position or spot balance. Perpetuals also require a final dead-man switch refresh. Unresolved orders at the deadline stop the worker. |
 | **Market data** | [Based (Atlas) Market Data](../market-data/based.md) |
 
 ::: warning Watch out
 - **One market per Based account and API key:** the `listenKey` stream is account-wide (`KeyUse::Unshared`). Config validation refuses two Based venues sharing an API key, startup refuses orders resting on another symbol, and any fill on another symbol or unknown order is **fatal**.
-- **No simulator queue model yet:** `QueueModel::for_instrument` returns `None` until multi-hour recordings with trade volume establish `book_lead_ns` (the measured receive-time offset between book diffs and trade prints; see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md) and [Based (Atlas) Market Data](../market-data/based.md)).
 - **Spot is wired, not yet live-tested:** only perpetual markets have been exercised against live `api.based.trade`.
 :::
 
@@ -32,7 +31,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 - **Transport:** Because Based API does not expose Binance's `ws-fapi` WebSocket order API, order actions run concurrently over signed HTTPS REST on a `JoinSet` inside `based-oe`, keeping the `listenKey` User Data Stream loop unblocked.
 - **Order types and time in force:** Limit orders with `GTC`, `IOC`, and post-only `GTX` (`newOrderRespType=RESULT`), with `selfTradePreventionMode=EXPIRE_MAKER` (self-trade prevention: if an incoming order would match your own resting quote, the resting maker order is cancelled while the incoming order proceeds). Every order carries a client order ID (`monte_<run_hex>_<seq>`) before sending; an early cancel that races ahead of placement (`-2011`) is deferred and retried automatically once placement completes.
 - **Local validation:** Tick grid, lot step (including Atlas markets with `step_size > 1`), minimum quantity, and minimum notional are checked locally via the shared `DecimalStep`-backed `OrderUnits` (`InvalidPrice`, `InvalidSize`, `BelowMinimumValue`).
-- **Modifies (`PUT /fapi/v1/order`, perpetual only):** Runs Atlas's atomic one-step replace under the same `orderId` and `clientOrderId`, sending the new total quantity including fills already executed. Modifies cannot change side, `post_only`, or `time_in_force` (`GTC`/`GTX`). If Atlas refuses a modify (e.g. `-5022` post-only would cross), **the parent remains resting untouched** (`rejected_modify_keeps_parent: true`) and the adapter emits `CancelRejected(BatchRolledBack)` for the parent and `Rejected` for the child. Because `clientOrderId` is shared, modifies are not [pipelined](../../concepts/order-management.md#pipelined-modifies). Spot rejects `price_change_mode: "modify"` at config validation.
+- **Modifies (`PUT /fapi/v1/order`, perpetual only):** Runs Atlas's atomic one-step replace under the same `orderId` and `clientOrderId`, sending the new total quantity including fills already executed. A total at or below what has already filled cancels the order. Modifies cannot change side, `post_only`, or `time_in_force` (`GTC`/`GTX`). If Atlas refuses a modify (e.g. `-5022` post-only would cross), **the parent remains resting untouched** (`rejected_modify_keeps_parent: true`) and the adapter emits `CancelRejected(BatchRolledBack)` for the parent and `Rejected` for the child. Because `clientOrderId` is shared, modifies are not [pipelined](../../concepts/order-management.md#pipelined-modifies). Spot rejects `price_change_mode: "modify"` at config validation.
 - **Cancel-all:** `DELETE /fapi/v1/allOpenOrders` scoped to the configured `symbol`. Each removed order reports `CANCELED` on `ORDER_TRADE_UPDATE`.
 
 ## Fills and Fees
@@ -66,7 +65,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | 23 h session age (before Based's 24 h WS limit) | Proactive rotation: refresh dead-man switch, re-sync time, open new `listenKey` WS, close & drain old WS |
 | Fill for an unknown order, fill on another symbol, liquidation or ADL (Auto-Deleveraging, forced position reduction when a liquidated counterparty leaves a deficit; `CALCULATED` / `autoclose-*` / `adl_autoclose`), auth error (`-2014` / `-2015` / `-1022`), or unexplained position/balance mismatch | Fatal (sweeps open orders and stops) |
 
-- Recovery aborts in-flight REST tasks, drains untimed records, rejects queued commands, re-syncs server time, opens a fresh `listenKey` stream, sweeps open orders (`DELETE /fapi/v1/allOpenOrders`), settles orphaned in-flight modify children, polls `GET /fapi/v1/order` + paginated `GET /fapi/v1/userTrades` (waiting for `userTrades` to succeed before finalizing orders), confirms position/balance, and re-arms `countdownCancelAll`.
+- Recovery aborts in-flight REST tasks, drains untimed records, rejects queued commands, re-syncs server time, opens a fresh `listenKey` stream, sweeps open orders (`DELETE /fapi/v1/allOpenOrders`), settles orphaned in-flight modify children, polls `GET /fapi/v1/order` + paginated `GET /fapi/v1/userTrades` (waiting for `userTrades` to succeed before finalizing orders; if a missed modify lowered a buy or raised a sell, fills up to the last one worse than the new limit stay with the parent), confirms position/balance, and re-arms `countdownCancelAll`.
 
 ## Timestamps
 

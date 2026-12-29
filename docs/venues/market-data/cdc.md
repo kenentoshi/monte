@@ -6,20 +6,19 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 | --- | --- |
 | **Products & IDs** | Spot pairs (`CDC.BTCUSD`, `CDC.BTCUSDT`) and linear perpetual swaps (`CDC.BTCUSDP`, `CDC.MONUSDP`) |
 | **Book** | Incremental deltas (`book.<instrument_name>.50`, `SNAPSHOT_AND_UPDATE`, 50 levels/side at 10 ms cadence, `pu`/`u`-sequenced) plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival |
+| **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **No** for book (`book.<instrument>.50` conflates deltas every 10 ms); **Yes** for trades (`trade` emits per-fill entries, batched in WebSocket frames). |
 | **Same-event correlation** | **No** — book rows archive `u` in `sourceSequence` while trades set `sourceSequence = null` and carry `tradeId` (`d`); no order or match ID links trades to each other or to a book diff. |
 | **Venue time ⇒ distinct event** | **No** — 10 ms book diffs carry a single `tt` (falling back to publish `t`; synthetic minute images use `receivedTimestampNs`), so a trade's `t` routinely differs from the book diff reflecting it. |
-| **Clock** | Replay on `receivedTimestampNs`; matching-engine `tt` (or `t`) in `timestampNs` and book publish `t` in `eventTimestampNs` (`supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; matching-engine `tt` (or `t`) in `timestampNs` and book publish `t` in `eventTimestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
-| **Simulation & trading** | Market-data-only (`QueueModel` is `None` pending multi-hour measurements) |
+| **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#cdc) (no book lead) |
 | **Units** | Base units (`BASE_UNIT_VENUES`, `contract_size == "1"`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
-- **Subscribe-reply historical trades & newest-first batches:** `trade.<instrument_name>` returns the last 50 historical trades on subscribe (`id > 0`) and sends multi-trade batches newest-first. The recorder drops `id > 0` replies, guards with `INITIAL_LOOKBACK_SECONDS` (5 s default), and reverses descending batches.
-- **No simulation queue model or venue-time support yet:** both `QueueModel` and `supports_venue_time` remain disabled until multi-hour recordings characterize queue dynamics and clock drift.
+- **Subscribe-reply historical trades & newest-first batches:** `trade.<instrument_name>` returns the last 50 historical trades on subscribe (`id > 0`) and sends multi-trade batches newest-first. The recorder drops `id > 0` replies, guards with `INITIAL_LOOKBACK_SECONDS` (5 s default), and preserves the order of the remaining trades in Avro and NATS.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
 
@@ -43,16 +42,15 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 ### Trades and book alignment
 
 - **Public trades (`trade.<instrument_name>`):** returns the last 50 historical trades in the initial subscribe reply (carrying the subscribe request's positive `id`) and then pushes live trades with `id: -1`. The recorder drops the initial historical reply (`id > 0`) and guards against stale prints with `INITIAL_LOOKBACK_SECONDS` (default 5 s).
-- **Side & batch ordering:** Crypto.com reports `s` as the taker (aggressor) side (`"BUY"` / `"SELL"`). Multi-trade `data` arrays arrive newest-first; the recorder reverses descending batches so trades are archived and published oldest-first.
+- **Side & batch ordering:** Crypto.com reports `s` as the taker (aggressor) side (`"BUY"` / `"SELL"`). Live and replay parsers reverse a marked batch if the first trade is newer than the last. They compare execution times, then trade IDs numerically when both are numbers and lexically otherwise. Older unmarked recordings already have the intended order.
 - **Trades lead the book:** public trades push immediately while book updates batch on a 10 ms cadence, so live trades arrive ahead of the book update that reflects them (the latest prior book update's `tt` trails `trade.t` by a median of 9 to 10 ms). On fixture recordings of `BTC_USD` (683 trades) and `BTCUSD-PERP` (398 trades) from 2026-12-07, no trade arrived after a book update stamped later than the trade, and the next change at the traded level cut it in 82% of spot trades and 88% of perpetual trades; see [Handling Leading Trades](../../analysis/leading-trades.md#cdc).
 - **Local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `true` for CDC.
-- **Simulation:** CDC is market-data-only (`QueueModel` is `None`) until multi-hour level-queue measurements are established.
 
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Live runs on the strategy's receive time.
 - **Venue timestamps:** book rows store Crypto.com's millisecond matching-engine last-update time (`tt`, falling back to `t`) in `timestampNs` (exposed as `venue_timestamp_ns` during replay) and the message publish time (`t`) in `eventTimestampNs`. Trade rows store trade execution time (`t`) in `timestampNs` and `null` in `eventTimestampNs` (synthetic minute images also set `eventTimestampNs` to `null`).
-- **`supports_venue_time`:** `false` until multi-hour recordings characterize clock stability and drift.
+- **`supports_venue_time`:** `true`.
 
 ## Gaps and Validity
 
@@ -61,6 +59,18 @@ Live-only incremental level-book and trade feed for Crypto.com Exchange spot pai
 - **Heartbeats & silence:** Crypto.com sends `public/heartbeat` roughly every 30 s; the recorder replies immediately with `public/respond-heartbeat`. Any WebSocket error, EOF, `Close` frame, or 90 s of silence exits the recorder with an error so systemd restarts it and any recording gap shows in the segment filenames.
 - **Disconnects & backfill:** Crypto.com is live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+A single 10 ms book update can include several fills. Individual prints advance the
+queue before the combined reduction arrives.
 
 ## Recording and Development
 

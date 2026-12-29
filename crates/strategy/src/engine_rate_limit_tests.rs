@@ -33,6 +33,7 @@ fn engine() -> StrategyEngine {
             {{ "id": "Midpoint:fair", "type": "Midpoint", "instrument": "REF.BTCUSD" }}
           ],
           "feeds": [{{ "instrument": "{INSTRUMENT}" }}, {{ "instrument": "REF.BTCUSD" }}],
+          "pnl_mark_signal": "Midpoint:fair",
           "pnl_monitor_params": {{ "drawdown_reduce": 500, "drawdown_shutdown": 1500 }}
         }}
         "#
@@ -209,6 +210,36 @@ fn a_burst_of_refusals_counts_once() {
     assert!(submits_allowed(&mut engine, Side::Buy, T0 + 3 * SECOND));
 }
 
+#[test]
+fn external_hold_does_not_mask_a_rate_limit_stop() {
+    let mut engine = engine();
+    let mut now = T0;
+    for wait_s in [1, 2, 4, 8, 16] {
+        refuse_submit(&mut engine, Side::Sell, 101.0, now);
+        now += wait_s * SECOND;
+    }
+    let pending = engine
+        .apply_order_intents(vec![submit(Side::Sell, 101.0)], now)
+        .unwrap();
+    let mut runner = crate::StrategyRunner::new(
+        engine,
+        monte_execution::RecordingExecutionVenue::new(),
+        monte_post_trade::InMemoryPostTradeSink::new(),
+    );
+    let key = runner.engine.strategy.register_hold("feed");
+    runner.hold(key, now).unwrap();
+    runner
+        .on_order_event(OrderEvent::Rejected {
+            timestamp: now + 1,
+            internal_order_id: pending[0].internal_order_id().clone(),
+            reason: rate_limited(),
+            transaction_hash: None,
+        })
+        .unwrap();
+    runner.lift(key, now + 2).unwrap();
+    assert_eq!(runner.engine.strategy.effective_mode(), StrategyMode::Stopped);
+}
+
 /// Refused after each of the 1, 2, 4, 8 and 16 s mutes, the strategy goes to
 /// `Stopped` mode.
 #[test]
@@ -346,6 +377,44 @@ fn a_refused_cancel_delays_cancels_and_mutes_submits_until_the_order_ends() {
         Some((T0 + 5 * SECOND, ActionTriggerType::RateLimitBackoff))
     );
     assert!(submits_allowed(&mut engine, Side::Buy, T0 + 5 * SECOND));
+}
+
+/// A venue recovering its connection refuses every cancel at once. Each is
+/// sent again 250 ms later for as long as that takes, and the strategy runs on.
+#[test]
+fn a_cancel_refused_while_reconnecting_is_retried_without_stopping() {
+    let mut engine = engine();
+    let ask = resting(&mut engine, Side::Sell, 101.0, T0);
+    let mut now = T0;
+    engine.apply_order_intents(vec![cancel(&ask)], now).unwrap();
+    for _ in 0..20 {
+        let cycle = engine
+            .on_order_event(OrderEvent::CancelRejected {
+                timestamp: now,
+                internal_order_id: ask.clone(),
+                reason: RejectReason::Reconnecting("Bybit is recovering its connection".to_owned()),
+                transaction_hash: None,
+            })
+            .unwrap();
+        assert!(cycle.order_requests.is_empty(), "{:?}", cycle.order_requests);
+        now += 250 * MS;
+        assert_eq!(
+            engine.next_deadline(),
+            Some((now, ActionTriggerType::RateLimitBackoff))
+        );
+        let cycle = engine
+            .on_deadline(now, ActionTriggerType::RateLimitBackoff)
+            .unwrap();
+        assert!(
+            matches!(
+                cycle.order_requests.as_slice(),
+                [OrderRequest::Cancel(cancel)] if cancel.internal_order_id == ask
+            ),
+            "{:?}",
+            cycle.order_requests
+        );
+    }
+    assert_ne!(engine.strategy.state.mode, StrategyMode::Stopped);
 }
 
 /// The reject policies leave rate limits to the backoff: a burst of refused

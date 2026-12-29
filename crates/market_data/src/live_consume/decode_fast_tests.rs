@@ -98,14 +98,23 @@ fn decode_by_lists(
                 price,
                 quantity,
                 trade_id,
-                trade_id_core_seq,
+                parsed_trade_id,
+                trade_ts_ns,
             }) => {
+                let header_ts_ns = trade_ts_ns.map(|ts| ts as Timestamp);
+                let header_ts_ns = header_ts_ns.filter(|ts| *ts != timestamp_ns);
                 let mut u = MarketDataUpdate::trade_update(
                     instrument.clone(),
-                    TradeUpdate::new(timestamp_ns, side, price, quantity).with_trade_id(trade_id),
+                    TradeUpdate::new(timestamp_ns, side, price, quantity)
+                        .with_venue_time(header_ts_ns)
+                        .with_trade_id(trade_id),
                 );
+                u.header.venue_timestamp_ns = header_ts_ns;
                 if seq_gated {
-                    u.header.source_sequence = trade_id_core_seq.or(envelope_source_sequence);
+                    u.header.source_sequence = parsed_trade_id
+                        .as_ref()
+                        .and_then(|id| crate::atlas::parse_trade_core_seq(id.as_str()))
+                        .or(envelope_source_sequence);
                     u.header.venue_timestamp_ns = venue_ts_ns;
                 }
                 vec![u]

@@ -7,19 +7,20 @@ On-chain order-by-order spot feed for Kuru's second-generation protocol on Monad
 | **Products & IDs** | Monad spot pairs (`KURU2.MONUSDC`, `KURU2.XAUT0USDC`) |
 | **Chain & finality** | Monad mainnet (chain 143) · `default` records **finalized** blocks (~2 s lag); `proposed` publishes ~0.55 s sooner |
 | **Book** | Full **order-by-order** book plus synthetic passive-band depth; two streams (`incremental` events + 1-minute `snapshot`s); not depth-capped |
-| **Trades vs. book** | **Atomic** — active trades and their depth reduction arrive in the same `TradeOrderUpdate::Kuru2` update |
+| **Trades vs. book** | **Atomic** — active trades and their depth reduction arrive in the same `TradeOrderUpdate::Kuru2` update. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none. Every fill comes from the on-chain book |
 | **Per-event updates** | Yes — each record inside `BookUpdatesPacked`, `TradesPacked`, and `PassiveBandUpdated` emits an update (except silent `minSizeAfterBlock` stale-size caps, which emit no log). |
 | **Same-event correlation** | Yes — `(blockNumber, transactionIndex)` / `transactionHash` (and `logIndex`, `recordIndex`, `operationIndex` in Avro) group records from one transaction/operation; normalized active book/trade updates carry `BlockchainAttrs` (passive fills do not). |
 | **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on whole-second block time (`timestampNs`); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from 1-minute `snapshot`s (fresh archive must start at/before deployment); **backfillable** from RPC or ClickHouse |
-| **Simulation & trading** | Order-by-order queue model · [KURU2 Order Entry](../order-entry/kuru2.md) (maker fills come from this live stream) |
+| **Simulation & trading** | Order-by-order queue model (no book lead) · [KURU2 Order Entry](../order-entry/kuru2.md) (maker fills come from this live stream) |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — restart `monte-recorder-kuru2` after editing `instruments` |
 
 ::: warning Watch out
 - **Book cannot be read from chain state:** the contract has no per-order book view. The recorder rebuilds the book from events alone, checks the top 10 levels against `getL2Book` once per window, and logs any discrepancy — it **cannot repair** drift, and a drifted live book stays valid unless it crosses.
 - **`minSizeAfterBlock` stale-size caps are not modeled:** this optional order field automatically caps a resting order's fillable size after a target block height if unrefreshed, without emitting an on-chain event, so an order using one can overstate resting depth (the first such order per market is logged).
+- **The exchange simulator misplaces passive bands:** it queues a band by when it was posted, or behind the orders already resting when it loads a snapshot, but on the venue the band always trades first. Where a band is present, simulated orders at its price can fill too early.
 - **Fresh archives must start at or before deployment:** starting an unseeded archive after deployment (blocks 113639072–113639202) is refused unless `ALLOW_EMPTY_BOOK_START=true`. Adding a market deployed later (like `ANTx` at block 123023539) requires backfilling it from its own deployment first.
 :::
 
@@ -40,12 +41,12 @@ The recorder fetches logs for each market address and decodes three events in ch
 
 - **`BookUpdatesPacked`:** one record per resting order (`BookLive` → order add) or non-trade removal (`BookDelete` for cancel, replace, or self-match cleanup → order remove), plus `OperationSentinel` outcome records.
 - **`TradesPacked`:** one record per maker fill with the maker order's remaining size. Active fills are the sole source of a fill's depth reduction; passive fills hit a passive band.
-- **`PassiveBandUpdated`:** a passive band is an on-chain mini-AMM embedded directly inside KURU2's order book that posts synthetic two-sided depth behind active resting orders at a fixed spread (`passiveSpreadTicks * tickSize`), shifting its quotes as fills change its inventory. On each `PassiveBandUpdated` event, the band's displayed bid at `lowPrice` and ask `passiveSpreadTicks * tickSize` above it are recomputed exactly as the contract does.
+- **`PassiveBandUpdated`:** a passive band is an on-chain mini-AMM embedded directly inside KURU2's order book that posts synthetic two-sided depth at a fixed spread (`passiveSpreadTicks * tickSize`), shifting its quotes as fills change its inventory. At an equal price a band trades **before** resting orders, whenever it was posted ([Kuru's matching rules](https://docs.kuru.io/matching-engine/overview)). On each `PassiveBandUpdated` event, the band's displayed bid at `lowPrice` and ask `passiveSpreadTicks * tickSize` above it are recomputed exactly as the contract does.
 
 What replay and live consumers receive (`SourceExchange::Kuru2`):
 
 - **Active orders:** generic `OrderBookUpdate` adds/removals (same model as [Crystal](crystal.md)).
-- **Passive depth:** represented as synthetic orders `passive-bid-<lowPrice>` and `passive-ask-<lowPrice>`, listed after active orders at their price level in snapshots.
+- **Passive depth:** represented as synthetic orders `passive-bid-<lowPrice>` and `passive-ask-<lowPrice>`, listed after active orders at their price level in snapshots. That is only the listing order: the band trades first.
 - **Live stream subjects:** publishes on `md.kuru2.<symbol>.default` (e.g. `md.kuru2.monusdc.default`) and `.proposed`.
 
 ### Trades and book alignment
@@ -56,7 +57,7 @@ What replay and live consumers receive (`SourceExchange::Kuru2`):
 
 ### Clock and latency
 
-- **Following vs. backfill timestamps:** a following recorder stamps each block on receipt as `receivedTimestampNs`; backfilled rows have no receive time and replay on whole-second block time (`timestampNs`). Snapshots are stamped on the minute of block time. See [Timestamp Basis](../../reference/market-data-spec/README.md#timestamp-basis).
+- **Following vs. backfill timestamps:** a following recorder stamps each block on receipt as `receivedTimestampNs`; backfilled rows have no receive time and replay on whole-second block time (`timestampNs`). Snapshots are stamped on the minute of block time, and also carry a [receive time](../../reference/market-data-spec/onchain-engine.md#snapshots). See [Timestamp Basis](../../reference/market-data-spec/README.md#timestamp-basis).
 - **Finality lag:** on the `default` channel, finalized blocks arrive ~2 s after their whole-second block time. The `proposed` channel publishes ~0.55 s sooner from proposed blocks (and resyncs if a proposal is abandoned).
 
 ## Gaps and Validity
@@ -77,6 +78,20 @@ What replay and live consumers receive (`SourceExchange::Kuru2`):
 
 - Full event replay from deployment has matched `getL2Book`'s top 5 levels exactly on `MON`, `XAUt0`, and `EWYx`.
 - Once per window (for blocks < 10 minutes old), the recorder compares its top 10 levels per side against `getL2Book`. Mismatches are logged without stopping recording and cannot be repaired from the aggregate view.
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock for
+backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The [`OrderByOrder` queue model](../../concepts/simulator-fill-model/README.md#queue-model) needs no book
+lead. A resting order joins behind the last named order at its price. Book updates
+maintain that FIFO queue. A maker fill walks the queue up to the named order,
+filling simulated orders it reaches along the way.
+
+Active fills include the maker’s remaining size. A silent `minSizeAfterBlock` cap
+can leave too much size ahead until a later update corrects the book.
 
 ## Recording and Development
 

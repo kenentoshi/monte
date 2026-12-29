@@ -103,18 +103,18 @@ fn parses_book_snapshot_delta_trades_heartbeat_and_errors() {
         ParsedMessage::Control
     ));
 
-    // Live trades (id: -1), newest-first in wire payload -> reversed to oldest-first
+    // Live trades (id: -1), newest-first in wire payload
     let live_trades = r#"{"id":-1,"method":"subscribe","code":0,"result":{"instrument_name":"BTC_USD","subscription":"trade.BTC_USD","channel":"trade","data":[{"d":"1796661093862516771","t":1796661093862,"p":"47519.95","q":"0.00005","s":"BUY","i":"BTC_USD","m":"4611686018763032978"},{"d":"1796661093862516770","t":1796661093862,"p":"47519.95","q":"0.02000","s":"SELL","i":"BTC_USD","m":"4611686018763032978"}]}}"#;
     match parse_message(live_trades).expect("parse live trades") {
         ParsedMessage::Trades(trades) => {
             assert_eq!(trades.len(), 2);
-            assert_eq!(trades[0].trade_id, "1796661093862516770");
-            assert_eq!(trades[0].side, Side::Sell);
-            assert_eq!(trades[0].price, 47519.95);
-            assert_eq!(trades[0].size, 0.02);
-            assert_eq!(trades[0].timestamp_ns, 1_796_661_093_862_000_000);
-            assert_eq!(trades[1].trade_id, "1796661093862516771");
-            assert_eq!(trades[1].side, Side::Buy);
+            assert_eq!(trades[0].trade_id, "1796661093862516771");
+            assert_eq!(trades[0].side, Side::Buy);
+            assert_eq!(trades[1].trade_id, "1796661093862516770");
+            assert_eq!(trades[1].side, Side::Sell);
+            assert_eq!(trades[1].price, 47519.95);
+            assert_eq!(trades[1].size, 0.02);
+            assert_eq!(trades[1].timestamp_ns, 1_796_661_093_862_000_000);
         }
         other => panic!("expected Trades, got {other:?}"),
     }
@@ -158,6 +158,7 @@ fn parses_book_snapshot_delta_trades_heartbeat_and_errors() {
 
 #[test]
 fn sequence_gap_triggers_resubscribe_and_three_gaps_bail() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("gaps");
     let config = Config {
         data_dir: dir.join("cdc"),
@@ -166,7 +167,7 @@ fn sequence_gap_triggers_resubscribe_and_three_gaps_bail() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Null,
         markets: vec![test_market("BTCUSD-PERP", MarketKind::Perp, "BTCUSDP")],
@@ -241,6 +242,7 @@ fn sequence_gap_triggers_resubscribe_and_three_gaps_bail() {
 
 #[tokio::test]
 async fn records_from_fake_websocket_and_replays_from_segment_header() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("e2e");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -308,7 +310,8 @@ async fn records_from_fake_websocket_and_replays_from_segment_header() {
             .expect("send delta");
 
         let trade = format!(
-            r#"{{"id":-1,"method":"subscribe","code":0,"result":{{"instrument_name":"BTC_USD","subscription":"trade.BTC_USD","channel":"trade","data":[{{"d":"42","t":{},"p":"50001.00","q":"0.25","s":"BUY","i":"BTC_USD"}}]}}}}"#,
+            r#"{{"id":-1,"method":"subscribe","code":0,"result":{{"instrument_name":"BTC_USD","subscription":"trade.BTC_USD","channel":"trade","data":[{{"d":"9","t":{},"p":"50002.00","q":"0.10","s":"BUY","i":"BTC_USD"}},{{"d":"42","t":{},"p":"50001.00","q":"0.25","s":"BUY","i":"BTC_USD"}}]}}}}"#,
+            now_ms + 16,
             now_ms + 15
         );
         ws.send(Message::Text(trade.into()))
@@ -327,7 +330,7 @@ async fn records_from_fake_websocket_and_replays_from_segment_header() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: Some(Duration::from_millis(400)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Zstandard { level: 0 },
         markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
@@ -347,6 +350,11 @@ async fn records_from_fake_websocket_and_replays_from_segment_header() {
     assert_eq!(def.instrument_name, "BTC_USD");
     assert!(!market_dir.join("legacy-market.json").exists());
 
+    // Execution time takes priority over ID. Keep newer ID 9 first on disk.
+    let raw = crate::test_env::archived_rows(&avro_files[0]);
+    assert_eq!(raw[2]["payload"]["tradeId"], "9");
+    assert_eq!(raw[3]["payload"]["tradeId"], "42");
+
     // Replay through HistoricalMarketDataReader (reads market_definition from segment header)
     let reader = HistoricalMarketDataReader::new(Some(dir.clone())).expect("reader");
     let start_ns = ((now_ms - 60_000) * 1_000_000) as u64;
@@ -357,8 +365,8 @@ async fn records_from_fake_websocket_and_replays_from_segment_header() {
     let updates: Vec<_> = packets.iter().flat_map(|p| p.updates()).collect();
     assert_eq!(
         updates.len(),
-        3,
-        "expected snapshot, delta, and 1 live trade (initial trade dropped)"
+        4,
+        "expected snapshot, delta, and 2 live trades (initial trade dropped)"
     );
     assert!(matches!(
         updates[0].payload,
@@ -368,6 +376,7 @@ async fn records_from_fake_websocket_and_replays_from_segment_header() {
         updates[1].payload,
         MarketDataUpdatePayload::Level(_)
     ));
+    assert_eq!(updates[3].as_trade_update().unwrap().price, 50002.0);
     match &updates[2].payload {
         MarketDataUpdatePayload::PublicTrade(monte_engine::PublicTradeUpdate::TradeUpdate(tr)) => {
             assert_eq!(tr.side, Side::Buy);
@@ -382,6 +391,7 @@ async fn records_from_fake_websocket_and_replays_from_segment_header() {
 
 #[tokio::test]
 async fn close_frame_exits_with_error() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("close_frame");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -401,7 +411,7 @@ async fn close_frame_exits_with_error() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: Some(Duration::from_secs(5)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Null,
         markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
@@ -418,6 +428,7 @@ async fn close_frame_exits_with_error() {
 
 #[test]
 fn write_due_images_emits_minute_snapshot_without_venue_time() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("minute_image");
     let config = Config {
         data_dir: dir.join("cdc"),
@@ -426,7 +437,7 @@ fn write_due_images_emits_minute_snapshot_without_venue_time() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Null,
         markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
@@ -515,16 +526,7 @@ fn write_due_images_stamps_live_envelope_with_last_book_receive_time_and_rotates
                 std::thread::sleep(Duration::from_millis(20));
             }
 
-            let envelopes: Vec<_> = payloads
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|payload| {
-                    crate::live_consume::parse_market_data_envelope(payload)
-                        .ok()
-                        .flatten()
-                })
-                .collect();
+            let envelopes = crate::test_env::decoded_envelopes(&payloads);
             assert_eq!(envelopes.len(), 2, "expected initial snapshot + minute image");
             assert_eq!(
                 envelopes[1].meta.received_ts_ns,
@@ -558,6 +560,7 @@ fn write_due_images_stamps_live_envelope_with_last_book_receive_time_and_rotates
 
 #[tokio::test]
 async fn refresh_config_hot_adds_new_market() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("refresh");
     let config = Config {
         data_dir: dir.join("cdc"),
@@ -566,7 +569,7 @@ async fn refresh_config_hot_adds_new_market() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Null,
         markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
@@ -675,6 +678,7 @@ fn run_from_env_resolves_rest_and_records_segment() {
 
 #[test]
 fn book_snapshot_strips_zero_size_levels_from_book_and_replay() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("zero_size_snapshot");
     let config = Config {
         data_dir: dir.join("cdc"),
@@ -683,7 +687,7 @@ fn book_snapshot_strips_zero_size_levels_from_book_and_replay() {
         book_update_frequency_ms: 10,
         subscribe_delay: Duration::ZERO,
         run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(5),
         avro_codec: AvroCodecChoice::Null,
         markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
@@ -760,7 +764,7 @@ fn live_envelopes_carry_spot_and_perp_market_types() {
                 book_update_frequency_ms: 10,
                 subscribe_delay: Duration::ZERO,
                 run_seconds: None,
-                segment_duration: Some(Duration::from_secs(900)),
+                segment_duration: crate::test_env::ONE_SEGMENT,
                 initial_lookback: Duration::from_secs(5),
                 avro_codec: AvroCodecChoice::Null,
                 markets: vec![
@@ -814,6 +818,53 @@ fn live_envelopes_carry_spot_and_perp_market_types() {
                 Some("perp"),
                 "expected perp market_type on BTCUSDP envelope: {market_types:?}"
             );
+        },
+    );
+}
+
+#[test]
+fn live_trades_keep_their_venue_time() {
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    crate::test_env::with_recorder_env::<serde_json::Value>(
+        "cdc_live_trade_time",
+        &[],
+        &[("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))],
+        |root| {
+            let config = Config {
+                data_dir: root.join("cdc"),
+                ws_url: "ws://127.0.0.1:1".to_string(),
+                book_depth: 50,
+                book_update_frequency_ms: 10,
+                subscribe_delay: Duration::ZERO,
+                run_seconds: None,
+                segment_duration: crate::test_env::ONE_SEGMENT,
+                initial_lookback: Duration::from_secs(60),
+                avro_codec: AvroCodecChoice::Null,
+                markets: vec![test_market("BTC_USD", MarketKind::Spot, "BTCUSD")],
+            };
+            let mut app = App::from_config(config, test_schema()).unwrap();
+            let received_ns = now_timestamp_ns().unwrap();
+            let first_ms = received_ns / 1_000_000 - 50;
+            let trades = |rows: &[(i64, i64)]| {
+                let rows: Vec<_> = rows
+                    .iter()
+                    .map(|(id, ms)| {
+                        serde_json::json!({"d": id.to_string(), "t": first_ms + ms, "p": "50001.0",
+                            "q": "0.25", "s": "BUY", "i": "BTC_USD"})
+                    })
+                    .collect();
+                serde_json::json!({"id": -1, "method": "subscribe", "code": 0, "result": {
+                    "instrument_name": "BTC_USD", "subscription": "trade.BTC_USD",
+                    "channel": "trade", "data": rows}})
+                .to_string()
+            };
+            app.handle_text(&trades(&[(1, 0), (2, 1)]), received_ns)
+                .unwrap();
+            app.handle_text(&trades(&[(3, 1)]), received_ns + 1_000_000)
+                .unwrap();
+            app.flush_live().unwrap();
+            app.close_writers().unwrap();
+            crate::test_env::assert_live_matches_archive(&payloads, root, "CDC.BTCUSD");
         },
     );
 }

@@ -19,10 +19,10 @@ from monte.signal_sampling import (
 )
 from monte.signals import (
     AggressorTradeImpulse,
-    BookField,
     TradeAttrImpulse,
 )
-from tests.signal_sampling_fixture import assert_matches_fixture
+from tests.signal_sampling_fixture import assert_matches_fixture, trades_lead
+from tests.venue_sampling import book_level_fields
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
@@ -33,10 +33,7 @@ START_TS = "2026-06-23T09:01:00Z"
 END_TS = "2026-06-23T09:05:00Z"
 
 context = [
-    BookField(INSTRUMENT, "bid", "price", 0),
-    BookField(INSTRUMENT, "bid", "quantity", 0),
-    BookField(INSTRUMENT, "ask", "quantity", 0),
-    BookField(INSTRUMENT, "ask", "price", 0),
+    *book_level_fields(INSTRUMENT),
     TradeAttrImpulse(INSTRUMENT, "price"),
     TradeAttrImpulse(INSTRUMENT, "signed_quantity"),
 ]
@@ -68,6 +65,7 @@ def sampling_spec(output_path: Path) -> SignalSamplingSpec:
         init_ts=INIT_TS,
         start_ts=START_TS,
         end_ts=END_TS,
+        feed_settings=trades_lead(INSTRUMENT),
         output_path=str(output_path),
         output_format="csv",
     )

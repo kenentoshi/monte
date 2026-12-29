@@ -2,7 +2,7 @@
 
 - **Correct means internally consistent, not perfect.** Venues throttle,
   batch, hide liquidity, and report trades before the book update; a correct
-  parser still keeps source order and produces book, trade, and packet
+  parser respects source order and produces book, trade, and packet
   semantics that agree with each other.
 - **A trade's side is the aggressor's.** A buy trades against asks, a sell
   against bids; a source that reports the maker side (the resting
@@ -77,11 +77,32 @@ See [Live recording setup](../operations/recorder-setup/README.md).
 
 ### Ordering
 
+Prefer to preserve exchange semantics in the recorder. Keep the original
+order, identifiers, timestamps and flags in both the archive and live stream
+so a parser can interpret the same evidence now and after a correction.
+For example, if the exchange lists trades 12, 11 and 10 newest first, keep
+that sequence in the recording. If consumers need chronological order,
+apply 10, 11 and 12 in the live and replay parsers so the market ends
+on trade 12.
+
+When feeds overlap, preserve each feed independently in the archive and
+live stream. For example, a fast best bid and offer feed may report a new
+best bid before a slower depth feed reports the same price and quantity.
+Keep both messages with their source channels and any exchange sequence
+numbers. Arbitrate between feeds in the shared live and replay parser,
+where we decide which updates to apply to the book. Keeping both inputs
+lets us test a different arbitration rule against the original messages.
+
+Packet boundaries follow the socket read. Several messages for the same
+market can share a packet. Preserve any message boundaries needed to
+interpret the events, and never sort across those boundaries.
+
 - Packet timestamps are monotonic per instrument.
 - Update timestamps are monotonic within a packet stream (equal timestamps
   allowed when the source batches events).
 - Sequence numbers, block numbers, transaction indexes, log indexes, and venue
-  update ids never move backward.
+  update ids never move backward within a feed. Check each feed separately
+  because a slower feed can report an earlier update after a faster one.
 - A detected source gap causes an explicit reset, snapshot reload, or
   validation failure. Silent gap recovery is not acceptable.
 
@@ -108,7 +129,8 @@ document when, and have validation report the rate and examples.
 ### Packet Semantics
 
 - All updates in a packet share the intended source boundary.
-- Updates inside a packet are applied in source order.
+- Apply messages in arrival order. Within each message, apply updates in
+  the order defined by the venue's semantics.
 - End-of-packet state is what Signals, samplers, and simulation observe after
   every update in the packet is applied.
 - Combined trade/order events keep both halves: the trade print and the book
@@ -124,6 +146,10 @@ A live consumer must see exactly the updates replay does.
 - `every_update_round_trips_through_the_live_envelope` requires each update,
   header and all, to come back exactly as it went in. A new update shape is
   not done until it has a case there with every optional field set.
+- `recorded_packets_round_trip_through_the_live_envelope` checks every update
+  in recorded Coinbase and Kuru packets using the full `MarketDataUpdate`
+  wire format. Keep `serde_json`'s `float_roundtrip` enabled so decoding
+  a serialized quantity recovers the original `f64`.
 - Raw on-chain amounts wider than `u64` serialize as decimal strings
   (`decimal_string`), since a JSON number would round them.
 - A consumer that cannot parse an envelope drops it, leaving a sequence gap
@@ -230,6 +256,9 @@ feed review.
 Before accepting a new feed:
 
 - [ ] Source side convention confirmed and mapped to aggressor side.
+- [ ] Retail Price Improvement (RPI) trades checked for, handled as described in
+      [RPI trades](../checklists/new-market-data-source.md#rpi-trades), and the
+      answer recorded on the venue's market-data page, even if "none".
 - [ ] All venue timestamps preserved and mapped to `receivedTimestampNs`,
       `timestampNs`, and `eventTimestampNs` (where reported separately), and
       added to the clock-field table in

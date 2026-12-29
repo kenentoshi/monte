@@ -1,11 +1,13 @@
 //! The replay half every order-by-order on-chain venue shares.
 //!
 //! They all replay the same way: seed the book from the newest archived
-//! snapshot at or before the requested start, then apply the archived records
-//! after it in chain order. What differs is the record and snapshot types and
-//! what applying one does. What does not differ is the bookkeeping, and that
-//! is the part worth having once:
+//! snapshot stamped at or before the requested start, then apply the archived
+//! records after it in chain order. What differs is the record and snapshot
+//! types and what applying one does. What does not differ is the bookkeeping,
+//! and that is the part worth having once:
 //!
+//! - a snapshot is stamped on block time but shows when it was received, so a
+//!   segment is enough to start from and never shows a book nobody had yet,
 //! - a record the seed snapshot already reflects must not be applied again,
 //! - a restart can re-cut a window from the same block, so two files can hold
 //!   the same log, and a log's records always publish together,
@@ -30,6 +32,8 @@ pub(crate) struct Seeded<B, P> {
     /// When the snapshot is as of. Archive files are read from here, which can
     /// be before the requested start.
     pub timestamp_ns: i64,
+    /// When the recorder had received every block in it, if it recorded that.
+    pub received_ns: Option<i64>,
     /// Everything at or before this position is already in `book`.
     pub position: P,
 }
@@ -80,9 +84,14 @@ pub(crate) trait OnchainReplay {
     /// Every record in the segment at `path`, in file order, decoded through
     /// `segments`.
     fn read_rows<'s>(&self, segments: &'s mut Segments, path: &Path) -> Result<&'s [Self::Row]>;
+    /// The newest snapshot stamped at or before `target_ns`.
     fn newest_snapshot(&self, root: &Path, target_ns: i64) -> Result<Option<Self::Snapshot>>;
 
     fn seed(&self, snapshot: Self::Snapshot) -> Result<Seeded<Self::Book, Self::Position>>;
+    /// Feed scalars that go with the seeded book, published in its packet.
+    fn seed_scalars(_book: &Self::Book, _timestamp_ns: i64) -> Result<Vec<MarketDataUpdate>> {
+        Ok(Vec::new())
+    }
     fn empty_book(&self) -> Self::Book;
 
     fn row_timestamp_ns(row: &Self::Row) -> i64;
@@ -92,13 +101,15 @@ pub(crate) trait OnchainReplay {
     fn row_log(row: &Self::Row) -> Self::Log;
     fn apply(book: &mut Self::Book, row: Self::Row) -> Result<Vec<MarketDataUpdate>>;
 
-    /// Refresh out-of-band boundary state (such as Slipstream dynamic fees captured
-    /// in minute snapshots) when continuing across replay windows.
+    /// Refresh out-of-band boundary state (such as Slipstream dynamic fees or
+    /// Pendle minute snapshots) when continuing across replay windows. May
+    /// advance `last_position` when seeding or refreshing from a snapshot so
+    /// events already reflected in that snapshot are never re-applied.
     fn refresh_on_continue(
         &self,
         _root: &Path,
         _book: &mut Self::Book,
-        _last_position: Option<Self::Position>,
+        _last_position: &mut Option<Self::Position>,
         _start_ns: i64,
     ) -> Result<Option<MarketDataPacket>> {
         Ok(None)
@@ -139,7 +150,10 @@ pub(crate) fn load_packets<V: OnchainReplay>(
         match venue.newest_snapshot(root, start)? {
             Some(snapshot) => {
                 let seeded = venue.seed(snapshot)?;
-                packets.push(MarketDataPacket::new(vec![seeded.snapshot]));
+                let mut updates = vec![seeded.snapshot];
+                updates.extend(V::seed_scalars(&seeded.book, seeded.timestamp_ns)?);
+                mark_received(&mut updates, seeded.received_ns);
+                packets.push(MarketDataPacket::new(updates));
                 state.book = Some(seeded.book);
                 state.last_position = Some(seeded.position);
                 incremental_start = incremental_start.min(seeded.timestamp_ns);
@@ -152,7 +166,8 @@ pub(crate) fn load_packets<V: OnchainReplay>(
         .as_mut()
         .with_context(|| format!("{} replay state was not seeded", V::VENUE))?;
     if continuing
-        && let Some(packet) = venue.refresh_on_continue(root, book, state.last_position, start)?
+        && let Some(packet) =
+            venue.refresh_on_continue(root, book, &mut state.last_position, start)?
     {
         packets.push(packet);
     }

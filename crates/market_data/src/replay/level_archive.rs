@@ -18,6 +18,8 @@
 use super::continuation::ReplayContinuation;
 use super::recorded_markets::market_dir_name;
 use super::segments::Segments;
+use crate::trade_order::TradeText;
+pub(super) use crate::trade_order::TradeText as ArchivedTradeType;
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
 use crate::level_events::{ArchivedTradeSide, Level, LevelChange, is_print};
 use monte_core::{InstrumentId, Side, Timestamp};
@@ -90,8 +92,7 @@ pub(super) fn load_venue_events_packets(
     )
 }
 
-/// Each event replays on its own, so a chunk needs nothing parsed from the
-/// one before it; the continuation only keeps the segments chunks share.
+/// Bitget retains per-depth state across chunks. Other level sources only cache segments.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_level_packets(
     archive: &LevelArchive,
@@ -142,12 +143,24 @@ where
     // A continuing replay's book already holds everything before this window.
     let continuing = continuation.as_ref().is_some_and(|state| state.initialized);
     let mut transient = Segments::transient();
-    let segments = match continuation {
-        Some(state) => state.segments(),
-        None => &mut transient,
+    let mut transient_book = crate::bitget::book::Book::default();
+    let (book, segments) = match continuation {
+        Some(state) if SourceExchange::from_instrument(instrument) == SourceExchange::Bitget => {
+            state.book_and_segments::<crate::bitget::book::Book>()
+        }
+        Some(state) => (&mut transient_book, state.segments()),
+        None => (&mut transient_book, &mut transient),
     };
     let start_ns = if archive.seeds_from_snapshot && !continuing {
-        newest_snapshot_ns(partition_root, segments, start_ns)?.unwrap_or(start_ns)
+        let seed = if SourceExchange::from_instrument(instrument) == SourceExchange::Phoenix {
+            match super::phoenix::opening_asset(partition_root, start_ns, end_ns)? {
+                Some(asset) => newest_snapshot_ns(partition_root, segments, start_ns, Some(asset))?,
+                None => None,
+            }
+        } else {
+            newest_snapshot_ns(partition_root, segments, start_ns, None)?
+        };
+        seed.unwrap_or(start_ns)
     } else {
         start_ns
     };
@@ -164,7 +177,7 @@ where
             super::level_avro_fast::LevelArchivePlan::decode,
         )?;
         let before = events.len();
-        read_events(archive, rows, start_ns, end_ns, &mut events);
+        read_events(archive, rows, start_ns, end_ns, &mut events, book)?;
         if events.len() > before {
             transform_segment(path, &mut events[before..])?;
         }
@@ -172,6 +185,7 @@ where
     #[cfg(feature = "profiling")]
     record_replay_avro_read(profile.as_deref_mut(), avro_start, events.len());
 
+    order_trade_batches(instrument, &mut events);
     collect_packets(
         events,
         |event| event.timestamp_ns,
@@ -190,7 +204,15 @@ pub(super) fn replay_archive_file(
 ) -> Result<Vec<MarketDataUpdate>> {
     let mut segments = Segments::transient();
     let mut events = Vec::new();
-    read_events(archive, segments.rows(path)?, 0, i64::MAX, &mut events);
+    read_events(
+        archive,
+        segments.rows(path)?,
+        0,
+        i64::MAX,
+        &mut events,
+        &mut Default::default(),
+    )?;
+    order_trade_batches(instrument, &mut events);
     let mut updates = Vec::new();
     for event in events {
         updates.extend(event.into_updates(instrument.clone())?);
@@ -204,6 +226,7 @@ fn newest_snapshot_ns(
     partition_root: &Path,
     segments: &mut Segments,
     start_ns: i64,
+    phoenix_asset: Option<u32>,
 ) -> Result<Option<i64>> {
     let earliest_ns = start_ns.saturating_sub(SEED_LOOKBACK_NS);
     // Read back from the newest segment and stop at the first that holds a
@@ -218,6 +241,11 @@ fn newest_snapshot_ns(
         .iter()
         .rev()
     {
+        if let Some(asset) = phoenix_asset
+            && super::phoenix::definition(path)?.asset_id != asset
+        {
+            continue;
+        }
         let newest = segments
             .rows_with::<ArchivedRecord, _>(
                 path,
@@ -227,6 +255,8 @@ fn newest_snapshot_ns(
             .iter()
             .filter(|record| {
                 matches!(record.payload, ArchivedPayload::Snapshot { .. })
+                    // A shallow feed snapshot cannot seed the other depths.
+                    && record.book_mode.is_none_or(crate::bitget::book::Mode::seeds)
                     && (earliest_ns..=start_ns).contains(&record.received_timestamp_ns)
             })
             .map(|record| record.received_timestamp_ns)
@@ -249,8 +279,12 @@ pub(crate) struct LevelEvent {
     pub(crate) kind: LevelEventKind,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct LevelTradeExtra {
+    gum: Option<Box<GumFill>>,
+    batch_start: bool,
+    trade_id: Option<TradeText>,
+    trade_type: Option<ArchivedTradeType>,
     pub(crate) taker_order_id: Option<u128>,
     pub(crate) maker_order_id: Option<u128>,
     pub(crate) block_trade: Option<bool>,
@@ -265,8 +299,29 @@ pub(crate) struct LevelTradeExtra {
 }
 
 #[derive(Clone, Debug)]
+struct GumFill {
+    trade_id: String,
+    buyer: String,
+    seller: String,
+}
+
+impl LevelTradeExtra {
+    pub(crate) fn gum(trade_id: &str, buyer: &str, seller: &str) -> Self {
+        Self {
+            gum: Some(Box::new(GumFill {
+                trade_id: trade_id.into(),
+                buyer: buyer.into(),
+                seller: seller.into(),
+            })),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum LevelEventKind {
     Snapshot {
+        snapshot_kind: i64,
         bids: Vec<Level>,
         asks: Vec<Level>,
     },
@@ -294,7 +349,7 @@ impl LevelEvent {
             return;
         }
         match &mut self.kind {
-            LevelEventKind::Snapshot { bids, asks } => {
+            LevelEventKind::Snapshot { bids, asks, .. } => {
                 for lvl in bids.iter_mut().chain(asks.iter_mut()) {
                     lvl.price /= contract_size;
                     lvl.size *= contract_size;
@@ -323,9 +378,11 @@ impl LevelEvent {
         let mut updates = self.updates(timestamp, instrument)?;
         super::mark_venue_time(&mut updates, venue_timestamp_ns);
         if let Some(source_sequence) = source_sequence
-            && updates
-                .first()
-                .is_some_and(|u| u.header.source_exchange.trades_lead_the_book_by_sequence())
+            && updates.first().is_some_and(|u| {
+                let source = &u.header.source_exchange;
+                source.trades_lead_the_book_by_sequence()
+                    || *source == SourceExchange::KrakenFutures
+            })
         {
             for update in &mut updates {
                 update.header.source_sequence = Some(source_sequence);
@@ -340,9 +397,33 @@ impl LevelEvent {
         instrument: InstrumentId,
     ) -> Result<Vec<MarketDataUpdate>> {
         match self.kind {
-            LevelEventKind::Snapshot { bids, asks } => Ok(vec![MarketDataUpdate::book_snapshot(
-                BookSnapshot::new(timestamp, instrument, feed_levels(bids), feed_levels(asks)),
-            )]),
+            LevelEventKind::Snapshot {
+                bids,
+                asks,
+                snapshot_kind,
+            } => {
+                let book =
+                    BookSnapshot::new(timestamp, instrument, feed_levels(bids), feed_levels(asks));
+                let update = if SourceExchange::from_instrument(&book.instrument)
+                    == SourceExchange::Kalshi
+                {
+                    // Older gap markers have a subscription sequence and no
+                    // venue time. Leave ambiguous empty rows invalidated.
+                    let kind = match snapshot_kind {
+                        0 if self.venue_timestamp_ns.is_some() => crate::kalshi::VENUE_SNAPSHOT,
+                        0 if self.source_sequence.is_none()
+                            && !(book.bids.is_empty() && book.asks.is_empty()) =>
+                        {
+                            crate::kalshi::MINUTE_SNAPSHOT
+                        }
+                        other => other,
+                    };
+                    crate::kalshi::snapshot_update(book, kind)
+                } else {
+                    MarketDataUpdate::book_snapshot(book)
+                };
+                Ok(vec![update])
+            }
             LevelEventKind::L2Update { changes } => {
                 if changes.is_empty() {
                     return Ok(Vec::new());
@@ -383,11 +464,29 @@ impl LevelEvent {
                         block_trade: extra.block_trade,
                         rpi: extra.rpi,
                     }),
+                    SourceExchange::Kalshi if extra.block_trade == Some(true) => {
+                        PublicTradeUpdate::KalshiBlock(trade_update)
+                    }
+                    SourceExchange::Bitget | SourceExchange::Kucoin if extra.rpi == Some(true) => {
+                        PublicTradeUpdate::Rpi(trade_update)
+                    }
                     SourceExchange::Okx => PublicTradeUpdate::Okx(OkxTradeUpdate {
                         trade_update,
                         count: extra.count,
+                        rpi: extra.rpi,
                     }),
+                    SourceExchange::Gum => {
+                        let fill = extra.gum.context("missing Gum fill metadata")?;
+                        PublicTradeUpdate::Gum(monte_feed::GumTradeUpdate {
+                            trade_update,
+                            trade_id: fill.trade_id,
+                            buyer: fill.buyer,
+                            seller: fill.seller,
+                        })
+                    }
                     SourceExchange::Lighter => PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                        trade_id: self.source_sequence,
+                        trade_type: extra.trade_type.map(ArchivedTradeType::into_string),
                         trade_update,
                         tx_hash: extra.tx_hash,
                         is_maker_ask: extra.is_maker_ask,
@@ -418,11 +517,19 @@ fn feed_levels(levels: Vec<Level>) -> Vec<FeedBookLevel> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ArchivedRecord {
+    #[serde(default)]
+    pub(super) snapshot_kind: i64,
     pub(super) received_timestamp_ns: i64,
     /// The venue's time for the event; see [`super::venue_time`].
     pub(super) timestamp_ns: i64,
     #[serde(default)]
     pub(super) source_sequence: Option<i64>,
+    #[serde(default)]
+    pub(super) book_mode: Option<crate::bitget::book::Mode>,
+    #[serde(default, deserialize_with = "crate::bitget::book::channel")]
+    pub(super) source_channel: Option<crate::bitget::book::BookChannel>,
+    #[serde(default)]
+    pub(super) previous_final_update_id: Option<i64>,
     pub(super) payload: ArchivedPayload,
 }
 
@@ -441,7 +548,15 @@ pub(super) enum ArchivedPayload {
         price: f64,
         size: f64,
         #[serde(rename = "tradeId", default)]
-        trade_id_core_seq: Option<ArchivedAtlasCoreSeq>,
+        trade_id: Option<TradeText>,
+        #[serde(skip)]
+        trade_id_core_seq: Option<u64>,
+        #[serde(default)]
+        buyer: Option<Box<str>>,
+        #[serde(default)]
+        seller: Option<Box<str>>,
+        #[serde(rename = "batchStart", default)]
+        batch_start: bool,
         /// The venue's own trade type, which only
         /// [`LevelArchive::book_trade_type`] gives a meaning.
         #[serde(rename = "tradeType", default)]
@@ -450,7 +565,7 @@ pub(super) enum ArchivedPayload {
         taker_order_id: Option<ArchivedUuidU128>,
         #[serde(rename = "makerOrderId", default)]
         maker_order_id: Option<ArchivedUuidU128>,
-        #[serde(rename = "blockTrade", default)]
+        #[serde(rename = "blockTrade", alias = "isBlockTrade", default)]
         block_trade: Option<bool>,
         #[serde(default)]
         rpi: Option<bool>,
@@ -469,83 +584,6 @@ pub(super) enum ArchivedPayload {
         #[serde(rename = "bidOrderId", default)]
         bid_order_id: Option<i64>,
     },
-}
-
-/// An ATLAS `tradeId` (`core:<seq>:<idx>`), parsed inline without allocating a
-/// `String`. Non-matching trade IDs from other venues return `None` after a
-/// prefix check.
-#[derive(Clone, Copy)]
-pub(super) struct ArchivedAtlasCoreSeq(pub(super) Option<u64>);
-
-impl ArchivedAtlasCoreSeq {
-    #[inline]
-    pub(super) fn from_str_inline(value: &str) -> Self {
-        Self(crate::atlas::parse_trade_core_seq(value))
-    }
-}
-
-impl<'de> Deserialize<'de> for ArchivedAtlasCoreSeq {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct CoreSeqVisitor;
-        impl serde::de::Visitor<'_> for CoreSeqVisitor {
-            type Value = ArchivedAtlasCoreSeq;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an archived tradeId string")
-            }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(ArchivedAtlasCoreSeq::from_str_inline(value))
-            }
-        }
-        deserializer.deserialize_str(CoreSeqVisitor)
-    }
-}
-
-/// How much of an archived `tradeType` is held inline. Every value a venue
-/// sends is far shorter; a longer one cannot equal a venue's own value, and
-/// [`ArchivedTradeType::matches`] says so from the length alone.
-const TRADE_TYPE_BYTES: usize = 24;
-
-/// An archived `tradeType`, held inline so that reading one allocates
-/// nothing.
-#[derive(Clone, Copy)]
-pub(super) struct ArchivedTradeType {
-    len: usize,
-    bytes: [u8; TRADE_TYPE_BYTES],
-}
-
-impl ArchivedTradeType {
-    #[inline]
-    pub(super) fn from_str_inline(value: &str) -> Self {
-        let mut bytes = [0; TRADE_TYPE_BYTES];
-        let kept = value.len().min(TRADE_TYPE_BYTES);
-        bytes[..kept].copy_from_slice(&value.as_bytes()[..kept]);
-        Self {
-            len: value.len(),
-            bytes,
-        }
-    }
-
-    pub(super) fn matches(&self, expected: &str) -> bool {
-        self.len == expected.len()
-            && self.len <= TRADE_TYPE_BYTES
-            && self.bytes[..self.len] == *expected.as_bytes()
-    }
-}
-
-impl<'de> Deserialize<'de> for ArchivedTradeType {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct TradeTypeVisitor;
-        impl serde::de::Visitor<'_> for TradeTypeVisitor {
-            type Value = ArchivedTradeType;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an archived trade type")
-            }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(ArchivedTradeType::from_str_inline(value))
-            }
-        }
-        deserializer.deserialize_str(TradeTypeVisitor)
-    }
 }
 
 /// An archived UUID string (e.g. Coinbase order ID), parsed inline without
@@ -617,13 +655,44 @@ pub(super) struct ArchivedLevelChange {
     pub(super) size: f64,
 }
 
+fn order_trade_batches(instrument: &InstrumentId, events: &mut [LevelEvent]) {
+    let source = SourceExchange::from_instrument(instrument);
+    if source != SourceExchange::Lighter && !crate::trade_order::uses_raw_batches(&source) {
+        return;
+    }
+    for batch in events.chunk_by_mut(|a, b| {
+        a.timestamp_ns == b.timestamp_ns
+            && matches!(a.kind, LevelEventKind::Trade { .. })
+            && matches!(&b.kind, LevelEventKind::Trade { extra, .. } if !extra.batch_start)
+    }) {
+        let LevelEventKind::Trade { extra, .. } = &batch[0].kind else {
+            continue;
+        };
+        if source == SourceExchange::Lighter {
+            // Older Lighter recordings were already newest first.
+            crate::level_events::order_lighter_trades(batch, |event| event.source_sequence);
+        } else if extra.batch_start {
+            crate::trade_order::order_batch(&source, batch, |event| {
+                let LevelEventKind::Trade { extra, .. } = &event.kind else {
+                    unreachable!("trade batch");
+                };
+                (
+                    event.venue_timestamp_ns.unwrap_or(event.timestamp_ns),
+                    extra.trade_id.as_ref(),
+                )
+            });
+        }
+    }
+}
+
 fn read_events(
     archive: &LevelArchive,
     records: &[ArchivedRecord],
     start_ns: i64,
     end_ns: i64,
     events: &mut Vec<LevelEvent>,
-) {
+    book: &mut crate::bitget::book::Book,
+) -> Result<()> {
     for record in records {
         // Replay runs on receive time: the clock a live strategy saw,
         // rather than an exchange clock that can lag or jump.
@@ -636,22 +705,43 @@ fn read_events(
             .and_then(|seq| u64::try_from(seq).ok())
             .or_else(|| match &record.payload {
                 ArchivedPayload::Trade {
-                    trade_id_core_seq, ..
-                } => trade_id_core_seq.and_then(|seq| seq.0),
+                    trade_id_core_seq, trade_id, ..
+                } => trade_id_core_seq.or_else(|| {
+                    trade_id.as_ref().map(TradeText::as_str).and_then(crate::atlas::parse_trade_core_seq)
+                }),
                 _ => None,
             });
+        let mut kind = event_kind(archive, &record.payload);
+        if let Some(mode) = record.book_mode {
+            let Some(merged) = book.apply(
+                mode,
+                record.source_channel,
+                record.source_sequence,
+                record.previous_final_update_id,
+                kind,
+            )?
+            else {
+                continue;
+            };
+            kind = merged;
+        }
+        if let LevelEventKind::Snapshot { snapshot_kind, .. } = &mut kind {
+            *snapshot_kind = record.snapshot_kind;
+        }
         events.push(LevelEvent {
             timestamp_ns,
             venue_timestamp_ns: super::venue_time(record.timestamp_ns, timestamp_ns),
             source_sequence,
-            kind: event_kind(archive, &record.payload),
+            kind,
         });
     }
+    Ok(())
 }
 
 fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKind {
     match payload {
         ArchivedPayload::Snapshot { bids, asks } => LevelEventKind::Snapshot {
+            snapshot_kind: 0,
             bids: levels(bids),
             asks: levels(asks),
         },
@@ -670,6 +760,10 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             price,
             size,
             trade_id_core_seq: _,
+            trade_id,
+            buyer,
+            seller,
+            batch_start,
             trade_type,
             taker_order_id,
             maker_order_id,
@@ -687,10 +781,23 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             price: *price,
             size: *size,
             book_trade: match archive.book_trade_type {
-                Some(expected) => trade_type.is_none_or(|kind| kind.matches(expected)),
+                Some(expected) => trade_type
+                    .as_ref()
+                    .is_none_or(|kind| kind.matches(expected)),
                 None => true,
             },
             extra: LevelTradeExtra {
+                gum: match (trade_id, buyer, seller) {
+                    (Some(id), Some(buyer), Some(seller)) => Some(Box::new(GumFill {
+                        trade_id: id.as_str().to_owned(),
+                        buyer: buyer.to_string(),
+                        seller: seller.to_string(),
+                    })),
+                    _ => None,
+                },
+                batch_start: *batch_start,
+                trade_id: if buyer.is_none() { trade_id.clone() } else { None },
+                trade_type: trade_type.clone(),
                 taker_order_id: taker_order_id.and_then(|v| v.0),
                 maker_order_id: maker_order_id.and_then(|v| v.0),
                 block_trade: *block_trade,

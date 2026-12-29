@@ -3,7 +3,9 @@ pub mod build_info;
 pub mod clock;
 pub mod endpoint_url;
 pub mod fees;
+pub mod nats_auth;
 pub mod queue_position;
+pub mod signal_envelope;
 pub mod strategy_subjects;
 pub mod strategy_telemetry;
 pub mod venue_capabilities;
@@ -221,7 +223,8 @@ id_type!(SignalId, interned_id);
 id_type!(ActorId, interned_id);
 id_type!(StrategyId, interned_id);
 id_type!(OrderId, allocated_id);
-id_type!(InternalOrderId, allocated_id);
+mod internal_order_id;
+pub use internal_order_id::{InternalOrderId, OrderIdBuffer};
 id_type!(VenueOrderId, allocated_id);
 
 /// Event timestamp in nanoseconds since the Unix epoch.
@@ -237,6 +240,18 @@ pub struct Candle {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
+}
+
+/// Identity of the packet driving an action, to the extent recorded by the feed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MarketDataTrigger {
+    pub exchange: String,
+    pub instrument: InstrumentId,
+    #[serde(default)]
+    pub channel: Option<String>,
+    pub publisher_session_id: Option<String>,
+    pub publisher_sequence: Option<u64>,
+    pub source_sequence: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

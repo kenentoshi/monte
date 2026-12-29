@@ -12,6 +12,7 @@ use crate::util::QTY_EPSILON;
 use monte_core::{Side, Timestamp};
 use monte_feed::{BookUpdate, CrossingEvidence, evidence_crosses_itself};
 use std::ops::Bound;
+use std::sync::Arc;
 
 const MAX_RETAINED_SCRATCH_CAP: usize = 8192;
 
@@ -26,8 +27,28 @@ pub(super) struct LevelQuantities {
 }
 
 impl LevelQuantities {
-    pub(super) fn new() -> Self {
-        Self::default()
+    /// The book of `levels`, in any order. The last of two at one price wins.
+    pub(super) fn from_levels(levels: Vec<(LevelKey, f64)>) -> Self {
+        let mut book = Self::default();
+        for (key, qty) in levels {
+            book.side_vec_mut(key.side()).push((key.price_key(), qty));
+        }
+        for side in [&mut book.bids, &mut book.asks] {
+            // Each side usually arrives sorted one way or the other.
+            side.sort_by_key(|&(k, _)| k);
+            side.dedup_by(|later, kept| {
+                let same = later.0 == kept.0;
+                if same {
+                    kept.1 = later.1;
+                }
+                same
+            });
+        }
+        book
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.bids.is_empty() && self.asks.is_empty()
     }
 
     #[inline(always)]
@@ -169,41 +190,28 @@ impl LevelQuantities {
         }
     }
 
-    /// Replace covered portion of `side` with `shown_side` (already sorted ascending).
-    pub(super) fn replace_side_with_image(
+    /// Take the levels of an image, which cover each side down to its deepest
+    /// price, or all of a side the image showed empty.
+    pub(super) fn replace_covered(
         &mut self,
-        side: Side,
-        shown: Vec<(u64, f64)>,
-        deepest: Option<f64>,
-        images: bool,
+        shown: Self,
+        deepest_bid: Option<f64>,
+        deepest_ask: Option<f64>,
     ) {
-        if !images {
-            *self.side_vec_mut(side) = shown;
-            return;
+        let edge = |side, deepest: f64| LevelKey::new(side, deepest).price_key();
+        let past = deepest_bid.map_or(0, |deepest| {
+            let edge = edge(Side::Buy, deepest);
+            self.bids.partition_point(|&(k, _)| k < edge)
+        });
+        self.bids.truncate(past);
+        self.bids.extend_from_slice(&shown.bids);
+        let mut asks = shown.asks;
+        if let Some(deepest) = deepest_ask {
+            let edge = edge(Side::Sell, deepest);
+            let past = self.asks.partition_point(|&(k, _)| k <= edge);
+            asks.extend_from_slice(&self.asks[past..]);
         }
-        let Some(deepest) = deepest else {
-            // An empty image side covers every price on that side (identical to
-            // upstream `covered_side_range(side, None) == (Unbounded, Unbounded)`).
-            self.side_vec_mut(side).clear();
-            return;
-        };
-        let old = self.side_vec_mut(side);
-        let pk_edge = LevelKey::new(side, deepest).price_key();
-        match side {
-            Side::Buy => {
-                // Past the edge for bids: prices strictly < deepest (prefix 0..split).
-                let split = old.partition_point(|&(k, _)| k < pk_edge);
-                old.truncate(split);
-                old.extend_from_slice(&shown);
-            }
-            Side::Sell => {
-                // Past the edge for asks: prices strictly > deepest (suffix split..).
-                let split = old.partition_point(|&(k, _)| k <= pk_edge);
-                let mut merged = shown;
-                merged.extend_from_slice(&old[split..]);
-                *old = merged;
-            }
-        }
+        self.asks = asks;
     }
 
     /// Apply strictly ascending `(u64, f64)` changes to `side` in one O(N + K)
@@ -279,6 +287,9 @@ enum SideOrder {
 }
 
 impl LevelBook {
+    /// Apply a message's changes together, on a feed whose
+    /// [`nets_plain_changes`](super::level_queue::LevelFeed::nets_plain_changes)
+    /// holds: the same book as applying them one at a time.
     pub(super) fn apply_changes_fast(&mut self, timestamp: Timestamp, changes: &[BookUpdate]) {
         self.feed.images = false;
         self.expire(timestamp);
@@ -287,14 +298,10 @@ impl LevelBook {
             return;
         }
 
-        let book_lead = self.feed.book_lead_ns > 0;
         let mut has_traded = !self.traded.is_empty();
         let mut has_aggressed = !self.aggressed.is_empty();
 
-        // Single pass: classify per-side key ordering first so ordered batches
-        // can batch side effects cleanly, while unordered batches on
-        // `book_lead_ns > 0` feeds preserve exact per-update `record_drop` order
-        // even when a single batch repeats a `(side, price)`.
+        // Whether each side's changes come sorted, so they can be merged.
         let mut prev_pk: [Option<u64>; 2] = [None, None];
         let mut ord_opt: [Option<SideOrder>; 2] = [None, None];
         let mut counts: [usize; 2] = [0, 0];
@@ -330,110 +337,74 @@ impl LevelBook {
             }
         }
 
-        let any_unordered =
-            ord_opt[0] == Some(SideOrder::Unordered) || ord_opt[1] == Some(SideOrder::Unordered);
-        if book_lead && any_unordered {
-            // Exact sequential semantics when a book-lead batch may repeat a price.
-            for change in changes {
-                let key = LevelKey::new(change.side, change.price);
-                self.record_drop(timestamp, key, change.qty_after);
-                if has_traded && self.traded.remove(&key).is_some() && self.traded.is_empty() {
-                    self.earliest_traded_ts = None;
-                    has_traded = false;
-                }
-                if has_aggressed {
-                    if let Some(aggressed) = self.aggressed.get_mut(&key) {
-                        *aggressed = aggressed.min(change.qty_after);
-                        if *aggressed <= QTY_EPSILON {
-                            self.aggressed.remove(&key);
-                            if self.aggressed.is_empty() {
-                                has_aggressed = false;
-                            }
-                        }
-                    }
-                }
-                if change.qty_after > QTY_EPSILON {
-                    self.quantities.insert(key, change.qty_after);
-                } else {
-                    self.quantities.remove(&key);
+        for change in changes {
+            let key = LevelKey::new(change.side, change.price);
+            if has_traded && self.traded.remove(&key).is_some() && self.traded.is_empty() {
+                self.earliest_traded_ts = None;
+                has_traded = false;
+            }
+            if has_aggressed && let Some(aggressed) = self.aggressed.get_mut(&key) {
+                *aggressed = aggressed.min(change.qty_after);
+                if *aggressed <= QTY_EPSILON {
+                    self.aggressed.remove(&key);
+                    has_aggressed = !self.aggressed.is_empty();
                 }
             }
-        } else {
-            for change in changes {
-                let key = LevelKey::new(change.side, change.price);
-                if book_lead {
-                    self.record_drop(timestamp, key, change.qty_after);
-                }
-                if has_traded && self.traded.remove(&key).is_some() && self.traded.is_empty() {
-                    self.earliest_traded_ts = None;
-                    has_traded = false;
-                }
-                if has_aggressed {
-                    if let Some(aggressed) = self.aggressed.get_mut(&key) {
-                        *aggressed = aggressed.min(change.qty_after);
-                        if *aggressed <= QTY_EPSILON {
-                            self.aggressed.remove(&key);
-                            if self.aggressed.is_empty() {
-                                has_aggressed = false;
-                            }
-                        }
-                    }
-                }
-            }
+        }
 
-            for (s, side) in [(0usize, Side::Buy), (1usize, Side::Sell)] {
-                if counts[s] == 0 {
-                    continue;
-                }
-                let sub = &changes[first_idx[s]..=last_idx[s]];
-                let contiguous = sub.len() == counts[s];
-                let order = ord_opt[s].unwrap_or(SideOrder::Asc);
-                if counts[s] <= 3 || order == SideOrder::Unordered {
-                    for change in sub {
-                        if contiguous || change.side == side {
-                            let key = LevelKey::new(side, change.price);
-                            if change.qty_after > QTY_EPSILON {
-                                self.quantities.insert(key, change.qty_after);
-                            } else {
-                                self.quantities.remove(&key);
-                            }
+        let quantities = Arc::make_mut(&mut self.quantities);
+        for (s, side) in [(0usize, Side::Buy), (1usize, Side::Sell)] {
+            if counts[s] == 0 {
+                continue;
+            }
+            let sub = &changes[first_idx[s]..=last_idx[s]];
+            let contiguous = sub.len() == counts[s];
+            let order = ord_opt[s].unwrap_or(SideOrder::Asc);
+            if counts[s] <= 3 || order == SideOrder::Unordered {
+                for change in sub {
+                    if contiguous || change.side == side {
+                        let key = LevelKey::new(side, change.price);
+                        if change.qty_after > QTY_EPSILON {
+                            quantities.insert(key, change.qty_after);
+                        } else {
+                            quantities.remove(&key);
                         }
                     }
-                } else if order == SideOrder::Asc {
-                    if contiguous {
-                        self.quantities.merge_sorted_side(
-                            side,
-                            sub.iter()
-                                .map(|c| (LevelKey::new(side, c.price).price_key(), c.qty_after)),
-                            counts[s],
-                        );
-                    } else {
-                        self.quantities.merge_sorted_side(
-                            side,
-                            sub.iter()
-                                .filter(|c| c.side == side)
-                                .map(|c| (LevelKey::new(side, c.price).price_key(), c.qty_after)),
-                            counts[s],
-                        );
-                    }
-                } else if contiguous {
-                    self.quantities.merge_sorted_side(
+                }
+            } else if order == SideOrder::Asc {
+                if contiguous {
+                    quantities.merge_sorted_side(
                         side,
                         sub.iter()
-                            .rev()
                             .map(|c| (LevelKey::new(side, c.price).price_key(), c.qty_after)),
                         counts[s],
                     );
                 } else {
-                    self.quantities.merge_sorted_side(
+                    quantities.merge_sorted_side(
                         side,
                         sub.iter()
-                            .rev()
                             .filter(|c| c.side == side)
                             .map(|c| (LevelKey::new(side, c.price).price_key(), c.qty_after)),
                         counts[s],
                     );
                 }
+            } else if contiguous {
+                quantities.merge_sorted_side(
+                    side,
+                    sub.iter()
+                        .rev()
+                        .map(|c| (LevelKey::new(side, c.price).price_key(), c.qty_after)),
+                    counts[s],
+                );
+            } else {
+                quantities.merge_sorted_side(
+                    side,
+                    sub.iter()
+                        .rev()
+                        .filter(|c| c.side == side)
+                        .map(|c| (LevelKey::new(side, c.price).price_key(), c.qty_after)),
+                    counts[s],
+                );
             }
         }
 
@@ -472,7 +443,7 @@ impl LevelBook {
                 let Some(prices) = evidence.crossed_prices(side) else {
                     continue;
                 };
-                self.quantities.drain_range_side(side, prices, |key| {
+                Arc::make_mut(&mut self.quantities).drain_range_side(side, prices, |key| {
                     self.traded.remove(&key);
                     self.aggressed.remove(&key);
                 });

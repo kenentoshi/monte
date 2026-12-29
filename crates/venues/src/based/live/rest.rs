@@ -12,7 +12,7 @@ use crate::binance::{parse_perp_position_amt, parse_spot_asset_total};
 use crate::worker::now_timestamp_ns;
 use serde_json::Value;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use crate::binance_compat::ServerClock;
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,7 +29,7 @@ pub(super) struct Rest {
     category: Category,
     symbol: String,
     signer: Arc<BasedSigner>,
-    clock_offset_ms: Arc<AtomicI64>,
+    clock: Arc<ServerClock>,
 }
 
 impl Rest {
@@ -49,7 +49,7 @@ impl Rest {
             category,
             symbol,
             signer: Arc::new(signer),
-            clock_offset_ms: Arc::new(AtomicI64::new(0)),
+            clock: Arc::new(ServerClock::default()),
         })
     }
 
@@ -57,48 +57,18 @@ impl Rest {
         &self.symbol
     }
 
-    fn local_now_ms() -> u64 {
-        now_timestamp_ns() / 1_000_000
-    }
-
     pub(super) fn adjusted_now_ms(&self) -> u64 {
-        let offset = self.clock_offset_ms.load(Ordering::Relaxed);
-        Self::local_now_ms().saturating_add_signed(offset)
+        self.clock.now_ms()
     }
 
-    /// Fetch server time (`/fapi/v1/time` or `/api/v3/time`) and record the midpoint clock offset.
     pub(super) async fn sync_server_time(&self) -> Result<i64, String> {
         let path = match self.category {
             Category::Spot => "/api/v3/time",
             Category::Perp => "/fapi/v1/time",
         };
-        let url = format!("{}{path}", self.base_url);
-        let t0 = Self::local_now_ms();
-        let resp = self
-            .client
-            .get(&url)
-            .send()
+        self.clock
+            .sync(&self.client, "Based", &self.base_url, path)
             .await
-            .map_err(|e| format!("Based {path}: {}", e.without_url()))?;
-        let t1 = Self::local_now_ms();
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Based {path} body: {e}"))?;
-        if !status.is_success() {
-            return Err(format!("Based {path} refused ({status}): {text}"));
-        }
-        let json: Value =
-            serde_json::from_str(&text).map_err(|e| format!("Based {path} JSON: {e}"))?;
-        let server_ms = json["serverTime"]
-            .as_u64()
-            .ok_or_else(|| format!("Based {path} missing serverTime: {json}"))?;
-        let midpoint = t0 + (t1.saturating_sub(t0)) / 2;
-        let offset = (server_ms as i128 - midpoint as i128)
-            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-        self.clock_offset_ms.store(offset, Ordering::Relaxed);
-        Ok(offset)
     }
 
     /// Fetch `exchangeInfo` and verify `symbol` is listed and `TRADING`.
@@ -220,11 +190,15 @@ impl Rest {
 
     /// All open orders on the account across ALL symbols: `(symbol, orderId)`.
     pub(super) async fn all_open_orders(&self) -> Result<Vec<(String, u64)>, String> {
+        self.open_orders(&[]).await
+    }
+
+    pub(super) async fn open_orders(&self, params: &[(&str, String)]) -> Result<Vec<(String, u64)>, String> {
         let path = match self.category {
             Category::Spot => "/api/v3/openOrders",
             Category::Perp => "/fapi/v1/openOrders",
         };
-        let json = self.signed_request(reqwest::Method::GET, path, &[]).await?;
+        let json = self.signed_request(reqwest::Method::GET, path, params).await?;
         let list = json
             .as_array()
             .ok_or_else(|| format!("Based openOrders is not an array: {json}"))?;
@@ -272,7 +246,11 @@ impl Rest {
     }
 
     /// Query one order by `origClientOrderId`. Returns `Ok(None)` on `-2013`.
-    pub(super) async fn query_order(&self, cloid: &str) -> Result<Option<RestOrderStatus>, String> {
+    pub(super) async fn query_order(
+        &self,
+        cloid: &str,
+        step: f64,
+    ) -> Result<Option<RestOrderStatus>, String> {
         let path = match self.category {
             Category::Spot => "/api/v3/order",
             Category::Perp => "/fapi/v1/order",
@@ -283,23 +261,7 @@ impl Rest {
         ];
         match self.signed_call_raw(reqwest::Method::GET, path, &params, REQUEST_TIMEOUT).await {
             RestCallResult::Ok(json) => {
-                let order_id = json["orderId"]
-                    .as_u64()
-                    .ok_or_else(|| format!("Based order query missing orderId: {json}"))?;
-                let status = json["status"]
-                    .as_str()
-                    .ok_or_else(|| format!("Based order query missing status: {json}"))?
-                    .to_owned();
-                let update_time_ms = json["updateTime"]
-                    .as_u64()
-                    .or_else(|| json["time"].as_u64());
-                Ok(Some(RestOrderStatus {
-                    order_id,
-                    status,
-                    update_time_ms,
-                    orig_qty: json["origQty"].as_str().map(str::to_owned),
-                    price: json["price"].as_str().map(str::to_owned),
-                }))
+                RestOrderStatus::parse(&json, cloid, step).map(Some)
             }
             RestCallResult::ApiError { code: -2013, .. } => Ok(None),
             RestCallResult::ApiError { code, msg, .. } => {

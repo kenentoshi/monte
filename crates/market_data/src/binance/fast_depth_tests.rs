@@ -3,6 +3,7 @@
 //! and every book a consumer holds, live and in replay, is checked against
 //! the venue's book as of the update id it claims.
 
+use super::super::depth_snapshot::{self, DepthSnapshot, SnapshotFetcher};
 use super::super::MarketRuntime;
 use super::*;
 use crate::background_avro_writer::{BackgroundAvroWriter, BackgroundAvroWriterBackend};
@@ -80,7 +81,7 @@ impl Recorder {
         };
         let mut diff_book = DiffBook::for_stream(BookStream::Diff, BinanceCategory::Usdm).unwrap();
         // Snapshots come from `Recorder::snapshot`, never REST.
-        diff_book.fetch_in_flight = true;
+        assert!(diff_book.request.start());
         let (snapshot_sender, _) = unbounded_channel();
         let app = CategoryApp {
             category: BinanceCategory::Usdm,
@@ -100,7 +101,8 @@ impl Recorder {
             fetcher: SnapshotFetcher::new(
                 depth_snapshot::http_client().unwrap(),
                 String::new(),
-                BinanceCategory::Usdm,
+                VENUE,
+                true,
                 1_000,
                 snapshot_sender,
             ),
@@ -161,7 +163,7 @@ impl Recorder {
             })
             .unwrap();
         let diff_book = self.app.diff_books.get_mut(SYMBOL).unwrap();
-        diff_book.fetch_in_flight = true;
+        assert!(diff_book.request.start());
         let accepted_ns = diff_book.last_book_received_ns.unwrap();
         assert!(accepted_ns < self.base_ns);
         self.live

@@ -2,9 +2,8 @@
 //!
 //! The market's units and order minimums come from Lighter's `orderBooks`;
 //! the config names the instrument, its market index, its tick, the account,
-//! and the API key's index on it. The only secret is the API key's private
-//! key, from `private_key_env` (by default `STRATEGY_PRIVATE_KEY`) in the
-//! `--secrets-env` file: it signs every transaction and auth token. Startup
+//! and the API key indexes. Each private key comes from a named environment
+//! variable. The primary key signs account reads and maker traffic. Startup
 //! refuses an API key or an account another live strategy holds. The account
 //! needs USDC collateral; the venue trades the account's margin mode and
 //! leverage as they are set on Lighter.
@@ -14,7 +13,8 @@ use crate::worker_venue::{WorkerLiveExecutionVenue, guard};
 use monte_config::{LighterNetworkConfig, LighterVenueConfig, VenueConfig};
 use monte_strategy::OrderSizeRules;
 use monte_venues::lighter::{
-    LighterLiveConfig, MarketDefinition, connect_lighter_live_venue, fetch_definition_blocking,
+    LighterKeyMode, LighterLiveConfig, MarketDefinition, connect_lighter_live_venue,
+    fetch_definition_blocking,
 };
 use monte_venues::strategy_key;
 use std::time::Duration;
@@ -65,6 +65,17 @@ pub fn lighter_account(venue: &LighterVenueConfig) -> Result<String, String> {
         .ok_or_else(|| "venue.account_index is required".to_owned())
 }
 
+/// The index of the API key that signs for the venue: the maker's, when
+/// takers have a key of their own.
+pub fn lighter_api_key_index(venue: &LighterVenueConfig) -> Result<u8, RuntimeBuildError> {
+    // Validation keeps it from 4 to 254.
+    venue
+        .primary_key()
+        .map(|key| key.api_key_index)
+        .or(venue.api_key_index.map(|index| index as u8))
+        .ok_or(RuntimeBuildError::MissingField("venue.api_key_index"))
+}
+
 /// The market's order size rules: whole steps of `10^-size_decimals`, at
 /// least `min_base_amount`, and worth at least `min_quote_amount`, as the
 /// venue checks them before an order rests. A simulation reads the same
@@ -90,33 +101,36 @@ pub fn build_lighter_live_venue(
     venue_config: &VenueConfig,
 ) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
     let venue = lighter_venue_config(venue_config)?;
-    let instrument = venue
-        .instrument
-        .clone()
-        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-    let tick_size = venue
-        .tick_size
-        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    let (instrument, tick_size) = crate::instrument_and_tick_size(venue_config)?;
     let market_index = venue
         .market_index
         .ok_or(RuntimeBuildError::MissingField("venue.market_index"))?;
     let account_index = venue
         .account_index
         .ok_or(RuntimeBuildError::MissingField("venue.account_index"))?;
-    // Validation keeps it from 4 to 254.
-    let api_key_index = venue
-        .api_key_index
-        .ok_or(RuntimeBuildError::MissingField("venue.api_key_index"))?
-        as u8;
+    let api_key_index = lighter_api_key_index(venue)?;
     let network = lighter_network(venue);
     let api_private_key_hex =
         strategy_key::from_env_named(venue_config.private_key_env()).map_err(venue_error)?;
     // The API key's nonces and the account's balance are each one strategy's.
     crate::wallet_lock::claim_lighter_api_key(account_index, api_key_index)?;
     crate::wallet_lock::claim_lighter_account(account_index)?;
+    let key_mode = if let Some(key) = venue.taker_key() {
+        crate::wallet_lock::claim_lighter_api_key(account_index, key.api_key_index)?;
+        let secret = strategy_key::from_env_named(&key.private_key_env).map_err(venue_error)?;
+        LighterKeyMode::SplitMakerTaker {
+            taker_index: key.api_key_index,
+            taker_secret: secret,
+        }
+    } else if venue.api_keys.is_some() {
+        LighterKeyMode::Generic
+    } else {
+        LighterKeyMode::Legacy
+    };
     let definition = fetch_definition(network.rest_url, market_index)?;
     let order_rules = lighter_order_rules(&definition);
     let live = connect_lighter_live_venue(LighterLiveConfig {
+        key_mode,
         instrument,
         definition,
         tick_size,

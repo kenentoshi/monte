@@ -73,7 +73,7 @@ pub(crate) struct BinanceBookState {
     seeded: bool,
     /// Latest `source_sequence` (`u`) applied from canonical `Snapshot` or `L2Update`.
     last_depth_update_id: Option<i64>,
-    /// Latest `source_sequence` (`u`) applied from a contiguous USD-M `@depth@0ms`
+    /// Latest `source_sequence` (`u`) applied from a USD-M `@depth@0ms`
     /// fast-path diff ahead of `last_depth_update_id`, if any.
     last_fast_depth_update_id: Option<i64>,
     /// Freshest `Bbo` overlay ahead of depth, if any.
@@ -433,13 +433,21 @@ impl BinanceBookState {
         out
     }
 
-    /// Apply a contiguous USD-M `@depth@0ms` fast-path diff without mutating
+    /// Apply a USD-M `@depth@0ms` fast-path diff that continues or overlaps
+    /// the depth held (`previous_final_update_id` is its `pu`), without mutating
     /// `raw_book`. Reconciled automatically when canonical `@depth@100ms`
     /// catches up, so any `@depth@0ms` gap or stall falls back seamlessly.
+    ///
+    /// A frame that starts after the last depth update held is dropped. The
+    /// recorder never publishes one, but a replay can meet one: a minute image
+    /// holds only the canonical book, so a replay seeded from it lacks the fast
+    /// diffs the recorder had already applied. Accepting the next one would hide
+    /// that hole when a canonical diff ends on the same id.
     pub(crate) fn apply_fast_l2_update(
         &mut self,
         source_sequence: i64,
         match_ts_ms: Option<i64>,
+        previous_final_update_id: Option<i64>,
         changes: &[LevelChange],
     ) -> Vec<LevelChange> {
         if !self.seeded {
@@ -449,7 +457,9 @@ impl BinanceBookState {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
-        if latest_depth.is_some_and(|last| source_sequence <= last) {
+        if latest_depth.is_some_and(|last| {
+            source_sequence <= last || previous_final_update_id.is_none_or(|pu| pu > last)
+        }) {
             return Vec::new();
         }
         self.last_fast_depth_update_id = Some(source_sequence);
@@ -550,9 +560,15 @@ impl BinanceBookState {
         &mut self,
         source_sequence: i64,
         match_ts_ms: Option<i64>,
+        previous_final_update_id: Option<i64>,
         changes: &[LevelChange],
     ) -> Vec<LiveMarketDataUpdate> {
-        let changes = self.apply_fast_l2_update(source_sequence, match_ts_ms, changes);
+        let changes = self.apply_fast_l2_update(
+            source_sequence,
+            match_ts_ms,
+            previous_final_update_id,
+            changes,
+        );
         live_deltas(&changes)
     }
 
@@ -683,9 +699,15 @@ impl BinanceBookState {
         timestamp: Timestamp,
         instrument: InstrumentId,
         source_sequence: i64,
+        previous_final_update_id: Option<i64>,
         changes: &[LevelChange],
     ) -> Vec<MarketDataUpdate> {
-        let changes = self.apply_fast_l2_update(source_sequence, None, changes);
+        let changes = self.apply_fast_l2_update(
+            source_sequence,
+            None,
+            previous_final_update_id,
+            changes,
+        );
         deltas_replay_direct(timestamp, instrument, &changes)
     }
 
@@ -1178,6 +1200,7 @@ mod tests {
         let fast1 = state.apply_fast_l2_update(
             103,
             None,
+            Some(100),
             &[chg(Side::Buy, 100.5, 2.0), chg(Side::Buy, 99.0, 8.0)],
         );
         apply_to_consumer(&mut consumer, &fast1);
@@ -1197,6 +1220,7 @@ mod tests {
         let fast2 = state.apply_fast_l2_update(
             104,
             None,
+            Some(103),
             &[chg(Side::Buy, 100.6, 99.0), chg(Side::Buy, 99.0, 9.0)],
         );
         apply_to_consumer(&mut consumer, &fast2);
@@ -1226,7 +1250,7 @@ mod tests {
         );
         consumer.reset(&bids, &asks);
 
-        let fast = state.apply_fast_l2_update(108, None, &[chg(Side::Buy, 100.0, 9.0)]);
+        let fast = state.apply_fast_l2_update(108, None, Some(100), &[chg(Side::Buy, 100.0, 9.0)]);
         apply_to_consumer(&mut consumer, &fast);
 
         let canonical = state.apply_l2_update(Some(108), None, &[chg(Side::Buy, 100.0, 9.0)]);
@@ -1248,7 +1272,7 @@ mod tests {
             &[lvl(100.0, 5.0), lvl(99.0, 4.0)],
             &[lvl(101.0, 6.0)],
         );
-        let _ = state.apply_fast_l2_update(105, None, &[chg(Side::Buy, 99.0, 8.0)]);
+        let _ = state.apply_fast_l2_update(105, None, Some(100), &[chg(Side::Buy, 99.0, 8.0)]);
         let _ = state.apply_bbo(Some(108), None, 100.5, 2.0, 101.0, 6.0);
 
         // Live minute image must reflect fast depth (99.0 -> 8.0) + BBO (100.5 -> 2.0)
@@ -1305,7 +1329,7 @@ mod tests {
         // Shadowed @depth@0ms at u=105 and canonical @depth@100ms at u=105 touch 100.0 -> 9.0.
         assert!(
             state
-                .apply_fast_l2_update(105, None, &[chg(Side::Buy, 100.0, 9.0)])
+                .apply_fast_l2_update(105, None, Some(100), &[chg(Side::Buy, 100.0, 9.0)])
                 .is_empty()
         );
         assert!(
@@ -1341,7 +1365,7 @@ mod tests {
         assert_eq!(consumer.best_bid(), Some(100.5));
 
         // Fast @depth@0ms at u=104 omits net-unchanged 100.5 (which cancelled) and updates ask.
-        let fast = state.apply_fast_l2_update(104, None, &[chg(Side::Sell, 101.0, 7.0)]);
+        let fast = state.apply_fast_l2_update(104, None, Some(100), &[chg(Side::Sell, 101.0, 7.0)]);
         apply_to_consumer(&mut consumer, &fast);
         assert!(!state.has_active_bbo());
         assert_eq!(
@@ -1372,10 +1396,10 @@ mod tests {
         apply_to_consumer(&mut consumer, &bbo);
         assert!(
             state
-                .apply_fast_l2_update(102, None, &[chg(Side::Buy, 100.0, 0.0)])
+                .apply_fast_l2_update(102, None, Some(100), &[chg(Side::Buy, 100.0, 0.0)])
                 .is_empty()
         );
-        let catchup = state.apply_fast_l2_update(103, None, &[chg(Side::Buy, 99.0, 4.0)]);
+        let catchup = state.apply_fast_l2_update(103, None, Some(102), &[chg(Side::Buy, 99.0, 4.0)]);
         apply_to_consumer(&mut consumer, &catchup);
         assert_eq!(consumer.size_at(Side::Buy, 100.0), 0.0);
         assert_eq!(consumer.best_bid(), Some(99.0));
@@ -1397,10 +1421,11 @@ mod tests {
         apply_to_consumer(&mut consumer, &bbo);
         assert!(
             state
-                .apply_fast_l2_update(102, None, &[chg(Side::Buy, 100.5, 2.0)])
+                .apply_fast_l2_update(102, None, Some(100), &[chg(Side::Buy, 100.5, 2.0)])
                 .is_empty()
         );
-        let catchup = state.apply_fast_l2_update(103, None, &[chg(Side::Sell, 101.0, 7.0)]);
+        let catchup =
+            state.apply_fast_l2_update(103, None, Some(102), &[chg(Side::Sell, 101.0, 7.0)]);
         apply_to_consumer(&mut consumer, &catchup);
         assert_eq!(consumer.best_bid(), Some(100.5));
         assert_eq!(consumer.size_at(Side::Buy, 100.5), 2.0);

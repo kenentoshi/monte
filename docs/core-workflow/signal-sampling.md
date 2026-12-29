@@ -14,7 +14,7 @@ build feature/target matrices for model fitting.
 - **Lookaheads are research targets, never live inputs:** each records a
   Signal's value at a later time, trade count, BBO (best bid and offer) change,
   or volume.
-- **Only a successful exit means a complete CSV;** a failed run can leave a
+- **Only a successful exit means complete output;** a failed run can leave a
   partial file.
 
 Trading concepts: [Trading & Market-Making Primer](../trading-primer.md).
@@ -86,6 +86,56 @@ cargo run --release -p monte-signal-sampling --bin signal_sampling -- \
   --output-path /tmp/kuru2-depth.csv
 ```
 
+### Share a replay across specs
+
+Use `SignalSampling.run_many` when you want separate CSVs from the same replay.
+For example, to compare the 10,000 quote notional above with 50,000 over the
+same minute, replace the call to `SignalSampling.run` with the following.
+
+```python
+deep_bid = PriceForNotional(instrument, 50_000, metric="bid")
+deep_ask = PriceForNotional(instrument, 50_000, metric="ask")
+deep_spec = SignalSamplingSpec(
+    signals=[deep_bid, deep_ask],
+    output_signals=[deep_bid, deep_ask],
+    samplers=spec.samplers,
+    init_ts=spec.init_ts,
+    start_ts=spec.start_ts,
+    end_ts=spec.end_ts,
+    output_path="/tmp/kuru2-depth-50k.csv",
+)
+result = SignalSampling.run_many([spec, deep_spec], env={"MARKET_DATA_ROOT": market_data_root})
+depth_csv, deep_csv = result.output_paths
+```
+
+Python checks the sampling cache under `SIGNAL_SAMPLING_ROOT` and sends
+only cache misses to Rust. If every spec is cached, Python skips replay.
+The `output_paths` tuple contains one CSV file or NumPy directory per input
+spec in order, including cache hits.
+
+An explicit output path always runs. If it, a remote download, or another
+run replaces a cached table, the next local request checks the file identity,
+size, and modification time of the CSV or every required NumPy file and
+resamples on a mismatch. Use distinct names to keep both results available.
+A returned path can point to a newer result after another run finishes.
+
+Set `SIGNAL_SAMPLING_ROOT` to a nonempty directory path for managed outputs.
+
+On the command line, add `--also-sample <spec.json> <output.csv>` once
+per extra spec. The Rust CLI reads market data once. Each spec keeps its own
+Signal state, samplers, lookaheads and output file.
+
+```sh
+cargo run --release -p monte-signal-sampling --bin signal_sampling -- \
+  --spec /path/to/first.json --output-path /tmp/first.csv \
+  --also-sample /path/to/second.json /tmp/second.csv
+```
+
+Use the same initialization, start and end times, feeds in the same order,
+feed settings and clock schedules. Clock samplers must have the same intervals
+and positions in the sampler list. Use distinct output paths. This option
+works with CSV and [`npy`](#npy-output) output, not `--trace-json`. Each output is published separately after all runs finish.
+
 ## Samplers
 
 Exported from `monte.signal_sampling`; implemented in
@@ -114,10 +164,14 @@ from monte.signal_sampling import (
     per level.
 - `TradeSampler`: trades for one instrument, optionally filtered by minimum
   quantity.
-- `ClockSampler`: fires at absolute `interval_ms` boundaries strictly after
-  the sampling start and before the sampling end, even when no packet arrives
-  at that timestamp. Internally these are timer-clock tokens on the shared
-  `VenueEventLoop`.
+- `ClockSampler`: fires at absolute `interval_ms` boundaries from the sampling
+  start up to, but not including, the sampling end, even when no packet arrives
+  at that timestamp. Back-to-back runs, such as one per day, therefore sample
+  the boundary between them exactly once, in the later run. Internally these are
+  timer-clock tokens on the shared `VenueEventLoop`.
+  - Without warmup (`init_ts` equal to `start_ts`), the row at `start_ts` may be
+    blank or, on older on-chain recordings, include blocks not yet received. Set
+    `init_ts` at least 10 seconds earlier, or drop that row.
 - `EOPSignalSampler`: checks a Signal at packet end. Input and threshold must
   both be valid numeric Signals.
   - Absolute mode fires when `abs(input) >= threshold`.
@@ -223,7 +277,7 @@ The Rust `signal_sampling` binary consumes the JSON it produces.
   rows are written.
 - The shared `VenueEventLoop` delivers historical `MarketDataPacket`s and
   scheduled clock events to signal sampling's handler, which owns sampling,
-  lookaheads, and CSV output.
+  lookaheads, and output.
 - It infers the instruments to replay from signals, samplers, and lookaheads
   and emits them as the JSON `feeds` field; `feeds` is not a constructor
   argument.
@@ -242,7 +296,7 @@ Common output Signals, from `monte.signals` (grouped under
 
 ## Output
 
-CSV columns:
+CSV columns (for binary arrays, see [npy output](#npy-output)):
 
 - `timestamp`: nanoseconds since Unix epoch.
 - one per sampler: `1` when it fired, else `0`.
@@ -255,6 +309,87 @@ their lookaheads resolve; unresolved lookaheads can hold back later rows until
 the run finishes. A failed run may leave a partial CSV: only a successful exit
 means complete output. See
 [Signal sampling memory](profiling.md#signal-sampling-input-memory).
+
+### Read a sample table in Python
+
+Use `read_sample_table` to load either output format into a pandas DataFrame:
+
+```python
+from monte.fitting import read_sample_table
+
+df = read_sample_table("/tmp/kuru2-depth.csv")
+```
+
+Prefer it to a bare `pd.read_csv`, whose default parser can drop digits: it
+reads `-0.000000118675316066744` as `-0.000000118675316`. `read_sample_table`
+returns the exact number the file holds, and keeps large integers such as `Now`
+timestamps whole when their column has blank cells.
+`read_labeled_sample_table` reads the same way, then renames columns.
+
+### npy output
+
+To load a large sample table into Python for fitting, write NumPy arrays
+instead of CSV. Numbers go to disk as binary, so nothing is formatted as text
+in Rust or parsed in Python. Set `output_format="npy"` in the spec, or pass
+`--format npy` on the command line, which overrides every spec in the run.
+
+`output_path` then names a directory (`samples/` instead of `samples.csv` for a
+managed output):
+
+| File | Contents |
+| --- | --- |
+| `ts.npy` | `uint64` timestamps, one per row. |
+| `columns.npy` | `float64` matrix, one row per sample, of every column that is not text. Blank cells are `NaN`. |
+| `columns.json` | Every column's name and type (`number`, `integer` or `text`), in the CSV's order. Written last, so its presence means the set is complete. |
+| `integers.npy` | `int64` matrix of the integer columns, such as [`Now`](../signals/now.md) and block numbers, because a `float64` rounds integers above 2^53. |
+| `text.npy`, `text_offsets.npy`, `text_bytes.npy` | Text columns, such as transaction hashes. |
+
+The integer and text files exist only when a sampled Signal needs them. Each
+Signal [declares its type](writing-a-new-signal.md#dependencies), so the files
+depend on the spec and not on the data.
+
+Reserve all the filenames above for the run, even when it has no integer or
+text columns. A new run removes unused arrays from the previous run.
+If a writer might replace the output while you read it, use
+`load_npy_samples`. It takes a shared lock on the directory while opening the
+files. Writers take an exclusive lock while replacing them. Opening arrays
+individually without a lock can mix rows from different runs.
+
+Install the `research` extra for NumPy, then read the table with
+`load_npy_samples`:
+
+```python
+from monte.signal_sampling import load_npy_samples
+
+samples = load_npy_samples("/tmp/kuru2-depth")
+samples.ts        # sample times
+samples.values    # the float64 matrix, ready for fitting
+samples.columns   # the matrix's column names
+samples.column(spec.output_signals[0].id)  # one column by name, exact for any type
+```
+
+Pass `mmap=True` to map a table larger than memory instead of reading it.
+
+Numbers are the exact `f64`, where CSV rounds to 15 significant digits. The
+last digits can differ, such as `1582.2599999999998` for a CSV `1582.26`.
+
+A run fails, naming the column, if a Signal publishes a value of another type
+than it declares, or an integer that does not fit 64 bits.
+
+### Sample on a research host
+
+`RemoteHistoricalResearchClient` runs the sampling on the host that holds the
+market data and copies the output back, in either format:
+
+- `sample_signals` runs the spec once.
+- `sample_signals_sharded` splits a long time range into shards, runs them
+  separately, and joins their rows into one output.
+
+For `npy`, give a directory as `output_path`. Each run uses its own temporary
+directory on the host so overlapping transfers cannot mix files. The client
+removes that directory after a successful copy. The host's `signal_sampling`
+must be recent enough to write it, or the run fails with `unknown output
+format npy`. See [Host Roles](../operations/host-roles.md) to set up a host.
 
 Next steps:
 

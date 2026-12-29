@@ -4,5 +4,5 @@
 // `monte_market_data::feed_thread`.
 fn main() -> anyhow::Result<()> {
     eprintln!("{}", monte_core::startup_line!());
-    monte_market_data::feed_thread::run(monte_market_data::ondo::run_from_env())
+    monte_market_data::feed_thread::run(monte_market_data::ondo_all::run_from_env())
 }

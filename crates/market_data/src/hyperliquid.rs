@@ -1,10 +1,11 @@
-use crate::background_avro_writer::BackgroundAvroWriter;
+use crate::background_avro_writer::{BackgroundAvroWriter, WriterQueue};
 use crate::config_refresh::{ConfigRefresh, recv_refresh, spawn_config_watcher};
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, LiveMarketDataUpdate,
     new_publisher_session_id,
 };
 use crate::recorded_instruments::{RECORDED_INSTRUMENTS_ENV, load_recorded};
+use crate::recorder_output;
 use crate::recorder_common::{
     AvroCodecChoice, WsStr, env_var_any, initial_lookback_env, json_scalar_to_string,
     market_data_root_env, now_timestamp_ns, parse_decimal_f64, parse_segment_duration_env,
@@ -27,7 +28,7 @@ use dotenvy::dotenv;
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json, value::RawValue};
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::{HashMap, VecDeque}, path::PathBuf};
 use tokio::time::{Duration, Instant, sleep_until};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
@@ -55,16 +56,13 @@ struct App {
     config: Config,
     schema: &'static Schema,
     markets: HashMap<String, MarketRuntime>,
-    min_event_timestamp_ns: i64,
     publisher: BestEffortNatsPublisher,
     publisher_session_id: String,
 }
 
 impl App {
     fn new(config: Config, schema: &'static Schema) -> Result<Self> {
-        let lookback_ns = config.initial_lookback.as_nanos().min(i64::MAX as u128) as i64;
         let recording_start_ns = now_timestamp_ns()?;
-        let min_event_timestamp_ns = recording_start_ns.saturating_sub(lookback_ns);
         let publisher = BestEffortNatsPublisher::from_env("hyperliquid-market-data-writer");
         let publisher_session_id = new_publisher_session_id("hyperliquid");
         let markets = config
@@ -78,6 +76,8 @@ impl App {
                         instrument: market.instrument(),
                         l2_book: None,
                         l2_timestamp_ns: None,
+                        min_trade_timestamp_ns: config.min_trade_timestamp_ns(recording_start_ns),
+                        recent_trades: Default::default(),
                         book: HyperliquidBookState::default(),
                         live: LiveBatcher::new(
                             publisher.clone(),
@@ -104,7 +104,6 @@ impl App {
             config,
             schema,
             markets,
-            min_event_timestamp_ns,
             publisher,
             publisher_session_id,
         })
@@ -199,7 +198,7 @@ impl App {
 
     /// Forget the lost connection's books: an empty, untimed `l2Book`, published
     /// at once, for each coin, and no `l2` diff until the new `l2` snapshot.
-    fn forget_books(&mut self) -> Result<()> {
+    fn forget_books(&mut self) -> Result<Vec<WriterQueue>> {
         let now_ns = now_timestamp_ns()?;
         for market in self.markets.values_mut() {
             market.l2_book = None;
@@ -213,7 +212,8 @@ impl App {
                 },
             })?;
         }
-        self.flush_live()
+        self.flush_live()?;
+        Ok(self.markets.values().map(|market| market.writer.rotation_queue()).collect())
     }
 
     async fn refresh_config<S>(&mut self, ws: &mut S, new_config: Config) -> Result<()>
@@ -281,6 +281,8 @@ impl App {
                 instrument: market.instrument(),
                 l2_book: None,
                 l2_timestamp_ns: None,
+                min_trade_timestamp_ns: config.min_trade_timestamp_ns(recording_start_ns),
+                recent_trades: Default::default(),
                 book: HyperliquidBookState::default(),
                 live: LiveBatcher::new(
                     self.publisher.clone(),
@@ -305,29 +307,17 @@ impl App {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     /// Publishes every market's gathered live envelope, then queues the
     /// archive rows held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<Handled> {
@@ -516,9 +506,26 @@ impl App {
                 continue;
             };
             let timestamp_ns = timestamp_ms_to_ns(VENUE, trade.time)?;
-            if timestamp_ns < self.min_event_timestamp_ns {
+            if timestamp_ns < market.min_trade_timestamp_ns {
                 continue;
             }
+            // Hyperliquid sends the latest 30 trades on subscription. Keep
+            // a bounded history per coin, including distinct fills in one ms.
+            const RECENT_TRADES: usize = 64;
+            let trade_id = json_scalar_to_string(&trade.trade_id);
+            if market
+                .recent_trades
+                .iter()
+                .any(|(time, id)| *time == trade.time && *id == trade_id)
+            {
+                continue;
+            }
+            if market.recent_trades.len() == RECENT_TRADES {
+                market.recent_trades.pop_front();
+            }
+            market
+                .recent_trades
+                .push_back((trade.time, trade_id.clone()));
             let event = HyperliquidEvent {
                 timestamp_ns,
                 received_timestamp_ns,
@@ -527,7 +534,7 @@ impl App {
                     price: parse_decimal_f64(VENUE, &trade.price, "trade px")?,
                     size: parse_decimal_f64(VENUE, &trade.size, "trade sz")?,
                     hash: trade.hash,
-                    trade_id: json_scalar_to_string(&trade.trade_id),
+                    trade_id,
                     users: trade.users,
                 },
             };
@@ -552,6 +559,11 @@ struct MarketRuntime {
     l2_book: Option<L2StreamBook>,
     /// A startup diff can repeat the state already represented by its snapshot.
     l2_timestamp_ns: Option<i64>,
+    /// Older trades, sent on subscribing, are from before this market was recorded.
+    min_trade_timestamp_ns: i64,
+    /// Retained across connections so a trades subscription's recent prints
+    /// cannot be published or archived twice.
+    recent_trades: VecDeque<(i64, String)>,
     /// The book as replay builds it, so the live stream publishes every
     /// change a replayed book shows, `bbo` corrections included.
     book: HyperliquidBookState,
@@ -656,6 +668,11 @@ struct Config {
 }
 
 impl Config {
+    fn min_trade_timestamp_ns(&self, recording_start_ns: i64) -> i64 {
+        let lookback_ns = self.initial_lookback.as_nanos().min(i64::MAX as u128) as i64;
+        recording_start_ns.saturating_sub(lookback_ns)
+    }
+
     /// The recorder's settings, with the definition of every coin its recorded
     /// instruments file lists, looked up on the info API. The config watcher
     /// re-runs this whenever that file changes.

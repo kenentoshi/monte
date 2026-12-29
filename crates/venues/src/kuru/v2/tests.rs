@@ -581,6 +581,7 @@ fn receipt_outcomes_map_to_each_leg_by_operation_index() {
         },
     ])];
     let events = events_from_receipt(&request.pending, &receipt(true, logs), &params, &context);
+    crate::recovery::kuru2::check_batch(&context, &events, false);
     assert!(matches!(
         &events[..],
         [
@@ -742,6 +743,7 @@ fn an_ioc_reports_each_fill_with_its_share_of_the_match_fee_then_expires() {
         },
     ])];
     let events = events_from_receipt(&request.pending, &receipt(true, logs), &params, &context);
+    crate::recovery::kuru2::check_partial_ioc(&context, &events);
     let [
         KuruOrderEvent::Accepted { venue_order_id, .. },
         KuruOrderEvent::Filled {
@@ -995,15 +997,11 @@ fn a_cancelled_or_market_data_removed_order_is_not_expired_again() {
     assert_eq!(events.len(), 2, "unexpected events {events:?}");
 }
 
-/// An IOC that matched in full has nothing left to expire: its last fill takes
-/// it off the book. An Expired after it would reach the order manager as an
-/// invalid transition on a filled order, which stops the strategy.
-#[test]
-fn an_ioc_that_matched_in_full_ends_on_its_last_fill_without_expiring() {
-    let context = context(&[]);
-    let params = params(&context);
-    let request =
-        ioc_transaction(&params, &context, ioc("take", Side::Buy, 0.0207, 1000.0)).unwrap();
+fn assert_full_match(
+    pending: &PendingKuruTransaction,
+    params: &KuruOrderBookParams,
+    context: &Kuru2Context,
+) {
     let logs = vec![trades_log(&[
         Trade {
             user: 30,
@@ -1030,7 +1028,7 @@ fn an_ioc_that_matched_in_full_ends_on_its_last_fill_without_expiring() {
             trade_id: 91,
         },
     ])];
-    let events = events_from_receipt(&request.pending, &receipt(true, logs), &params, &context);
+    let events = events_from_receipt(pending, &receipt(true, logs), params, context);
     assert!(
         matches!(
             &events[..],
@@ -1050,6 +1048,18 @@ fn an_ioc_that_matched_in_full_ends_on_its_last_fill_without_expiring() {
     );
 }
 
+/// An IOC that matched in full has nothing left to expire: its last fill takes
+/// it off the book. An Expired after it would reach the order manager as an
+/// invalid transition on a filled order, which stops the strategy.
+#[test]
+fn an_ioc_that_matched_in_full_ends_on_its_last_fill_without_expiring() {
+    let context = context(&[]);
+    let params = params(&context);
+    let request =
+        ioc_transaction(&params, &context, ioc("take", Side::Buy, 0.0207, 1000.0)).unwrap();
+    assert_full_match(&request.pending, &params, &context);
+}
+
 /// A limit order that matched in full as it was placed never rests: its last
 /// fill takes it off the book, so a dust gap between the float order quantity
 /// and the raw size that filled cannot leave it waiting for a fill that never
@@ -1067,50 +1077,7 @@ fn a_limit_that_matched_in_full_ends_on_its_last_fill() {
     )
     .unwrap()
     .unwrap();
-    let logs = vec![trades_log(&[
-        Trade {
-            user: 30,
-            maker_is_buy: false,
-            match_end: false,
-            outcome: 0,
-            price: 2_060_000,
-            fill: 600 * MON,
-            order_id: 1,
-            op: 0,
-            updated: 0,
-            trade_id: 90,
-        },
-        Trade {
-            user: 31,
-            maker_is_buy: false,
-            match_end: true,
-            outcome: 1,
-            price: 2_070_000,
-            fill: 400 * MON,
-            order_id: 2,
-            op: 0,
-            updated: 0,
-            trade_id: 91,
-        },
-    ])];
-    let events = events_from_receipt(&request.pending, &receipt(true, logs), &params, &context);
-    assert!(
-        matches!(
-            &events[..],
-            [
-                KuruOrderEvent::Accepted { .. },
-                KuruOrderEvent::Filled {
-                    left_book: false,
-                    ..
-                },
-                KuruOrderEvent::Filled {
-                    left_book: true,
-                    ..
-                },
-            ]
-        ),
-        "unexpected events {events:?}"
-    );
+    assert_full_match(&request.pending, &params, &context);
 }
 
 #[test]
@@ -1200,7 +1167,15 @@ fn a_relayed_quote_is_a_signed_intent_answered_from_its_receipt() {
         .with_fees(100, 2);
     let mut tx_client = KuruRpcTransactionClient::try_new(config).unwrap();
     tx_client.kuru2_relays = vec![Kuru2Relay::for_test(relay_url, 3, LOST_LAST_NONCE)];
-    let mut client = KuruAsyncExecutionClient::new(tx_client, params(&context));
+    let mut client = KuruAsyncExecutionClient::new(tx_client, params(&context))
+        .with_relay_fee_provider(|cancels, submits| {
+            assert!(cancels.is_empty());
+            assert_eq!(submits[0].internal_order_id.as_str(), "rests");
+            crate::kuru::KuruRelayFees {
+                prio_fee_wei: std::num::NonZeroU128::new(45_000_000_000),
+                fastlane_bid_wei: std::num::NonZeroU128::new(50_000_000_000_000_000),
+            }
+        });
 
     client
         .submit_limit(limit("rests", Side::Buy, 0.0206, 1000.0))
@@ -1222,6 +1197,8 @@ fn a_relayed_quote_is_a_signed_intent_answered_from_its_receipt() {
     assert_eq!(client.gas_spent().wei(), 0);
     rpc_server.join().unwrap();
     let send = &relay_server.join().unwrap()[2].body;
+    assert_eq!(send["prioFeeWei"], "45000000000");
+    assert_eq!(send["fastlaneBidWei"], "50000000000000000");
     assert_eq!(send["method"], "wallet.execute_replace_by_slot_packed");
     let size = raw_size(&params(&context), 1000.0).unwrap();
     let op = packed_op(0, PACKED_FLAG_BUY | PACKED_FLAG_ALO, 2_060_000, size);
@@ -1231,6 +1208,46 @@ fn a_relayed_quote_is_a_signed_intent_answered_from_its_receipt() {
         send["payload"]["header"]["clientOrderId"],
         hex_data(client_order_id_word(&[&InternalOrderId::from("rests")]))
     );
+}
+
+#[test]
+fn relay_fees_are_sampled_only_for_queued_maker_calls() {
+    use crate::kuru::{KuruAsyncSendCommand, KuruRelayFees};
+    use std::num::NonZeroU128;
+
+    let config = KuruRpcTransactionClientConfig::new("http://127.0.0.1:1", format!("{:064x}", 1))
+        .with_chain_id(143)
+        .with_fees(100, 2);
+    let mut tx = KuruRpcTransactionClient::try_new(config).unwrap();
+    tx.kuru2_relays = vec![Kuru2Relay::for_test("http://127.0.0.1:1".into(), 3, 0)];
+    let mut client = KuruAsyncExecutionClient::new(tx, params(&context(&[(0, 300)])))
+        .with_relay_fee_provider(|cancels, submits| {
+            assert_eq!(cancels.len(), 1);
+            assert!(submits.is_empty());
+            KuruRelayFees {
+                prio_fee_wei: NonZeroU128::new(45_000_000_000),
+                ..Default::default()
+            }
+        });
+    // Inspect the queued requests without sending them to a socket.
+    let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+    client.command_tx = sender;
+    client.cancel_order(cancel("gone", 999)).unwrap();
+    assert!(receiver.try_recv().is_err());
+    client.cancel_order(cancel("live", 300)).unwrap();
+    let mut taking = limit("taking", Side::Buy, 0.0206, 1000.0);
+    taking.post_only = false;
+    client.submit_limit(taking).unwrap();
+    client
+        .submit_ioc(ioc("ioc", Side::Buy, 0.0206, 1000.0))
+        .unwrap();
+    let next_fees = || match receiver.try_recv().unwrap() {
+        KuruAsyncSendCommand::Send(request) => request.relay_fees,
+        KuruAsyncSendCommand::Shutdown => panic!("unexpected shutdown"),
+    };
+    assert_eq!(next_fees().prio_fee_wei, NonZeroU128::new(45_000_000_000));
+    assert_eq!(next_fees(), KuruRelayFees::default());
+    assert_eq!(next_fees(), KuruRelayFees::default());
 }
 
 /// Two quotes sent through Kuru Relay by `relays`, with the receipt poller
@@ -1354,10 +1371,10 @@ fn relay_worker_renews_token_and_socket_between_orders() {
     use crate::mock_rpc::mock_rpc;
     use serde_json::json;
 
-    // 350 ms above TOKEN_RENEW_MARGIN (120 s): fresh for orders 1..4 (sent in
-    // the first ~250 ms), then due for renewal once order 4 settles past the
-    // 500 ms test IDLE_CHECK.
-    let expires_soon = chrono::Utc::now() + chrono::Duration::milliseconds(120_350);
+    // 1.5 s above TOKEN_RENEW_MARGIN (120 s): fresh for orders 1..4 (sent in
+    // the first ~250 ms, or later on a busy machine), then due for renewal
+    // once order 4 settles.
+    let expires_soon = chrono::Utc::now() + chrono::Duration::milliseconds(121_500);
     let mut relay_script = login_script_with(&expires_soon.to_rfc3339(), "jwt-1");
     for byte in ["b1", "b2", "b3", "b4"] {
         relay_script.push(broadcast(&hash(byte)));
@@ -1377,12 +1394,12 @@ fn relay_worker_renews_token_and_socket_between_orders() {
             json!({"result": {"timestamp": "0x1"}}),
         ));
     }
-    // Order 4 stays pending across the 500 ms test IDLE_CHECK boundary (~360 ms:
-    // 24 fast polls at 15 ms) while never letting the worker hit
+    // Order 4 stays pending past both the 500 ms test IDLE_CHECK and the 1.5 s
+    // above (100 polls at least 15 ms apart) while never letting the worker hit
     // pop_timeout(IDLE_CHECK).
     rpc_script.extend(std::iter::repeat_n(
         ("eth_getTransactionReceipt", json!({"result": null})),
-        24,
+        100,
     ));
     rpc_script.push((
         "eth_getTransactionReceipt",
@@ -1433,10 +1450,10 @@ fn relay_worker_renews_token_and_socket_between_orders() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     send_and_wait(&mut client, "o4", 0.0203);
 
-    // Order 4 settled past IDLE_CHECK. Pause briefly (far below IDLE_CHECK)
+    // Order 4 settled past IDLE_CHECK. Pause briefly (below IDLE_CHECK)
     // so run_worker's between-orders check finishes login + socket reopen
     // before order 5 is even submitted.
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    std::thread::sleep(std::time::Duration::from_millis(300));
     let before_fifth = std::time::Instant::now();
     send_and_wait(&mut client, "o5", 0.0202);
 
@@ -1528,6 +1545,7 @@ fn a_relayed_intent_that_failed_rejects_its_submits_and_rolls_back_its_cancels()
         "InsufficientBalance()",
     ))];
     let events = events_from_receipt(&request.pending, &receipt(true, logs), &params, &context);
+    crate::recovery::kuru2::check_batch(&context, &events, true);
     let reasons: Vec<(&str, &str)> = events
         .iter()
         .map(|event| match event {
@@ -1722,7 +1740,8 @@ fn the_shutdown_sweep_cancels_an_order_whose_relay_reply_was_lost() {
         ("/relay", 0, json!(null)),
         broadcast(&format!("0x{}", "b1".repeat(32))),
     ]);
-    let mut rpc = vec![finalized_past_deadline()];
+    let epoch = ("eth_call", json!({"result": format!("0x{:064x}", 3)}));
+    let mut rpc = vec![finalized_past_deadline(), epoch];
     rpc.extend(slot_reads(Some((0, 900))));
     // The sweep's cancel is the intent after the lost one, landing after the
     // finalized anchor block.
@@ -1785,11 +1804,11 @@ fn the_shutdown_sweep_cancels_an_order_whose_relay_reply_was_lost() {
     let max_slots = usize::from(slots::MAX_SLOTS);
     assert_eq!(rpc_params[0], json!(["finalized", false]));
     // Initial slot reads are pinned to the finalized block past the deadline.
-    for call in &rpc_params[1..=max_slots] {
+    for call in &rpc_params[2..max_slots + 2] {
         assert_eq!(call[1], LOST_ANCHOR);
     }
     // Post-cancel read-back is pinned to the cancel's receipt block.
-    for call in &rpc_params[max_slots + 3..] {
+    for call in &rpc_params[max_slots + 4..] {
         assert_eq!(call[1], "0x205");
     }
     let received = relay_server.join().unwrap();
@@ -1804,6 +1823,40 @@ fn the_shutdown_sweep_cancels_an_order_whose_relay_reply_was_lost() {
         "{:?}",
         received[1].at - received[0].at
     );
+}
+
+#[test]
+fn the_shutdown_sweep_signs_the_current_authorization_epoch() {
+    use super::relay::tests::{broadcast, hash, mock_relay};
+    use crate::mock_rpc::mock_rpc;
+    use serde_json::json;
+
+    let word = |value: u64| ("eth_call", json!({"result": format!("0x{value:064x}")}));
+    let mut rpc = vec![finalized_past_deadline(), word(4), word(900)];
+    rpc.extend((1..slots::MAX_SLOTS).map(|_| word(0)));
+    rpc.push((
+        "eth_getTransactionReceipt",
+        receipt_with(vec![wallet_log(1, LOST_LAST_NONCE + 1, &["shutdown-cancel"])]),
+    ));
+    rpc.push((
+        "eth_getBlockByNumber",
+        json!({"result": {"timestamp": "0x1"}}),
+    ));
+    rpc.extend((0..slots::MAX_SLOTS).map(|_| word(0)));
+    let (rpc_url, _rpc_server) = mock_rpc(rpc);
+    let (relay_url, relay_server) = mock_relay(vec![broadcast(&hash("b1"))]);
+    let mut relays = vec![Kuru2Relay::for_test_key(relay_url, 1, 3, LOST_LAST_NONCE, true)];
+    let config = KuruRpcTransactionClientConfig::new(rpc_url, format!("{:064x}", 1))
+        .with_chain_id(143)
+        .with_fees(100, 2);
+    let tx_client = KuruRpcTransactionClient::try_new(config).unwrap();
+    let sweep = Kuru2Sweep::new(tx_client, &mut relays).unwrap();
+
+    let swept = sweep.run(&params(&context(&[])));
+
+    let received = relay_server.join().unwrap();
+    assert_eq!(received[0].body["payload"]["header"]["authNonce"], "4");
+    assert_eq!(swept.unwrap(), 1);
 }
 
 /// Once the sweep has closed the gate, a send worker signs nothing more.
@@ -1972,6 +2025,7 @@ fn a_lost_relay_reply_whose_intent_never_ran_rejects_the_quote() {
     ]);
 
     health.unwrap();
+    crate::recovery::kuru2::check_lost_intent(&context, &events, false);
     assert!(matches!(
         &events[..],
         [KuruOrderEvent::Rejected { internal_order_id, reason, transaction_hash: None, .. }]
@@ -2040,6 +2094,7 @@ fn a_lost_relay_reply_whose_intent_ran_is_answered_from_its_receipt() {
     ]);
 
     health.unwrap();
+    crate::recovery::kuru2::check_lost_intent(&context, &events, true);
     assert!(matches!(
         &events[..],
         [KuruOrderEvent::Accepted { internal_order_id, venue_order_id, .. }]
@@ -2749,18 +2804,17 @@ fn a_relay_transaction_the_chain_ran_whose_receipt_cannot_be_read_is_fatal() {
     rpc_server.join().unwrap();
 }
 
-/// End-to-end `run_worker` -> `verify_tx` -> `run_verifier` test: a quote
-/// retried after `RATE_LIMITED` is answered from the retry's receipt, while
-/// the superseded first attempt is checked on chain after its deadline and
-/// raises a fatal if it ran.
-#[test]
-fn a_rate_limited_retry_whose_superseded_intent_ran_is_fatal() {
+// Relay checks expiry in whole seconds. A one-second deadline can expire
+// while the mock sends RATE_LIMITED across a second boundary, skipping the
+// retry. Leave a full second for that reply before checking the old nonce.
+const RETRY_INTENT_DEADLINE: Duration = Duration::from_secs(2);
+
+fn health_after_rate_limited_retry(superseded_tx: Option<&str>) -> Result<(), KuruClientError> {
     use super::relay::tests::{broadcast, mock_relay};
     use crate::mock_rpc::mock_rpc;
     use serde_json::json;
 
     let winning_tx = format!("0x{}", "f1".repeat(32));
-    let superseded_tx = format!("0x{}", "f2".repeat(32));
     let first_nonce = LOST_LAST_NONCE + 1;
     let second_nonce = LOST_LAST_NONCE + 2;
 
@@ -2782,17 +2836,22 @@ fn a_rate_limited_retry_whose_superseded_intent_ran_is_fatal() {
         )
         .into(),
     );
-    let (verify_rpc_url, verify_rpc_server) = mock_rpc(vec![
+    let mut reads = vec![
         finalized_just_past_deadline(),
         ("eth_call", last_seen_nonce(second_nonce)),
-        (
+    ];
+    if let Some(tx) = superseded_tx {
+        reads.push((
             "eth_getLogs",
             json!({"result": [{
                 "data": wallet_log(1, first_nonce, &["quote"])["data"],
-                "transactionHash": superseded_tx,
+                "transactionHash": tx,
             }]}),
-        ),
-    ]);
+        ));
+    } else {
+        reads.extend(vec![("eth_getLogs", json!({"result": []})); 3]);
+    }
+    let (verify_rpc_url, verify_rpc_server) = mock_rpc(reads);
     let context = context(&[]);
     let params = params(&context);
     let mut tx_client = KuruRpcTransactionClient::try_new(
@@ -2803,7 +2862,7 @@ fn a_rate_limited_retry_whose_superseded_intent_ran_is_fatal() {
     .unwrap();
     tx_client.kuru2_relays = vec![
         Kuru2Relay::for_test_key(relay_url, 1, 3, LOST_LAST_NONCE, true)
-            .with_deadline(Duration::from_secs(1))
+            .with_deadline(RETRY_INTENT_DEADLINE)
             .with_rpc(verify_rpc_url),
     ];
     let mut client = KuruAsyncExecutionClient::new(tx_client, params);
@@ -2824,7 +2883,20 @@ fn a_rate_limited_retry_whose_superseded_intent_ran_is_fatal() {
     relay_server.join().unwrap();
     receipt_rpc_server.join().unwrap();
     verify_rpc_server.join().unwrap();
-    let error = health_after_checks(&mut client).unwrap_err().to_string();
+    health_after_checks(&mut client)
+}
+
+/// End-to-end `run_worker` -> `verify_tx` -> `run_verifier` test: a quote
+/// retried after `RATE_LIMITED` is answered from the retry's receipt, while
+/// the superseded first attempt is checked on chain after its deadline and
+/// raises a fatal if it ran.
+#[test]
+fn a_rate_limited_retry_whose_superseded_intent_ran_is_fatal() {
+    let superseded_tx = format!("0x{}", "f2".repeat(32));
+    let first_nonce = LOST_LAST_NONCE + 1;
+    let error = health_after_rate_limited_retry(Some(&superseded_tx))
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains(&format!("superseded intent nonce {first_nonce}")),
         "{error}"
@@ -2838,70 +2910,7 @@ fn a_rate_limited_retry_whose_superseded_intent_ran_is_fatal() {
 /// the retry).
 #[test]
 fn a_rate_limited_retry_whose_superseded_intent_never_ran_is_healthy() {
-    use super::relay::tests::{broadcast, mock_relay};
-    use crate::mock_rpc::mock_rpc;
-    use serde_json::json;
-
-    let winning_tx = format!("0x{}", "f3".repeat(32));
-    let second_nonce = LOST_LAST_NONCE + 2;
-
-    let (relay_url, relay_server) = mock_relay(vec![
-        (
-            "/relay",
-            200,
-            json!({"status": "REJECTED", "code": "RATE_LIMITED", "message": "slow", "retryable": true, "retryAfterMs": 10}),
-        ),
-        broadcast(&winning_tx),
-    ]);
-    let (receipt_rpc_url, receipt_rpc_server) = mock_rpc(
-        receipt_reads(
-            &winning_tx,
-            vec![
-                wallet_log(1, second_nonce, &["quote"]),
-                json_log(&resting_buy_log(1002)),
-            ],
-        )
-        .into(),
-    );
-    let (verify_rpc_url, verify_rpc_server) = mock_rpc(vec![
-        finalized_just_past_deadline(),
-        ("eth_call", last_seen_nonce(second_nonce)),
-        ("eth_getLogs", json!({"result": []})),
-        ("eth_getLogs", json!({"result": []})),
-        ("eth_getLogs", json!({"result": []})),
-    ]);
-    let context = context(&[]);
-    let params = params(&context);
-    let mut tx_client = KuruRpcTransactionClient::try_new(
-        KuruRpcTransactionClientConfig::new(receipt_rpc_url, format!("{:064x}", 1))
-            .with_chain_id(143)
-            .with_fees(100, 2),
-    )
-    .unwrap();
-    tx_client.kuru2_relays = vec![
-        Kuru2Relay::for_test_key(relay_url, 1, 3, LOST_LAST_NONCE, true)
-            .with_deadline(Duration::from_secs(1))
-            .with_rpc(verify_rpc_url),
-    ];
-    let mut client = KuruAsyncExecutionClient::new(tx_client, params);
-
-    client
-        .submit_limit(limit("quote", Side::Buy, 0.0206, 1000.0))
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut events = Vec::new();
-    while Instant::now() < deadline && events.is_empty() {
-        events.extend(client.poll_events());
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        matches!(&events[..], [KuruOrderEvent::Accepted { .. }]),
-        "{events:?}"
-    );
-    relay_server.join().unwrap();
-    receipt_rpc_server.join().unwrap();
-    verify_rpc_server.join().unwrap();
-    health_after_checks(&mut client).unwrap();
+    health_after_rate_limited_retry(None).unwrap();
 }
 
 /// `relay_startup_call` verifies any superseded intent from a `RATE_LIMITED`
@@ -2961,7 +2970,7 @@ fn a_relayed_startup_cancel_verifies_superseded_intents() {
     .unwrap();
     client.kuru2_relays = vec![
         Kuru2Relay::for_test_key(relay_url, 1, 3, LOST_LAST_NONCE, true)
-            .with_deadline(Duration::from_secs(1))
+            .with_deadline(RETRY_INTENT_DEADLINE)
             .with_rpc(rpc_url),
     ];
     let block = client
@@ -3005,7 +3014,7 @@ fn a_relayed_startup_cancel_verifies_superseded_intents() {
     .unwrap();
     client.kuru2_relays = vec![
         Kuru2Relay::for_test_key(relay_url, 1, 3, LOST_LAST_NONCE, true)
-            .with_deadline(Duration::from_secs(1))
+            .with_deadline(RETRY_INTENT_DEADLINE)
             .with_rpc(rpc_url),
     ];
     let error = client

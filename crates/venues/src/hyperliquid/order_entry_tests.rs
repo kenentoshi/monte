@@ -1,7 +1,7 @@
 use super::{DmsRefusalPolicy, HyperliquidMarginMode};
 use super::live::{
-    HyperliquidListingGuards, HyperliquidLiveConfig, RecoveryLimits, order_units,
-    schedule_cancel_action, spawn_live_venue_with, spawn_live_venue_with_guards,
+    HyperliquidListingGuards, HyperliquidLiveConfig, RecoveryLimits, account_mode_message,
+    order_units, schedule_cancel_action, spawn_live_venue_with, spawn_live_venue_with_guards,
     spawn_live_venue_with_heartbeat,
 };
 use super::orders::{
@@ -10,7 +10,7 @@ use super::orders::{
 };
 use super::signing::{HyperliquidSigner, parse_vault_address};
 use super::units::OrderUnits;
-use crate::worker::VenueEvent;
+use crate::worker::{VenueEvent, wait_for_events};
 use monte_core::{ActorId, InstrumentId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::VenueTime;
 use monte_execution::{
@@ -1140,6 +1140,188 @@ fn recovery_does_not_assign_an_ended_order_to_an_identical_unanswered_modify() {
         "{settled:?}"
     );
 }
+fn unanswered_requotes() -> HyperliquidOrders {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    for (old, new, price) in [
+        ("a", "b", 60_001.),
+        ("b", "c", 60_002.),
+        ("c", "d", 60_001.),
+        ("d", "e", 60_002.),
+    ] {
+        orders.replace(&replace(old, new, price), NOW).unwrap();
+        posts(&mut orders);
+    }
+    events(
+        &mut orders,
+        update(cloid(1), 77, "canceled", "0.003", "0.003"),
+    );
+    orders.lose_connection(NOW);
+    orders
+}
+
+fn requote_row(oid: u64, status: &str) -> Value {
+    let mut row = update(cloid(1), oid, status, "0.003", "0.003")["data"][0].clone();
+    row["order"]["limitPx"] = json!(if oid.is_multiple_of(2) {
+        "60001"
+    } else {
+        "60002"
+    });
+    row
+}
+
+#[test]
+fn recovery_retires_identical_unfilled_cancels_without_assigning_venue_ids() {
+    let mut orders = unanswered_requotes();
+    let mut rows = vec![
+        requote_row(78, "canceled"),
+        requote_row(78, "open"),
+        requote_row(80, "open"),
+    ];
+    assert!(orders.settle_history(&json!(rows), NOW).unwrap().is_empty());
+    assert_eq!(orders.open_orders().len(), 4);
+    rows.push(requote_row(80, "canceled"));
+    let first = orders.settle_history(&json!(rows), NOW).unwrap();
+    assert_eq!(first.len(), 2);
+    for (event, id) in first.iter().zip(["b", "d"]) {
+        assert!(
+            matches!(&event.event, OrderEvent::CancelAccepted {internal_order_id,..} if internal_order_id.as_str() == id)
+        );
+    }
+    assert_eq!(orders.open_orders().len(), 2);
+    rows.extend([requote_row(81, "canceled"), requote_row(79, "canceled")]);
+    rows.reverse();
+    let last = orders.settle_history(&json!(rows), NOW).unwrap();
+    assert_eq!(last.len(), 2);
+    assert!(
+        matches!(&last[0].event, OrderEvent::CancelAccepted {internal_order_id,..} if internal_order_id.as_str() == "c")
+    );
+    assert!(
+        matches!(&last[1].event, OrderEvent::Expired {internal_order_id,..} if internal_order_id.as_str() == "e")
+    );
+    assert!(!orders.has_open_orders());
+    assert_eq!(orders.position(), 0);
+    assert!(
+        orders
+            .apply_fills(&[fill_json(78, 1, "B", "0.001", false)], NOW)
+            .is_err()
+    );
+}
+
+#[test]
+fn recovery_rejects_conflicting_evidence_for_identical_cancels() {
+    for case in ["fill", "extra", "wrong side", "missing size", "liquidation", "conflict", "buffered"] {
+        let mut orders = unanswered_requotes();
+        let mut rows = vec![requote_row(78, "canceled"), requote_row(80, "canceled")];
+        match case {
+            "fill" => {
+                orders
+                    .apply_fills(&[fill_json(78, 1, "B", "0.001", false)], NOW)
+                    .unwrap();
+            }
+            "conflict" => rows.insert(0, requote_row(78, "filled")),
+            "buffered" => {
+                events(&mut orders, update(cloid(1), 78, "canceled", "0.003", "0.002"));
+            }
+            "extra" => rows.push(requote_row(82, "open")),
+            "wrong side" => rows[0]["order"]["side"] = json!("A"),
+            "missing size" => rows[0]["order"]["sz"] = Value::Null,
+            "liquidation" => rows[0]["status"] = json!("liquidatedCanceled"),
+            _ => unreachable!(),
+        }
+        assert!(orders.settle_history(&json!(rows), NOW).is_err(), "{case}");
+        assert_eq!(orders.open_orders().len(), 4);
+    }
+}
+
+#[test]
+fn recovery_checks_unmatched_socket_opens_before_retiring_groups() {
+    let mut orders = unanswered_requotes();
+    events(&mut orders, update(cloid(1), 82, "open", "0.003", "0.003"));
+    let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert_eq!(plan.projected_position(&orders), None);
+    assert!(orders.unexpected_oids().any(|oid| oid == 82));
+    orders
+        .settle(
+            &json!({"status":"order","order":requote_row(82,"canceled")}),
+            NOW,
+        )
+        .unwrap();
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert_eq!(plan.projected_position(&orders), Some(0));
+}
+
+#[test]
+fn recovery_defers_rest_order_identity_until_modify_history_is_complete() {
+    let mut orders = unanswered_requotes();
+    orders.observe_resting(78, 1);
+    orders.observe_resting(82, 1);
+    let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert!(orders.reconcile_resting(Some(&plan)));
+    assert_eq!(orders.unexpected_oids().collect::<Vec<_>>(), [82]);
+    assert_eq!(plan.projected_position(&orders), None);
+    assert_eq!(orders.sweep_oids().collect::<Vec<_>>(), [82]);
+    // Replacing the staged plan must restore cancellation coverage.
+    assert!(orders.begin_history_read().is_some());
+    assert_eq!(orders.sweep_oids().collect::<Vec<_>>(), [78, 82]);
+}
+
+#[test]
+fn recovery_waits_for_rest_confirmation_of_a_buffered_trade() {
+    let mut orders = unanswered_requotes();
+    let trade = fill_json(80, 91, "B", "0.001", false);
+    events(&mut orders, fills(vec![trade.clone()]));
+    let mut history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    history[2]["order"]["sz"] = json!("0.002");
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert_eq!(plan.projected_position(&orders), Some(100));
+    assert!(!plan.confirmed_by("BTC", &[]));
+    assert!(plan.confirmed_by("BTC", &[trade]));
+    assert_eq!(orders.position(), 0);
+    assert_eq!(orders.open_orders().len(), 4);
+}
+
+#[test]
+fn invalid_distinct_order_cannot_consume_an_ambiguous_trade() {
+    let mut orders = orders();
+    resting(&mut orders, "a", 0.003, 77);
+    for (old, new, price) in [
+        ("a", "b", 60_001.),
+        ("b", "c", 60_002.),
+        ("c", "d", 60_001.),
+    ] {
+        orders.replace(&replace(old, new, price), NOW).unwrap();
+        posts(&mut orders);
+    }
+    orders.lose_connection(NOW);
+    let trade = fill_json(78, 91, "B", "0.001", false);
+    orders.apply_fills(&[trade], NOW).unwrap();
+    let mut history = json!([
+        requote_row(78, "canceled"),
+        requote_row(80, "canceled"),
+        requote_row(79, "liquidatedCanceled")
+    ]);
+    history[0]["order"]["sz"] = json!("0.002");
+    let mut emitted = Vec::new();
+    assert!(orders.stage_history(&history, NOW, &mut emitted).is_err());
+    assert_eq!(orders.position(), 0);
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event.event, OrderEvent::GroupFill { .. }))
+    );
+    assert_eq!(
+        orders
+            .settle_history(&json!([history[0], history[1]]), NOW)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(orders.position(), 100);
+}
+
 #[test]
 fn recovery_does_not_guess_between_identical_unanswered_modifies() {
     let mut orders = orders();
@@ -1163,15 +1345,89 @@ fn recovery_does_not_guess_between_identical_unanswered_modifies() {
         row["order"]["limitPx"] = json!(price);
         history.push(row);
     }
-    let result = orders.settle_history(&json!(history), NOW);
-    assert!(
-        result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("ambiguous Hyperliquid modify history")
-    );
+    // The distinct price settles. The two identical requests need a trade.
+    orders.settle_history(&json!(history), NOW).unwrap();
     assert_eq!(orders.status_queries(), (vec![json!(77)], true));
+    assert_eq!(orders.open_orders().len(), 3);
+    let mut fill = fill_json(80, 91, "B", "0.001", false);
+    fill["fee"] = json!("-0.02");
+    events(&mut orders, fills(vec![fill.clone()]));
+    orders.apply_fills(&[fill.clone()], NOW).unwrap();
+    let recovered = orders.settle_history(&json!(history), NOW).unwrap();
+    assert_eq!(recovered.len(), 3);
+    let OrderEvent::GroupFill {
+        fill: trade,
+        timestamp,
+        ..
+    } = &recovered[0].event
+    else {
+        panic!("missing grouped fill");
+    };
+    assert_eq!(trade.venue_order_id.as_str(), "80");
+    assert_eq!(trade.fill_id, "91");
+    assert_eq!(
+        trade
+            .candidates
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "d"]
+    );
+    assert_eq!(
+        (trade.price, trade.quantity, trade.fee_quote),
+        (60000., 0.001, -0.02)
+    );
+    assert_eq!(*timestamp, 1_790_000_000_400_000_000);
+    assert!(orders.apply_fills(&[fill], NOW).unwrap().is_empty());
+    assert!(
+        orders
+            .settle_history(&json!(history), NOW)
+            .unwrap()
+            .is_empty()
+    );
+    orders.check_settled_fills(None).unwrap();
+    assert_eq!(orders.position(), 100);
+}
+
+#[test]
+fn repeated_prices_require_distinct_trades_and_per_order_totals() {
+    for case in [
+        "ok",
+        "wrong oid",
+        "duplicate tid",
+        "overfill",
+        "wrong side",
+        "bad fee",
+    ] {
+        let mut orders = unanswered_requotes();
+        let mut rows = vec![requote_row(78, "canceled"), requote_row(80, "canceled")];
+        rows[0]["order"]["sz"] = json!("0.001");
+        rows[1]["order"]["sz"] = json!("0.002");
+        let mut trades = vec![
+            fill_json(78, 1, "B", "0.001", false),
+            fill_json(78, 2, "B", "0.001", false),
+            fill_json(80, 3, "B", "0.001", false),
+        ];
+        match case {
+            "ok" => {}
+            "wrong oid" => trades[1]["oid"] = json!(80),
+            "duplicate tid" => trades[2]["tid"] = json!(1),
+            "overfill" => trades[0]["sz"] = json!("0.002"),
+            "wrong side" => trades[2]["side"] = json!("A"),
+            "bad fee" => trades[2]["fee"] = json!("NaN"),
+            _ => unreachable!(),
+        }
+        orders.apply_fills(&trades, NOW).unwrap();
+        let result = orders.settle_history(&json!(rows), NOW);
+        if case == "ok" {
+            assert_eq!(result.unwrap().len(), 5);
+            assert_eq!(orders.position(), 300);
+        } else {
+            assert!(result.is_err(), "{case}");
+            assert_eq!(orders.position(), 0);
+            assert_eq!(orders.open_orders().len(), 4);
+        }
+    }
 }
 
 #[test]
@@ -1655,15 +1911,31 @@ fn a_resting_order_fills_and_ends_with_its_last_fill() {
 }
 
 #[test]
-fn an_update_can_accept_the_order_before_its_reply() {
+fn a_late_open_after_a_full_fill_only_ignores_the_filled_oid() {
     let mut orders = orders();
-    orders
-        .submit(&submit("o1", Side::Buy, 60_000.0, 0.003), NOW)
-        .unwrap();
-    let post = posts(&mut orders).remove(0);
-    let accepted = events(&mut orders, update(cloid(1), 77, "open", "0.003", "0.003"));
-    assert!(matches!(accepted.as_slice(), [OrderEvent::Accepted { .. }]));
-    assert!(events(&mut orders, reply(&post, json!([{"resting": {"oid": 77}}]))).is_empty());
+    resting(&mut orders, "o1", 0.003, 77);
+    let filled = events(
+        &mut orders,
+        fills(vec![fill_json(77, 1, "B", "0.003", false)]),
+    );
+    assert!(matches!(filled.as_slice(), [OrderEvent::Filled { .. }]));
+
+    // userFills overtook both orderUpdates for this order.
+    assert!(events(&mut orders, update(cloid(1), 77, "open", "0.003", "0.003")).is_empty());
+    assert!(!orders.has_open_orders());
+    assert!(events(&mut orders, update(cloid(1), 77, "filled", "0.003", "0.0")).is_empty());
+    assert_eq!(orders.position(), 300);
+
+    // Even the same client order ID must not hide a different venue order.
+    events(&mut orders, update(cloid(1), 78, "open", "0.003", "0.003"));
+    assert!(orders.unexpected_oids().any(|oid| oid == 78));
+    let error = orders
+        .on_message(&update(cloid(1), 78, "filled", "0.003", "0.0"), NOW)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Hyperliquid unexpected order 78 ended as filled"
+    );
 }
 
 /// A cancel goes out by cloid at the next flush, without waiting for its
@@ -1838,19 +2110,6 @@ fn an_early_cancel_refused_as_never_placed_is_sent_again_at_the_acknowledgment()
     assert!(!orders.has_open_orders());
 }
 
-/// A cancel sent after the acknowledgment and refused as never placed raced a
-/// fill or another cancel: it is not sent again.
-#[test]
-fn a_late_cancel_refused_as_never_placed_is_not_sent_again() {
-    let mut orders = orders();
-    resting(&mut orders, "o1", 0.003, 77);
-    orders.cancel(&cancel("o1", Side::Buy));
-    let post = posts(&mut orders).remove(0);
-    let gone = json!([{"error": "Order was never placed, already canceled, or filled. asset=0"}]);
-    assert!(events(&mut orders, reply(&post, gone)).is_empty());
-    assert!(posts(&mut orders).is_empty());
-}
-
 /// The cancel's update can overtake the report of the fill before it: the
 /// order ends only once its fills add up to what the update says it filled.
 #[test]
@@ -1990,6 +2249,45 @@ fn ioc(orders: &mut HyperliquidOrders, id: &str) -> Value {
 }
 
 #[test]
+fn a_completed_ioc_ignores_late_updates_only_for_its_own_oid() {
+    for (size, lots) in [("0.001", 100), ("0.0006", 60)] {
+        let mut orders = orders();
+        let post = ioc(&mut orders, "o1");
+        let status = json!([{"filled": {"totalSz": size, "avgPx": "60000.0", "oid": 77}}]);
+        assert!(matches!(
+            events(&mut orders, reply(&post, status)).as_slice(),
+            [OrderEvent::Accepted { .. }]
+        ));
+        assert!(orders.has_open_orders());
+        let result = events(&mut orders, fills(vec![fill_json(77, 1, "B", size, true)]));
+        if lots == 100 {
+            assert!(matches!(result.as_slice(), [OrderEvent::Filled { .. }]));
+        } else {
+            assert!(matches!(
+                result.as_slice(),
+                [OrderEvent::Filled { .. }, OrderEvent::Expired { .. }]
+            ));
+        }
+        assert!(!orders.has_open_orders());
+
+        assert!(events(&mut orders, update(cloid(1), 77, "open", "0.001", "0.001")).is_empty());
+        assert!(events(&mut orders, update(cloid(1), 77, "filled", "0.001", "0")).is_empty());
+        assert!(!orders.has_open_orders());
+        assert_eq!(orders.position(), lots);
+
+        events(&mut orders, update(cloid(1), 78, "open", "0.001", "0.001"));
+        assert!(orders.unexpected_oids().any(|oid| oid == 78));
+        let error = orders
+            .on_message(&update(cloid(1), 78, "filled", "0.001", "0"), NOW)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Hyperliquid unexpected order 78 ended as filled"
+        );
+    }
+}
+
+#[test]
 fn an_ioc_that_matches_nothing_expires_rather_than_rejects() {
     let mut orders = orders();
     let post = ioc(&mut orders, "o1");
@@ -2021,6 +2319,30 @@ fn an_ioc_that_matches_nothing_expires_rather_than_rejects() {
     let error = json!([{"error": "Order could not immediately match against any resting orders."}]);
     assert!(events(&mut orders, reply(&post, error)).is_empty());
     assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn a_partly_filled_ioc_reported_as_filled_expires() {
+    let mut orders = orders();
+    let post = ioc(&mut orders, "o1");
+    let partial = fills(vec![fill_json(77, 1, "B", "0.0006", true)]);
+    assert!(events(&mut orders, partial).is_empty());
+    let ended = events(
+        &mut orders,
+        update(cloid(1), 77, "filled", "0.001", "0.0004"),
+    );
+    assert!(matches!(
+        ended.as_slice(),
+        [
+            OrderEvent::Accepted { .. },
+            OrderEvent::Filled { quantity, .. },
+            OrderEvent::Expired { .. },
+        ] if *quantity == 0.0006
+    ));
+    let status = json!([{"filled": {"totalSz": "0.0006", "avgPx": "60000.0", "oid": 77}}]);
+    assert!(events(&mut orders, reply(&post, status)).is_empty());
+    assert!(!orders.has_open_orders());
+    assert_eq!(orders.position(), 60);
 }
 
 #[test]
@@ -2140,7 +2462,8 @@ fn a_failed_cancel_is_rejected_unless_the_order_already_left() {
     let post = posts(&mut orders).remove(0);
     let gone = json!([{"error": "Order was never placed, already canceled, or filled. asset=0"}]);
     assert!(events(&mut orders, reply(&post, gone)).is_empty());
-    // Its fill ends it, as requested.
+    // The cancel raced a fill. Do not retry it while waiting for that fill.
+    assert!(posts(&mut orders).is_empty());
     let filled = events(
         &mut orders,
         fills(vec![fill_json(77, 3, "B", "0.003", false)]),
@@ -2258,7 +2581,7 @@ fn an_ioc_ends_once_however_its_streams_interleave() {
                         Ok(events) => seen.extend(events.into_iter().map(|event| event.event)),
                         Err(error) => panic!("{case}: {error}"),
                     }
-                    assert!(orders.unexpected_oids().is_empty(), "{case}");
+                    assert!(orders.unexpected_oids().next().is_none(), "{case}");
                 }
                 assert!(
                     matches!(
@@ -2326,7 +2649,7 @@ fn late_updates_for_an_ended_order_are_dropped() {
                         matches!(&seen, Ok(events) if events.is_empty()),
                         "{name}, {status}, cloid {cloid_sent}: {seen:?}"
                     );
-                    assert!(orders.unexpected_oids().is_empty(), "{name}, {status}");
+                    assert!(orders.unexpected_oids().next().is_none(), "{name}, {status}");
                 }
                 assert!(orders.take_venue_times().is_empty(), "{name}");
                 assert_eq!(orders.position(), position, "{name}");
@@ -2373,7 +2696,7 @@ fn late_updates_for_any_version_of_an_ended_modify_are_dropped() {
                     matches!(&seen, Ok(events) if events.is_empty()),
                     "{oid}, {status}, cloid {cloid_sent}: {seen:?}"
                 );
-                assert!(orders.unexpected_oids().is_empty(), "{oid}, {status}");
+                assert!(orders.unexpected_oids().next().is_none(), "{oid}, {status}");
             }
         }
     }
@@ -2410,7 +2733,7 @@ fn an_order_this_run_did_not_place_is_unexpected_whatever_ended_before() {
             None => without_cloid(update(foreign, oid, status, "0.001", "0.001")),
         };
         assert!(events(&mut orders, seen("open")).is_empty(), "{case}");
-        assert!(orders.unexpected_oids().iter().eq([&oid]), "{case}");
+        assert!(orders.unexpected_oids().eq([oid]), "{case}");
         assert!(orders.has_open_orders(), "{case}");
         let error = orders.on_message(&seen("filled"), NOW).unwrap_err();
         assert!(
@@ -2446,7 +2769,7 @@ fn an_ended_orders_oid_does_not_excuse_an_update_for_a_live_order() {
     let post = posts(&mut orders).remove(0);
     events(&mut orders, reply(&post, json!([{"resting": {"oid": 79}}])));
     assert!(events(&mut orders, conflict).is_empty());
-    assert!(orders.unexpected_oids().iter().eq([&77]));
+    assert!(orders.unexpected_oids().eq([77]));
 }
 
 /// A repeated fill is dropped by its trade ID. A new one for an order that
@@ -2474,13 +2797,13 @@ fn an_oid_is_no_longer_unexpected_once_it_ends_as_ours() {
     let post = ioc(&mut orders, "o1");
     let open = without_cloid(update(cloid(1), 77, "open", "0.001", "0.001"));
     assert!(events(&mut orders, open).is_empty());
-    assert!(orders.unexpected_oids().iter().eq([&77]));
+    assert!(orders.unexpected_oids().eq([77]));
     events(&mut orders, ioc_filled(&post, "0.001"));
     events(
         &mut orders,
         fills(vec![fill_json(77, 1, "B", "0.001", true)]),
     );
-    assert!(orders.unexpected_oids().is_empty());
+    assert!(orders.unexpected_oids().next().is_none());
     let filled = without_cloid(update(cloid(1), 77, "filled", "0.001", "0.0"));
     assert!(events(&mut orders, filled).is_empty());
     assert!(!orders.has_open_orders());
@@ -2510,10 +2833,10 @@ fn only_the_last_orders_to_end_are_remembered() {
         let late = without_cloid(update(cloid(1), *oid, "open", "0.001", "0.001"));
         assert!(events(&mut orders, late).is_empty());
     }
-    assert!(orders.unexpected_oids().is_empty());
+    assert!(orders.unexpected_oids().next().is_none());
     let forgotten = without_cloid(update(cloid(1), oids[0], "open", "0.001", "0.001"));
     events(&mut orders, forgotten);
-    assert!(orders.unexpected_oids().iter().eq([&oids[0]]));
+    assert!(orders.unexpected_oids().eq([oids[0]]));
 }
 /// The post's reply accepts the order at once, on our clock; the venue's
 /// `open` update then brings the accept's venue time, as a `VenueTime`.
@@ -2679,6 +3002,7 @@ fn what_the_order_state_cannot_explain_is_fatal() {
         fatal(update(cloid(1), 77, "liquidatedCanceled", "0.003", "0.003")).contains("liquidation")
     );
     assert!(fatal(update(cloid(1), 77, "canceled", "0.002", "0.002")).contains("size"));
+    assert!(fatal(update(cloid(1), 77, "filled", "0.003", "0.001")).contains("remaining size"));
     assert!(fatal(update(cloid(1), 78, "open", "0.003", "0.003")).contains("after 77"));
     // Another run's orders and other coins are not ours to account for.
     let mut orders = orders();
@@ -2786,7 +3110,7 @@ fn a_lost_connection_rejects_what_never_went_out_and_settles_the_rest() {
     let late = events(&mut orders, update(cloid(2), 78, "open", "0.001", "0.001"));
     assert!(matches!(late.as_slice(), [OrderEvent::Accepted { .. }]));
     assert_eq!(orders.position(), 200);
-    assert!(orders.check_settled_fills().is_ok());
+    assert!(orders.check_settled_fills(None).is_ok());
 }
 
 #[test]
@@ -2821,16 +3145,25 @@ fn reads_the_position_from_the_account_state() {
 
 // --- The live venue, against local stand-ins for Hyperliquid. ---
 
+type ScriptedFrame = Option<(Value, Option<std_mpsc::Sender<()>>)>;
+
+#[derive(Clone)]
+enum Hold {
+    None,
+    All,
+    CancelAfterUpdate(Value),
+}
+
 /// A local stand-in for Hyperliquid's websocket. It acknowledges
 /// subscriptions, answers pings, and accepts every cancel itself, and hands
 /// every request to the test, which scripts the rest.
 struct MockSocket {
     url: String,
     received: std_mpsc::Receiver<Value>,
-    connections: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Option<Value>>>>>,
+    connections: Arc<Mutex<Vec<tokio::sync::mpsc::UnboundedSender<ScriptedFrame>>>>,
     /// How many cancels to come it refuses, as the exchange refuses an action.
     refused_cancels: Arc<AtomicUsize>,
-    hold_replies: tokio::sync::watch::Sender<bool>,
+    hold_replies: tokio::sync::watch::Sender<Hold>,
 }
 
 impl MockSocket {
@@ -2851,7 +3184,7 @@ impl MockSocket {
         let shared = connections.clone();
         let refused_cancels = Arc::new(AtomicUsize::new(0));
         let refusals = refused_cancels.clone();
-        let (hold_replies, held) = tokio::sync::watch::channel(false);
+        let (hold_replies, held) = tokio::sync::watch::channel(Hold::None);
         thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -2884,11 +3217,11 @@ impl MockSocket {
 
     /// Hold automatic replies after recording each request, until [`Self::release_replies`].
     fn hold_replies(&self) {
-        let _ = self.hold_replies.send(true);
+        let _ = self.hold_replies.send(Hold::All);
     }
 
     fn release_replies(&self) {
-        let _ = self.hold_replies.send(false);
+        let _ = self.hold_replies.send(Hold::None);
     }
 
     fn refuse_cancels(&self, count: usize) {
@@ -2898,7 +3231,14 @@ impl MockSocket {
     /// Send `message` on the newest connection.
     fn send(&self, message: Value) {
         let connections = self.connections.lock().unwrap();
-        connections.last().unwrap().send(Some(message)).unwrap();
+        connections.last().unwrap().send(Some((message, None))).unwrap();
+    }
+
+    fn send_and_flush(&self, message: Value) {
+        let (sent, flushed) = std_mpsc::channel();
+        self.connections.lock().unwrap().last().unwrap()
+            .send(Some((message, Some(sent)))).unwrap();
+        flushed.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
     fn close(&self) {
@@ -2930,13 +3270,14 @@ impl MockSocket {
 async fn serve(
     stream: tokio::net::TcpStream,
     received: std_mpsc::Sender<Value>,
-    mut from_test: tokio::sync::mpsc::UnboundedReceiver<Option<Value>>,
+    mut from_test: tokio::sync::mpsc::UnboundedReceiver<ScriptedFrame>,
     refused_cancels: Arc<AtomicUsize>,
-    mut held: tokio::sync::watch::Receiver<bool>,
+    mut held: tokio::sync::watch::Receiver<Hold>,
     cancel_error: Option<&'static str>,
 ) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+    stream.set_nodelay(true).unwrap();
     let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
     loop {
         tokio::select! {
@@ -2974,9 +3315,18 @@ async fn serve(
                     }
                     _ => None,
                 };
-                if *held.borrow() {
+                let hold = held.borrow().clone();
+                if let Hold::CancelAfterUpdate(update) = &hold
+                    && request["subscription"]["type"] == "userFills"
+                {
+                    socket.send(Message::Text(update.to_string().into())).await.unwrap();
+                }
+                if matches!(hold, Hold::All)
+                    || (matches!(hold, Hold::CancelAfterUpdate(_))
+                        && action(&request)["type"] == "cancelByCloid")
+                {
                     let _ = received.send(request);
-                    let _ = held.wait_for(|held| !*held).await;
+                    let _ = held.wait_for(|held| matches!(held, Hold::None)).await;
                     if let Some(reply) = reply {
                         socket.send(Message::Text(reply.to_string().into())).await.unwrap();
                     }
@@ -2988,8 +3338,11 @@ async fn serve(
                 }
             }
             scripted = from_test.recv() => match scripted {
-                Some(Some(message)) => {
+                Some(Some((message, sent))) => {
                     socket.send(Message::Text(message.to_string().into())).await.unwrap();
+                    if let Some(sent) = sent {
+                        sent.send(()).unwrap();
+                    }
                 }
                 _ => {
                     let _ = socket.close(None).await;
@@ -3072,6 +3425,12 @@ impl MockApi {
                         .unwrap()
                         .insert((route.clone(), user.to_owned()));
                 }
+                let route = if route == "orderStatus" && body["oid"].is_u64() {
+                    let specific = format!("orderStatus:{}", body["oid"]);
+                    if shared.lock().unwrap().contains_key(&specific) { specific } else { route }
+                } else {
+                    route
+                };
                 if route == "userFillsByTime" {
                     shared_starts
                         .lock()
@@ -3083,13 +3442,6 @@ impl MockApi {
                     .unwrap()
                     .entry(route.clone())
                     .or_insert(0) += 1;
-                {
-                    let (lock, cvar) = &*shared_held;
-                    let mut held = lock.lock().unwrap();
-                    while held.as_deref() == Some(route.as_str()) {
-                        held = cvar.wait(held).unwrap();
-                    }
-                }
                 let reply = {
                     let mut replies = shared.lock().unwrap();
                     replies
@@ -3109,11 +3461,26 @@ impl MockApi {
                     Some(body) => ("200 OK", body.to_string()),
                     None => ("404 Not Found", format!("\"no reply for {route}\"")),
                 };
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
+                let mut respond = move || {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                };
+                // A held request must not stall unrelated connections.
+                if shared_held.0.lock().unwrap().as_deref() == Some(&route) {
+                    let gate = shared_held.clone();
+                    thread::spawn(move || {
+                        let (lock, cvar) = &*gate;
+                        let _released = cvar.wait_while(lock.lock().unwrap(), |held| {
+                            held.as_deref() == Some(&route)
+                        }).unwrap();
+                        respond();
+                    });
+                } else {
+                    respond();
+                }
             }
         });
         let api = Self {
@@ -3147,6 +3514,7 @@ impl MockApi {
             "userRateLimit",
             json!({"cumVlm": "0.0", "nRequestsUsed": 3, "nRequestsCap": 10000}),
         );
+        api.reply("userAbstraction", json!("default"));
         api.reply("orderStatus", json!({"status": "unknownOid"}));
         api.reply("userFillsByTime", json!([]));
         api.reply(
@@ -3242,35 +3610,72 @@ fn live_config(socket: &MockSocket, api: &MockApi) -> HyperliquidLiveConfig {
     }
 }
 
+/// Trading a sub-account: its address rides on every signed action as
+/// `vaultAddress`, and the session subscribes to its orders and fills, not
+/// the key's.
+#[test]
+fn the_live_venue_trades_a_sub_account_when_told_to() {
+    const VAULT: &str = "0x076c54ad0d44620723cf7a3280455a09382478bb";
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut config = live_config(&socket, &api);
+    config.vault_address = Some(VAULT.to_owned());
+    let mut venue = spawn(config, Duration::from_secs(1)).unwrap();
+    let leverage = api.expect_action("updateLeverage");
+    assert_eq!(leverage["action"]["type"], "updateLeverage");
+    assert_eq!(leverage["vaultAddress"], VAULT);
+    for kind in ["orderUpdates", "userFills"] {
+        let subscribe = socket.expect(kind);
+        assert_eq!(subscribe["subscription"]["user"], VAULT);
+    }
+    venue
+        .submit(submit("o1", Side::Buy, 60_000.0, 0.003))
+        .unwrap();
+    let post = socket.expect("order");
+    assert_eq!(post["request"]["payload"]["vaultAddress"], VAULT);
+    assert_eq!(action(&post)["orders"][0]["a"], 1);
+}
+
+const TEST_RECOVERY_LIMITS: RecoveryLimits = RecoveryLimits {
+    reconnect: Duration::from_secs(2),
+    settle: Duration::from_secs(2),
+    poll: Duration::from_millis(50),
+};
+const TEST_HEARTBEAT: Duration = Duration::from_millis(80);
+
 fn spawn(
     config: HyperliquidLiveConfig,
     settle: Duration,
 ) -> Result<crate::worker::WorkerVenue, monte_execution::ExecutionError> {
+    let signer = HyperliquidSigner::new(KEY, config.mainnet).unwrap();
     spawn_live_venue_with(
         config,
-        HyperliquidSigner::new(KEY, true).unwrap(),
+        signer,
         RecoveryLimits {
             reconnect: Duration::from_secs(2),
             settle,
-            poll: Duration::from_millis(10),
+            // Also the timeout of each recovery request, so leave the mock
+            // time to answer on a busy machine.
+            poll: Duration::from_millis(100),
         },
     )
 }
 
-fn wait_for(
-    venue: &mut impl ExecutionVenue,
-    mut done: impl FnMut(&[OrderEvent]) -> bool,
-) -> Vec<OrderEvent> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut events = Vec::new();
-    while Instant::now() < deadline {
-        events.extend(venue.poll());
-        if done(&events) {
-            return events;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    panic!("timed out; events so far: {events:?}");
+// Recovery also uses the poll interval as the timeout for each REST request.
+// Give the mock time to deliver its one nonempty snapshot and each cancel
+// before the next sweep, even when other tests are running.
+fn spawn_for_sweep_test(socket: &MockSocket, api: &MockApi) -> crate::worker::WorkerVenue {
+    let config = live_config(socket, api);
+    let signer = HyperliquidSigner::new(KEY, config.mainnet).unwrap();
+    spawn_live_venue_with(
+        config,
+        signer,
+        RecoveryLimits {
+            poll: Duration::from_millis(200),
+            ..TEST_RECOVERY_LIMITS
+        },
+    )
+    .unwrap()
 }
 
 fn wait_unhealthy(venue: &mut impl ExecutionVenue) -> String {
@@ -3301,6 +3706,11 @@ fn trading_under(
     settle: Duration,
 ) -> (crate::worker::WorkerVenue, Cloid) {
     let mut venue = spawn(config, settle).unwrap();
+    let cloid = partially_fill_order(&mut venue, socket);
+    (venue, cloid)
+}
+
+fn partially_fill_order(venue: &mut crate::worker::WorkerVenue, socket: &MockSocket) -> Cloid {
     venue
         .submit(submit("o1", Side::Buy, 60_000.0, 0.003))
         .unwrap();
@@ -3309,12 +3719,12 @@ fn trading_under(
     let cloid = Cloid::from_str_radix(&cloid[2..], 16).unwrap();
     socket.send(reply(&post, json!([{"resting": {"oid": 77}}])));
     socket.send(fills(vec![fill_json(77, 1, "B", "0.001", false)]));
-    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    let events = wait_for_events(venue, |events| events.len() >= 2);
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Accepted { .. }, OrderEvent::Filled { quantity, .. }] if *quantity == 0.001
     ));
-    (venue, cloid)
+    cloid
 }
 
 #[test]
@@ -3343,7 +3753,7 @@ fn the_live_venue_starts_trades_and_replaces() {
     );
     let first_cloid = action(&post)["orders"][0]["c"].clone();
     socket.send(reply(&post, json!([{"resting": {"oid": 77}}])));
-    wait_for(&mut venue, |events| !events.is_empty());
+    wait_for_events(&mut venue, |events| !events.is_empty());
 
     // A replace goes out as one modify naming the old order by cloid, the new
     // order under its own.
@@ -3357,6 +3767,32 @@ fn the_live_venue_starts_trades_and_replaces() {
     assert_eq!(action(&modify)["modifies"][0]["oid"], first_cloid);
     assert_eq!(action(&modify)["modifies"][0]["order"]["p"], "60001");
     assert_eq!(action(&modify)["modifies"][0]["order"]["c"], first_cloid);
+}
+
+#[test]
+fn only_modes_without_order_priority_are_warned_about() {
+    for mode in ["default", "disabled"] {
+        assert_eq!(account_mode_message(Ok(json!(mode))), None);
+    }
+    for mode in ["unifiedAccount", "portfolioMargin", "dexAbstraction"] {
+        let message = account_mode_message(Ok(json!(mode))).unwrap();
+        assert!(message.starts_with("WARNING") && message.contains(mode), "{message}");
+    }
+    for unreadable in [Ok(Value::Null), Err("timed out".to_owned())] {
+        let message = account_mode_message(unreadable).unwrap();
+        assert!(message.contains("cannot read"), "{message}");
+    }
+}
+
+#[test]
+fn startup_reads_the_account_mode_and_continues_whatever_it_is() {
+    for reply in [json!("unifiedAccount"), json!("mock-429"), Value::Null] {
+        let socket = MockSocket::start();
+        let api = MockApi::start();
+        api.reply("userAbstraction", reply);
+        let _venue = spawn(live_config(&socket, &api), Duration::from_secs(1)).unwrap();
+        assert_eq!(api.route_count("userAbstraction"), 1);
+    }
 }
 
 #[test]
@@ -3452,13 +3888,13 @@ fn a_lost_connection_reconnects_and_settles_the_missed_fills() {
     venue
         .submit(submit("o2", Side::Buy, 60_000.0, 0.001))
         .unwrap();
-    let settled = wait_for(&mut venue, |events| events.len() >= 3);
+    let settled = wait_for_events(&mut venue, |events| events.len() >= 3);
     assert!(
         settled.iter().any(|event| matches!(
             event,
             OrderEvent::Rejected { internal_order_id, reason, .. }
                 if internal_order_id.as_str() == "o2"
-                    && matches!(reason, RejectReason::NotSent(text) if text.contains("reconnecting"))
+                    && matches!(reason, RejectReason::Reconnecting(text) if text.contains("reconnecting"))
         )),
         "{settled:?}"
     );
@@ -3515,7 +3951,7 @@ fn trading_with_updates_in_transit(
     let key = Cloid::from_str_radix(&wire[2..], 16).unwrap();
     socket.send(ioc_filled(&post, "0.001"));
     socket.send(fills(vec![fill_json(77, 1, "B", "0.001", true)]));
-    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    let events = wait_for_events(&mut venue, |events| events.len() >= 2);
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Accepted { .. }, OrderEvent::Filled { .. }]
@@ -3538,7 +3974,7 @@ fn updates_after_an_ioc_filled_do_not_interrupt_trading() {
         .unwrap();
     let post = socket.expect("order");
     socket.send(reply(&post, json!([{"resting": {"oid": 78}}])));
-    let events = wait_for(&mut venue, |events| !events.is_empty());
+    let events = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(
         matches!(
             events.as_slice(),
@@ -3563,14 +3999,14 @@ fn recovery_drops_updates_for_an_order_that_ended_before_the_connection_was_lost
     let wire = action(&post)["orders"][0]["c"].as_str().unwrap();
     let key = Cloid::from_str_radix(&wire[2..], 16).unwrap();
     socket.send(reply(&post, json!([{"resting": {"oid": 78}}])));
-    wait_for(&mut venue, |events| !events.is_empty());
+    wait_for_events(&mut venue, |events| !events.is_empty());
 
     // Recovery cannot finish before it reads the end of `o2`, sent last.
     let hold = hold_recovery_snapshot(&socket, &api);
     socket.send(late);
     socket.send(update(key, 78, "canceled", "0.003", "0.003"));
     drop(hold);
-    let events = wait_for(&mut venue, |events| !events.is_empty());
+    let events = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(
         matches!(
             events.as_slice(),
@@ -3582,6 +4018,43 @@ fn recovery_drops_updates_for_an_order_that_ended_before_the_connection_was_lost
     assert!(venue.check_health().is_ok());
     assert_eq!(api.route_count("exchange:cancel"), 0);
 }
+#[test]
+fn a_reconnect_settles_a_partly_filled_ioc() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    let mut request = submit("o1", Side::Buy, 60_000.0, 0.003);
+    request.time_in_force = TimeInForce::Ioc;
+    request.post_only = false;
+    venue.submit(request).unwrap();
+    let post = socket.expect("order");
+    let mut status = update(cloid(1), 77, "filled", "0.003", "0.002")["data"][0].clone();
+    status["order"]["cloid"] = action(&post)["orders"][0]["c"].clone();
+    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.reply(
+        "userFillsByTime",
+        json!([fill_json(77, 1, "B", "0.001", true)]),
+    );
+    api.reply(
+        "clearinghouseState",
+        json!({"assetPositions": [{"type": "oneWay", "position": {"coin": "BTC", "szi": "0.001"}}]}),
+    );
+    socket.close();
+    let settled = wait_for_events(&mut venue, |events| events.len() >= 3);
+    assert!(
+        matches!(
+            settled.as_slice(),
+            [
+                OrderEvent::Accepted { .. },
+                OrderEvent::Filled { .. },
+                OrderEvent::Expired { .. },
+            ]
+        ),
+        "{settled:?}"
+    );
+    venue.check_health().unwrap();
+}
+
 /// Commands queued while reconnecting and drained by `try_recv()` at the end
 /// of `recover()` are timed as locally answered so no action record leaks.
 #[test]
@@ -3615,13 +4088,13 @@ fn commands_queued_during_recovery_are_timed() {
         .unwrap();
     socket.release_replies();
     socket.expect("cancelByCloid");
-    let settled = wait_for(&mut venue, |events| events.len() >= 2);
+    let settled = wait_for_events(&mut venue, |events| events.len() >= 2);
     assert!(
         settled.iter().any(|event| matches!(
             event,
             OrderEvent::Rejected { internal_order_id, reason, .. }
                 if internal_order_id.as_str() == "o2"
-                    && matches!(reason, RejectReason::NotSent(text) if text.contains("reconnecting"))
+                    && matches!(reason, RejectReason::Reconnecting(text) if text.contains("reconnecting"))
         )),
         "{settled:?}"
     );
@@ -3657,7 +4130,7 @@ fn a_refused_cancel_all_is_sent_again() {
     let refused = socket.expect("cancelByCloid");
     let retried = socket.expect("cancelByCloid");
     assert_eq!(action(&refused)["cancels"], action(&retried)["cancels"]);
-    let settled = wait_for(&mut venue, |events| !events.is_empty());
+    let settled = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(
         matches!(settled.as_slice(), [OrderEvent::Expired { .. }]),
         "{settled:?}"
@@ -3703,10 +4176,14 @@ fn slow_settlement_leaves_time_for_position_retry() {
 fn position_throttle_does_not_skip_a_pending_sweep() {
     let socket = MockSocket::start();
     let api = MockApi::start();
-    let (mut venue, o1) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(2));
+    let mut venue = spawn_for_sweep_test(&socket, &api);
+    let o1 = partially_fill_order(&mut venue, &socket);
     api.expect_action("scheduleCancel");
     let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
-    api.reply("orderStatus", json!({"status": "order", "order": status}));
+    api.replies("orderStatus", vec![
+        json!({"status":"order", "order":status}),
+        canceled_untracked(900),
+    ]);
     let position = json!({"assetPositions": [{"position": {"coin": "BTC", "szi": "0.001"}}]});
     let reads = api.route_count("clearinghouseState");
     api.replies("clearinghouseState", vec![json!("mock-429"), position]);
@@ -3719,6 +4196,252 @@ fn position_throttle_does_not_skip_a_pending_sweep() {
     assert_eq!(api.route_count("clearinghouseState") - reads, 2);
     assert_eq!(api.route_count("openOrders") - snapshots, 2);
     venue.check_health().unwrap();
+}
+
+fn canceled_untracked(oid: u64) -> Value {
+    let mut row = update(cloid(999), oid, "canceled", "0.003", "0.003")["data"][0].clone();
+    row["order"]["cloid"] = Value::Null;
+    json!({"status":"order","order":row})
+}
+
+#[test]
+fn idle_reconnect_sweeps_untracked_orders_and_requires_a_fresh_empty_book() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn_for_sweep_test(&socket, &api);
+    api.expect_action("scheduleCancel");
+    let snapshots = api.route_count("openOrders");
+    api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
+    api.reply("orderStatus", canceled_untracked(900));
+    socket.close();
+    let cancel = api.expect_action("cancel");
+    assert_eq!(cancel["action"]["cancels"], json!([{"a": 1, "o": 900}]));
+    api.expect_action("scheduleCancel");
+    assert_eq!(api.route_count("openOrders") - snapshots, 2);
+    assert_eq!(api.route_count("orderStatus"), 1);
+    assert_eq!(api.route_count("userFillsByTime"), 1);
+    venue.check_health().unwrap();
+}
+
+#[test]
+fn batched_offsetting_partial_cancels_invalidate_position_retry() {
+    check_offsetting_cancels(true, "openOrders");
+}
+
+#[test]
+fn queued_offsetting_partial_cancels_invalidate_successful_position() {
+    check_offsetting_cancels(false, "openOrders");
+}
+
+#[test]
+fn queued_offsetting_partial_cancels_invalidate_rearm() {
+    check_offsetting_cancels(false, "exchange:scheduleCancel");
+}
+
+fn check_offsetting_cancels(retry: bool, route: &str) {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn_live_venue_with_heartbeat(
+        live_config(&socket, &api),
+        HyperliquidSigner::new(KEY, true).unwrap(),
+        RecoveryLimits {
+            reconnect: Duration::from_secs(2),
+            settle: Duration::from_secs(3),
+            poll: Duration::from_millis(350),
+        },
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    api.expect_action("scheduleCancel");
+    let before = api.route_count(route);
+    let hold = api.hold_route(route);
+    api.replies(
+        "clearinghouseState",
+        if retry {
+            vec![json!("mock-429"), json!({"assetPositions":[]})]
+        } else {
+            vec![json!({"assetPositions":[]})]
+        },
+    );
+    socket.close();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while api.route_count(route) == before {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    // Neither open IDs nor net inventory change across the whole frame.
+    let mut batch = Vec::new();
+    for (oid, side) in [(900, "B"), (901, "A")] {
+        for (state, left) in [("open", "0.003"), ("canceled", "0.002")] {
+            let mut row = update(cloid(oid), oid, state, "0.003", left)["data"][0].clone();
+            row["order"]["side"] = json!(side);
+            batch.push(row);
+        }
+    }
+    socket.send_and_flush(json!({"channel":"orderUpdates","data":batch}));
+    drop(hold);
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("did not place"), "{error}");
+    assert_eq!(api.route_count("userFillsByTime"), 1);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), if route == "openOrders" { 1 } else { 2 });
+}
+
+#[test]
+fn accounted_partial_gtc_cancel_survives_late_opens_in_either_order() {
+    for rest_first in [true, false] {
+        let mut orders = orders();
+        resting(&mut orders, "o1", 0.003, 77);
+        let trade = fill_json(77, 1, "B", "0.001", false);
+        events(&mut orders, fills(vec![trade.clone()]));
+        let canceled = update(cloid(1), 77, "canceled", "0.003", "0.002");
+        events(&mut orders, canceled.clone());
+        assert_eq!(orders.position(), 100);
+        assert!(!orders.has_open_orders());
+        orders.lose_connection(NOW);
+        for rest in [rest_first, !rest_first] {
+            if rest {
+                orders.observe_resting(77, NOW / 1_000_000);
+            } else {
+                events(&mut orders, update(cloid(1), 77, "open", "0.003", "0.003"));
+            }
+        }
+        assert!(!orders.reconcile_resting(None));
+        orders
+            .settle(&json!({"status":"order","order":canceled["data"][0]}), NOW)
+            .unwrap();
+        assert!(orders.apply_fills(&[trade], NOW).unwrap().is_empty());
+        assert_eq!(orders.position(), 100);
+        orders.check_settled_fills(None).unwrap();
+    }
+}
+
+#[test]
+fn pending_rest_cancel_retries_even_when_local_placement_never_resolves() {
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut venue = spawn_for_sweep_test(&socket, &api);
+    api.expect_action("scheduleCancel");
+    venue
+        .submit(submit("prior", Side::Buy, 60_000., 0.001))
+        .unwrap();
+    socket.expect("order");
+    api.replies(
+        "openOrders",
+        vec![json!([{"coin":"BTC","oid":900}]), json!([])],
+    );
+    api.reply("exchange:cancel", json!("mock-429"));
+    let before = api.route_count("openOrders");
+    socket.close();
+    socket.expect("cancelByCloid");
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("prior"), "{error}");
+    drop(venue);
+    // First sighting, a protective retry and the fatal sweep.
+    let sweeps = api.route_count("openOrders") - before;
+    assert!(sweeps >= 3);
+    // A timed-out discovery request might never reach the server.
+    // The worker still has to cancel the retained ID on that pass.
+    let cancels = api.route_count("exchange:cancel");
+    assert!(cancels >= sweeps);
+    for _ in 0..cancels {
+        let cancel = api.expect_action("cancel");
+        assert_eq!(cancel["action"]["cancels"], json!([{"a":1, "o":900}]));
+    }
+}
+
+#[test]
+fn an_earlier_rest_timestamp_widens_history_regardless_of_source_order() {
+    for rest_first in [false, true] {
+        let mut orders = orders();
+        orders.lose_connection(NOW);
+        for rest in [rest_first, !rest_first] {
+            if rest {
+                orders.observe_resting(900, 100);
+            } else {
+                events(
+                    &mut orders,
+                    update(cloid(999), 900, "open", "0.003", "0.003"),
+                );
+            }
+            if !rest && !rest_first {
+                assert_eq!(orders.begin_history_read(), Some(NOW / 1_000_000));
+                orders.finish_history_read();
+            }
+        }
+        assert!(orders.history_required());
+        assert_eq!(orders.sweep_oids().collect::<Vec<_>>(), [900]);
+        assert_eq!(orders.begin_history_read(), Some(100));
+        orders.lose_connection(NOW + 10_000_000_000);
+        assert_eq!(orders.begin_history_read(), Some(100));
+    }
+}
+
+#[test]
+fn empty_book_cannot_clear_an_unresolved_rest_order() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(250)).unwrap();
+    api.expect_action("scheduleCancel");
+    api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
+    // A failed cancel must not discard the observation. Status stays unknown.
+    api.reply("exchange:cancel", json!("mock-429"));
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("untracked oid 900"), "{error}");
+    assert!(api.route_count("orderStatus") > 1);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+#[test]
+fn untracked_partial_cancellation_cannot_settle_from_lagging_fill_history() {
+    let mut orders = orders();
+    orders.lose_connection(NOW);
+    orders.observe_resting(900, 100);
+    events(&mut orders, update(cloid(999), 900, "canceled", "0.003", "0.002"));
+    // A socket cancellation overtook the next REST poll.
+    assert_eq!(orders.begin_history_read(), Some(100));
+    assert!(!orders.has_open_orders());
+    assert!(orders.check_settled_fills(None).unwrap_err().to_string().contains("oid 900"));
+}
+
+#[test]
+fn idle_reconnect_checks_history_for_offsetting_rest_only_fills() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(2)).unwrap();
+    api.expect_action("scheduleCancel");
+    let placed = crate::worker::now_timestamp_ns() / 1_000_000 - 30_000;
+    api.replies("openOrders", vec![json!([
+        {"coin":"BTC","oid":900,"side":"B","origSz":"0.003","sz":"0.002","timestamp":placed},
+        {"coin":"BTC","oid":901,"side":"A","origSz":"0.003","sz":"0.002","timestamp":placed}
+    ]), json!([])]);
+    api.reply("exchange:cancel", json!({"status":"ok","response":{
+        "type":"cancel","data":{"statuses":["success","success"]}
+    }}));
+    let mut statuses = vec![canceled_untracked(900), canceled_untracked(901)];
+    for status in &mut statuses {
+        status["order"]["order"]["sz"] = json!("0.002");
+    }
+    statuses[1]["order"]["order"]["side"] = json!("A");
+    api.replies("orderStatus", statuses);
+    let mut missed = [
+        fill_json(900, 2, "B", "0.001", false),
+        fill_json(901, 3, "A", "0.001", false),
+    ];
+    for fill in &mut missed {
+        fill["time"] = json!(placed + 1);
+    }
+    // Both orders end before the first successful history read.
+    api.replies("userFillsByTime", vec![json!("mock-429"), json!(missed)]);
+    socket.close();
+    let error = wait_unhealthy(&mut venue);
+    assert!(error.contains("did not place"), "{error}");
+    assert_eq!(api.route_count("orderStatus"), 2);
+    let starts = api.fill_starts.lock().unwrap().clone();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0] <= placed);
+    assert_eq!(starts[0], starts[1]);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
 }
 
 #[test]
@@ -3840,7 +4563,9 @@ fn rest_cancel_oids_attempts_remaining_chunks_after_chunk_error() {
     );
     socket.close();
     let error = wait_unhealthy(&mut venue);
-    assert!(error.contains("position is 0.02"), "{error}");
+    // The newly observed IDs block recovery before the position check.
+    assert!(error.contains("untracked oid 1,"), "{error}");
+    assert!(error.contains(&format!("untracked oid {total}")), "{error}");
     let chunk1 = api.expect_action("cancel");
     let chunk2 = api.expect_action("cancel");
     assert_eq!(
@@ -3904,7 +4629,6 @@ fn a_burst_of_submits_goes_out_at_once_in_batches() {
 /// order, and those nothing is sent for as soon as that is known.
 #[test]
 fn every_request_is_timed_sent_or_not() {
-    use crate::worker::wait_for_timings;
     let socket = MockSocket::start();
     let api = MockApi::start();
     let mut venue = spawn(live_config(&socket, &api), Duration::from_secs(1)).unwrap();
@@ -3914,9 +4638,9 @@ fn every_request_is_timed_sent_or_not() {
         .submit(submit("r1", Side::Buy, 60_000.0, 0.001))
         .unwrap();
     let place = socket.expect("order");
-    assert_eq!(wait_for_timings(&mut venue, 1), [("r1".to_owned(), true)]);
+    crate::worker::assert_timings(&mut venue, [("r1", true)]);
     socket.send(reply(&place, json!([{"resting": {"oid": 77}}])));
-    wait_for(&mut venue, |events| {
+    wait_for_events(&mut venue, |events| {
         events.iter().any(|event| {
             matches!(event, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "r1")
         })
@@ -3928,7 +4652,7 @@ fn every_request_is_timed_sent_or_not() {
         })
         .unwrap();
     socket.expect("batchModify");
-    assert_eq!(wait_for_timings(&mut venue, 1), [("r2".to_owned(), true)]);
+    crate::worker::assert_timings(&mut venue, [("r2", true)]);
 
     // o1's placement goes out first, then its cancel goes out; its second
     // cancel adds nothing, and two requests are refused.
@@ -3942,15 +4666,15 @@ fn every_request_is_timed_sent_or_not() {
         .submit(submit("off-grid", Side::Buy, 60_000.5, 0.001))
         .unwrap();
     venue.cancel(cancel("unknown", Side::Buy)).unwrap();
-    assert_eq!(
-        wait_for_timings(&mut venue, 5),
+    crate::worker::assert_timings(
+        &mut venue,
         [
-            ("o1".to_owned(), true),
-            ("o1".to_owned(), true),
-            ("o1".to_owned(), false),
-            ("off-grid".to_owned(), false),
-            ("unknown".to_owned(), false),
-        ]
+            ("o1", true),
+            ("o1", true),
+            ("o1", false),
+            ("off-grid", false),
+            ("unknown", false),
+        ],
     );
 }
 
@@ -4018,7 +4742,7 @@ fn cancelling_unsent_order_at_in_flight_cap_skips_wire_and_updates_order_manager
     );
     venue.cancel(c).unwrap();
 
-    let evs = wait_for(&mut venue, |evs| !evs.is_empty());
+    let evs = wait_for_events(&mut venue, |evs| !evs.is_empty());
     assert!(
         matches!(
             evs.as_slice(),
@@ -4083,13 +4807,13 @@ fn hyperliquid_testnet_takes_our_signed_orders_and_cancels() {
     venue
         .submit(submit("t1", Side::Buy, 20_000.0, 0.0006))
         .unwrap();
-    let accepted = wait_for(&mut venue, |events| !events.is_empty());
+    let accepted = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(
         matches!(accepted.as_slice(), [OrderEvent::Accepted { .. }]),
         "{accepted:?}"
     );
     venue.cancel(cancel("t1", Side::Buy)).unwrap();
-    let cancelled = wait_for(&mut venue, |events| !events.is_empty());
+    let cancelled = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(
         matches!(cancelled.as_slice(), [OrderEvent::CancelAccepted { .. }]),
         "{cancelled:?}"
@@ -4147,9 +4871,9 @@ fn hyperliquid_testnet_takes_our_modifies() {
     venue
         .submit(submit("m1", Side::Buy, 20_000.0, 0.0006))
         .unwrap();
-    wait_for(&mut venue, |events| has(events, "accepted", "m1"));
+    wait_for_events(&mut venue, |events| has(events, "accepted", "m1"));
     venue.replace(replace("m1", "m2", 20_001.0)).unwrap();
-    wait_for(&mut venue, |events| {
+    wait_for_events(&mut venue, |events| {
         has(events, "accepted", "m2") && has(events, "canceled", "m1")
     });
 
@@ -4165,7 +4889,7 @@ fn hyperliquid_testnet_takes_our_modifies() {
             )
         })
     };
-    let pipelined = wait_for(&mut venue, |events| {
+    let pipelined = wait_for_events(&mut venue, |events| {
         has(events, "canceled", "m2")
             && has(events, "accepted", "m3")
             && has(events, "accepted", "m4")
@@ -4173,7 +4897,7 @@ fn hyperliquid_testnet_takes_our_modifies() {
     });
     let last = if restored(&pipelined) { "m3" } else { "m4" };
     venue.cancel(cancel(last, Side::Buy)).unwrap();
-    wait_for(&mut venue, |events| has(events, "canceled", last));
+    wait_for_events(&mut venue, |events| has(events, "canceled", last));
 }
 
 /// Live HIP-4 outcome smoke test: places a far-from-mid GTC post-only Buy,
@@ -4276,7 +5000,7 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
     venue
         .submit(mk_submit("h1", Side::Buy, 0.011, 100.0, TimeInForce::Gtc, true))
         .unwrap();
-    let ev1 = wait_for(&mut venue, |events| !events.is_empty());
+    let ev1 = wait_for_events(&mut venue, |events| !events.is_empty());
     println!("h1 events: {ev1:?}");
     assert!(has(&ev1, "accepted", "h1"), "expected h1 accepted: {ev1:?}");
 
@@ -4287,14 +5011,14 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
             submit: mk_submit("h2", Side::Buy, 0.012, 100.0, TimeInForce::Gtc, true),
         })
         .unwrap();
-    let ev2 = wait_for(&mut venue, |events| {
+    let ev2 = wait_for_events(&mut venue, |events| {
         has(events, "accepted", "h2") && has(events, "canceled", "h1")
     });
     println!("h1->h2 modify events: {ev2:?}");
 
     // 3. Cancel h2.
     venue.cancel(mk_cancel("h2", Side::Buy)).unwrap();
-    let ev3 = wait_for(&mut venue, |events| has(events, "canceled", "h2"));
+    let ev3 = wait_for_events(&mut venue, |events| has(events, "canceled", "h2"));
     println!("h2 cancel events: {ev3:?}");
 
     // 4. Optional IOC Buy + Sell round-trip.
@@ -4320,7 +5044,7 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
                 false,
             ))
             .unwrap();
-        let ev_buy = wait_for(&mut venue, |events| {
+        let ev_buy = wait_for_events(&mut venue, |events| {
             has(events, "filled", "hb") || has(events, "expired", "hb") || has(events, "rejected", "hb")
         });
         println!("hb IOC buy events: {ev_buy:?}");
@@ -4339,7 +5063,7 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
                 false,
             ))
             .unwrap();
-        let ev_sell = wait_for(&mut venue, |events| {
+        let ev_sell = wait_for_events(&mut venue, |events| {
             has(events, "filled", "hs") || has(events, "expired", "hs") || has(events, "rejected", "hs")
         });
         println!("hs IOC sell events: {ev_sell:?}");
@@ -4451,12 +5175,8 @@ fn dead_man_switch_arms_at_startup_refreshes_on_heartbeat_and_disarms_on_clean_s
     let venue = spawn_live_venue_with_heartbeat(
         live_config(&socket, &api),
         signer,
-        RecoveryLimits {
-            reconnect: Duration::from_secs(2),
-            settle: Duration::from_secs(2),
-            poll: Duration::from_millis(50),
-        },
-        Duration::from_millis(80),
+        TEST_RECOVERY_LIMITS,
+        TEST_HEARTBEAT,
     )
     .unwrap();
 
@@ -4755,12 +5475,8 @@ fn dead_man_switch_refresh_failure_triggers_recovery_and_rearms() {
     let mut venue = spawn_live_venue_with_heartbeat(
         live_config(&socket, &api),
         signer,
-        RecoveryLimits {
-            reconnect: Duration::from_secs(2),
-            settle: Duration::from_secs(2),
-            poll: Duration::from_millis(50),
-        },
-        Duration::from_millis(80),
+        TEST_RECOVERY_LIMITS,
+        TEST_HEARTBEAT,
     )
     .unwrap();
 
@@ -4797,12 +5513,8 @@ fn dead_man_switch_refresh_failure_and_rearm_failure_is_fatal() {
     let mut venue = spawn_live_venue_with_heartbeat(
         live_config(&socket, &api),
         signer,
-        RecoveryLimits {
-            reconnect: Duration::from_secs(2),
-            settle: Duration::from_secs(2),
-            poll: Duration::from_millis(50),
-        },
-        Duration::from_millis(80),
+        TEST_RECOVERY_LIMITS,
+        TEST_HEARTBEAT,
     )
     .unwrap();
 
@@ -4825,63 +5537,35 @@ fn dead_man_switch_refresh_failure_and_rearm_failure_is_fatal() {
     );
 }
 
-#[test]
-fn dead_man_switch_not_disarmed_when_shutdown_sweep_fails() {
-    let socket = MockSocket::start();
-    let api = MockApi::start();
+fn armed_venue_with_open_order(
+    socket: &MockSocket,
+    api: &MockApi,
+    oid: u64,
+) -> crate::worker::WorkerVenue {
     let signer = HyperliquidSigner::new(KEY, true).unwrap();
     let mut venue = spawn_live_venue_with(
-        live_config(&socket, &api),
+        live_config(socket, api),
         signer,
-        RecoveryLimits {
-            reconnect: Duration::from_secs(2),
-            settle: Duration::from_secs(2),
-            poll: Duration::from_millis(50),
-        },
+        TEST_RECOVERY_LIMITS,
     )
     .unwrap();
 
-    // Consume startup arm and record openOrders count before shutdown.
-    let _armed = api.expect_action("scheduleCancel");
-    let open_orders_before = api.route_count("openOrders");
-
-    // Submit an order and accept it so `has_open_orders()` is true on drop.
+    api.expect_action("scheduleCancel");
     venue
         .submit(submit("open1", Side::Buy, 60_000.0, 0.001))
         .unwrap();
     let post = socket.expect("order");
-    let post_id = post["id"].as_u64().unwrap();
-    socket.send(json!({
-        "channel": "post",
-        "data": {
-            "id": post_id,
-            "response": {
-                "type": "action",
-                "payload": {
-                    "status": "ok",
-                    "response": {
-                        "type": "order",
-                        "data": {"statuses": [{"resting": {"oid": 7001}}]}
-                    }
-                }
-            }
-        }
-    }));
-    wait_for(&mut venue, |events| {
+    socket.send(reply(&post, json!([{"resting": {"oid": oid}}])));
+    wait_for_events(&mut venue, |events| {
         events.iter().any(|e| {
             matches!(e, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "open1")
         })
     });
+    venue
+}
 
-    // Make the REST sweep fail (openOrders returns a non-array error payload).
-    api.reply("openOrders", json!({"error": "rest unavailable"}));
-
-    // WorkerVenue::drop synchronously joins the worker thread.
-    drop(venue);
-    assert!(
-        api.route_count("openOrders") > open_orders_before,
-        "shutdown sweep must have queried openOrders"
-    );
+#[track_caller]
+fn assert_switch_stays_armed(api: &MockApi) {
     while let Ok(body) = api.actions.try_recv() {
         if body["action"]["type"] == "scheduleCancel" {
             assert!(
@@ -4893,49 +5577,29 @@ fn dead_man_switch_not_disarmed_when_shutdown_sweep_fails() {
 }
 
 #[test]
+fn dead_man_switch_not_disarmed_when_shutdown_sweep_fails() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let venue = armed_venue_with_open_order(&socket, &api, 7001);
+    let open_orders_before = api.route_count("openOrders");
+
+    // Make the REST sweep fail (openOrders returns a non-array error payload).
+    api.reply("openOrders", json!({"error": "rest unavailable"}));
+
+    // WorkerVenue::drop synchronously joins the worker thread.
+    drop(venue);
+    assert!(
+        api.route_count("openOrders") > open_orders_before,
+        "shutdown sweep must have queried openOrders"
+    );
+    assert_switch_stays_armed(&api);
+}
+
+#[test]
 fn dead_man_switch_not_disarmed_when_cancel_oids_returns_per_order_error() {
     let socket = MockSocket::start();
     let api = MockApi::start();
-    let signer = HyperliquidSigner::new(KEY, true).unwrap();
-    let mut venue = spawn_live_venue_with(
-        live_config(&socket, &api),
-        signer,
-        RecoveryLimits {
-            reconnect: Duration::from_secs(2),
-            settle: Duration::from_secs(2),
-            poll: Duration::from_millis(50),
-        },
-    )
-    .unwrap();
-
-    let _armed = api.expect_action("scheduleCancel");
-    venue
-        .submit(submit("open1", Side::Buy, 60_000.0, 0.001))
-        .unwrap();
-    let post = socket.expect("order");
-    let post_id = post["id"].as_u64().unwrap();
-    socket.send(json!({
-        "channel": "post",
-        "data": {
-            "id": post_id,
-            "response": {
-                "type": "action",
-                "payload": {
-                    "status": "ok",
-                    "response": {
-                        "type": "order",
-                        "data": {"statuses": [{"resting": {"oid": 7002}}]}
-                    }
-                }
-            }
-        }
-    }));
-    wait_for(&mut venue, |events| {
-        events.iter().any(|e| {
-            matches!(e, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "open1")
-        })
-    });
-
+    let venue = armed_venue_with_open_order(&socket, &api, 7002);
     // REST openOrders still sees the order, and /exchange cancel returns top-level
     // status "ok" with a per-order error entry.
     api.reply("openOrders", json!([{"coin": "BTC", "oid": 7002}]));
@@ -4949,14 +5613,7 @@ fn dead_man_switch_not_disarmed_when_cancel_oids_returns_per_order_error() {
         api.route_count("exchange:cancel") >= 1,
         "shutdown REST sweep must have attempted cancel_oids"
     );
-    while let Ok(body) = api.actions.try_recv() {
-        if body["action"]["type"] == "scheduleCancel" {
-            assert!(
-                body["action"].get("time").is_some(),
-                "must not disarm scheduleCancel when cancel_oids reports per-order error: {body}"
-            );
-        }
-    }
+    assert_switch_stays_armed(&api);
 }
 
 #[test]
@@ -5030,11 +5687,7 @@ fn submits_queued_during_dead_man_rearm_are_refused_and_fresh_quote_succeeds() {
     let mut venue = spawn_live_venue_with(
         live_config(&socket, &api),
         signer,
-        RecoveryLimits {
-            reconnect: Duration::from_secs(2),
-            settle: Duration::from_secs(2),
-            poll: Duration::from_millis(50),
-        },
+        TEST_RECOVERY_LIMITS,
     )
     .unwrap();
 
@@ -5057,16 +5710,16 @@ fn submits_queued_during_dead_man_rearm_are_refused_and_fresh_quote_succeeds() {
     drop(hold);
 
     // Both stale legs must be refused locally with no send timestamps.
-    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    let events = wait_for_events(&mut venue, |events| events.len() >= 2);
     for id in ["bid_stale", "ask_stale"] {
         assert!(
             events.iter().any(|event| matches!(
                 event,
                 OrderEvent::Rejected { internal_order_id, reason, .. }
                     if internal_order_id.as_str() == id
-                        && matches!(reason, RejectReason::NotSent(text) if text.contains("reconnecting"))
+                        && matches!(reason, RejectReason::Reconnecting(text) if text.contains("reconnecting"))
             )),
-            "expected NotSent(reconnecting) for {id}, got {events:?}"
+            "expected Reconnecting(reconnecting) for {id}, got {events:?}"
         );
     }
     let mut timings = crate::worker::wait_for_timings(&mut venue, 2);
@@ -5108,7 +5761,7 @@ fn submits_queued_during_dead_man_rearm_are_refused_and_fresh_quote_succeeds() {
             }
         }
     }));
-    let accepted = wait_for(&mut venue, |events| {
+    let accepted = wait_for_events(&mut venue, |events| {
         events.iter().any(|e| {
             matches!(
                 e,
@@ -5122,7 +5775,7 @@ fn submits_queued_during_dead_man_rearm_are_refused_and_fresh_quote_succeeds() {
 }
 
 /// A replacement queued while `recover()` is awaiting the dead-man switch
-/// re-arm reply must be refused as `NotSent("Hyperliquid is reconnecting")`
+/// re-arm reply must be refused as `Reconnecting("Hyperliquid is reconnecting")`
 /// rather than reaching normal modify validation (`OrderNotLive`).
 #[test]
 fn replace_queued_during_dead_man_rearm_is_refused_as_not_sent() {
@@ -5132,11 +5785,7 @@ fn replace_queued_during_dead_man_rearm_is_refused_as_not_sent() {
     let mut venue = spawn_live_venue_with(
         live_config(&socket, &api),
         signer,
-        RecoveryLimits {
-            reconnect: Duration::from_secs(2),
-            settle: Duration::from_secs(2),
-            poll: Duration::from_millis(50),
-        },
+        TEST_RECOVERY_LIMITS,
     )
     .unwrap();
 
@@ -5148,7 +5797,7 @@ fn replace_queued_during_dead_man_rearm_is_refused_as_not_sent() {
     venue.replace(replace("absent_parent", "child_stale", 60_005.0)).unwrap();
     drop(hold);
 
-    let events = wait_for(&mut venue, |events| {
+    let events = wait_for_events(&mut venue, |events| {
         events.iter().any(|event| {
             matches!(
                 event,
@@ -5162,9 +5811,9 @@ fn replace_queued_during_dead_man_rearm_is_refused_as_not_sent() {
             event,
             OrderEvent::Rejected { internal_order_id, reason, .. }
                 if internal_order_id.as_str() == "child_stale"
-                    && matches!(reason, RejectReason::NotSent(text) if text.contains("reconnecting"))
+                    && matches!(reason, RejectReason::Reconnecting(text) if text.contains("reconnecting"))
         )),
-        "expected NotSent(reconnecting) for child_stale, got {events:?}"
+        "expected Reconnecting(reconnecting) for child_stale, got {events:?}"
     );
     assert_eq!(
         crate::worker::wait_for_timings(&mut venue, 1),
@@ -5259,7 +5908,7 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
     let mut bad_sz = submit("bad_sz", Side::Buy, 0.45, 1.5);
     bad_sz.instrument = outcome_inst.clone();
     venue.submit(bad_sz).unwrap();
-    let rejects = wait_for(&mut venue, |events| events.len() >= 2);
+    let rejects = wait_for_events(&mut venue, |events| events.len() >= 2);
     assert!(
         matches!(
             &rejects[0],
@@ -5311,7 +5960,7 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
             "statusTimestamp": 1_700_000_000_001u64
         }]
     }));
-    let events = wait_for(&mut venue, |events| {
+    let events = wait_for_events(&mut venue, |events| {
         events.iter().any(|e| matches!(e, OrderEvent::Filled { .. }))
     });
     assert!(events.iter().any(|e| matches!(
@@ -5331,7 +5980,7 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
     let sell_post = socket.expect("order");
     let cloid2 = action(&sell_post)["orders"][0]["c"].as_str().unwrap().to_owned();
     socket.send(reply(&sell_post, json!([{"resting": {"oid": 9002}}])));
-    wait_for(&mut venue, |events| {
+    wait_for_events(&mut venue, |events| {
         events.iter().any(|e| matches!(
             e, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "o2"
         ))
@@ -5385,7 +6034,7 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
             "statusTimestamp": 1_700_000_000_101u64
         }]
     }));
-    wait_for(&mut venue, |events| {
+    wait_for_events(&mut venue, |events| {
         events.iter().any(|e| matches!(
             e, OrderEvent::Filled { internal_order_id, quantity, side, .. }
                 if internal_order_id.as_str() == "o3" && *quantity == 3.0 && *side == Side::Sell
@@ -5400,7 +6049,7 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
     let rest_post = socket.expect("order");
     let cloid4 = action(&rest_post)["orders"][0]["c"].as_str().unwrap().to_owned();
     socket.send(reply(&rest_post, json!([{"resting": {"oid": 9004}}])));
-    wait_for(&mut venue, |events| {
+    wait_for_events(&mut venue, |events| {
         events.iter().any(|e| matches!(
             e, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == "o4"
         ))
@@ -5437,8 +6086,7 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
     let rec_cancel = socket.expect("cancelByCloid");
     assert_eq!(action(&rec_cancel)["cancels"][0]["asset"], 100_713_380);
     assert_eq!(action(&rec_cancel)["cancels"][0]["cloid"], cloid4);
-    socket.send(reply(&rec_cancel, json!(["success"])));
-    wait_for(&mut venue, |events| {
+    wait_for_events(&mut venue, |events| {
         events.iter().any(|e| matches!(
             e, OrderEvent::Expired { internal_order_id, .. } if internal_order_id.as_str() == "o4"
         ))
@@ -5463,7 +6111,7 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
     assert!(api.route_count("spotClearinghouseState") >= 2);
     let cloid5 = action(&final_post)["orders"][0]["c"].as_str().unwrap().to_owned();
     socket.send(reply(&final_post, json!([{"resting": {"oid": 9005}}])));
-    wait_for(&mut venue, |events| {
+    wait_for_events(&mut venue, |events| {
         events.iter().any(|e| matches!(
             e, OrderEvent::Accepted { internal_order_id, .. } if internal_order_id.as_str() == final_id
         ))
@@ -5474,7 +6122,6 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
     let shutdown_cancel = socket.expect("cancelByCloid");
     assert_eq!(action(&shutdown_cancel)["cancels"][0]["asset"], 100_713_380);
     assert_eq!(action(&shutdown_cancel)["cancels"][0]["cloid"], cloid5);
-    socket.send(reply(&shutdown_cancel, json!(["success"])));
     shutdown_handle.join().unwrap();
 }
 
@@ -5572,6 +6219,391 @@ fn hip4_outcome_startup_refusals_and_recovery_position_mismatch() {
 }
 
 #[test]
+fn invalidation_requires_the_whole_fresh_batch_and_rechecks_evidence() {
+    for conflict in ["none", "accepted", "fill", "sweep"] {
+        let mut book = orders();
+        for id in ["one", "two"] {
+            book.submit(&submit(id, Side::Buy, 60_000.0, 0.003), NOW)
+                .unwrap();
+        }
+        let placement = posts(&mut book).remove(0);
+        let payload = &placement["request"]["payload"];
+        assert_eq!(payload["expiresAfter"], NOW / 1_000_000 + 10_000);
+        assert!(book.lose_connection(NOW).is_empty());
+        let mut unknown = std::collections::HashSet::from([cloid_text(cloid(1))]);
+        assert!(book.take_invalidations(&unknown, None).is_empty());
+        unknown.insert(cloid_text(cloid(2)));
+        let batches = book.take_invalidations(&unknown, None);
+        assert_eq!(batches.len(), 1);
+        let (nonce, keys) = &batches[0];
+        assert_eq!(payload["nonce"], *nonce);
+        assert_eq!(keys, &[cloid(1), cloid(2)]);
+        assert!(book.take_invalidations(&unknown, None).is_empty());
+        match conflict {
+            "accepted" => {
+                events(&mut book, update(cloid(1), 77, "open", "0.003", "0.003"));
+            }
+            "fill" => {
+                events(
+                    &mut book,
+                    fills(vec![fill_json(77, 1, "B", "0.001", false)]),
+                );
+            }
+            "sweep" => book.observe_resting(77, NOW / 1_000_000),
+            _ => {}
+        }
+        book.record_invalidation(keys.clone());
+        let released = book.release_invalidations(NOW, None);
+        assert_eq!(released.len(), if conflict == "none" { 2 } else { 0 });
+        assert_eq!(book.has_open_orders(), conflict != "none");
+    }
+}
+
+#[test]
+fn invalidation_waits_for_an_unrelated_sweep_before_and_after_noop() {
+    let mut book = orders();
+    resting(&mut book, "prior", 0.003, 77);
+    resting(&mut book, "later", 0.003, 78);
+    for n in 0..6 {
+        book.submit(&submit(&format!("lost{n}"), Side::Buy, 60_000.0, 0.003), NOW)
+            .unwrap();
+    }
+    let batch = posts(&mut book);
+    assert_eq!(batch.len(), 1);
+    book.lose_connection(NOW);
+    let unknown = (3..=8).map(|n| cloid_text(cloid(n))).collect();
+
+    book.observe_resting(77, NOW / 1_000_000);
+    assert!(book.take_invalidations(&unknown, None).is_empty());
+    events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+    let mut ready = book.take_invalidations(&unknown, None);
+    assert_eq!(ready.len(), 1);
+    let (nonce, keys) = ready.pop().unwrap();
+    assert_eq!(batch[0]["request"]["payload"]["nonce"], nonce);
+    assert_eq!(keys.len(), 6);
+
+    book.observe_resting(78, NOW / 1_000_000);
+    book.record_invalidation(keys);
+    assert!(book.release_invalidations(NOW, None).is_empty());
+    events(&mut book, update(cloid(2), 78, "canceled", "0.003", "0.003"));
+    assert!(book.take_invalidations(&unknown, None).is_empty());
+    let rejected = book.release_invalidations(NOW, None);
+    assert_eq!(rejected.len(), 6);
+    assert!(rejected.iter().all(|event| matches!(
+        event,
+        OrderEvent::Rejected { reason: RejectReason::Reconnecting(_), .. }
+    )));
+    assert!(book.release_invalidations(NOW, None).is_empty());
+    assert!(!book.has_open_orders());
+}
+
+#[test]
+fn invalidation_exempts_only_the_observed_ids_covered_by_modify_history() {
+    let mut book = unanswered_requotes();
+    book.submit(&submit("lost", Side::Sell, 60_100., 0.003), NOW).unwrap();
+    let post = posts(&mut book).remove(0);
+    let unknown = [action(&post)["orders"][0]["c"].as_str().unwrap().to_owned()]
+        .into_iter().collect();
+    book.lose_connection(NOW);
+    book.observe_resting(80, NOW / 1_000_000);
+    let mut open = canceled_untracked(80);
+    open["order"]["status"] = json!("open");
+    book.settle(&open, NOW).unwrap();
+    assert!(book.unexpected_oids().next().is_none());
+    let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    let plan = book.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert!(plan.confirmed_by("BTC", &[]));
+    assert!(book.take_invalidations(&unknown, None).is_empty());
+    let ready = book.take_invalidations(&unknown, Some(&plan));
+    assert_eq!(ready.len(), 1);
+    book.record_invalidation(ready[0].1.clone());
+    book.observe_resting(900, NOW / 1_000_000);
+    assert!(book.release_invalidations(NOW, Some(&plan)).is_empty());
+    book.settle(&canceled_untracked(900), NOW).unwrap();
+    assert_eq!(book.release_invalidations(NOW, Some(&plan)).len(), 1);
+    assert_eq!(plan.projected_position(&book), Some(0));
+    assert!(!book.reconcile_resting(Some(&plan)));
+    book.check_settled_fills(Some(&plan)).unwrap();
+}
+
+#[test]
+fn invalidation_survives_a_fill_parked_at_disconnect() {
+    let mut book = orders();
+    for id in ["filled", "lost"] {
+        book.submit(&submit(id, Side::Buy, 60_000.0, 0.003), NOW).unwrap();
+        assert_eq!(posts(&mut book).len(), 1);
+    }
+    events(&mut book, fills(vec![fill_json(77, 1, "B", "0.003", false)]));
+    book.lose_connection(NOW);
+    let unknown = [cloid_text(cloid(2))].into_iter().collect();
+    assert!(book.take_invalidations(&unknown, None).is_empty());
+    events(&mut book, update(cloid(1), 77, "filled", "0.003", "0"));
+    let ready = book.take_invalidations(&unknown, None);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].1, vec![cloid(2)]);
+    book.record_invalidation(ready[0].1.clone());
+    assert_eq!(book.release_invalidations(NOW, None).len(), 1);
+    assert!(!book.has_open_orders());
+}
+
+#[test]
+fn invalidation_of_a_modify_needs_history_and_excludes_unwritten_posts() {
+    let mut book = orders();
+    resting(&mut book, "parent", 0.003, 77);
+    book.replace(&replace("parent", "child", 60_100.0), NOW)
+        .unwrap();
+    let modify = posts(&mut book).remove(0);
+    let payload = &modify["request"]["payload"];
+    assert!(payload["expiresAfter"].is_null());
+    book.submit(&submit("local", Side::Buy, 60_000.0, 0.003), NOW)
+        .unwrap();
+    assert_eq!(book.take_posts(NOW).unwrap().len(), 1);
+    assert_eq!(book.lose_connection(NOW).len(), 1);
+    events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+    // `orderStatus` never asks about the child, so it cannot rule it out.
+    let unknown = [cloid_text(cloid(1))].into_iter().collect();
+    assert!(book.take_invalidations(&unknown, None).is_empty());
+
+    let plan = book.stage_history(&json!([]), NOW, &mut vec![]).unwrap();
+    let missing = book.missing_from_history(&plan);
+    assert_eq!(missing, [cloid_text(cloid(2))].into_iter().collect());
+    let ready = book.take_invalidations(&missing, Some(&plan));
+    assert_eq!(ready.len(), 1);
+    assert_eq!(payload["nonce"], ready[0].0);
+    assert!(book.take_invalidations(&missing, Some(&plan)).is_empty());
+    book.record_invalidation(ready[0].1.clone());
+    let released = book.release_invalidations(NOW, Some(&plan));
+    assert!(matches!(released.as_slice(), [OrderEvent::Rejected {
+        internal_order_id, reason: RejectReason::Reconnecting(_), ..
+    }] if internal_order_id.as_str() == "child"));
+    assert!(!book.has_open_orders());
+}
+
+#[test]
+fn modify_invalidation_waits_for_unbound_updates_and_fills() {
+    for evidence in ["update", "fill"] {
+        for before_noop in [true, false] {
+            let mut book = orders();
+            resting(&mut book, "parent", 0.003, 77);
+            book.replace(&replace("parent", "child", 60_100.0), NOW)
+                .unwrap();
+            posts(&mut book);
+            book.lose_connection(NOW);
+            events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+            let missing = [cloid_text(cloid(2))].into_iter().collect();
+            let mut ready = Vec::new();
+            if !before_noop {
+                ready = book.take_invalidations(&missing, None);
+                assert_eq!(ready.len(), 1);
+            }
+            // The venue names the child's oid before history lists it.
+            events(
+                &mut book,
+                if evidence == "update" {
+                    update(cloid(1), 78, "open", "0.003", "0.003")
+                } else {
+                    fills(vec![fill_json(78, 1, "B", "0.001", false)])
+                },
+            );
+            if before_noop {
+                assert!(book.take_invalidations(&missing, None).is_empty());
+            } else {
+                book.record_invalidation(ready.remove(0).1);
+                assert!(book.release_invalidations(NOW, None).is_empty());
+            }
+            assert!(book.has_open_orders(), "{evidence} {before_noop}");
+        }
+    }
+}
+
+/// Two unanswered modifies ask for the same price and size, and history
+/// lists one order. Invalidating the other's nonce says which one it was.
+#[test]
+fn invalidation_resolves_identical_modifies_when_one_never_arrived() {
+    let mut book = orders();
+    resting(&mut book, "a", 0.003, 77);
+    for (old, new, price) in [("a", "b", 60_001.), ("b", "c", 60_002.), ("c", "d", 60_001.)] {
+        book.replace(&replace(old, new, price), NOW).unwrap();
+        posts(&mut book);
+    }
+    book.lose_connection(NOW);
+    events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+    let history = json!([requote_row(78, "canceled"), requote_row(79, "canceled")]);
+    let plan = book.stage_history(&history, NOW, &mut vec![]).unwrap();
+    let missing = book.missing_from_history(&plan);
+    assert_eq!(
+        missing,
+        [cloid_text(cloid(2)), cloid_text(cloid(4))].into_iter().collect()
+    );
+    let ready = book.take_invalidations(&missing, Some(&plan));
+    assert_eq!(ready.len(), 2);
+    // Only the last modify's nonce was still unused.
+    book.record_invalidation(vec![cloid(4)]);
+    assert_eq!(book.release_invalidations(NOW, Some(&plan)).len(), 1);
+    book.settle_history(&history, NOW).unwrap();
+    assert!(!book.has_open_orders());
+}
+
+#[test]
+fn lost_modify_recovers_only_after_its_nonce_is_invalidated() {
+    for case in ["success", "used nonce", "failed history"] {
+        let socket = MockSocket::missing_order();
+        let api = MockApi::start();
+        let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(600)).unwrap();
+        api.expect_action("scheduleCancel");
+        venue
+            .submit(submit("parent", Side::Buy, 60_000.0, 0.003))
+            .unwrap();
+        let first = socket.expect("order");
+        let wire = action(&first)["orders"][0]["c"].clone();
+        socket.send(reply(&first, json!([{"resting":{"oid":77}}])));
+        wait_for_events(&mut venue, |ev| !ev.is_empty());
+        venue.replace(replace("parent", "child", 60_001.)).unwrap();
+        let modify = socket.expect("batchModify");
+        let mut terminal = update(cloid(1), 77, "canceled", "0.003", "0.003")["data"][0].clone();
+        terminal["order"]["cloid"] = wire;
+        api.reply("orderStatus", json!({"status":"order","order":terminal}));
+        if case == "failed history" {
+            api.replies("historicalOrders", vec![]);
+        } else {
+            api.reply("historicalOrders", json!([]));
+        }
+        api.reply(
+            "exchange:noop",
+            if case == "used nonce" {
+                json!({"status":"err","response":"nonce already used"})
+            } else {
+                json!({"status":"ok","response":{"type":"default"}})
+            },
+        );
+        socket.close();
+        socket.expect("cancelByCloid");
+        if case == "success" {
+            let noop = api.expect_action("noop");
+            assert_eq!(noop["nonce"], modify["request"]["payload"]["nonce"]);
+            api.expect_action("scheduleCancel");
+            let recovered = wait_for_events(&mut venue, |events| events.len() >= 2);
+            assert!(recovered.iter().any(|event| matches!(event, OrderEvent::Rejected {
+                internal_order_id, reason: RejectReason::Reconnecting(_), ..
+            } if internal_order_id.as_str() == "child")));
+            assert!(recovered.iter().any(|event| matches!(event, OrderEvent::CancelAccepted {
+                internal_order_id, ..
+            } if internal_order_id.as_str() == "parent")));
+            venue.check_health().unwrap();
+        } else {
+            assert!(wait_unhealthy(&mut venue).contains("child"), "{case}");
+        }
+        assert_eq!(
+            api.route_count("exchange:noop"),
+            usize::from(case != "failed history"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn placement_invalidation_requires_explicit_success_and_reconciliation() {
+    for case in [
+        "success",
+        "duplicate",
+        "missing",
+        "malformed",
+        "mainnet_success",
+        "failed_fills",
+        "retry_fills",
+    ] {
+        let socket = MockSocket::missing_order();
+        let api = MockApi::start();
+        let mut config = live_config(&socket, &api);
+        config.mainnet = case == "mainnet_success";
+        let mut venue = spawn(config, Duration::from_millis(600)).unwrap();
+        api.expect_action("scheduleCancel");
+        let positions = api.route_count("clearinghouseState");
+        let books = api.route_count("openOrders");
+        match case {
+            "duplicate" => api.reply(
+                "exchange:noop",
+                json!({"status":"err","response":"nonce already used"}),
+            ),
+            "missing" => {}
+            "malformed" => api.reply("exchange:noop", json!({"status":"ok","response":{}})),
+            _ => api.reply(
+                "exchange:noop",
+                json!({"status":"ok","response":{"type":"default"}}),
+            ),
+        }
+        if case == "failed_fills" {
+            api.replies("userFillsByTime", vec![]);
+        } else if case == "retry_fills" {
+            api.replies("userFillsByTime", vec![json!("mock-429"), json!([])]);
+        }
+        venue
+            .submit(submit("lost", Side::Buy, 60_000.0, 0.001))
+            .unwrap();
+        let post = socket.expect("order");
+        let payload = &post["request"]["payload"];
+        assert!(payload["expiresAfter"].is_u64());
+        socket.close();
+        let cancel = socket.expect("cancelByCloid");
+        assert!(cancel["request"]["payload"]["expiresAfter"].is_null());
+        let noop = api.expect_action("noop");
+        assert_eq!(noop["nonce"], payload["nonce"]);
+        assert!(noop["expiresAfter"].is_null());
+        if matches!(case, "success" | "mainnet_success" | "retry_fills") {
+            api.expect_action("scheduleCancel");
+            let events = wait_for_events(&mut venue, |events| !events.is_empty());
+            assert!(matches!(
+                events.as_slice(),
+                [OrderEvent::Rejected {
+                    reason: RejectReason::Reconnecting(_),
+                    ..
+                }]
+            ));
+            assert!(api.route_count("userFillsByTime") > 0);
+            assert!(api.route_count("clearinghouseState") > positions);
+            assert!(api.route_count("openOrders") > books);
+            venue.check_health().unwrap();
+        } else {
+            assert!(wait_unhealthy(&mut venue).contains("lost"), "{case}");
+            assert!(venue.poll().is_empty());
+            assert_eq!(api.route_count("clearinghouseState"), positions);
+        }
+        assert_eq!(api.route_count("exchange:noop"), 1);
+    }
+}
+
+#[test]
+fn invalidation_queries_a_rest_only_order_before_projecting_position() {
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut config = live_config(&socket, &api);
+    config.mainnet = false;
+    let mut venue = spawn(config, Duration::from_secs(3)).unwrap();
+    api.expect_action("scheduleCancel");
+    venue.submit(submit("lost", Side::Buy, 60_000.0, 0.001)).unwrap();
+    socket.expect("order");
+    api.reply("exchange:noop", json!({"status":"ok","response":{"type":"default"}}));
+    api.reply("orderStatus:900", canceled_untracked(900));
+    api.replies("openOrders", vec![json!([{"coin":"BTC","oid":900}]), json!([])]);
+    // A sweep discovers an unrelated venue ID while the noop is in flight.
+    // Neither the socket nor subsequent open-order snapshots mention it again.
+    let hold = api.hold_route("exchange:noop");
+    socket.close();
+    socket.expect("cancelByCloid");
+    api.expect_action("noop");
+    assert_eq!(api.expect_action("cancel")["action"]["cancels"][0]["o"], 900);
+    drop(hold);
+    api.expect_action("scheduleCancel");
+    let recovered = wait_for_events(&mut venue, |events| !events.is_empty());
+    assert!(matches!(recovered.as_slice(), [OrderEvent::Rejected {
+        reason: RejectReason::Reconnecting(_), ..
+    }]));
+    assert_eq!(api.route_count("exchange:noop"), 1);
+    assert_eq!(api.route_count("orderStatus:900"), 1);
+    venue.check_health().unwrap();
+}
+
+#[test]
 fn unknown_placement_stops_recovery_even_with_flat_position() {
     unresolved_placement(false);
 }
@@ -5638,12 +6670,8 @@ fn late_resting_order_is_cancelled_between_history_reads() {
     let mut venue = spawn_live_venue_with_heartbeat(
         live_config(&socket, &api),
         HyperliquidSigner::new(KEY, true).unwrap(),
-        RecoveryLimits {
-            reconnect: Duration::from_secs(2),
-            settle: Duration::from_secs(2),
-            poll: Duration::from_millis(50),
-        },
-        Duration::from_millis(80),
+        TEST_RECOVERY_LIMITS,
+        TEST_HEARTBEAT,
     )
     .unwrap();
     venue
@@ -5673,6 +6701,153 @@ fn late_resting_order_is_cancelled_between_history_reads() {
 }
 
 #[test]
+fn recovery_resumes_after_repeated_prices_and_lost_modify_replies() {
+    for case in ["unfilled", "partial", "full", "conflict", "wrong position"] {
+        recover_repeated_prices(case);
+    }
+}
+
+#[test]
+fn invalidation_and_terminal_modifies_recover_together() {
+    // The trade can block the initial noop or arrive on the fill read after it.
+    recover_repeated_prices("parked before noop");
+    recover_repeated_prices("parked after noop");
+}
+
+fn recover_repeated_prices(case: &str) {
+    let lost = matches!(case, "parked before noop" | "parked after noop");
+    let traded = case != "unfilled";
+    let full = case == "full";
+    let failure = matches!(case, "conflict" | "wrong position");
+    let socket = MockSocket::missing_order();
+    let api = MockApi::start();
+    let mut config = live_config(&socket, &api);
+    config.mainnet = !lost;
+    let mut venue = spawn(
+        config,
+        if failure {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_secs(2)
+        },
+    )
+    .unwrap();
+    api.expect_action("scheduleCancel");
+    venue.submit(submit("a", Side::Buy, 60_000., 0.003)).unwrap();
+    let first = socket.expect("order");
+    let wire = &action(&first)["orders"][0]["c"];
+    socket.send(reply(&first, json!([{"resting":{"oid":77}}])));
+    wait_for_events(&mut venue, |ev| !ev.is_empty());
+    for (old, new, price) in [
+        ("a", "b", 60_001.),
+        ("b", "c", 60_002.),
+        ("c", "d", 60_001.),
+        ("d", "e", 60_002.),
+    ] {
+        venue.replace(replace(old, new, price)).unwrap();
+        socket.expect("batchModify");
+    }
+    let mut terminal = update(cloid(1), 77, "canceled", "0.003", "0.003")["data"][0].clone();
+    terminal["order"]["cloid"] = wire.clone();
+    api.reply("orderStatus:77", json!({"status":"order","order":terminal}));
+    if lost {
+        venue.submit(submit("lost", Side::Sell, 60_100., 0.003)).unwrap();
+        socket.expect("order");
+        api.reply("exchange:noop", json!({"status":"ok","response":{"type":"default"}}));
+    }
+    let mut history = Vec::new();
+    for oid in (78..=81).rev() {
+        for status in ["canceled", "open"] {
+            let mut row = requote_row(oid, status);
+            row["order"]["cloid"] = wire.clone();
+            if traded && oid == 80 && status == "canceled" {
+                row["order"]["sz"] = json!(if full { "0" } else { "0.002" });
+                if full {
+                    row["status"] = json!("filled");
+                }
+            }
+            history.push(row);
+        }
+    }
+    api.reply("historicalOrders", json!(history));
+    if traded {
+        let size = if full { "0.003" } else { "0.001" };
+        let mut trade = fill_json(80, 91, "B", size, false);
+        api.reply("userFillsByTime", json!([trade, trade]));
+        if case == "parked before noop" {
+            socket.send_and_flush(fills(vec![trade.clone()]));
+        }
+        if case == "conflict" {
+            trade["fee"] = json!("0.1");
+            socket.send(fills(vec![trade]));
+        }
+        if case != "wrong position" {
+            api.reply(
+                "clearinghouseState",
+                json!({"assetPositions":[{"position":{"coin":"BTC","szi":size}}]}),
+            );
+        }
+    }
+    let checks = ["userFillsByTime", "openOrders", "clearinghouseState"];
+    let before = checks.map(|route| api.route_count(route));
+    socket.close();
+    socket.expect("cancelByCloid");
+    if failure {
+        let error = wait_unhealthy(&mut venue);
+        assert!(
+            error.contains(if case == "conflict" {
+                "inconsistent"
+            } else {
+                "position"
+            }),
+            "{error}"
+        );
+        assert!(
+            !venue
+                .poll()
+                .iter()
+                .any(|event| matches!(event, OrderEvent::GroupFill { .. }))
+        );
+        return;
+    }
+    api.expect_action("scheduleCancel");
+    if case == "parked before noop" {
+        assert!(api.route_count("historicalOrders") >= 2);
+    } else {
+        assert_eq!(api.route_count("historicalOrders"), 1);
+    }
+    assert_eq!(api.route_count("exchange:noop"), usize::from(lost));
+    for (route, count) in checks.into_iter().zip(before) {
+        assert!(api.route_count(route) > count, "missing {route}");
+    }
+    // Group events commit after the re-arm reply and final socket drain.
+    let expected = 5 + usize::from(traded) + usize::from(lost);
+    let recovered = wait_for_events(&mut venue, |events| events.len() >= expected);
+    assert_eq!(recovered.len(), expected);
+    if lost {
+        assert!(recovered.iter().any(|event| matches!(event, OrderEvent::Rejected {
+            internal_order_id, reason: RejectReason::Reconnecting(_), ..
+        } if internal_order_id.as_str() == "lost")));
+    }
+    assert_eq!(
+        recovered
+            .iter()
+            .filter(|event| matches!(event, OrderEvent::GroupFill { .. }))
+            .count(),
+        usize::from(traded)
+    );
+    // Submits during the final recovery drain can still be refused.
+    for i in 0..4 {
+        venue.submit(submit(&format!("fresh{i}"), Side::Buy, 59_998., 0.003)).unwrap();
+        if socket.try_expect("order", Duration::from_millis(100)).is_some() {
+            venue.check_health().unwrap();
+            return;
+        }
+    }
+    panic!("no fresh quote after recovery");
+}
+
+#[test]
 fn unanswered_modify_with_empty_history_blocks_fresh_orders() {
     let socket = MockSocket::missing_order();
     let api = MockApi::start();
@@ -5683,7 +6858,7 @@ fn unanswered_modify_with_empty_history_blocks_fresh_orders() {
     let first = socket.expect("order");
     let wire = action(&first)["orders"][0]["c"].as_str().unwrap();
     socket.send(reply(&first, json!([{"resting":{"oid":77}}])));
-    wait_for(&mut venue, |ev| !ev.is_empty());
+    wait_for_events(&mut venue, |ev| !ev.is_empty());
     // Give the child a distinct submission time in milliseconds.
     thread::sleep(Duration::from_millis(5));
     venue.replace(replace("parent", "child", 60_001.)).unwrap();
@@ -5827,11 +7002,11 @@ fn recovery_applies_late_open_and_counts_a_repeated_fill_once() {
     socket.close();
     socket.expect("cancelByCloid");
     socket.send(update(key, 77, "open", "0.003", "0.003"));
-    let accepted = wait_for(&mut venue, |events| !events.is_empty());
+    let accepted = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(matches!(accepted.as_slice(), [OrderEvent::Accepted { .. }]));
     let fill = fill_json(77, 1, "B", "0.001", false);
     socket.send(fills(vec![fill.clone()]));
-    let filled = wait_for(&mut venue, |events| !events.is_empty());
+    let filled = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(matches!(filled.as_slice(), [OrderEvent::Filled { .. }]));
     let reads = api.route_count("userFillsByTime");
     api.reply("userFillsByTime", json!([fill]));
@@ -6051,9 +7226,9 @@ fn previous_session_open_after_startup_blocks_quotes_until_reconciled() {
     venue
         .submit(submit("blocked", Side::Buy, 59_999., 0.003))
         .unwrap();
-    let rejected = wait_for(&mut venue, |events| !events.is_empty());
+    let rejected = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(matches!(rejected.as_slice(), [OrderEvent::Rejected {
-        internal_order_id, reason: RejectReason::NotSent(_), ..
+        internal_order_id, reason: RejectReason::Reconnecting(_), ..
     }] if internal_order_id.as_str() == "blocked"));
     assert!(
         socket
@@ -6463,7 +7638,7 @@ fn a_reduce_only_outcome_order_is_refused_before_it_is_signed() {
     let sent = action(&post)["orders"].as_array().unwrap().clone();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["s"], "4");
-    let events = wait_for(&mut venue, |events| !events.is_empty());
+    let events = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(
         matches!(
             events.as_slice(),
@@ -6761,7 +7936,7 @@ fn assert_signed_for_the_subaccount(request: &Value) {
         &in_signed_order(&request["action"]),
         request["nonce"].as_u64().unwrap(),
         Some(&vault),
-        None,
+        request["expiresAfter"].as_u64(),
     );
     let domain = Eip712Domain {
         name: "Exchange".to_owned(),
@@ -6813,7 +7988,7 @@ fn a_subaccount_session_signs_for_it_and_reads_only_it() {
         assert_eq!(socket.expect(kind)["subscription"]["user"], SUBACCOUNT);
     }
     assert_signed_for_the_subaccount(&socket.expect("cancelByCloid")["request"]["payload"]);
-    wait_for(&mut venue, |events| {
+    wait_for_events(&mut venue, |events| {
         events.iter().any(|event| matches!(event, OrderEvent::Expired { .. }))
     });
     // Startup armed the dead-man switch, and recovery arms it again.
@@ -6873,7 +8048,7 @@ fn a_subaccounts_orders_modifies_cancels_and_heartbeats_are_signed_for_it() {
         assert_signed_for_the_subaccount(&api.expect_action("scheduleCancel"));
     }
     let accepted = |venue: &mut crate::worker::WorkerVenue, id: &str| {
-        wait_for(venue, |events| {
+        wait_for_events(venue, |events| {
             events.iter().any(|event| {
                 matches!(event, OrderEvent::Accepted { .. })
                     && event.internal_order_id().as_str() == id
@@ -6911,7 +8086,7 @@ fn a_subaccount_session_stops_on_its_own_liquidation() {
         json!({"channel": "userFills", "data": {"user": SUBACCOUNT, "fills": [fill]}})
     };
     socket.send(liquidation(2, MASTER));
-    let filled = wait_for(&mut venue, |events| !events.is_empty());
+    let filled = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(matches!(filled.as_slice(), [OrderEvent::Filled { .. }]), "{filled:?}");
     assert!(venue.check_health().is_ok());
     socket.send(liquidation(3, SUBACCOUNT));
@@ -7011,7 +8186,7 @@ fn a_priority_fee_order_is_posted_as_the_hyperliquid_sdk_posts_it() {
     .unwrap();
     let mut matched = 0;
     for vector in vectors["actions"].as_array().unwrap() {
-        // The adapter never sends `expiresAfter`.
+        // Signing with `expiresAfter` has vectors of its own in `signing`.
         if !vector["expires_after"].is_null() {
             continue;
         }
@@ -7043,11 +8218,24 @@ fn a_priority_fee_order_is_posted_as_the_hyperliquid_sdk_posts_it() {
         }
         let posts = orders.take_posts(NOW).unwrap();
         assert_eq!(posts.len(), 1, "{name}");
+        // The adapter bounds a placement's life, which the vectors do not. The
+        // posted action, signed without a bound, is the SDK's request to the
+        // byte, and signed with one it is the post.
+        let posted: Value = serde_json::from_str(&posts[0].text).unwrap();
+        let action = in_signed_order(&posted["request"]["payload"]["action"]);
+        let request = |expires| {
+            let mut signer = HyperliquidSigner::new(KEY, true).unwrap().with_vault(vault);
+            let signed = signer.sign_fresh(action.clone(), NOW / 1_000_000, expires);
+            let mut text = String::new();
+            signed.unwrap().write_payload_json(&mut text);
+            text
+        };
+        assert_eq!(request(None), vector["mainnet_request"].as_str().unwrap(), "{name}");
         assert_eq!(
             posts[0].text,
             format!(
                 r#"{{"method":"post","id":1,"request":{{"type":"action","payload":{}}}}}"#,
-                vector["mainnet_request"].as_str().unwrap()
+                request(Some(NOW / 1_000_000 + 10_000))
             ),
             "{name}"
         );
@@ -7291,7 +8479,7 @@ fn the_live_venue_sends_a_priority_fee_on_a_perp_and_none_on_an_outcome() {
     let post = socket.expect("order");
     assert_eq!(action(&post)["grouping"], "na");
     assert_eq!(action(&post)["orders"].as_array().unwrap().len(), 1);
-    let events = wait_for(&mut venue, |events| !events.is_empty());
+    let events = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(
         matches!(
             events.as_slice(),
@@ -7348,4 +8536,426 @@ async fn preflight_queries_read_the_account_they_name() {
     let before = api.route_count("userAbstraction");
     assert!(fetch_user_abstraction(&http, &info_url, "0x12").await.is_err());
     assert_eq!(api.route_count("userAbstraction"), before);
+}
+
+#[test]
+fn generated_recovery_history() {
+    for schedule in crate::recovery::generated::schedules() {
+        let mut tracker = orders();
+        resting(&mut tracker, "a", 0.003, 77);
+        tracker.lose_connection(NOW);
+        let canceled = update(cloid(1), 77, "canceled", "0.003", "0.001");
+        schedule.replay("a", 0.001, true, |page| {
+            if page.reconnect {
+                tracker.lose_connection(NOW);
+            }
+            let trades: Vec<_> = page
+                .trades()
+                .map(|id| fill_json(77, id, "B", "0.001", false))
+                .collect();
+            let mut events = tracker.apply_fills(&trades, NOW).unwrap();
+            for () in page.cancellations() {
+                events.extend(
+                    tracker
+                        .settle(&json!({"status":"order","order":canceled["data"][0]}), NOW)
+                        .unwrap(),
+                );
+            }
+            (
+                events.into_iter().map(|e| e.event).collect(),
+                !tracker.has_open_orders(),
+            )
+        });
+        assert_eq!(tracker.position(), 200);
+        tracker.check_settled_fills(None).unwrap();
+    }
+}
+
+#[test]
+fn generated_counterexample_partial_before_group_binding() {
+    replay_ambiguous_partial(true);
+}
+
+#[test]
+fn generated_counterexample_partial_after_group_commit() {
+    replay_ambiguous_partial(false);
+}
+
+fn replay_ambiguous_partial(before: bool) {
+    let mut orders = unanswered_requotes();
+    let trade = fill_json(80, 91, "B", "0.001", false);
+    let mut history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    history[2]["order"]["sz"] = json!("0.002");
+    let mut row = history[2].clone();
+    row["order"]["cloid"] = Value::Null;
+    if before {
+        orders.observe_resting(80, NOW / 1_000_000);
+        events(
+            &mut orders,
+            json!({"channel":"orderUpdates","data":[row.clone()]}),
+        );
+    }
+    orders.begin_history_read();
+    orders
+        .apply_fills(std::slice::from_ref(&trade), NOW)
+        .unwrap();
+    orders.finish_history_read();
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert_eq!(plan.projected_position(&orders), Some(100));
+    assert!(plan.confirmed_by("BTC", std::slice::from_ref(&trade)));
+    assert!(!orders.reconcile_resting(Some(&plan)));
+    orders.check_settled_fills(Some(&plan)).unwrap();
+    if before {
+        // A discarded projection must leave the original evidence intact.
+        assert!(orders.check_settled_fills(None).is_err());
+    }
+    let _ = orders.commit_groups(plan, NOW);
+    orders.finish_recovery();
+    assert_eq!(orders.position(), 100);
+    orders.lose_connection(NOW + 1_000_000);
+    orders.observe_resting(80, NOW / 1_000_000);
+    assert!(!orders.reconcile_resting(None));
+    assert!(orders.sweep_oids().next().is_none());
+    orders.begin_history_read();
+    orders
+        .settle(&json!({"status":"order","order":row}), NOW)
+        .unwrap();
+    assert!(orders.apply_fills(&[trade], NOW).unwrap().is_empty());
+    orders.finish_history_read();
+    orders.check_settled_fills(None).unwrap();
+    assert_eq!(orders.position(), 100);
+}
+
+#[test]
+fn group_projection_cannot_erase_conflicting_terminal_quantities() {
+    check_conflicting_terminal(false, true);
+    check_conflicting_terminal(false, false);
+}
+
+#[test]
+fn staged_group_cannot_ignore_a_late_conflicting_terminal() {
+    check_conflicting_terminal(true, true);
+    check_conflicting_terminal(true, false);
+}
+
+fn check_conflicting_terminal(late: bool, seen_resting: bool) {
+    let mut orders = unanswered_requotes();
+    if seen_resting {
+        orders.observe_resting(80, NOW / 1_000_000);
+    }
+    let mut row = requote_row(80, "canceled");
+    row["order"]["cloid"] = Value::Null;
+    row["order"]["sz"] = json!("0.002");
+    let update = json!({"channel":"orderUpdates","data":[row]});
+    if !late {
+        events(&mut orders, update.clone());
+    }
+    let history = Value::Array((78..=81).map(|oid| requote_row(oid, "canceled")).collect());
+    let plan = orders.stage_history(&history, NOW, &mut vec![]).unwrap();
+    assert!(!orders.reconcile_resting(Some(&plan)));
+    if late {
+        events(&mut orders, update);
+    }
+    let error = orders.check_settled_fills(Some(&plan)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("conflicting Hyperliquid terminal sizes")
+    );
+    assert_eq!(orders.position(), 0);
+    assert_eq!(orders.open_orders().len(), 4);
+}
+
+#[test]
+fn stalled_status_and_position_reads_keep_sweeping() {
+    for route in ["orderStatus", "clearinghouseState"] {
+        let socket = MockSocket::start();
+        let api = MockApi::start();
+        let mut venue = spawn_for_sweep_test(&socket, &api);
+        let o1 = partially_fill_order(&mut venue, &socket);
+        api.expect_action("scheduleCancel");
+        let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
+        api.replies(
+            "orderStatus",
+            vec![
+                json!({"status":"order", "order":status}),
+                canceled_untracked(900),
+            ],
+        );
+        api.reply(
+            "clearinghouseState",
+            json!({
+                "assetPositions": [{"position": {"coin": "BTC", "szi": "0.001"}}]
+            }),
+        );
+        api.replies(
+            "openOrders",
+            vec![json!([{"coin":"BTC","oid":900}]), json!([])],
+        );
+        api.replies(
+            "exchange:cancel",
+            vec![
+                json!("mock-429"),
+                json!({
+                    "status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}
+                }),
+            ],
+        );
+        let before = api.route_count(route);
+        let hold = api.hold_route(route);
+        socket.close();
+        socket.expect("cancelByCloid");
+        for _ in 0..2 {
+            let cancel = api.expect_action("cancel");
+            assert_eq!(cancel["action"]["cancels"], json!([{"a":1,"o":900}]));
+            assert_eq!(api.route_count(route), before + 1);
+        }
+        drop(hold);
+        api.expect_action("scheduleCancel");
+        venue.check_health().unwrap();
+    }
+}
+
+#[test]
+fn sweep_widening_in_flight_history_requires_another_read() {
+    let mut orders = orders();
+    orders.lose_connection(NOW);
+    orders.observe_resting(900, 200);
+    assert_eq!(orders.begin_history_read(), Some(200));
+    orders.observe_resting(900, 100);
+    orders.finish_history_read();
+    assert!(orders.history_required());
+    assert_eq!(orders.begin_history_read(), Some(100));
+    orders.finish_history_read();
+    assert!(!orders.history_required());
+}
+
+#[test]
+fn shutdown_interrupts_recovery_reads_and_sweeps_before_the_reply() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (mut venue, _) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(10));
+    api.expect_action("scheduleCancel");
+    let hold = api.hold_route("orderStatus");
+    socket.close();
+    socket.expect("cancelByCloid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while api.route_count("orderStatus") == 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    venue
+        .submit(submit("stale", Side::Buy, 60_000., 0.001))
+        .unwrap();
+    let reads = api.route_count("openOrders");
+    crate::live_session::drop_during_recovery(venue);
+    assert!(api.route_count("openOrders") > reads);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+    assert!(
+        socket
+            .try_expect("order", Duration::from_millis(20))
+            .is_none()
+    );
+    drop(hold);
+}
+
+#[test]
+fn shutdown_during_rearm_does_not_race_a_disarm() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let venue = spawn(live_config(&socket, &api), Duration::from_secs(10)).unwrap();
+    api.expect_action("scheduleCancel");
+    let hold = api.hold_route("exchange:scheduleCancel");
+    socket.close();
+    api.expect_action("scheduleCancel");
+    let reads = api.route_count("openOrders");
+    crate::live_session::drop_during_recovery(venue);
+    assert!(api.route_count("openOrders") > reads);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 2);
+    drop(hold);
+}
+
+#[test]
+fn shutdown_interrupts_reconnect_before_subscription_completes() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (venue, _) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(10));
+    api.expect_action("scheduleCancel");
+    socket.hold_replies();
+    socket.close();
+    socket.expect("orderUpdates");
+    let reads = api.route_count("openOrders");
+    api.replies(
+        "openOrders",
+        vec![json!([{"coin":"BTC","oid":77}]), json!([])],
+    );
+    crate::live_session::drop_during_recovery(venue);
+    socket.release_replies();
+    assert_eq!(api.expect_action("cancel")["action"]["cancels"][0]["o"], 77);
+    assert_eq!(api.route_count("openOrders"), reads + 2);
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+#[test]
+fn shutdown_sweeps_an_open_seen_only_during_the_handshake() {
+    let socket = MockSocket::start();
+    let api = MockApi::start();
+    let (venue, _) = trading_with_a_partial_fill(&socket, &api, Duration::from_secs(10));
+    api.expect_action("scheduleCancel");
+    let mut open = update(cloid(1), 905, "open", "0.003", "0.003");
+    open["data"][0]["order"]["cloid"] = Value::Null;
+    socket
+        .hold_replies
+        .send(Hold::CancelAfterUpdate(open))
+        .unwrap();
+    socket.close();
+    // The cancel request proves the worker read the update that preceded
+    // the last subscription acknowledgment. REST never lists that order.
+    socket.expect("cancelByCloid");
+    crate::live_session::drop_during_recovery(venue);
+    socket.release_replies();
+    let cancel = api.expect_action("cancel");
+    assert!(
+        cancel["action"]["cancels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["o"] == 905)
+    );
+    assert_eq!(api.route_count("exchange:scheduleCancel"), 1);
+}
+
+/// Exercise both arrival orders with an isolated funded testnet signer.
+/// The immediate-or-cancel buy may fill on testnet but cannot rest.
+#[test]
+#[ignore = "submits BTC immediate-or-cancel orders to Hyperliquid testnet"]
+fn hyperliquid_testnet_placement_invalidation_race() {
+    let key = std::env::var("HYPERLIQUID_TESTNET_KEY").expect("HYPERLIQUID_TESTNET_KEY");
+    let signer = HyperliquidSigner::new(&key, false).unwrap();
+    let account =
+        std::env::var("HYPERLIQUID_TESTNET_ACCOUNT").unwrap_or_else(|_| signer.address_hex());
+    let client = reqwest::blocking::Client::new();
+    // The testnet universe has different asset indices from mainnet.
+    let meta: Value = client
+        .post("https://api.hyperliquid-testnet.xyz/info")
+        .json(&json!({"type": "meta"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let (asset, btc) = meta["universe"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .find(|(_, listing)| listing["name"] == "BTC" && listing["isDelisted"] != true)
+        .expect("active BTC perp on testnet");
+    let decimals = btc["szDecimals"].as_u64().unwrap();
+    let mut book = HyperliquidOrders::new(
+        instrument(),
+        OrderUnits::new(asset.try_into().unwrap(), "BTC", decimals.try_into().unwrap()),
+        signer,
+        &account,
+        crate::worker::now_timestamp_ns(),
+    );
+    let exchange = |body: &Value| -> Value {
+        client
+            .post("https://api.hyperliquid-testnet.xyz/exchange")
+            .json(body)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    for noop_first in [true, false] {
+        let now = crate::worker::now_timestamp_ns();
+        let mut order = submit(
+            if noop_first { "first" } else { "second" },
+            Side::Buy,
+            20_000.0,
+            0.0006,
+        );
+        order.time_in_force = TimeInForce::Ioc;
+        order.post_only = false;
+        order.timestamp = now;
+        book.submit(&order, now).unwrap();
+        let post = book.take_posts(now).unwrap().remove(0);
+        let envelope: Value = serde_json::from_str(&post.text).unwrap();
+        let placement = &envelope["request"]["payload"];
+        let nonce = placement["nonce"].as_u64().unwrap();
+        let noop: Value = serde_json::from_str(&book.noop_body(nonce).unwrap()).unwrap();
+        let (winner, loser) = if noop_first {
+            (&noop, placement)
+        } else {
+            (placement, &noop)
+        };
+        let accepted = exchange(winner);
+        assert_eq!(accepted["status"], "ok", "{accepted}");
+        if noop_first {
+            assert_eq!(accepted["response"], json!({"type":"default"}));
+        } else {
+            assert_eq!(accepted["response"]["type"], "order", "{accepted}");
+            let status = &accepted["response"]["data"]["statuses"][0];
+            assert!(
+                status["filled"].is_object()
+                    || status["error"].as_str().is_some_and(|error| {
+                        error.starts_with("Order could not immediately match against any resting orders")
+                    }),
+                "unexpected BTC order outcome: {accepted}"
+            );
+        }
+        let refused = exchange(loser);
+        assert_eq!(refused["status"], "err", "{refused}");
+        let reason = refused["response"].as_str().unwrap().to_ascii_lowercase();
+        assert!(
+            reason.contains("nonce") && reason.contains(&nonce.to_string()),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn invalid_fill_cannot_consume_terminal_capacity_or_trade_identity() {
+    let mut orders = orders();
+    resting(&mut orders, "o1", 0.003, 77);
+    events(
+        &mut orders,
+        update(cloid(1), 77, "canceled", "0.003", "0.001"),
+    );
+    let mut bad = fill_json(77, 9, "B", "0.002", false);
+    bad["fee"] = json!("NaN");
+    for fill in [bad, fill_json(77, 9, "B", "0.003", false)] {
+        assert!(orders.on_message(&fills(vec![fill]), NOW).is_err());
+        assert_eq!(orders.position(), 0);
+        assert!(orders.has_open_orders());
+    }
+    let settled = events(
+        &mut orders,
+        fills(vec![fill_json(77, 9, "B", "0.002", false)]),
+    );
+    assert!(matches!(
+        &settled[..],
+        [OrderEvent::Filled { .. }, OrderEvent::Expired { .. }]
+    ));
+    assert!(!orders.has_open_orders());
+}
+
+#[test]
+fn repeated_terminal_reports_cannot_lower_the_execution_total() {
+    let mut orders = orders();
+    resting(&mut orders, "o1", 0.003, 77);
+    events(
+        &mut orders,
+        update(cloid(1), 77, "canceled", "0.003", "0.001"),
+    );
+    assert!(
+        orders
+            .on_message(&update(cloid(1), 77, "canceled", "0.003", "0.003"), NOW)
+            .is_err()
+    );
+    assert!(orders.has_open_orders());
 }

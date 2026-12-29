@@ -6,13 +6,13 @@ Live-only top-30 snapshot level-book and trade feed for Upbit spot markets.
 | --- | --- |
 | **Products & IDs** | Spot markets (`UPBIT.BTCKRW`, `UPBIT.BTCUSDT`, `UPBIT.ETHBTC`; defaults to Upbit Korea KRW, BTC, and USDT quotes) |
 | **Book** | Full top-30 aggregate L2 snapshots (`orderbook` `{code}.30`) every ~100 ms on change; **not** depth-capped (`caps_book_depth` is off) |
-| **Trades vs. book** | **Mixed (~54% book first, ~46% trade first)** — local trade book-cleaning is **off** |
+| **Trades vs. book** | **Mixed (~54% book first, ~46% trade first)** — local trade book-cleaning is **off**. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's trade stream docs on 2026-12-27 |
 | **Per-event updates** | **No** for book (`orderbook` `{code}.30` sends top-30 snapshots throttled to ~100 ms on change); **Yes** for trades (`trade` emits one message per trade). |
 | **Same-event correlation** | **No** — book rows have `sourceSequence = null`, trades carry `sequential_id`, and no order or match ID links trades to each other or to an `orderbook` snapshot. |
 | **Venue time ⇒ distinct event** | **No** — `orderbook` uses the ~100 ms snapshot `timestamp` while trades use matching-engine `trade_timestamp` (and publish `timestamp` in `eventTimestampNs`), so a trade and the snapshot reflecting it routinely have different timestamps. |
-| **Clock** | Replay on `receivedTimestampNs`; venue `timestamp` / `trade_timestamp` in `timestampNs` and publish `timestamp` in `eventTimestampNs` (`supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; venue `timestamp` / `trade_timestamp` in `timestampNs` and publish `timestamp` in `eventTimestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds on the first `orderbook` snapshot (every message is a full image); **live-only** (no backfill) |
-| **Simulation & trading** | Market-data-only |
+| **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#upbit) (60 ms book lead, explicit `fees_bps` required) |
 | **Units** | Base units (spot only, `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |
@@ -54,7 +54,7 @@ Live-only top-30 snapshot level-book and trade feed for Upbit spot markets.
 - **Replay clock (`receivedTimestampNs`):** recorder's local socket-read clock when the frame arrived. Replay and live trading run on this clock.
 - **Venue time (`timestampNs`):** Upbit's millisecond `timestamp` on `orderbook` snapshots and `trade_timestamp` (matching-engine execution time) on `trade` messages. Both replay and the live stream normalize through `LevelEvent::into_updates`, exposing it as `MarketUpdateHeader::venue_timestamp_ns`.
 - **Publish time (`eventTimestampNs`):** Upbit's millisecond `timestamp` on both `orderbook` and `trade` rows (on trades, this is the ~46 ms-later message publish time, matching Binance's `eventTimestampNs`). Preserved in the archive for offline publish-lag and transit-latency analysis and ignored by replay; see [Clock field per venue](../../reference/market-data-spec/README.md#clock-field-per-venue).
-- **`supports_venue_time`:** `false`.
+- **`supports_venue_time`:** `true`.
 
 ## Gaps and Validity
 
@@ -62,6 +62,26 @@ Live-only top-30 snapshot level-book and trade feed for Upbit spot markets.
 - **Idle keepalive & silence:** Upbit closes idle WebSocket connections after 120 s with no traffic; the recorder sends a WebSocket ping every 30 s and exits after 90 s of silence so quiet markets stay connected and half-open sockets restart promptly.
 - **Disconnects & backfill:** Upbit is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)). The recorder exits with an error when the connection closes or returns an error frame, and systemd restarts it.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 60 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained reductions as
+cancels and estimates how much was ahead. A matching print within the lead replaces
+that estimate to avoid counting the reduction twice.
+
+Upbit sends snapshots of the top 30 levels about 100 ms apart. Within the
+60 ms window, the simulator [matches a delayed trade](../../concepts/simulator-fill-model/level-venues.md#which-reduction-can-a-delayed-trade-explain)
+to a reduction if the trade's exchange timestamp falls after the previous
+snapshot and at or before the snapshot showing the reduction. A trade
+stamped later than that snapshot cannot explain the reduction even if it
+arrives just 1 ms later. A trade without an exchange timestamp uses receipt
+order. Multiple changes can net out between snapshots.
+
+Set `fees_bps` explicitly.
 
 ## Recording and Development
 

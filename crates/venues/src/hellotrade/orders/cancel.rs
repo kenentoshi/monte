@@ -1,7 +1,7 @@
 //! Cancelling orders: one by one, or a graceful shutdown's as one
 //! `cancelAll` for the instrument.
 
-use super::{CancelAction, CancelState, HelloTradeOrders, SIMPLE_DEADLINE_SECS};
+use super::{CancelAction, CancelAll, CancelState, HelloTradeOrders, SIMPLE_DEADLINE_SECS};
 use monte_core::Timestamp;
 use monte_execution::{CancelOrderRequest, OrderEvent, RejectReason};
 
@@ -16,15 +16,18 @@ impl HelloTradeOrders {
             .expect("indexed orders are open");
         match order.cancel {
             CancelState::None if order.placing => {
+                order.live.cancel();
                 order.cancel = CancelState::Deferred;
                 CancelAction::Deferred
             }
             CancelState::None => match self.cancel_message(trader_order_id, now) {
                 Ok(message) => {
-                    self.orders
+                    let order = self
+                        .orders
                         .get_mut(&trader_order_id)
-                        .expect("indexed orders are open")
-                        .cancel = CancelState::Sent;
+                        .expect("indexed orders are open");
+                    order.live.cancel();
+                    order.cancel = CancelState::Sent;
                     CancelAction::Send(message)
                 }
                 Err(reason) => CancelAction::Refused(RejectReason::InvalidOrder(reason)),
@@ -44,7 +47,7 @@ impl HelloTradeOrders {
         &mut self,
         requests: &[CancelOrderRequest],
         now: Timestamp,
-    ) -> (Option<String>, Vec<OrderEvent>) {
+    ) -> (Option<CancelAll>, Vec<OrderEvent>) {
         let mut covered = Vec::new();
         let mut rejected = Vec::new();
         for request in requests {
@@ -57,6 +60,7 @@ impl HelloTradeOrders {
                 .orders
                 .get_mut(&trader_order_id)
                 .expect("indexed orders are open");
+            order.live.cancel();
             match order.cancel {
                 CancelState::None if order.placing => order.cancel = CancelState::Deferred,
                 CancelState::None => {
@@ -70,13 +74,20 @@ impl HelloTradeOrders {
             return (None, rejected);
         }
         match self.cancel_all(now) {
-            Ok(message) => (Some(message), rejected),
+            Ok(message) => {
+                let covered = covered.into_iter()
+                    .map(|(_, request)| request.internal_order_id.clone())
+                    .collect();
+                (Some(CancelAll { message, covered }), rejected)
+            }
             Err(reason) => {
                 for (trader_order_id, request) in covered {
-                    self.orders
+                    let order = self
+                        .orders
                         .get_mut(&trader_order_id)
-                        .expect("indexed orders are open")
-                        .cancel = CancelState::None;
+                        .expect("indexed orders are open");
+                    order.live.cancel_refused();
+                    order.cancel = CancelState::None;
                     rejected.push(cancel_rejected(
                         request,
                         RejectReason::InvalidOrder(reason.clone()),

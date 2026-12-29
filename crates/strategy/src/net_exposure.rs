@@ -126,6 +126,8 @@ pub enum MismatchWhy {
     FillConflict,
     /// A fill whose quantity is not a positive number.
     InvalidFill,
+    /// The venue took back a fill it had reported.
+    FillReversed,
     /// The venue's position still differs from the ledger's on a recheck.
     PositionDiffers,
     /// The leg stayed `Unknown` for too long.
@@ -143,7 +145,7 @@ pub enum LedgerUpdate {
     /// It says nothing about either leg.
     Ignored,
     /// The leg is now `Mismatch`. A fill is still in its position, unless it
-    /// has no usable quantity or contradicts one that is.
+    /// has no usable quantity, contradicts one that is, or was reversed.
     Mismatch(MismatchWhy),
 }
 
@@ -331,6 +333,24 @@ impl NetExposure {
             let execution = (instrument.clone(), fill_id.clone());
             return self.apply_fill(leg, id, execution, *side, *quantity, *left_book, now);
         }
+        // Neither of these two is for an order the ledger can look up, and
+        // after either one the leg's working orders are not certain.
+        if let OrderEvent::GroupFill { fill, .. } = event {
+            let execution = (instrument.clone(), fill.fill_id.clone());
+            let update = self.apply_fill(leg, id, execution, fill.side, fill.quantity, false, now);
+            return match update {
+                LedgerUpdate::Mismatch(_) => update,
+                _ => self.mismatch(leg, MismatchWhy::UnknownOrder),
+            };
+        }
+        if let OrderEvent::FillReversed { fill_id, .. } = event {
+            // Leaving a zero behind keeps a repeat of the fill or of its
+            // reversal from moving the position again.
+            let execution = (instrument.clone(), fill_id.clone());
+            let booked = self.executions.insert(execution, 0.0).unwrap_or(0.0);
+            self.leg_mut(leg).position -= booked;
+            return self.mismatch(leg, MismatchWhy::FillReversed);
+        }
         let Some(order) = self.open.get_mut(id).filter(|order| order.leg == leg) else {
             return LedgerUpdate::Ignored;
         };
@@ -349,7 +369,9 @@ impl NetExposure {
             // The order can still fill what it could before.
             OrderEvent::CancelRejected { .. }
             | OrderEvent::AmendCapacity { .. }
-            | OrderEvent::Filled { .. } => {
+            | OrderEvent::Filled { .. }
+            | OrderEvent::GroupFill { .. }
+            | OrderEvent::FillReversed { .. } => {
                 return LedgerUpdate::Ignored;
             }
         }
@@ -387,12 +409,12 @@ impl NetExposure {
         self.leg_mut(leg).position += signed;
 
         let is_open = self.open.contains_key(id);
-        let orders = if is_open {
-            &mut self.open
+        let order = if is_open {
+            self.open.get_mut(id)
         } else {
-            &mut self.ended
+            self.ended.get_mut(id)
         };
-        let Some(order) = orders.get_mut(id).filter(|order| order.leg == leg) else {
+        let Some(order) = order.filter(|order| order.leg == leg) else {
             return self.mismatch(leg, MismatchWhy::UnknownOrder);
         };
         if order.side != side {

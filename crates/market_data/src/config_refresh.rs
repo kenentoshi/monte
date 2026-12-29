@@ -31,9 +31,20 @@ where
         return Ok(None);
     };
 
+    let last_fingerprint = match file_fingerprint(&path) {
+        Ok(fingerprint) => Some(fingerprint),
+        Err(error) => {
+            eprintln!(
+                "failed to stat market-data config {}: {error:#}",
+                path.display()
+            );
+            None
+        }
+    };
+
     let (sender, receiver) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        watch_config_file(path, interval, load, sender).await;
+        watch_config_file(path, interval, load, sender, last_fingerprint).await;
     });
     Ok(Some(receiver))
 }
@@ -51,22 +62,12 @@ async fn watch_config_file<T, F, Fut>(
     interval: Duration,
     mut load: F,
     sender: mpsc::UnboundedSender<T>,
+    mut last_fingerprint: Option<FileFingerprint>,
 ) where
     T: Send + 'static,
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = Result<T>> + Send,
 {
-    let mut last_fingerprint = match file_fingerprint(&path) {
-        Ok(fingerprint) => Some(fingerprint),
-        Err(error) => {
-            eprintln!(
-                "failed to stat market-data config {}: {error:#}",
-                path.display()
-            );
-            None
-        }
-    };
-
     let mut tick = time::interval_at(Instant::now() + interval, interval);
     tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {

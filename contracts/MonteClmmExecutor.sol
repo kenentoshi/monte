@@ -15,7 +15,8 @@ pragma solidity ^0.8.24;
 /// - IOC orders execute as single-pool swaps (`v3Swap` / `v4Swap`) capped by
 ///   `sqrtPriceLimitX96`. `SwapExecuted` always reports caller-perspective
 ///   deltas (negative = paid into pool, positive = received from pool) for both
-///   v3 and v4.
+///   v3 and v4. If the pool is already at or past the limit, where its `swap`
+///   would revert, the order trades nothing and both deltas are zero.
 /// - Limit orders execute as single-sided concentrated-liquidity positions
 ///   (`v3PlaceLimit` / `v4PlaceLimit`) keyed by a strategy-assigned `uint64 cloid`.
 ///   Expected market-move refusals (`PostOnlyWouldCross`, `OrderNotLive`) emit
@@ -36,7 +37,9 @@ contract MonteClmmExecutor {
     error DuplicateTickRange();
     error InvalidTickRange();
     error InvalidLiquidity();
+    error ZeroOutputDebit();
     error TransferFailed();
+    error ZeroAddress();
 
     uint8 public constant REJECT_POST_ONLY_WOULD_CROSS = 1;
     uint8 public constant REJECT_ORDER_NOT_LIVE = 2;
@@ -129,6 +132,8 @@ contract MonteClmmExecutor {
 
     /// @dev Guard for v3 callbacks: only the active pool may call back.
     address private _activeV3Pool;
+    /// @dev Guard for v4 unlockCallback: only accepted during an unlock initiated here.
+    bool private _inV4Unlock;
 
     /// @dev poolKeyHash => cloid => ActiveOrder
     mapping(bytes32 => mapping(uint64 => ActiveOrder)) private _orders;
@@ -149,6 +154,7 @@ contract MonteClmmExecutor {
     }
 
     constructor(address _owner, address _v4PoolManager) {
+        if (_owner == address(0)) revert ZeroAddress();
         owner = _owner;
         v4PoolManager = _v4PoolManager;
     }
@@ -160,6 +166,7 @@ contract MonteClmmExecutor {
     // -------------------------------------------------------------------------
 
     function withdraw(address token, uint256 amount, address to) external onlyOwner {
+        if (to == address(0)) revert ZeroAddress();
         if (token == address(0)) {
             (bool ok,) = to.call{value: amount}("");
             if (!ok) revert TransferFailed();
@@ -204,6 +211,13 @@ contract MonteClmmExecutor {
         uint160 sqrtPriceLimitX96,
         uint64 cloid
     ) external onlyOwner returns (int256 amount0, int256 amount1) {
+        bytes32 poolHash = v3PoolKeyHash(pool);
+        (uint160 sqrtPriceX96, int24 tick,,,,,) = IUniswapV3Pool(pool).slot0();
+        if (_limitPassed(zeroForOne, sqrtPriceX96, sqrtPriceLimitX96)) {
+            emit SwapExecuted(poolHash, cloid, 0, 0, sqrtPriceX96, tick);
+            return (0, 0);
+        }
+
         _activeV3Pool = pool;
         (int256 poolDelta0, int256 poolDelta1) = IUniswapV3Pool(pool).swap(
             address(this),
@@ -216,8 +230,9 @@ contract MonteClmmExecutor {
         // Normalize pool-perspective deltas to caller-perspective (matching v4).
         amount0 = -poolDelta0;
         amount1 = -poolDelta1;
-        (uint160 sqrtPriceX96, int24 tick,,,,,) = IUniswapV3Pool(pool).slot0();
-        emit SwapExecuted(v3PoolKeyHash(pool), cloid, amount0, amount1, sqrtPriceX96, tick);
+        _checkSwapOutput(amount0, amount1);
+        (sqrtPriceX96, tick,,,,,) = IUniswapV3Pool(pool).slot0();
+        emit SwapExecuted(poolHash, cloid, amount0, amount1, sqrtPriceX96, tick);
     }
 
     function v3PlaceLimit(
@@ -278,7 +293,8 @@ contract MonteClmmExecutor {
         bool isBuy
     ) external onlyOwner {
         bytes32 poolHash = v3PoolKeyHash(pool);
-        if (!_orders[poolHash][oldCloid].live) {
+        ActiveOrder storage oldOrder = _orders[poolHash][oldCloid];
+        if (!oldOrder.live) {
             emit LimitRejected(poolHash, newCloid, REJECT_ORDER_NOT_LIVE);
             return;
         }
@@ -289,11 +305,14 @@ contract MonteClmmExecutor {
             return;
         }
 
+        bytes32 oldRangeKey = _rangeKey(oldOrder.tickLower, oldOrder.tickUpper);
+        bytes32 newRangeKey = _rangeKey(newTickLower, newTickUpper);
+        if (newRangeKey != oldRangeKey && _v3RangeOccupied[poolHash][newRangeKey]) {
+            revert DuplicateTickRange();
+        }
+
         (uint256 oldA0, uint256 oldA1, uint256 oldF0, uint256 oldF1) =
             _v3BurnAndCollect(pool, poolHash, oldCloid);
-
-        bytes32 newRangeKey = _rangeKey(newTickLower, newTickUpper);
-        if (_v3RangeOccupied[poolHash][newRangeKey]) revert DuplicateTickRange();
 
         _activeV3Pool = pool;
         (uint256 newA0, uint256 newA1) = IUniswapV3Pool(pool).mint(
@@ -393,7 +412,7 @@ contract MonteClmmExecutor {
         uint160 sqrtPriceLimitX96,
         uint64 cloid
     ) external onlyOwner {
-        IPoolManager(v4PoolManager).unlock(
+        _v4Unlock(
             abi.encode(V4Action.Swap, key, zeroForOne, amountSpecified, sqrtPriceLimitX96, cloid)
         );
     }
@@ -406,13 +425,13 @@ contract MonteClmmExecutor {
         bool isBuy,
         uint64 cloid
     ) external onlyOwner {
-        IPoolManager(v4PoolManager).unlock(
+        _v4Unlock(
             abi.encode(V4Action.PlaceLimit, key, tickLower, tickUpper, liquidity, isBuy, cloid)
         );
     }
 
     function v4CancelLimit(PoolKey calldata key, uint64 cloid) external onlyOwner {
-        IPoolManager(v4PoolManager).unlock(abi.encode(V4Action.CancelLimit, key, cloid));
+        _v4Unlock(abi.encode(V4Action.CancelLimit, key, cloid));
     }
 
     function v4ReplaceLimit(
@@ -424,7 +443,7 @@ contract MonteClmmExecutor {
         uint128 newLiquidity,
         bool isBuy
     ) external onlyOwner {
-        IPoolManager(v4PoolManager).unlock(
+        _v4Unlock(
             abi.encode(
                 V4Action.ReplaceLimit,
                 key,
@@ -439,11 +458,18 @@ contract MonteClmmExecutor {
     }
 
     function v4CancelAll(PoolKey calldata key) external onlyOwner {
-        IPoolManager(v4PoolManager).unlock(abi.encode(V4Action.CancelAll, key));
+        _v4Unlock(abi.encode(V4Action.CancelAll, key));
+    }
+
+    function _v4Unlock(bytes memory data) private {
+        _inV4Unlock = true;
+        IPoolManager(v4PoolManager).unlock(data);
+        _inV4Unlock = false;
     }
 
     function unlockCallback(bytes calldata rawData) external returns (bytes memory) {
-        if (msg.sender != v4PoolManager) revert InvalidCallbackCaller();
+        if (msg.sender != v4PoolManager || !_inV4Unlock) revert InvalidCallbackCaller();
+        _inV4Unlock = false;
         V4Action action = abi.decode(rawData, (V4Action));
 
         if (action == V4Action.Swap) {
@@ -456,6 +482,13 @@ contract MonteClmmExecutor {
                 uint64 cloid
             ) = abi.decode(rawData, (V4Action, PoolKey, bool, int256, uint160, uint64));
 
+            bytes32 poolHash = v4PoolKeyHash(key);
+            (uint160 sqrtPriceX96, int24 tick) = _v4Slot0(poolHash);
+            if (_limitPassed(zeroForOne, sqrtPriceX96, sqrtPriceLimitX96)) {
+                emit SwapExecuted(poolHash, cloid, 0, 0, sqrtPriceX96, tick);
+                return "";
+            }
+
             int256 delta = IPoolManager(v4PoolManager).swap(
                 key,
                 IPoolManager.SwapParams({
@@ -466,11 +499,11 @@ contract MonteClmmExecutor {
                 ""
             );
             (int128 d0, int128 d1) = _unpackBalanceDelta(delta);
+            _checkSwapOutput(d0, d1);
             _settleOrTake(key.currency0, d0);
             _settleOrTake(key.currency1, d1);
 
-            bytes32 poolHash = v4PoolKeyHash(key);
-            (uint160 sqrtPriceX96, int24 tick) = _v4Slot0(poolHash);
+            (sqrtPriceX96, tick) = _v4Slot0(poolHash);
             emit SwapExecuted(poolHash, cloid, int256(d0), int256(d1), sqrtPriceX96, tick);
         } else if (action == V4Action.PlaceLimit) {
             (
@@ -512,8 +545,8 @@ contract MonteClmmExecutor {
                 tickLower,
                 tickUpper,
                 liquidity,
-                d0 < 0 ? uint256(uint128(-d0)) : 0,
-                d1 < 0 ? uint256(uint128(-d1)) : 0
+                d0 < 0 ? uint256(-int256(d0)) : 0,
+                d1 < 0 ? uint256(-int256(d1)) : 0
             );
         } else if (action == V4Action.CancelLimit) {
             (, PoolKey memory key, uint64 cloid) = abi.decode(rawData, (V4Action, PoolKey, uint64));
@@ -568,8 +601,8 @@ contract MonteClmmExecutor {
             (int128 newD0, int128 newD1) = _unpackBalanceDelta(newCallerDelta);
 
             // Flash-accounting delta netting across burn + mint in one unlock.
-            _settleOrTake(key.currency0, oldD0 + newD0);
-            _settleOrTake(key.currency1, oldD1 + newD1);
+            _settleOrTake(key.currency0, int256(oldD0) + int256(newD0));
+            _settleOrTake(key.currency1, int256(oldD1) + int256(newD1));
 
             _recordOrder(poolHash, newCloid, newTickLower, newTickUpper, newLiquidity, isBuy);
             emit LimitReplaced(
@@ -583,15 +616,15 @@ contract MonteClmmExecutor {
                 oldA1,
                 oldF0,
                 oldF1,
-                newD0 < 0 ? uint256(uint128(-newD0)) : 0,
-                newD1 < 0 ? uint256(uint128(-newD1)) : 0
+                newD0 < 0 ? uint256(-int256(newD0)) : 0,
+                newD1 < 0 ? uint256(-int256(newD1)) : 0
             );
         } else if (action == V4Action.CancelAll) {
             (, PoolKey memory key) = abi.decode(rawData, (V4Action, PoolKey));
             bytes32 poolHash = v4PoolKeyHash(key);
             uint64[] storage list = _activeCloids[poolHash];
-            int128 net0 = 0;
-            int128 net1 = 0;
+            int256 net0 = 0;
+            int256 net1 = 0;
             while (list.length > 0) {
                 uint64 cloid = list[list.length - 1];
                 (int128 d0, int128 d1, uint256 a0, uint256 a1, uint256 f0, uint256 f1) =
@@ -624,15 +657,17 @@ contract MonteClmmExecutor {
         );
         (d0, d1) = _unpackBalanceDelta(callerDelta);
         (int128 fd0, int128 fd1) = _unpackBalanceDelta(feesAccrued);
-        f0 = fd0 > 0 ? uint256(uint128(fd0)) : 0;
-        f1 = fd1 > 0 ? uint256(uint128(fd1)) : 0;
         uint256 total0 = d0 > 0 ? uint256(uint128(d0)) : 0;
         uint256 total1 = d1 > 0 ? uint256(uint128(d1)) : 0;
-        a0 = total0 > f0 ? total0 - f0 : 0;
-        a1 = total1 > f1 ? total1 - f1 : 0;
+        f0 = fd0 > 0 ? uint256(uint128(fd0)) : 0;
+        f1 = fd1 > 0 ? uint256(uint128(fd1)) : 0;
+        if (f0 > total0) f0 = total0;
+        if (f1 > total1) f1 = total1;
+        a0 = total0 - f0;
+        a1 = total1 - f1;
     }
 
-    function _v4Slot0(bytes32 poolHash) private view returns (uint160 sqrtPriceX96, int24 tick) {
+    function _v4Slot0(bytes32 poolHash) internal view returns (uint160 sqrtPriceX96, int24 tick) {
         // StateLibrary.POOLS_SLOT == 6
         bytes32 slot = keccak256(abi.encode(poolHash, uint256(6)));
         bytes32 word = IPoolManager(v4PoolManager).extsload(slot);
@@ -640,22 +675,31 @@ contract MonteClmmExecutor {
         tick = int24(int256(uint256(word) >> 160));
     }
 
-    function _settleOrTake(address currency, int128 delta) private {
-        if (delta < 0) {
-            uint256 owed = uint256(uint128(-delta));
-            if (currency == address(0)) {
-                IPoolManager(v4PoolManager).settle{value: owed}();
+    // PoolManager nets in int256 but casts each take and payment to int128.
+    uint256 private constant MAX_SETTLEMENT = uint128(type(int128).max);
+
+    function _settleOrTake(address currency, int256 delta) private {
+        IPoolManager manager = IPoolManager(v4PoolManager);
+        uint256 remaining = uint256(delta < 0 ? -delta : delta);
+        while (remaining > 0) {
+            uint256 amount = remaining > MAX_SETTLEMENT ? MAX_SETTLEMENT : remaining;
+            if (delta > 0) {
+                manager.take(currency, address(this), amount);
             } else {
-                IPoolManager(v4PoolManager).sync(currency);
-                _safeTransfer(currency, v4PoolManager, owed);
-                IPoolManager(v4PoolManager).settle();
+                // Each payment needs a fresh reserve snapshot. Native sync clears any prior token.
+                manager.sync(currency);
+                if (currency == address(0)) {
+                    manager.settle{value: amount}();
+                } else {
+                    _safeTransfer(currency, v4PoolManager, amount);
+                    manager.settle();
+                }
             }
-        } else if (delta > 0) {
-            IPoolManager(v4PoolManager).take(currency, address(this), uint256(uint128(delta)));
+            remaining -= amount;
         }
     }
 
-    function _unpackBalanceDelta(int256 delta) private pure returns (int128 amount0, int128 amount1) {
+    function _unpackBalanceDelta(int256 delta) internal pure returns (int128 amount0, int128 amount1) {
         amount0 = int128(delta >> 128);
         amount1 = int128(delta);
     }
@@ -678,6 +722,22 @@ contract MonteClmmExecutor {
         if (tickLower >= tickUpper) revert InvalidTickRange();
         if (liquidity == 0) revert InvalidLiquidity();
         if (_orders[poolHash][cloid].live) revert DuplicateOrderId();
+    }
+
+    /// Whether the pool is already at or past a swap's limit, where both v3 and
+    /// v4 pools revert. `zeroForOne` moves the price down.
+    function _limitPassed(bool zeroForOne, uint160 sqrtPriceX96, uint160 sqrtPriceLimitX96)
+        private
+        pure
+        returns (bool)
+    {
+        return zeroForOne ? sqrtPriceLimitX96 >= sqrtPriceX96 : sqrtPriceLimitX96 <= sqrtPriceX96;
+    }
+
+    // Both swaps use caller-perspective deltas. Allow a true no-op, but
+    // revert the transaction if input was taken without any output.
+    function _checkSwapOutput(int256 d0, int256 d1) private pure {
+        if ((d0 < 0 && d1 <= 0) || (d1 < 0 && d0 <= 0)) revert ZeroOutputDebit();
     }
 
     function _isPostOnly(int24 currentTick, int24 tickLower, int24 tickUpper, bool isBuy)

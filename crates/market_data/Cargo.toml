@@ -9,8 +9,10 @@ license.workspace = true
 profiling = ["monte-engine/profiling", "monte-signals/profiling"]
 # A recorder driven by hand, for other crates' tests.
 test-support = []
+mip16-backfill = []
 
 [dependencies]
+monte-config.workspace = true
 monte-core.workspace = true
 monte-engine.workspace = true
 monte-feed.workspace = true
@@ -35,18 +37,23 @@ num-traits.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Full MarketDataUpdate envelopes must preserve the recorder's f64 quantities.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 smallvec.workspace = true
 zstd.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time", "signal"] }
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
-monte-config.workspace = true
 monte-execution.workspace = true
 monte-post-trade.workspace = true
 monte-simulator.workspace = true
 monte-strategy.workspace = true
+
+# Cargo builds examples without running their tests unless told to.
+[[example]]
+name = "queue_calibration"
+test = true
 
 [lints]
 workspace = true

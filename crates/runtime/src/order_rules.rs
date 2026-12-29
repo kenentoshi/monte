@@ -1,10 +1,7 @@
 //! Each venue's size rules, as the strategy sizes reducing orders by them,
 //! from the market parameters the venue reads at startup.
-//!
-//! Only venues whose rules are known exactly set them. Crystal sets none yet,
-//! which leaves its sizes as the strategy computes them.
 
-use monte_market_data::replay::units_per_step;
+use monte_market_data::replay::{size_units_for_step, units_per_step};
 use monte_strategy::OrderSizeRules;
 use monte_venues::hellotrade::Instrument as HelloTradeInstrument;
 use monte_venues::kuru::KuruOrderBookParams;
@@ -35,12 +32,36 @@ pub fn hyperliquid_order_rules(sz_decimals: u32, is_outcome: bool) -> OrderSizeR
     }
 }
 
+/// Aftermath Perpetuals: whole lots, and worth at least `min_order_usd_value`.
+pub fn aftermath_order_rules(
+    market: &monte_venues::aftermath_perps::order_entry::contracts::Market,
+) -> OrderSizeRules {
+    let lot_step = market.grid.lot_size as f64 / 1e9;
+    OrderSizeRules {
+        size_units: units_per_step(lot_step),
+        min_notional: market.min_order_usd_value as f64 / 1e18,
+        min_quantity: lot_step,
+    }
+}
+
+/// Crystal: worth at least `min_size` in quote, matching what simulation reads
+/// from the recorded market definition. Only resting orders must meet it; the
+/// strategy exempts an Aggressor's (`min_notional_covers_ioc`).
+pub fn crystal_order_rules(
+    params: &monte_venues::crystal::CrystalMarketParams,
+) -> OrderSizeRules {
+    OrderSizeRules {
+        size_units: None,
+        min_notional: params.min_size as f64 / 10f64.powi(params.quote_decimals.into()),
+        min_quantity: 0.0,
+    }
+}
+
 /// HelloTrade: whole steps of `quantity_increment` (or `10^-quantity_precision`
-/// when no increment is given), and at least `min_quantity`, matching the
-/// checks order entry enforces before signing and what simulation reads from
-/// the recorded market definition. An increment that is not one over a whole
-/// number is an error here as in simulation: no size grid can express it, and
-/// order entry would refuse every reducing order not on it.
+/// when no increment is given), at least `min_quantity`, and worth at least
+/// `MIN_ORDER_NOTIONAL`, matching simulation. An increment that is not one
+/// over a whole number is an error here as in simulation: no size grid can
+/// express it, and order entry would refuse every reducing order not on it.
 pub fn hellotrade_order_rules(instrument: &HelloTradeInstrument) -> Result<OrderSizeRules, String> {
     let size_units =
         match instrument.quantity_increment {
@@ -56,7 +77,7 @@ pub fn hellotrade_order_rules(instrument: &HelloTradeInstrument) -> Result<Order
         .unwrap_or(0.0);
     Ok(OrderSizeRules {
         size_units,
-        min_notional: 0.0,
+        min_notional: monte_venues::hellotrade::MIN_ORDER_NOTIONAL,
         min_quantity,
     })
 }
@@ -167,6 +188,26 @@ pub fn qfex_order_rules(
     )
 }
 
+/// Phoenix: whole base lots of `quantity_step`, and no minimum, matching
+/// what `recorded_size_rules` gives simulation. A lot larger than one base
+/// unit (a negative `baseLotsDecimals`) gives fewer than one unit per lot.
+pub fn phoenix_order_rules(
+    definition: &monte_venues::phoenix::MarketDefinition,
+) -> Result<OrderSizeRules, String> {
+    let step: f64 = definition
+        .quantity_step
+        .parse()
+        .map_err(|e| format!("invalid quantity_step {:?}: {e}", definition.quantity_step))?;
+    if !(step.is_finite() && step > 0.0) {
+        return Err(format!("quantity_step {step} is not a positive number"));
+    }
+    Ok(OrderSizeRules {
+        size_units: Some(units_per_step(step).unwrap_or(1.0 / step)),
+        min_notional: 0.0,
+        min_quantity: 0.0,
+    })
+}
+
 /// Kalshi: whole steps of `(0.01 or 1) * contract_size` and at least
 /// `min_order_size * contract_size` in base units, matching what
 /// `recorded_size_rules` gives simulation.
@@ -232,7 +273,7 @@ pub fn polymarket_order_rules(
     }
 }
 
-fn step_order_rules(
+pub(crate) fn step_order_rules(
     step_field: &str,
     step_text: &str,
     min_quantity: &Option<String>,
@@ -241,8 +282,8 @@ fn step_order_rules(
     let step: f64 = step_text
         .parse()
         .map_err(|e| format!("invalid {step_field} {step_text:?}: {e}"))?;
-    let size_units = units_per_step(step)
-        .ok_or_else(|| format!("{step_field} {step} is not one over a whole number"))?;
+    let size_units = size_units_for_step(step)
+        .ok_or_else(|| format!("{step_field} {step} is neither 1/N nor a whole number"))?;
     Ok(OrderSizeRules {
         size_units: Some(size_units),
         min_notional: minimum(min_notional),
@@ -300,6 +341,18 @@ pub fn extended_order_rules(
     })
 }
 
+pub fn edgex_order_rules(
+    market: &monte_venues::edgex::MarketDefinition,
+) -> Result<OrderSizeRules, String> {
+    let step: f64 = market.size_step.parse().map_err(|_| "invalid EdgeX size step")?;
+    let minimum = market.min_order_size.parse().map_err(|_| "invalid EdgeX minimum")?;
+    Ok(OrderSizeRules {
+        size_units: Some(units_per_step(step).unwrap_or(1.0 / step)),
+        min_quantity: minimum,
+        min_notional: 0.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +373,31 @@ mod tests {
         assert_eq!(live.size_units, recorded.size_units);
         assert_eq!(Some(live.min_quantity), recorded.min_quantity);
         assert_eq!(Some(live.min_notional), recorded.min_notional);
+    }
+
+    /// Low-priced perpetuals trade in steps above one: 1000PEPEUSDT in
+    /// hundreds.
+    #[test]
+    fn bybit_rules_take_a_step_above_one() {
+        let definition = |qty_step: &str| monte_venues::bybit::MarketDefinition {
+            schema_version: 2,
+            instrument: "BYBIT.1000PEPEUSDTP".to_owned(),
+            category: monte_venues::bybit::Category::Linear,
+            symbol: "1000PEPEUSDT".to_owned(),
+            base: "1000PEPE".to_owned(),
+            quote: "USDT".to_owned(),
+            tick_size: "0.0000010".to_owned(),
+            qty_step: qty_step.to_owned(),
+            min_order_qty: Some("100".to_owned()),
+            min_notional: Some("5".to_owned()),
+        };
+        let rules = bybit_order_rules(&definition("100")).unwrap();
+        assert_eq!(rules.min_quantity, 100.0);
+        assert!(rules.is_on_grid(1_200.0));
+        assert!(!rules.is_on_grid(1_250.0));
+        assert_eq!(rules.on_grid(1_250.0), 1_200.0);
+        assert_eq!(rules.on_grid(1_199.9999999999998), 1_200.0);
+        assert!(bybit_order_rules(&definition("0.3")).is_err());
     }
 
     /// The KURU2 cbBTC market: 1e8 size units and a minimum of 10,000,000
@@ -365,6 +443,29 @@ mod tests {
     }
 
     #[test]
+    fn crystal_rules_take_the_market_minimum() {
+        let rules = crystal_order_rules(&monte_venues::crystal::CrystalMarketParams {
+            instrument: "CRYSTAL.MONUSDC".into(),
+            market_address: monte_venues::crystal::MON_USDC_MARKET.to_owned(),
+            base_decimals: 18,
+            quote_decimals: 6,
+            scale_factor: 1_000_000_000_000_000_000_000,
+            tick_size: 1,
+            max_price: 1_000_000_000_000_000,
+            min_size: 5_000_000,
+            market_type: 1,
+        });
+        assert_eq!(
+            rules,
+            OrderSizeRules {
+                size_units: None,
+                min_notional: 5.0,
+                min_quantity: 0.0,
+            }
+        );
+    }
+
+    #[test]
     fn hellotrade_rules_use_increment_precision_and_min_quantity() {
         let base = HelloTradeInstrument {
             id: 1,
@@ -387,10 +488,11 @@ mod tests {
         let rules = hellotrade_order_rules(&base).unwrap();
         assert_eq!(rules.size_units, Some(10_000.0));
         assert_eq!(rules.min_quantity, 0.001);
-        assert_eq!(rules.min_notional, 0.0);
+        assert_eq!(rules.min_notional, 5.0);
         assert_eq!(rules.on_grid(0.00129), 0.0012);
         assert!(!rules.meets_minimum(0.0009, 60_000.0));
         assert!(rules.meets_minimum(0.001, 60_000.0));
+        assert!(!rules.meets_minimum(0.001, 4_999.0));
 
         // Without quantity_increment, falls back to 10^quantity_precision.
         let no_increment = HelloTradeInstrument {
@@ -419,6 +521,7 @@ mod tests {
     #[test]
     fn kraken_rules_use_qty_precision_ordermin_and_costmin() {
         let definition = monte_venues::kraken::MarketDefinition {
+            maker_protection_millis: None,
             schema_version: 2,
             instrument: "KRAKEN.BTCUSD".to_owned(),
             pair: "BTC/USD".to_owned(),

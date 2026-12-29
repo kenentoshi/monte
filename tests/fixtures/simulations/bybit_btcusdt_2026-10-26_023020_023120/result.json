@@ -3,10 +3,12 @@
   "instr_stats": {
     "BYBIT.BTCUSDT": {
       "aggr_volume": 0.0,
-      "ending_mark_price": 79627.45,
+      "book_cross_volume": 0.014000000000000005,
+      "ending_mark_price": 79627.48642835091,
       "ending_position": -0.002,
       "max_position": 0.002,
       "min_position": -0.005,
+      "num_book_cross_fills": 14,
       "num_cancel_attempts": 126,
       "num_cancel_rejects": 0,
       "num_cancel_successes": 88,
@@ -18,5 +20,7 @@
       "volume": 0.026000000000000016
     }
   },
-  "pnl": -2.1775970999999004
+  "max_drawdown": 2.1896009340194382,
+  "num_actions": 276,
+  "pnl": -2.1776699567017204
 }

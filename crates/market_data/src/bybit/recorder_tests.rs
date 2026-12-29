@@ -112,15 +112,11 @@ fn a_close_frame_on_one_category_ends_the_recorder() {
         &[("spot", "BTCUSDT"), ("linear", "BTCUSDT")],
         (&spot.url, &linear.url),
         None,
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("closed");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Bybit spot websocket closed by the venue"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Bybit spot websocket closed by the venue",
+        ),
     );
 }
 
@@ -248,26 +244,26 @@ fn reloading_config_does_not_reclaim_the_archive() {
         ("ws://unused", "ws://unused"),
         None,
         |_| {
-            let config = runtime.block_on(Config::from_env()).expect("startup");
+            let (config, _) = crate::test_env::startup_and_reload(
+                || runtime.block_on(Config::from_env()),
+                |config| &config.data_dir,
+            );
             let names: Vec<&str> = config
                 .markets
                 .iter()
                 .map(|market| market.instrument_symbol.as_str())
                 .collect();
             assert_eq!(names, ["BTCUSDT", "BTCUSDTP"]);
-            crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-            runtime
-                .block_on(Config::from_env())
-                .expect("a config reload while this process holds the archive");
         },
     );
 }
 
 /// What the strategy reads off the live stream is what replay builds from
 /// the archive, packet for packet: the frames of one socket read (two book
-/// deltas and a two-trade message here) are one envelope, so one strategy
+/// deltas and a three-trade message here) are one envelope, so one strategy
 /// cycle, as replay merges them into one packet, and each delta stays its
-/// own level batch inside it.
+/// own level batch inside it. The trades are one order that filled an RPI
+/// order between two ordinary ones.
 #[test]
 fn live_packets_are_the_packets_replay_builds() {
     use crate::test_env::batched_socket;
@@ -279,10 +275,10 @@ fn live_packets_are_the_packets_replay_builds() {
             "data": {"s": "DOGEUSDT", "b": bids, "a": asks, "u": update_id, "seq": update_id}
         })
     };
-    let trade = |id: &str, price: &str| {
+    let trade = |id: &str, price: &str, rpi: bool| {
         json!({
             "T": now_ms, "s": "DOGEUSDT", "S": "Buy", "v": "10", "p": price,
-            "L": "PlusTick", "i": id, "BT": false, "seq": 3
+            "L": "PlusTick", "i": id, "BT": false, "RPI": rpi, "seq": 3
         })
     };
     let snapshot = book(
@@ -296,7 +292,11 @@ fn live_packets_are_the_packets_replay_builds() {
         book("delta", 3, json!([["0.2", "4"]]), json!([])),
         json!({
             "topic": "publicTrade.DOGEUSDT", "type": "snapshot", "ts": now_ms,
-            "data": [trade("a", "0.2001"), trade("b", "0.2002")]
+            "data": [
+                trade("a", "0.2001", false),
+                trade("b", "0.20015", true),
+                trade("c", "0.2002", false)
+            ]
         }),
     ];
     let linear = runtime.block_on(batched_socket(1, vec![vec![snapshot], sweep]));
@@ -315,21 +315,9 @@ fn live_packets_are_the_packets_replay_builds() {
             let before_ns = now_timestamp_ns().unwrap() - 60_000_000_000;
             run_until_done(&runtime, run_from_env).expect_err("closed");
             let after_ns = now_timestamp_ns().unwrap() + 60_000_000_000;
-            // The publisher writes from its own thread.
-            std::thread::sleep(Duration::from_millis(500));
 
             let instrument = monte_core::InstrumentId::from("BYBIT.DOGEUSDTP");
-            let envelopes: Vec<_> = payloads
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|payload| {
-                    crate::live_consume::parse_market_data_envelope(payload)
-                        .ok()
-                        .flatten()
-                })
-                .filter(|envelope| envelope.meta.instrument == instrument)
-                .collect();
+            let envelopes = crate::test_env::captured_envelopes(&payloads, instrument.as_str(), 2);
             let sequences: Vec<_> = envelopes
                 .iter()
                 .map(|envelope| envelope.meta.publisher_sequence)
@@ -375,6 +363,7 @@ fn live_packets_are_the_packets_replay_builds() {
                 })
                 .collect();
             assert_eq!(live, replayed);
+            crate::test_env::assert_one_aggressor_order(&instrument, &live, 3);
 
             let sweep = live.last().expect("the sweep's packet").updates();
             assert_eq!(
@@ -390,8 +379,18 @@ fn live_packets_are_the_packets_replay_builds() {
                         }
                     })
                     .collect::<Vec<_>>(),
-                ["levels", "levels", "trade", "trade"],
+                ["levels", "levels", "trade", "trade", "trade"],
                 "one cycle for the read, each delta its own level batch"
+            );
+            let off_book = sweep.iter().filter_map(|update| match &update.payload {
+                monte_engine::MarketDataUpdatePayload::PublicTrade(trade) => {
+                    Some((trade.is_rpi_trade(), trade.is_book_trade()))
+                }
+                _ => None,
+            });
+            assert_eq!(
+                off_book.collect::<Vec<_>>(),
+                [(false, true), (true, false), (false, true)]
             );
         },
     );
@@ -409,15 +408,11 @@ fn a_silent_connection_ends_the_recorder() {
         &[("linear", "BTCUSDT")],
         ("ws://unused", &linear.url),
         Some("perp"),
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("silent");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Bybit linear websocket silent for"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Bybit linear websocket silent for",
+        ),
     );
 }
 

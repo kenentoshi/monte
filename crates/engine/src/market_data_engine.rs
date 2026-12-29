@@ -405,6 +405,11 @@ impl MarketDataEngineProfile {
             "after_packet_signal_changes",
             &signal_graph.after_packet_signal_changes,
         );
+        write_counter_line(
+            &mut output,
+            "time_clock_callbacks",
+            &signal_graph.time_clock_callbacks,
+        );
         write_event_phase_profile(
             &mut output,
             "signal_graph_book_phases",
@@ -429,12 +434,14 @@ impl MarketDataEngineProfile {
                     + profile.signal_updates.count
                     + profile.signal_valid_updates.count
                     + profile.after_packet_callbacks.count
-                    + profile.after_packet_signal_changes.count;
+                    + profile.after_packet_signal_changes.count
+                    + profile.time_clock_callbacks.count;
                 let total = profile.feed_callbacks.total
                     + profile.signal_updates.total
                     + profile.signal_valid_updates.total
                     + profile.after_packet_callbacks.total
-                    + profile.after_packet_signal_changes.total;
+                    + profile.after_packet_signal_changes.total
+                    + profile.time_clock_callbacks.total;
                 (count > 0).then_some((id, profile, count, total))
             })
             .collect::<Vec<_>>();
@@ -450,7 +457,8 @@ impl MarketDataEngineProfile {
             for (id, profile, count, total) in signal_rows {
                 writeln!(
                     &mut output,
-                    "  {id}: count={count} total={} avg={}",
+                    "  {id}: count={count} packets={} total={} avg={}",
+                    profile.called_packets,
                     format_duration(total),
                     format_average(total, count),
                 )
@@ -484,6 +492,12 @@ impl MarketDataEngineProfile {
                     4,
                     "after_packet_signal_changes",
                     &profile.after_packet_signal_changes,
+                );
+                write_indented_profile_counter_line(
+                    &mut output,
+                    4,
+                    "time_clock_callbacks",
+                    &profile.time_clock_callbacks,
                 );
             }
         }
@@ -819,10 +833,12 @@ impl MarketDataEngine {
     }
 
     /// [`Self::on_packet`] for a caller that reads only the signal
-    /// notifications, in the order `flatten_signal_notifications` would give
-    /// them. Each update's cycles are dropped before the next update applies,
-    /// so the feed copies they hold do not make that update copy a book side
-    /// they still share. The caller runs the packet tail as for `on_packet`.
+    /// notifications. By default their order matches `flatten_signal_notifications`.
+    /// An explicitly configured private valuation replay can instead coalesce
+    /// selected formulas at the end of the packet. Each update's cycles are
+    /// dropped before the next update applies, so their feed copies do not
+    /// force a copy of a shared book side. The caller runs the packet tail
+    /// as for `on_packet`.
     pub fn on_packet_signal_notifications(
         &mut self,
         packet: MarketDataPacket,
@@ -842,8 +858,15 @@ impl MarketDataEngine {
         let updates = packet.into_updates();
         #[cfg(feature = "profiling")]
         let update_count = updates.len();
+        let multi = updates.len() > 1;
+        if multi {
+            self.signal_graph.begin_packet_valuations();
+        }
         for update in updates {
             self.apply_update(update, &mut CycleSink::Notifications(notifications));
+        }
+        if multi {
+            self.signal_graph.finish_packet_valuations(notifications);
         }
         #[cfg(feature = "profiling")]
         if let Some(start) = start {
@@ -994,26 +1017,22 @@ impl MarketDataEngine {
             )) => {
                 self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
             }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::AftermathPerps(update)) => {
-                self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
-            }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru(update)) => {
-                self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
-            }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Kuru2(update)) => {
-                self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
-            }
-            MarketDataUpdatePayload::TradeOrder(TradeOrderUpdate::Crystal(update)) => {
-                self.apply_order_book_update(instrument, update.order_book_update, evidence, out);
-                self.apply_trade_update(instrument, update.trade_update, None, NO_EVIDENCE, out);
+            MarketDataUpdatePayload::TradeOrder(update) => {
+                let (order, trade) = match update {
+                    TradeOrderUpdate::AftermathPerps(u) => (u.order_book_update, u.trade_update),
+                    TradeOrderUpdate::Kuru(u) => (u.order_book_update, u.trade_update),
+                    TradeOrderUpdate::Kuru2(u) => (u.order_book_update, u.trade_update),
+                    TradeOrderUpdate::Crystal(u) => (u.order_book_update, u.trade_update),
+                };
+                self.apply_order_book_update_inner(instrument, order, evidence, true, out);
+                self.apply_trade_update(instrument, trade, true, None, NO_EVIDENCE, out);
             }
             MarketDataUpdatePayload::PublicTrade(trade) => {
+                let book_trade = trade.is_book_trade();
                 self.apply_trade_update(
                     instrument,
                     trade.into_trade_update(),
+                    book_trade,
                     Some(&update.header),
                     evidence,
                     out,
@@ -1023,6 +1042,7 @@ impl MarketDataEngine {
                 self.apply_trade_update(
                     instrument,
                     trade,
+                    true,
                     Some(&update.header),
                     evidence,
                     out,
@@ -1071,6 +1091,7 @@ impl MarketDataEngine {
         self.apply_trade_update(
             instrument,
             update,
+            true,
             None,
             evidence,
             &mut CycleSink::cycles(cycles),
@@ -1081,6 +1102,7 @@ impl MarketDataEngine {
         &mut self,
         instrument: FeedIndex,
         update: TradeUpdate,
+        book_trade: bool,
         header: Option<&crate::market_data::MarketUpdateHeader>,
         evidence: [Option<CrossingEvidence>; 2],
         out: &mut CycleSink<'_>,
@@ -1093,21 +1115,34 @@ impl MarketDataEngine {
         let feed_start = profiling_enabled.then(Instant::now);
         #[cfg(feature = "profiling")]
         let mut feed_mutate_elapsed: Option<Duration> = None;
-        let (book_cleaned, removals) = {
-            let clean_book = self
-                .feeds
-                .should_apply_trade_impact_at(instrument, header);
+        let (book_cleaned, book_reduction, removals) = {
+            let clean_book =
+                book_trade && self.feeds.should_apply_trade_impact_at(instrument, header);
             let feed = self.feeds.at_mut(instrument);
             #[cfg(feature = "profiling")]
             let mutate_start = profiling_enabled.then(Instant::now);
-            let mut book_cleaned = clean_book && feed.apply_trade_impact(&update);
-            let removals = remove_stale_orders(feed, update.timestamp, evidence);
+            let mut book_cleaned = false;
+            let mut book_reduction = 0.0;
+            if clean_book {
+                let resting = match update.side {
+                    monte_core::Side::Buy => monte_core::Side::Sell,
+                    monte_core::Side::Sell => monte_core::Side::Buy,
+                };
+                let before = feed.quantity_at(resting, update.price);
+                book_cleaned = feed.apply_trade_impact(&update);
+                book_reduction = before - feed.quantity_at(resting, update.price);
+            }
+            let removals = remove_stale_orders(
+                feed,
+                update.timestamp,
+                if book_trade { evidence } else { NO_EVIDENCE },
+            );
             book_cleaned |= !removals.is_empty();
             #[cfg(feature = "profiling")]
             if let Some(mutate_start) = mutate_start {
                 feed_mutate_elapsed = Some(mutate_start.elapsed());
             }
-            (book_cleaned, removals)
+            (book_cleaned, book_reduction, removals)
         };
         self.keep_stale_order_removals(removals);
         #[cfg(feature = "profiling")]
@@ -1120,7 +1155,9 @@ impl MarketDataEngine {
             self.profile.feed_apply.record(elapsed);
         }
         let timestamp = update.timestamp;
-        let feed_update = FeedTradeUpdate::new(self.feeds.at(instrument), update);
+        let mut feed_update = FeedTradeUpdate::new(self.feeds.at(instrument), update);
+        feed_update.book_reduction = book_reduction;
+        feed_update.book_trade = book_trade;
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
         match out {
@@ -1299,7 +1336,7 @@ impl MarketDataEngine {
     fn apply_multi_level_book_update(
         &mut self,
         instrument: FeedIndex,
-        update: MultiLevelBookUpdate,
+        mut update: MultiLevelBookUpdate,
         out: &mut CycleSink<'_>,
     ) {
         #[cfg(feature = "profiling")]
@@ -1318,9 +1355,9 @@ impl MarketDataEngine {
             // Uncrossed before the clone, so the cycle shows the book the
             // update leaves rather than a crossed one nothing will correct.
             let removals = match uncrosses {
-                true => feed.apply_multi_level_book_update_uncrossed(&update),
+                true => feed.apply_multi_level_book_update_uncrossed(&mut update),
                 false => {
-                    feed.apply_multi_level_book_update(&update);
+                    feed.apply_multi_level_book_update(&mut update);
                     Vec::new()
                 }
             };
@@ -1422,6 +1459,7 @@ impl MarketDataEngine {
             }
             removals
         };
+        let changed_other_levels = removals.is_some();
         self.keep_stale_order_removals(removals.into_iter().collect());
         #[cfg(feature = "profiling")]
         if let Some(elapsed) = feed_mutate_elapsed {
@@ -1432,7 +1470,8 @@ impl MarketDataEngine {
             let elapsed = feed_start.elapsed();
             self.profile.feed_apply.record(elapsed);
         }
-        let feed_update = FeedBookUpdate::new(self.feeds.at(instrument), update);
+        let mut feed_update = FeedBookUpdate::new(self.feeds.at(instrument), update);
+        feed_update.changed_other_levels = changed_other_levels;
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
         match out {
@@ -1492,6 +1531,17 @@ impl MarketDataEngine {
         evidence: [Option<CrossingEvidence>; 2],
         out: &mut CycleSink<'_>,
     ) {
+        self.apply_order_book_update_inner(instrument, update, evidence, false, out);
+    }
+
+    fn apply_order_book_update_inner(
+        &mut self,
+        instrument: FeedIndex,
+        update: OrderBookUpdate,
+        evidence: [Option<CrossingEvidence>; 2],
+        is_trade_order: bool,
+        out: &mut CycleSink<'_>,
+    ) {
         let book_update = update.book_update.clone();
         #[cfg(feature = "profiling")]
         let profiling_enabled = self.profile.enabled();
@@ -1501,18 +1551,23 @@ impl MarketDataEngine {
         let feed_start = profiling_enabled.then(Instant::now);
         #[cfg(feature = "profiling")]
         let mut feed_mutate_elapsed: Option<Duration> = None;
-        let removals = {
+        let (removals, order_move) = {
             let feed = self.feeds.at_mut(instrument);
             #[cfg(feature = "profiling")]
             let mutate_start = profiling_enabled.then(Instant::now);
+            let mut order_move = order_move_levels(feed, &update);
             feed.apply_order_book_update(&update);
             let removals = remove_stale_orders(feed, update.book_update.timestamp, evidence);
+            for level in order_move.iter_mut().flatten() {
+                level.qty_after = feed.quantity_at(level.side, level.price);
+            }
             #[cfg(feature = "profiling")]
             if let Some(mutate_start) = mutate_start {
                 feed_mutate_elapsed = Some(mutate_start.elapsed());
             }
-            removals
+            (removals, order_move)
         };
+        let changed_other_levels = update.previous_order_price.is_some() || !removals.is_empty();
         self.keep_stale_order_removals(removals);
         #[cfg(feature = "profiling")]
         if let Some(elapsed) = feed_mutate_elapsed {
@@ -1523,7 +1578,10 @@ impl MarketDataEngine {
             let elapsed = feed_start.elapsed();
             self.profile.feed_apply.record(elapsed);
         }
-        let feed_update = FeedBookUpdate::new(self.feeds.at(instrument), book_update);
+        let mut feed_update = FeedBookUpdate::new(self.feeds.at(instrument), book_update);
+        feed_update.changed_other_levels = changed_other_levels;
+        feed_update.order_move = order_move;
+        feed_update.is_trade_order = is_trade_order;
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
         match out {
@@ -1599,7 +1657,8 @@ impl MarketDataEngine {
         let feed_update = FeedScalarUpdate::new(self.feeds.at(instrument), update);
         #[cfg(feature = "profiling")]
         let signal_graph_start = self.profile.enabled().then(Instant::now);
-        let signal_notifications = self.signal_graph.on_scalar_update(&feed_update);
+        let mut signal_notifications = out.take_lead_notifications().unwrap_or_default();
+        signal_notifications.extend(self.signal_graph.on_scalar_update(&feed_update));
         #[cfg(feature = "profiling")]
         if let Some(signal_graph_start) = signal_graph_start {
             self.profile
@@ -1684,7 +1743,9 @@ impl MarketDataEngine {
         instrument: &InstrumentId,
         orders: OwnRestingOrders,
     ) -> Vec<SignalNotification> {
-        self.signal_graph.set_own_resting_orders(instrument, orders)
+        let feed = self.feeds.get(instrument);
+        self.signal_graph
+            .set_own_resting_orders(instrument, orders, feed)
     }
 
     /// Updates this strategy's orders the venue's book shows on `instrument`
@@ -1725,6 +1786,10 @@ impl MarketDataEngine {
 
     pub fn signal_snapshot_by_index(&self, index: usize) -> Option<&SignalSnapshot> {
         self.signal_graph.signal_snapshot_by_index(index)
+    }
+
+    pub fn signal_value_type_by_index(&self, index: usize) -> Option<monte_signals::ValueType> {
+        self.signal_graph.signal_value_type_by_index(index)
     }
 
     /// Snapshots of just `ids`, skipping any the graph does not have. Callers
@@ -1940,6 +2005,20 @@ fn remove_stale_orders(
         .collect()
 }
 
+/// The levels an order is about to leave and join, with the quantity `feed`
+/// holds at each before the move. Venue updates describe only the new price.
+fn order_move_levels(feed: &Feed, update: &OrderBookUpdate) -> Option<[BookUpdate; 2]> {
+    let new = &update.book_update;
+    let old = (update.previous_order_side?, update.previous_order_price?);
+    if old == (new.side, new.price) {
+        return None;
+    }
+    Some([old, (new.side, new.price)].map(|(side, price)| {
+        let quantity = feed.quantity_at(side, price);
+        BookUpdate::new(new.timestamp, side, price, quantity, quantity)
+    }))
+}
+
 #[cfg(test)]
 mod depth_cap_tests {
     use super::*;
@@ -2035,6 +2114,223 @@ mod aggregate_books_for_tests {
             asks: vec![FeedBookLevel::aggregate(101.0, 2.0)],
             curves: None,
         });
+    }
+
+    fn activity_engine(instrument: &str) -> MarketDataEngine {
+        let signals: Vec<SignalConfig> = serde_json::from_value(json!([
+            {"id":"cancel", "type":"BookActivityImpulse", "instrument":instrument,
+             "levels":1, "unit":"base"},
+            {"id":"add", "type":"BookActivityImpulse", "instrument":instrument,
+             "metric":"gross_add", "levels":1, "unit":"base"},
+            {"id":"normalized", "type":"BookActivityImpulse", "instrument":instrument,
+             "levels":1, "unit":"normalized"},
+            {"id":"ofi", "type":"PassiveOFIImpulse", "instrument":instrument,
+             "levels":1, "unit":"base"}
+        ]))
+        .unwrap();
+        let feeds: Vec<FeedConfig> =
+            serde_json::from_value(json!([{"instrument":instrument}])).unwrap();
+        let mut engine = MarketDataEngine::from_signal_configs_and_feeds(
+            &signals,
+            &feeds,
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        engine.on_book_snapshot(BookSnapshot::new(
+            1,
+            InstrumentId::from(instrument),
+            vec![FeedBookLevel::aggregate(100., 10.)],
+            vec![
+                FeedBookLevel::aggregate(101., 10.),
+                FeedBookLevel::aggregate(102., 10.),
+            ],
+        ));
+        engine
+    }
+
+    fn activity(engine: &MarketDataEngine, id: &str) -> f64 {
+        let snapshot = engine.signal_snapshot(&SignalId::from(id)).unwrap();
+        assert!(snapshot.is_valid);
+        let monte_signals::SignalValue::Number(value) = snapshot.value else {
+            panic!()
+        };
+        value
+    }
+
+    #[test]
+    fn uncrossing_refreshes_the_opposite_window() {
+        use monte_core::Side;
+        let instrument = "COINBASE.ETHUSD";
+        let mut engine = activity_engine(instrument);
+        engine.on_book_update(instrument, BookUpdate::new(2, Side::Buy, 101.5, 0., 10.));
+        assert_eq!(activity(&engine, "cancel"), 10.);
+        assert!((activity(&engine, "normalized") - 1010. / 2035.).abs() < 1e-12);
+        engine.on_after_packet();
+        engine.on_book_update(instrument, BookUpdate::new(3, Side::Sell, 102., 10., 6.));
+        assert_eq!(activity(&engine, "cancel"), 4.);
+    }
+
+    #[test]
+    fn moving_order_beyond_window_still_removes_old_best() {
+        use monte_core::Side;
+        let instrument = "KURU2.MONUSDC";
+        let mut engine = activity_engine(instrument);
+        engine.on_order_book_update(
+            instrument,
+            OrderBookUpdate::new(BookUpdate::new(2, Side::Buy, 100.5, 0., 5.), "id", 5.),
+        );
+        engine.on_after_packet();
+        engine.on_order_book_update(
+            instrument,
+            OrderBookUpdate::new(BookUpdate::new(3, Side::Buy, 98., 0., 5.), "id", 5.)
+                .with_previous_order_location(Side::Buy, 100.5),
+        );
+        assert_eq!(activity(&engine, "cancel"), 5.);
+        engine.on_after_packet();
+        engine.on_book_update(instrument, BookUpdate::new(4, Side::Buy, 100., 10., 8.));
+        assert_eq!(activity(&engine, "cancel"), 2.);
+    }
+
+    #[test]
+    fn moving_order_across_the_window_edge_counts_both_prices() {
+        use monte_core::Side;
+        let instrument = "XNAS.DBMBO.SPY";
+        // (new price, quantity already there, other orders left at the old price)
+        for (price, resting, left) in [(100.7, 0., 0.), (100.7, 0., 3.), (100.2, 10., 0.)] {
+            let mut engine = activity_engine(instrument);
+            let mut place = |id: &str, price, qty| {
+                if qty > 0. {
+                    engine.on_order_book_update(
+                        instrument,
+                        OrderBookUpdate::new(
+                            BookUpdate::new(2, Side::Buy, price, 0., qty),
+                            id,
+                            qty,
+                        ),
+                    );
+                }
+            };
+            place("resting", price, resting);
+            place("left", 100.5, left);
+            place("moved", 100.5, 5.);
+            engine.on_after_packet();
+            engine.on_order_book_update(
+                instrument,
+                OrderBookUpdate::new(
+                    BookUpdate::new(3, Side::Buy, price, resting, resting + 5.),
+                    "moved",
+                    5.,
+                )
+                .with_previous_order_location(Side::Buy, 100.5),
+            );
+            assert_eq!(activity(&engine, "cancel"), 5., "{price} {left}");
+            assert_eq!(activity(&engine, "add"), 5., "{price} {left}");
+        }
+    }
+
+    #[test]
+    fn print_beyond_window_does_not_absorb_a_later_cancel() {
+        use monte_core::Side;
+        let instrument = "BYBIT.MONUSDTP";
+        let mut engine = activity_engine(instrument);
+        // Clears 10 at 101 and takes 3 of the 10 at 102, outside the window.
+        engine.on_trade_update(instrument, TradeUpdate::new(2, Side::Buy, 102., 3.));
+        assert_eq!(activity(&engine, "cancel"), 10.);
+        engine.on_book_update(instrument, BookUpdate::new(2, Side::Sell, 102., 7., 5.));
+        assert_eq!(activity(&engine, "cancel"), 12.);
+    }
+
+    #[test]
+    fn bybit_off_book_prints_leave_depth_for_the_next_book_trade() {
+        use monte_core::Side;
+        use monte_feed::{BybitTradeUpdate, PublicTradeUpdate};
+        let instrument = "BYBIT.BTCUSDTP";
+        let mut engine = engine(&[instrument]);
+        seed(&mut engine, instrument);
+        for (ts, price, block_trade, rpi, remaining) in [
+            (2, 102.0, Some(true), None, 2.0),
+            (3, 101.0, Some(false), Some(true), 2.0),
+            (4, 101.0, None, None, 1.5),
+            (5, 101.0, Some(false), Some(false), 1.0),
+        ] {
+            let cycles = engine.on_update(MarketDataUpdate::public_trade_update(
+                instrument,
+                PublicTradeUpdate::Bybit(BybitTradeUpdate {
+                    trade_update: TradeUpdate::new(ts, Side::Buy, price, 0.5),
+                    block_trade,
+                    rpi,
+                }),
+            ));
+            assert!(!cycles.is_empty());
+            assert_eq!(
+                engine.book_quantity_at(&instrument.into(), Side::Sell, 101.0),
+                remaining
+            );
+        }
+    }
+
+    #[test]
+    fn off_book_trades_leave_passive_flow_to_the_book() {
+        use monte_core::Side;
+        use monte_feed::{BybitTradeUpdate, OkxTradeUpdate, PublicTradeUpdate};
+        let trade = |price| TradeUpdate::new(2, Side::Buy, price, 5.);
+        let okx = |price, rpi| {
+            PublicTradeUpdate::Okx(OkxTradeUpdate {
+                trade_update: trade(price),
+                count: None,
+                rpi,
+            })
+        };
+        let bybit = |price, block_trade, rpi| {
+            PublicTradeUpdate::Bybit(BybitTradeUpdate {
+                trade_update: trade(price),
+                block_trade,
+                rpi,
+            })
+        };
+        // At the best ask, inside the spread, and through the best bid.
+        for price in [101., 100.5, 99.5] {
+            for (instrument, print) in [
+                ("OKX.BTCUSDT", okx(price, Some(true))),
+                ("BYBIT.BTCUSDTP", bybit(price, None, Some(true))),
+                ("BYBIT.BTCUSDTP", bybit(price, Some(true), None)),
+                ("BINANCE.BTCUSDTP", PublicTradeUpdate::Rpi(trade(price))),
+                ("BITGET.BTCUSDTP", PublicTradeUpdate::Rpi(trade(price))),
+                (
+                    "KALSHI.KXTEST",
+                    PublicTradeUpdate::KalshiBlock(trade(price)),
+                ),
+                (
+                    "KUCOIN.BTCUSDTP",
+                    PublicTradeUpdate::Rpi(trade(price)),
+                ),
+            ] {
+                for print_first in [true, false] {
+                    let mut engine = activity_engine(instrument);
+                    let print = MarketDataUpdate::public_trade_update(instrument, print.clone());
+                    let cancel = BookUpdate::new(3, Side::Sell, 101., 10., 5.);
+                    if print_first {
+                        engine.on_update(print);
+                        assert_eq!(activity(&engine, "ofi"), 0., "{instrument} {price}");
+                        assert_eq!(activity(&engine, "cancel"), 0., "{instrument} {price}");
+                        engine.on_book_update(instrument, cancel);
+                    } else {
+                        engine.on_book_update(instrument, cancel);
+                        engine.on_update(print);
+                    }
+                    assert_eq!(activity(&engine, "ofi"), 5., "{instrument} {price}");
+                    assert_eq!(activity(&engine, "cancel"), 5., "{instrument} {price}");
+                }
+            }
+        }
+        // An unflagged trade still accounts for the reduction it caused.
+        let mut engine = activity_engine("OKX.BTCUSDT");
+        engine.on_update(MarketDataUpdate::public_trade_update(
+            "OKX.BTCUSDT",
+            okx(101., Some(false)),
+        ));
+        assert_eq!(activity(&engine, "ofi"), 0.);
+        assert_eq!(activity(&engine, "cancel"), 0.);
     }
 
     /// Only the named instruments with book data, each once, matching what
@@ -2652,6 +2948,37 @@ mod scalar_feed_tests {
         )));
         assert!(engine.feed_is_valid(&instrument));
         assert!(!engine.signal_snapshot(&signal_id).unwrap().is_valid);
+    }
+
+    /// A scalar update's cycle leads with what the new time changed, as a
+    /// book or trade update's does.
+    #[test]
+    fn a_scalar_cycle_carries_the_lead_notifications() {
+        let instrument = InstrumentId::from("EXT_MODEL.MONUSDC");
+        let configs: Vec<SignalConfig> = serde_json::from_value(json!([
+            {"id": "Now", "type": "Now"},
+            {"id": "ExternalScalar:fair", "type": "ExternalScalar",
+             "instrument": "EXT_MODEL.MONUSDC", "key": "fair"},
+        ]))
+        .unwrap();
+        let engine = || {
+            MarketDataEngine::from_signal_configs(
+                &configs,
+                vec![instrument.clone()],
+                &SignalRegistry::with_builtins(),
+            )
+            .unwrap()
+        };
+        let packet = MarketDataPacket::scalar_update(ScalarUpdate::new(
+            1_000,
+            instrument.clone(),
+            "fair",
+            Some(0.025),
+        ));
+        let by_cycles = flatten_signal_notifications(engine().on_packet(packet.clone()));
+        let ids: Vec<&str> = by_cycles.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["Now", "ExternalScalar:fair"]);
+        assert_eq!(by_cycles, engine().on_packet_signal_notifications(packet));
     }
 
     #[test]

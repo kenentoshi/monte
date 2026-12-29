@@ -4,8 +4,8 @@ use super::*;
 use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::replay::HistoricalMarketDataReader;
 use crate::test_env::{
-    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, one_segment_books,
-    reconnecting_socket, run_until_done, scripted_socket, segment_definition, segment_files,
+    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, assert_recorder_stops, frames,
+    reconnect_books, reconnecting_socket, replayed_best_bid, run_until_done, scripted_socket, segment_definition, segment_files,
     serve_json, with_recorder_env,
 };
 use futures_util::StreamExt;
@@ -172,7 +172,7 @@ fn lost_connections_reconnect_in_process() {
     let scripts = vec![(first, Hangup::Away), (second, Hangup::Drop)];
     let socket = runtime.block_on(reconnecting_socket(1, Pace::Now, scripts));
     let result = record(&socket.url, "3", &mut |root| {
-        let rows = one_segment_books(&root.join("market_data/bitget/spot/events/BTCUSDT"));
+        let rows = reconnect_books(&root.join("market_data/bitget/spot/events/BTCUSDT"));
         let first = ["Snapshot [50000.0]", "L2Update []", "Snapshot []"];
         let second = ["Snapshot [51000.0]", "L2Update []", "Snapshot []"];
         assert_eq!(rows, [first, second].concat());
@@ -259,7 +259,7 @@ fn records_spot_snapshot_updates_trades_and_replays_from_segment_definition() {
             }],
             "ts": now_ms + 2
         }),
-        // Two trades in newest-first order (must be reversed to chronological order)
+        // Two trades in newest-first order (replay reverses the batch)
         json!({
             "action": "update",
             "arg": {"instType": "spot", "topic": "publicTrade", "symbol": "BTCUSDT"},
@@ -300,6 +300,19 @@ fn records_spot_snapshot_updates_trades_and_replays_from_segment_definition() {
             let market_data = root.join("market_data");
             let segments = segment_files(&market_data.join("bitget/spot/events/BTCUSDT"));
             assert_eq!(segments.len(), 1);
+            let raw = crate::test_env::archived_rows(&segments[0]);
+            assert_eq!(raw.len(), 4);
+            // The depths are merged before they are archived, so no row says
+            // which one it is of, and the trades are in time order already.
+            for row in &raw {
+                for field in ["sourceChannel", "bookMode", "previousFinalUpdateId"] {
+                    assert!(row[field].is_null(), "{field} of {row}");
+                }
+            }
+            assert_eq!(raw[2]["payload"]["tradeId"], "t-1");
+            assert_eq!(raw[3]["payload"]["tradeId"], "t-2");
+            assert_eq!(raw[2]["payload"]["batchStart"], false);
+            assert_eq!(raw[3]["payload"]["batchStart"], false);
             let def: bitget::MarketDefinition = segment_definition(&segments[0]);
             assert_eq!(def.instrument, "BITGET.BTCUSDT");
             assert_eq!(def.tick_size, "0.01");
@@ -385,6 +398,13 @@ fn records_perp_snapshot_and_replays_in_base_units() {
                 "S": "buy",
                 "T": (now_ms + 5).to_string(),
                 "isRPI": "no"
+            }, {
+                "i": "p-0",
+                "p": "50010.2",
+                "v": "0.5",
+                "S": "sell",
+                "T": (now_ms + 4).to_string(),
+                "isRPI": "yes"
             }],
             "ts": now_ms + 6
         }),
@@ -420,8 +440,15 @@ fn records_perp_snapshot_and_replays_in_base_units() {
                 .load_packets(&instrument, before_ns, after_ns)
                 .unwrap();
             let updates: Vec<_> = packets.iter().flat_map(|p| p.updates()).collect();
-            assert_eq!(updates.len(), 2);
+            assert_eq!(updates.len(), 3);
             match &updates[1].payload {
+                MarketDataUpdatePayload::PublicTrade(trade) => {
+                    assert!(!trade.is_book_trade() && trade.is_rpi_trade(), "{trade:?}");
+                    assert_eq!(trade.trade_update().price, 50010.2);
+                }
+                other => panic!("expected RPI trade, got {other:?}"),
+            }
+            match &updates[2].payload {
                 MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(trade)) => {
                     assert_eq!(trade.side, Side::Buy);
                     assert_eq!(trade.price, 50010.5);
@@ -654,6 +681,50 @@ fn arbitrates_books1_and_books5_over_books50() {
     );
 }
 
+/// `books1` often shows a fill before its trade arrives, so the trade must not
+/// come off the book again.
+#[test]
+fn a_trade_books1_already_showed_leaves_the_book_alone() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = now_timestamp_ns().unwrap() / 1_000_000;
+    let book = |topic: &str, seq: i64, bid_size: &str| {
+        json!({
+            "action": "snapshot",
+            "arg": {"instType": "usdt-futures", "topic": topic, "symbol": "BTCUSDT"},
+            "data": [{
+                "b": [["50000.0", bid_size]],
+                "a": [["50000.1", "1.0"]],
+                "seq": seq,
+                "pseq": 0,
+                "ts": now_ms.to_string()
+            }],
+            "ts": now_ms
+        })
+    };
+    let trade = json!({
+        "action": "update",
+        "arg": {"instType": "usdt-futures", "topic": "publicTrade", "symbol": "BTCUSDT"},
+        "data": [{
+            "i": "p-1", "p": "50000.0", "v": "1.5", "S": "sell", "T": now_ms.to_string()
+        }],
+        "ts": now_ms
+    });
+    let frames = vec![book("books50", 100, "2.0"), book("books1", 102, "0.5"), trade];
+    let socket = runtime.block_on(scripted_socket(1, frames));
+    with_bitget(
+        &runtime,
+        "bitget_books1_before_trade",
+        &[json!({"category": "perp", "symbol": "BTCUSDT"})],
+        &socket.url,
+        Some("perp"),
+        |root| {
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
+            let best_bid = replayed_best_bid(&root.join("market_data"), "BITGET.BTCUSDTP");
+            assert_eq!(best_bid, (50000.0, 0.5));
+        },
+    );
+}
+
 #[test]
 fn records_sbe_books1_over_books50_and_public_trades() {
     use super::sbe::test_encode::{encode_books1, encode_books50, encode_public_trade};
@@ -728,14 +799,15 @@ fn records_sbe_books1_over_books50_and_public_trades() {
         );
         ws.send(Message::Binary(catchup.into())).await.unwrap();
 
-        // 4. SBE publicTrade batch (newest-first -> reversed to chronological)
+        // 4. SBE publicTrade batch (newest first on the wire)
         let trades = encode_public_trade(
             now_us + 25_000,
             -1,
             -4,
             &[
-                (now_us + 24_000, 2002, 500_010, 2_500, 0), // newer buy
-                (now_us + 23_000, 2001, 499_990, 1_000, 1), // older sell
+                (now_us + 24_000, 2002, 500_010, 2_500, 0, false), // newer buy
+                (now_us + 23_000, 2001, 499_990, 1_000, 1, false), // older sell
+                (now_us + 22_000, 2000, 500_005, 4_000, 1, true),  // oldest, RPI
             ],
             "BTCUSDT",
         );
@@ -763,8 +835,8 @@ fn records_sbe_books1_over_books50_and_public_trades() {
                 .load_packets(&InstrumentId::new("BITGET.BTCUSDTP"), before_ns, after_ns)
                 .unwrap();
             let updates: Vec<_> = packets.iter().flat_map(|p| p.updates()).collect();
-            // 1 snapshot (books50) + 1 L2Update (books1) + 2 trades (catch-up suppressed)
-            assert_eq!(updates.len(), 4, "got {} updates", updates.len());
+            // 1 snapshot (books50) + 1 L2Update (books1) + 3 trades (catch-up suppressed)
+            assert_eq!(updates.len(), 5, "got {} updates", updates.len());
             assert!(matches!(
                 updates[0].payload,
                 MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(_))
@@ -787,6 +859,13 @@ fn records_sbe_books1_over_books50_and_public_trades() {
                 other => panic!("expected books1 L2Update, got {other:?}"),
             }
             match &updates[2].payload {
+                MarketDataUpdatePayload::PublicTrade(trade) => {
+                    assert!(!trade.is_book_trade() && trade.is_rpi_trade(), "{trade:?}");
+                    assert_eq!(trade.trade_update().price, 50000.5);
+                }
+                other => panic!("expected RPI trade, got {other:?}"),
+            }
+            match &updates[3].payload {
                 MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t)) => {
                     assert_eq!(t.side, Side::Sell);
                     assert_eq!(t.price, 49999.0);
@@ -794,7 +873,7 @@ fn records_sbe_books1_over_books50_and_public_trades() {
                 }
                 other => panic!("expected first trade (sell), got {other:?}"),
             }
-            match &updates[3].payload {
+            match &updates[4].payload {
                 MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::TradeUpdate(t)) => {
                     assert_eq!(t.side, Side::Buy);
                     assert_eq!(t.price, 50001.0);
@@ -1039,6 +1118,33 @@ fn sbe_books50_gap_keeps_books1_live_and_resubscribes_only_books50() {
     runtime.block_on(server).unwrap();
 }
 
+fn live_perp_app(root: &std::path::Path) -> CategoryApp {
+    let schema = include_str!("../../schemas/bitget_market_event.avsc");
+    let schema = Box::leak(Box::new(Schema::parse_str(schema).unwrap()));
+    let config = Config {
+        data_dir: root.join("bitget"),
+        spot_ws_url: "ws://127.0.0.1:1".to_owned(),
+        perp_ws_url: "ws://127.0.0.1:1".to_owned(),
+        rest_url: "http://127.0.0.1:1".to_owned(),
+        book_channels: vec![BookChannel::Books1, BookChannel::Books50],
+        trade_connection: TradeConnection::Shared,
+        trade_backfill: true,
+        run_seconds: None,
+        segment_duration: None,
+        initial_lookback: Duration::from_secs(5),
+        avro_codec: crate::recorder_common::AvroCodecChoice::Null,
+        category: Some(Category::Perp),
+        markets: vec![MarketConfig {
+            category: Category::Perp,
+            venue_symbol: "ETHUSDT".to_owned(),
+            instrument_symbol: "ETHUSDTP".to_owned(),
+            instrument: "BITGET.ETHUSDTP".to_owned(),
+            definition_json: json!({"instrument":"BITGET.ETHUSDTP"}).to_string(),
+        }],
+    };
+    CategoryApp::from_config(config, schema).unwrap().remove(0)
+}
+
 /// A consumer that subscribed after the venue snapshot sees updates, which never
 /// seed a Bitget feed, and seeds on the minute image.
 #[test]
@@ -1046,30 +1152,7 @@ fn the_minute_image_is_published_live_as_a_whole_book() {
     let (nats_url, payloads) = crate::test_env::capturing_nats();
     let env = [("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))];
     with_recorder_env::<JsonValue>("bitget_minute_image_live", &[], &env, |root| {
-        let schema = include_str!("../../schemas/bitget_market_event.avsc");
-        let schema = Box::leak(Box::new(Schema::parse_str(schema).unwrap()));
-        let config = Config {
-            data_dir: root.join("bitget"),
-            spot_ws_url: "ws://127.0.0.1:1".to_owned(),
-            perp_ws_url: "ws://127.0.0.1:1".to_owned(),
-            rest_url: "http://127.0.0.1:1".to_owned(),
-            book_channels: vec![BookChannel::Books1, BookChannel::Books50],
-            trade_connection: TradeConnection::Shared,
-            trade_backfill: true,
-            run_seconds: None,
-            segment_duration: None,
-            initial_lookback: Duration::from_secs(5),
-            avro_codec: crate::recorder_common::AvroCodecChoice::Null,
-            category: Some(Category::Perp),
-            markets: vec![MarketConfig {
-                category: Category::Perp,
-                venue_symbol: "ETHUSDT".to_owned(),
-                instrument_symbol: "ETHUSDTP".to_owned(),
-                instrument: "BITGET.ETHUSDTP".to_owned(),
-                definition_json: "{}".to_owned(),
-            }],
-        };
-        let mut app = CategoryApp::from_config(config, schema).unwrap().remove(0);
+        let mut app = live_perp_app(root);
         let recv_ns = now_timestamp_ns().unwrap();
         let ms = recv_ns / 1_000_000;
         for (action, seq, pseq, bid, asks) in [
@@ -1086,14 +1169,10 @@ fn the_minute_image_is_published_live_as_a_whole_book() {
         app.flush_live().unwrap();
         app.close_writers().unwrap();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while payloads.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let published = payloads.lock().unwrap();
-        let books = published.iter().map(|payload| {
-            let envelope = crate::live_consume::parse_market_data_envelope(payload);
-            let packet = envelope.unwrap().unwrap().packet.unwrap();
+        // Instrument lists can arrive between the three market data envelopes.
+        let published = crate::test_env::captured_envelopes(&payloads, "BITGET.ETHUSDTP", 3);
+        let books = published.into_iter().map(|envelope| {
+            let packet = envelope.packet.expect("book packet");
             let book = packet.updates()[0].as_book_snapshot();
             book.map(|book| (book.bids.len(), book.asks.len()))
         });
@@ -1467,11 +1546,157 @@ fn a_minute_images_envelope_and_row_are_fixed() {
             row,
             json!({
                 "eventType": "Snapshot", "sequenceNumber": 1, "sourceSequence": 100,
+                "previousFinalUpdateId": null, "bookMode": null, "sourceChannel": null,
                 "eventTimestampNs": null, "timestampNs": image_ns,
                 "receivedTimestampNs": image_ns, "category": "perp",
                 "venueSymbol": "ETHUSDT", "symbol": "ETHUSDTP",
                 "payload": {"bids": [{"price": 4999.9, "size": 1.5}, {"price": 4999.8, "size": 1.5}], "asks": [{"price": 5000.1, "size": 1.5}, {"price": 5000.2, "size": 1.5}]}
             })
         );
+    });
+}
+
+/// Bitget sends the newest trade first; they go out, as they are archived, oldest first.
+#[test]
+fn a_batch_of_trades_goes_out_oldest_first() {
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let env = [("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))];
+    with_recorder_env::<JsonValue>("bitget_filtered_trade", &[], &env, |root| {
+        let mut app = live_perp_app(root);
+        let recv_ns = now_timestamp_ns().unwrap();
+        let ms = recv_ns / 1_000_000;
+        let frame = json!({
+            "action": "update",
+            "arg": {"instType": "usdt-futures", "topic": "publicTrade", "symbol": "ETHUSDT"},
+            "data": [
+                {"i":"3","p":"103","v":"0","S":"buy","T":ms.to_string()},
+                {"i":"2","p":"102","v":"1","S":"buy","T":(ms-1).to_string()},
+                {"i":"1","p":"101","v":"1","S":"buy","T":(ms-2).to_string()}
+            ],
+            "ts": ms
+        });
+        app.handle_text(&frame.to_string(), recv_ns).unwrap();
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+
+        let published = crate::test_env::captured_envelopes(&payloads, "BITGET.ETHUSDTP", 1);
+        let envelope = &published[0];
+        let packet = envelope.packet.as_ref().unwrap();
+        let prices: Vec<_> = packet
+            .updates()
+            .iter()
+            .map(|u| u.as_trade_update().unwrap().price)
+            .collect();
+        assert_eq!(prices, [101.0, 102.0]);
+    });
+}
+
+#[test]
+fn recorded_depths_match_live_replay_and_windowed_replay() {
+    use crate::test_env::{
+        assert_live_replay_equivalence, captured_envelopes, parity_signals, replay_recent,
+    };
+    // Consecutive public ETHUSDT frames. Both channels report seq 1172067398836.
+    let frames = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/bitget/ethusdt_depth.jsonl"
+    ))
+    .unwrap();
+    let (url, payloads) = crate::test_env::capturing_nats();
+    let env = [("MARKET_DATA_NATS_URL", Some(url.as_str()))];
+    with_recorder_env::<JsonValue>("bitget_recorded_depths", &[], &env, |root| {
+        let mut app = live_perp_app(root);
+        let now = now_timestamp_ns().unwrap();
+        for (i, frame) in frames.lines().enumerate() {
+            app.handle_text(frame, now + i as i64).unwrap();
+            app.flush_live().unwrap();
+        }
+        app.close_writers().unwrap();
+        let name = "BITGET.ETHUSDTP";
+        let id = InstrumentId::new(name);
+        // Two books50 frames only repeat the best levels that a books1 frame
+        // of the same sequence showed, so they change nothing and send nothing.
+        let live = captured_envelopes(&payloads, name, frames.lines().count() - 2)
+            .into_iter()
+            .filter(|e| e.packet.is_some())
+            .collect::<Vec<_>>();
+        let packets = replay_recent(root, name).unwrap();
+        let run = crate::replay::HistoricalReplayRun::new(
+            HistoricalMarketDataReader::new(Some(root.to_owned())).unwrap(),
+            [id.clone()],
+            now as u64,
+            now as u64 + frames.lines().count() as u64,
+        )
+        .unwrap();
+        let chunked = run
+            .load_continuous_feed_windows(8)
+            .unwrap()
+            .flat_map(|window| window.unwrap().into_iter().map(|(_, p)| p))
+            .collect::<Vec<_>>();
+        assert_eq!(packets.len(), chunked.len());
+        for (one, many) in packets.iter().zip(chunked.iter()) {
+            assert_eq!(one.updates(), many.updates());
+        }
+        assert_live_replay_equivalence(id, live, packets, &parity_signals(name));
+    });
+}
+
+/// A flagged RPI trade is off-book on the live stream too, as in replay, and
+/// counts as one order with the ordinary fill it came with.
+#[test]
+fn live_and_replay_match_for_rpi_trades() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest_url = runtime.block_on(serve_json(|target, _| rest_response(target)));
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let entries = [json!({"category": "perp", "symbol": "BTCUSDT"})];
+    let env = [
+        ("BITGET_REST_URL", Some(rest_url.as_str())),
+        ("BITGET_CATEGORY", Some("perp")),
+        ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+    ];
+    with_recorder_env("bitget_rpi_live", &entries, &env, |root| {
+        let config = runtime.block_on(Config::from_env()).unwrap();
+        let schema = include_str!("../../schemas/bitget_market_event.avsc");
+        let schema = Box::leak(Box::new(Schema::parse_str(schema).unwrap()));
+        let mut app = CategoryApp::from_config(config, schema).unwrap().remove(0);
+        let received = now_timestamp_ns().unwrap();
+        let ms = received / 1_000_000 - 5;
+        let time = ms.to_string();
+        let book = json!([{
+            "b": [["50010.0", "1.2"]], "a": [["50010.5", "0.5"]],
+            "seq": 500, "pseq": 0, "ts": time
+        }]);
+        // Newest first, as Bitget sends them.
+        let trades = json!([
+            {"i": "2", "p": "50010.0", "v": "0.5", "S": "sell", "T": time, "isRPI": "no"},
+            {"i": "1", "p": "50010.2", "v": "0.5", "S": "sell", "T": time, "isRPI": "yes"}
+        ]);
+        for (action, topic, data) in [
+            ("snapshot", "books50", book),
+            ("update", "publicTrade", trades),
+        ] {
+            let arg = json!({"instType": "usdt-futures", "topic": topic, "symbol": "BTCUSDT"});
+            let frame = json!({"action": action, "arg": arg, "data": data, "ts": ms});
+            app.handle_text(&frame.to_string(), received).unwrap();
+        }
+        app.flush_live().unwrap();
+        app.close_writers().unwrap();
+
+        let instrument = InstrumentId::new("BITGET.BTCUSDTP");
+        let live = crate::test_env::captured_envelopes(&payloads, instrument.as_str(), 1);
+        let reader = HistoricalMarketDataReader::new(Some(root.join("market_data"))).unwrap();
+        let packets = reader
+            .load_packets(&instrument, received as u64, received as u64 + 1)
+            .unwrap();
+        let rpi = packets[0].updates()[1..]
+            .iter()
+            .map(|update| match &update.payload {
+                MarketDataUpdatePayload::PublicTrade(trade) => trade.is_rpi_trade(),
+                other => panic!("expected a trade, got {other:?}"),
+            });
+        assert_eq!(rpi.collect::<Vec<_>>(), [true, false]);
+        crate::test_env::assert_one_aggressor_order(&instrument, &packets, 2);
+        let signals = crate::test_env::parity_signals(instrument.as_str());
+        crate::test_env::assert_live_replay_equivalence(instrument, live, packets, &signals);
     });
 }

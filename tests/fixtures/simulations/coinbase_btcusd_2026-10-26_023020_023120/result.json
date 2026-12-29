@@ -3,10 +3,12 @@
   "instr_stats": {
     "COINBASE.BTCUSD": {
       "aggr_volume": 0.0,
-      "ending_mark_price": 79517.35500000001,
+      "book_cross_volume": 0.03819328000000001,
+      "ending_mark_price": 79517.35983061946,
       "ending_position": -0.00180665,
       "max_position": 0.00131461,
       "min_position": -0.00480665,
+      "num_book_cross_fills": 43,
       "num_cancel_attempts": 181,
       "num_cancel_rejects": 0,
       "num_cancel_successes": 180,
@@ -18,5 +20,7 @@
       "volume": 0.038193350000000015
     }
   },
-  "pnl": -15.365724811790955
+  "max_drawdown": 15.378766841305861,
+  "num_actions": 434,
+  "pnl": -15.365733539029577
 }

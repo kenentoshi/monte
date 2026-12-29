@@ -9,26 +9,10 @@
 //! truth as soon as `order_book.nonce >= bbo.nonce`, guaranteeing zero
 //! long-term drift.
 
+use crate::bbo_overlay::{PriceKey, reconcile_side};
 use crate::level_events::{Level, LevelChange};
 use monte_core::Side;
 use std::collections::{BTreeMap, HashMap};
-
-/// Total-order wrapper for finite positive `f64` prices used as `BTreeMap` keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct PriceKey(u64);
-
-impl PriceKey {
-    fn from_f64(price: f64) -> Option<Self> {
-        if !price.is_finite() || price <= 0.0 {
-            return None;
-        }
-        Some(Self(price.to_bits()))
-    }
-
-    fn to_f64(self) -> f64 {
-        f64::from_bits(self.0)
-    }
-}
 
 /// Pure, deterministic state machine that merges Lighter's per-nonce `ticker`
 /// BBO stream into its 50 ms batched `order_book` stream with zero drift.
@@ -143,45 +127,22 @@ impl LighterBookMerger {
             .is_none_or(|bbo_nonce| nonce >= bbo_nonce);
 
         if full_is_fresh {
-            touched_bids.extend(self.dirty_bids.drain().map(|(k, _)| k));
-            touched_bids.sort_unstable_by(|a, b| b.cmp(a));
-            touched_bids.dedup();
-            for key in touched_bids {
-                let target = self.full_bids.get(&key).copied().unwrap_or(0.0);
-                let current = self.merged_bids.get(&key).copied().unwrap_or(0.0);
-                if target != current {
-                    if target > 0.0 {
-                        self.merged_bids.insert(key, target);
-                    } else {
-                        self.merged_bids.remove(&key);
-                    }
-                    changes.push(LevelChange {
-                        side: Side::Buy,
-                        price: key.to_f64(),
-                        size: target,
-                    });
-                }
-            }
-
-            touched_asks.extend(self.dirty_asks.drain().map(|(k, _)| k));
-            touched_asks.sort_unstable();
-            touched_asks.dedup();
-            for key in touched_asks {
-                let target = self.full_asks.get(&key).copied().unwrap_or(0.0);
-                let current = self.merged_asks.get(&key).copied().unwrap_or(0.0);
-                if target != current {
-                    if target > 0.0 {
-                        self.merged_asks.insert(key, target);
-                    } else {
-                        self.merged_asks.remove(&key);
-                    }
-                    changes.push(LevelChange {
-                        side: Side::Sell,
-                        price: key.to_f64(),
-                        size: target,
-                    });
-                }
-            }
+            reconcile_side(
+                Side::Buy,
+                &self.full_bids,
+                &mut self.merged_bids,
+                &mut self.dirty_bids,
+                touched_bids,
+                &mut changes,
+            );
+            reconcile_side(
+                Side::Sell,
+                &self.full_asks,
+                &mut self.merged_asks,
+                &mut self.dirty_asks,
+                touched_asks,
+                &mut changes,
+            );
         } else {
             // A newer `ticker` BBO already updated top-of-book. Reconcile deeper
             // levels strictly behind the current BBO while never crossing the

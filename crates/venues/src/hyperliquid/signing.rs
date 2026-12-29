@@ -11,14 +11,14 @@
 //! `vaultAddress`, so [`HyperliquidSigner`] holds it and [`SignedAction`]
 //! carries it: what is signed and what is sent cannot disagree.
 //!
-//! Two different nonces must never repeat:
+//! Two different nonces serve different purposes:
 //!
 //! - **The action nonce** (milliseconds) is Hyperliquid's replay guard. The
 //!   exchange keeps each signer's 100 highest and refuses one it has seen or
 //!   one at or below the smallest of them. [`NonceClock`] issues them strictly
-//!   increasing from one counter per signer, which this signer owns, so every
-//!   action this process signs takes a fresh one. One live strategy per key
-//!   (the wallet lock) keeps two processes off one counter.
+//!   increasing from one counter per signer. A recovery noop deliberately
+//!   competes for a placement's action nonce without advancing that counter.
+//!   The wallet lock keeps two processes off one counter.
 //! - **The ECDSA nonce `k`** is per signature. Two signatures over different
 //!   digests with one `k` give away the private key. `k256` derives `k` from
 //!   the key and the digest (RFC 6979), never from a random source, so a
@@ -85,6 +85,7 @@ impl Signature {
 pub(crate) struct SignedAction {
     pub action: Wire,
     pub nonce: u64,
+    pub expires_after: Option<u64>,
     pub signature: Signature,
     /// The subaccount or vault the action is for; `None` for the account
     /// itself.
@@ -104,7 +105,10 @@ impl SignedAction {
                 self.vault_address
                     .map_or(Wire::Nil, |vault| Wire::Str(address_hex(&vault))),
             ),
-            ("expiresAfter", Wire::Nil),
+            (
+                "expiresAfter",
+                self.expires_after.map_or(Wire::Nil, Wire::UInt),
+            ),
         ])
     }
 
@@ -126,12 +130,18 @@ impl SignedAction {
             }
             None => out.push_str("null"),
         }
-        out.push_str(r#","expiresAfter":null}"#);
+        match self.expires_after {
+            Some(ms) => {
+                let _ = write!(out, ",\"expiresAfter\":{ms}}}");
+            }
+            None => out.push_str(r#","expiresAfter":null}"#),
+        }
     }
 }
 
 /// The key that signs this strategy's actions: the account's own key, or an
-/// API wallet the account approved.
+/// API wallet the account approved. With [`Self::with_vault`], every action
+/// is for a sub-account or vault of that account instead.
 pub(crate) struct HyperliquidSigner {
     key: EvmLocalSigner,
     /// The subaccount or vault every action is for; `None` for the account
@@ -182,11 +192,35 @@ impl HyperliquidSigner {
 
     /// Sign `action` with the next action nonce after `now_ms`.
     pub(crate) fn sign(&mut self, action: Wire, now_ms: u64) -> Result<SignedAction, String> {
+        self.sign_fresh(action, now_ms, None)
+    }
+
+    pub(super) fn sign_fresh(
+        &mut self,
+        action: Wire,
+        now_ms: u64,
+        expires_after: Option<u64>,
+    ) -> Result<SignedAction, String> {
         let nonce = self.nonces.next(now_ms);
-        let signature = self.sign_with_nonce(&action, nonce, None)?;
+        self.signed(action, nonce, expires_after)
+    }
+
+    /// Compete for an already issued action nonce without rewinding the clock.
+    pub(super) fn invalidate(&mut self, nonce: u64) -> Result<SignedAction, String> {
+        self.signed(Wire::Map(vec![("type", Wire::str("noop"))]), nonce, None)
+    }
+
+    fn signed(
+        &mut self,
+        action: Wire,
+        nonce: u64,
+        expires_after: Option<u64>,
+    ) -> Result<SignedAction, String> {
+        let signature = self.sign_with_nonce(&action, nonce, expires_after)?;
         Ok(SignedAction {
             action,
             nonce,
+            expires_after,
             signature,
             vault_address: self.vault_address,
         })
@@ -826,6 +860,101 @@ mod tests {
         let mut direct = String::new();
         signed.write_payload_json(&mut direct);
         assert_eq!(direct, serde_json::to_string(&signed.payload()).unwrap());
+    }
+
+    /// The SDK's `test_l1_action_signing_matches` and
+    /// `test_l1_action_signing_matches_with_vault`: one dummy action and key,
+    /// nonce 0, signed for the key's own account and for the sub-account
+    /// `0x1719…75ea`, on mainnet and testnet.
+    #[test]
+    fn signs_the_sdks_dummy_action_with_and_without_a_vault() {
+        const SDK_KEY: &str =
+            "0x0123456789012345678901234567890123456789012345678901234567890123";
+        const VAULT: &str = "0x1719884eb866cb12b2287399b15f7db5e7d775ea";
+        // `{"type": "dummy", "num": float_to_int_for_hashing(1000)}`.
+        let dummy = Wire::Map(vec![
+            ("type", Wire::str("dummy")),
+            ("num", Wire::UInt(100_000_000_000)),
+        ]);
+        for (vault, mainnet, r, s, v) in [
+            (
+                None,
+                true,
+                "0x53749d5b30552aeb2fca34b530185976545bb22d0b3ce6f62e31be961a59298",
+                "0x755c40ba9bf05223521753995abb2f73ab3229be8ec921f350cb447e384d8ed8",
+                27,
+            ),
+            (
+                None,
+                false,
+                "0x542af61ef1f429707e3c76c5293c80d01f74ef853e34b76efffcb57e574f9510",
+                "0x17b8b32f086e8cdede991f1e2c529f5dd5297cbe8128500e00cbaf766204a613",
+                28,
+            ),
+            (
+                Some(VAULT),
+                true,
+                "0x3c548db75e479f8012acf3000ca3a6b05606bc2ec0c29c50c515066a326239",
+                "0x4d402be7396ce74fbba3795769cda45aec00dc3125a984f2a9f23177b190da2c",
+                28,
+            ),
+            (
+                Some(VAULT),
+                false,
+                "0xe281d2fb5c6e25ca01601f878e4d69c965bb598b88fac58e475dd1f5e56c362b",
+                "0x7ddad27e9a238d045c035bc606349d075d5c5cd00a6cd1da23ab5c39d4ef0f60",
+                27,
+            ),
+        ] {
+            let vault = vault.map(|vault| parse_vault_address(vault).unwrap());
+            let mut signer = HyperliquidSigner::new(SDK_KEY, mainnet)
+                .unwrap()
+                .with_vault(vault);
+            let signature = signer.sign_with_nonce(&dummy, 0, None).unwrap();
+            assert_eq!(
+                signature,
+                Signature {
+                    r: word(r),
+                    s: word(s),
+                    v
+                },
+                "vault={vault:?} mainnet={mainnet}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_payload_names_the_vault_traded() {
+        let vault = parse_vault_address("0x1719884EB866cb12B2287399B15F7DB5E7d775EA").unwrap();
+        let mut signer = signer(true).with_vault(Some(vault));
+        let signed = signer.sign(leverage_action(), NONCE).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&signed.payload().to_json()).unwrap();
+        assert_eq!(
+            json["vaultAddress"],
+            "0x1719884eb866cb12b2287399b15f7db5e7d775ea"
+        );
+        assert!(json["expiresAfter"].is_null());
+        let mut direct = String::new();
+        signed.write_payload_json(&mut direct);
+        assert_eq!(direct, serde_json::to_string(&signed.payload()).unwrap());
+        assert!(parse_vault_address("0x1234").is_err());
+    }
+
+    #[test]
+    fn placement_expiry_is_signed_and_noop_preserves_the_action_clock() {
+        let mut wallet = signer(false);
+        let expiry = Some(NONCE + 10_000);
+        let order = wallet.sign_fresh(order_action(), NONCE, expiry).unwrap();
+        let expected = signer(false).sign_with_nonce(&order.action, NONCE, expiry).unwrap();
+        assert_eq!(order.signature, expected);
+        let mut direct = String::new();
+        order.write_payload_json(&mut direct);
+        assert_eq!(direct, serde_json::to_string(&order.payload()).unwrap());
+        let noop = wallet.invalidate(order.nonce).unwrap();
+        assert_eq!(noop.nonce, NONCE);
+        assert_eq!(noop.expires_after, None);
+        assert_ne!(order.signature.r, noop.signature.r);
+        assert_eq!(wallet.sign(cancel_action(), NONCE).unwrap().nonce, NONCE + 1);
     }
 
     #[test]

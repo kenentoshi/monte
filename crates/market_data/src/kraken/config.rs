@@ -7,8 +7,8 @@ use crate::recorder_common::{
     AvroCodecChoice, env_var_any, market_data_root_env, parse_segment_duration_env, rest_client,
     run_seconds_env,
 };
-use monte_venues::kraken::{self, MarketDefinition};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use monte_venues::kraken::{self, MarketDefinition};
 use serde::Deserialize;
 use std::{env, path::PathBuf};
 use tokio::time::Duration;
@@ -28,6 +28,7 @@ const BOOK_DEPTHS: &[usize] = &[10, 25, 100, 500, 1000];
 
 #[derive(Clone)]
 pub(super) struct Config {
+    pub(super) futures: bool,
     pub(super) ws_url: String,
     pub(super) data_dir: PathBuf,
     pub(super) run_seconds: Option<Duration>,
@@ -41,33 +42,63 @@ impl Config {
     /// The recorder's settings, with the definition of every pair its
     /// recorded instruments file lists, looked up on `AssetPairs`. The config
     /// watcher re-runs this whenever that file changes.
+    #[cfg(test)]
     pub(super) async fn from_env() -> Result<Self> {
+        Self::load(false).await
+    }
+    pub(super) async fn load(futures: bool) -> Result<Self> {
         crate::avro_files::require_segment_spool()?;
         let pairs = recorded_pairs()?;
-        let ws_url =
-            env_var_any(&["KRAKEN_WS_URL", "WS_URL"]).unwrap_or_else(|| DEFAULT_WS_URL.to_string());
+        let ws_url = if futures {
+            env_var_any(&["KRAKEN_FUTURES_WS_URL"])
+                .unwrap_or_else(|| "wss://uws.kraken.com/v2/public".into())
+        } else {
+            env_var_any(&["KRAKEN_WS_URL", "WS_URL"]).unwrap_or_else(|| DEFAULT_WS_URL.to_string())
+        };
         let rest_url = env_var_any(&["KRAKEN_REST_URL"])
             .unwrap_or_else(|| kraken::DEFAULT_REST_URL.to_string());
         let market_data_root = market_data_root_env();
         let run_seconds = run_seconds_env()?;
-        let book_depth = env::var("KRAKEN_BOOK_DEPTH")
-            .ok()
-            .map(|value| value.parse::<usize>().context("invalid KRAKEN_BOOK_DEPTH"))
-            .transpose()?
-            .unwrap_or(DEFAULT_BOOK_DEPTH);
+        let book_depth = env::var(if futures {
+            "KRAKEN_FUTURES_BOOK_DEPTH"
+        } else {
+            "KRAKEN_BOOK_DEPTH"
+        })
+        .ok()
+        .map(|value| value.parse::<usize>().context("invalid KRAKEN_BOOK_DEPTH"))
+        .transpose()?
+        .unwrap_or(if futures { 1000 } else { DEFAULT_BOOK_DEPTH });
         if !BOOK_DEPTHS.contains(&book_depth) {
             bail!("Kraken book depth {book_depth} is not one of {BOOK_DEPTHS:?}");
         }
         let http = rest_client("the Kraken REST client")?;
-        let markets = kraken::fetch_definitions(&http, &rest_url, &pairs)
-            .await
-            .map_err(|error| anyhow!(error))
-            .context("failed to resolve the recorded Kraken pairs")?
+        let definitions = if futures {
+            use monte_venues::kraken_futures::{Instruments, REST};
+            let url = env_var_any(&["KRAKEN_FUTURES_REST_URL"]).unwrap_or_else(|| REST.into());
+            let products: Instruments = http
+                .get(format!("{url}/instruments"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            pairs
+                .iter()
+                .map(|id| products.resolve(id).map_err(anyhow::Error::msg))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            kraken::fetch_definitions(&http, &rest_url, &pairs)
+                .await
+                .map_err(|error| anyhow!(error))
+                .context("failed to resolve the recorded Kraken pairs")?
+        };
+        let markets = definitions
             .into_iter()
             .map(MarketConfig::new)
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             ws_url,
+            futures,
             data_dir: market_data_root.join(KRAKEN_DATA_DIR_NAME),
             run_seconds,
             segment_duration: parse_segment_duration_env()?,
@@ -102,6 +133,7 @@ fn recorded_pairs() -> Result<Vec<String>> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MarketConfig {
+    pub(super) futures: bool,
     /// Kraken's websocket v2 symbol, `USDC/USD`.
     pub(super) pair: String,
     /// The symbol in the instrument id, `USDCUSD`.
@@ -119,6 +151,7 @@ pub(super) struct MarketConfig {
 impl MarketConfig {
     pub(super) fn new(definition: MarketDefinition) -> Result<Self> {
         Ok(Self {
+            futures: definition.kind == "perp",
             pair: definition.pair.clone(),
             symbol: definition.symbol().to_owned(),
             precision: Precision::new(definition.price_precision, definition.qty_precision)?,
@@ -128,7 +161,7 @@ impl MarketConfig {
     }
 
     pub(super) fn instrument(&self) -> String {
-        format!("KRAKEN.{}", self.symbol)
+        format!("{}.{}", kraken::VENUE, self.symbol)
     }
 
     /// The archive directory for the pair: its symbol with `-` for `/`,

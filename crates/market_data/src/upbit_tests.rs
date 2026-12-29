@@ -401,10 +401,10 @@ fn the_recorded_instruments_file_lists_markets_once() {
 fn reloading_config_does_not_reclaim_the_archive() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     with_recorder_env(&runtime, "upbit_reload_lock", &["KRW-BTC"], &[], |_| {
-        let config = runtime.block_on(Config::from_env()).unwrap();
-        crate::archive_lock::claim(&config.data_dir).unwrap();
-        // Simulates what the config watcher calls while the recorder holds the lock.
-        let reloaded = runtime.block_on(Config::from_env()).unwrap();
+        let (_, reloaded) = crate::test_env::startup_and_reload(
+            || runtime.block_on(Config::from_env()),
+            |config| &config.data_dir,
+        );
         assert_eq!(reloaded.markets.len(), 1);
     });
 }
@@ -416,9 +416,6 @@ fn reloading_config_does_not_reclaim_the_archive() {
 #[test]
 fn binary_frames_and_lookback_filter_work_as_specified() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let now = now_ms();
-    let stale_ms = now - 120_000; // 2 minutes ago, beyond 5s lookback.
-    let fresh_ms = now;
 
     // Spin up a minimal WS server that reads the subscribe frame and sends
     // Binary frames (matching Upbit's production framing), then closes.
@@ -438,6 +435,10 @@ fn binary_frames_and_lookback_filter_work_as_specified() {
             assert_eq!(sub_json[2]["is_only_realtime"], true);
             assert_eq!(sub_json[3]["format"], "SIMPLE");
 
+            // Timestamp after subscription so waiting for the test environment
+            // cannot age the fresh trade past the five-second lookback.
+            let fresh_ms = now_ms();
+            let stale_ms = fresh_ms - 120_000;
             let frames = vec![
                 // Old orderbook snapshot with asymmetric padding (2 bids, 1 ask).
                 json!({

@@ -61,7 +61,13 @@ pub fn decode_aggregate(data: &[u8]) -> Result<(u64, Vec<Vec<u8>>), EvmError> {
     let heads_start = array_offset
         .checked_add(32)
         .ok_or_else(|| EvmError::new("multicall returnData offset overflow"))?;
+    if count > data.len().saturating_sub(heads_start) / 32 {
+        return Err(EvmError::new("multicall returnData length exceeds payload"));
+    }
 
+    // ABI tails follow the offset table in order. Reject aliases before
+    // copying so total decoded bytes cannot exceed the response size.
+    let mut tail_start = heads_start + count * 32;
     let mut results = Vec::with_capacity(count);
     for idx in 0..count {
         let head_pos = heads_start
@@ -71,6 +77,9 @@ pub fn decode_aggregate(data: &[u8]) -> Result<(u64, Vec<Vec<u8>>), EvmError> {
         let elem_start = heads_start
             .checked_add(rel_offset)
             .ok_or_else(|| EvmError::new("multicall element start overflow"))?;
+        if elem_start < tail_start || !rel_offset.is_multiple_of(32) {
+            return Err(EvmError::new("invalid multicall returnData tail offset"));
+        }
         let elem_len = read_word_usize(data, elem_start, "multicall element length")?;
         let bytes_start = elem_start
             .checked_add(32)
@@ -81,6 +90,7 @@ pub fn decode_aggregate(data: &[u8]) -> Result<(u64, Vec<Vec<u8>>), EvmError> {
         let slice = data
             .get(bytes_start..bytes_end)
             .ok_or_else(|| EvmError::new("multicall returnData truncated"))?;
+        tail_start = bytes_end;
         results.push(slice.to_vec());
     }
     Ok((block_number, results))
@@ -194,5 +204,23 @@ mod tests {
 
         assert!(decode_aggregate(&raw[..16]).is_err());
         assert!(decode_aggregate(&raw[..raw.len() - 4]).is_err());
+    }
+
+    #[test]
+    fn decode_aggregate_rejects_aliased_tails_and_heads() {
+        let mut raw = encode_aggregate_return(1, &[&[1; 64], &[2; 64]]);
+        raw.copy_within(96..128, 128);
+        assert!(decode_aggregate(&raw).is_err());
+        raw[96..128].fill(0);
+        assert!(decode_aggregate(&raw).is_err());
+    }
+
+    #[test]
+    fn decode_aggregate_rejects_oversized_count_without_panicking() {
+        let mut raw = [0u8; 96];
+        raw[31] = 1; // blockNumber = 1
+        raw[63] = 64; // returnData offset = 64
+        raw[88..96].copy_from_slice(&(1u64 << 60).to_be_bytes());
+        assert!(decode_aggregate(&raw).is_err());
     }
 }

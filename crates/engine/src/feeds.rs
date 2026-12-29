@@ -26,8 +26,8 @@ impl FeedIndex {
 #[derive(Debug, PartialEq)]
 struct FeedSlot {
     feed: Feed,
-    /// Marked by the live runtime when the feed's data arrives too old to
-    /// price against. Replay never marks it.
+    /// Marked when the feed's data arrives too old to price against (live
+    /// only) or the feed goes silent (live and strategy simulation).
     stale: bool,
     /// Marked by the live runtime when the feed lost messages on the way
     /// here. Replay reads whole segments and never marks it.
@@ -109,8 +109,17 @@ impl Feeds {
     /// Whether the feed can be priced against; see
     /// `MarketDataEngine::feed_is_valid`.
     pub fn is_valid_at(&self, index: FeedIndex) -> bool {
+        self.is_valid_for_at(index, self.at(index).seed_on_scalar())
+    }
+
+    /// [`Self::is_valid_at`] with the reader's own `seed_on_scalar`; see
+    /// [`Feed::is_valid_for`].
+    pub fn is_valid_for_at(&self, index: FeedIndex, seed_on_scalar: bool) -> bool {
         let slot = self.slot(index);
-        !slot.stale && !slot.gapped && slot.feed.is_valid() && !slot.feed.is_crossed()
+        !slot.stale
+            && !slot.gapped
+            && slot.feed.is_valid_for(seed_on_scalar)
+            && !slot.feed.is_crossed()
     }
 
     pub fn is_stale_at(&self, index: FeedIndex) -> bool {

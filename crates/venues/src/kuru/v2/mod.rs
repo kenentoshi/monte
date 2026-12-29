@@ -622,6 +622,7 @@ pub(super) fn packed_transaction(
         },
         pending,
         kuru2_intent: Some((intent, client_order_id)),
+        relay_fees: Default::default(),
     }))
 }
 
@@ -668,6 +669,7 @@ pub(super) fn ioc_transaction(
             Kuru2Leg::Ioc,
         ),
         kuru2_intent: Some((intent, client_order_id)),
+        relay_fees: Default::default(),
     })
 }
 

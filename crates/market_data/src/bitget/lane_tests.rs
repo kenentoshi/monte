@@ -575,7 +575,7 @@ fn bitget_trade_batch_keeps_every_fill() {
         frames([batch]).remove(0)
     };
     let sbe_batch = |ids: std::ops::RangeInclusive<u64>| {
-        let fills: Vec<_> = ids.rev().map(|id| (us, id, 50_001, 1, 0)).collect();
+        let fills: Vec<_> = ids.rev().map(|id| (us, id, 50_001, 1, 0, false)).collect();
         Message::Binary(encode_public_trade(us, -1, -1, &fills, "BTCUSDT").into())
     };
     let batches = vec![

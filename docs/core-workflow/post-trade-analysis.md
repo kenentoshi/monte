@@ -22,10 +22,13 @@ Key rules:
   response and the new order's accept or reject.
 - **Fill edge is positive when the fill beat fair value,** with the same sign
   convention as order-generation edge.
-- **Simulation writes fills to their own `fills.csv`;** live writes them as
-  `fill` rows in `responses.csv`, and a JSONL log. A simulation writes each of
-  `actions.csv`, `responses.csv`, and `fills.csv` only when its output names
-  it.
+- **Fills have their own `fills.csv`,** in simulation and live, with the same
+  columns as `responses.csv`, which holds every other response. A live run
+  always writes both, plus `actions.csv` and a JSONL log; a simulation writes
+  each CSV only when its output names it.
+- **Subtract `fill_reversed` rows when adding up fills.** They are in
+  `responses.csv`, not `fills.csv`, so a total from `fills.csv` alone counts
+  trades the venue later cancelled. See [Reversed fills](#reversed-fills).
 
 Simulation outputs: [Build A Strategy](build-a-strategy.md#outputs). Order
 states: [Order Management](../concepts/order-management.md).
@@ -43,16 +46,34 @@ states: [Order Management](../concepts/order-management.md).
 | Run | Records |
 | --- | --- |
 | Strategy simulation | Whichever of `actions.csv`, `responses.csv`, and `fills.csv` the simulation output names; fills are in `fills.csv`, with the same columns as `responses.csv`. See [Build A Strategy](build-a-strategy.md#outputs). |
-| Live | Per run, `<session_id>-post_trade.jsonl`, `<session_id>-actions.csv`, and `<session_id>-responses.csv` in the output dir, `/data/post_trade/<strategy name>` unless `--output-dir` says otherwise. See [Output Files](../operations/live-strategies.md#output-files). |
+| Live | Per run, `<session_id>-post_trade.jsonl`, `<session_id>-actions.csv`, `<session_id>-responses.csv`, and `<session_id>-fills.csv` in the output dir, `/data/post_trade/<strategy name>` unless `--output-dir` says otherwise. See [Output Files](../operations/live-strategies.md#output-files). |
+
+A live `fills.csv` with only its header means nothing filled. If the file is
+missing, the run is from an older build that wrote fills as `fill` rows in
+`responses.csv`. To read runs of either age, use `fills.csv` if it exists and
+otherwise the `fill` rows in `responses.csv`.
+
+To follow every response in order, concatenate `responses.csv` and `fills.csv`,
+then sort:
+
+- **Live:** by `response_apply_ts`, when the Strategy applied each response. Do
+  not sort by `timestamp`: it mixes the venue's clock with the local one, so a
+  fill can appear to come before its own order's accept.
+- **Simulation:** by `timestamp`, since `response_apply_ts` is empty. When a row
+  in each file has the same `timestamp`, the files do not say which came first.
+
+`internal_order_id` names the same order in `actions.csv`, `responses.csv`, and
+`fills.csv`.
 
 ### Which file answers which question?
 
 | Question | Where to look |
 | --- | --- |
 | Why did the strategy submit, modify, or cancel an order (and what fair value / BBO (best bid and offer) / position did it see)? | `actions.csv` |
-| Why was an order rejected, or did a cancel race with a fill? | `responses.csv` |
-| What fills occurred, at what price/fee, and how much edge did they capture? | `fills.csv` (simulation) or `fill` rows in `responses.csv` (live) |
-| Where is live tick-to-trade latency spent (recorder → NATS → decision → send → venue)? | Hop timestamps in `actions.csv` and `responses.csv` ([Latency Timestamps](#latency-timestamps)) |
+| Why was an order rejected? | `responses.csv` |
+| Did a cancel race with a fill? | The `cancel_rejected` row in `responses.csv` and the order's rows in `fills.csv`, joined on `internal_order_id` |
+| What fills occurred, at what price/fee, and how much edge did they capture? | `fills.csv`, less any `fill_reversed` rows in `responses.csv` ([Reversed fills](#reversed-fills)) |
+| Where is live tick-to-trade latency spent (recorder → NATS → decision → send → venue)? | Hop timestamps in `actions.csv`, `responses.csv`, and `fills.csv` ([Latency Timestamps](#latency-timestamps)) |
 | Full human-readable history of mode changes, rejects, and errors (live) | `<session_id>-strategy_log.jsonl` ([Strategy Log File](../operations/live-strategies.md#strategy-log-file)) |
 
 ## Action Data
@@ -77,6 +98,9 @@ Each action record includes:
   run never reuses, so a CSV row joins a JSONL record on that last field.
 - Side, price, quantity, order type, and time-in-force (how long an order stays
   active, such as GTC or IOC).
+- `post_only` is `true` for a post-only (ALO) request and `false` otherwise.
+  A modify records the new order’s flag. A cancel copies the live order’s flag
+  when available, otherwise the CSV field is empty and JSONL has `null`.
 - Instrument position at action time (`position_instr`).
 - Value and `is_valid` of the Actor's fair-value Signal.
 - Best bid, best bid quantity, best ask, and best ask quantity, when available.
@@ -108,8 +132,9 @@ Each response row includes:
   [Latency Timestamps](#latency-timestamps)). In simulation it is when the
   Strategy receives the response.
 - Response type: `accepted`, `rejected`, `cancel_accepted`, `cancel_rejected`,
-  `expired`, or `fill`. A modify is answered by the old order's cancel response
-  and the new order's accept or reject.
+  `expired`, `fill`, or `fill_reversed`. `fill` rows are in `fills.csv` and the
+  rest in `responses.csv`. A modify is answered by the old order's cancel
+  response and the new order's accept or reject.
 - `response_detail` reason for rejects, when available.
 - Strategy, Actor, internal order, venue order, and transaction identifiers.
 - Instrument, side, price, quantity, and remaining quantity, when known from
@@ -117,6 +142,18 @@ Each response row includes:
 - Fair value and best bid/offer at response time, when available.
 - Live only: when the venue's answer was observed and applied; see
   [Latency Timestamps](#latency-timestamps).
+
+### Reversed fills
+
+A venue can cancel a trade after reporting it as a fill; today only live
+HelloTrade does. The `fill` row stays in `fills.csv`, and a `fill_reversed` row
+in `responses.csv` names it by `fill_id`.
+
+Anyone totalling fills has to subtract these. For example, if `fills.csv` has
+buys of 2 and 3 and `responses.csv` has a `fill_reversed` row for the buy of 3,
+the run bought 2, not 5. Drop each fill whose `fill_id` has a `fill_reversed`
+row for the same `internal_order_id`, or subtract the reversal's `quantity` and
+`fee_quote`.
 
 ## Fill Data
 
@@ -153,11 +190,28 @@ them:
   test whether your fills made money once the market moved, or whether faster
   traders picked off stale resting orders (**adverse selection**).
 
-Every markout in this repo uses the same canonical **markout mark**: the
-instrument's `Microprice` with `exclude_own_orders: true` (not midpoint, which
-reads a fill on the thin side of an imbalanced book as an instant loss before
-the market moves, and not the strategy's `pnl_mark_signal`). See
-[LiveViewer Markouts](live-viewer/README.md#markouts) for live horizons and
+Markouts use the same mark as the strategy's PnL. By default that is the
+traded instrument's `Microprice` with `exclude_own_orders: true`; a strategy
+that sets `pnl_mark_signal` is marked to that Signal instead. This holds live
+and in simulation.
+
+The mark changes what a markout tells you, so only compare markouts that use
+the same one:
+
+- **The default `Microprice`** weights the best bid and ask by size, so it
+  leans toward the thinner side, the one more likely to be traded through.
+- **A midpoint of the traded book** reads a fill on the thin side of an
+  imbalanced book as an instant loss, before the market moves.
+- **A price on another venue** is useful when that venue leads, but adds the
+  gap between the two venues. If the traded venue sits 5 bps (0.05%) below the
+  reference, every buy looks 5 bps better and every sell 5 bps worse.
+- **The Actor's own fair value** lets the model grade itself. Avoid it.
+
+In strategy simulations, pass `include_markouts=True` to `StrategySimulation` or
+`StrategySimulationBatch` to compute these horizons directly in `summary.json`,
+which names the mark in `instr_stats.<instrument>.pnl_mark_signal`
+(see [Fill markouts in simulations](build-a-strategy.md#fill-markouts-in-simulations)).
+See [LiveViewer Markouts](live-viewer/README.md#markouts) for live horizons and
 [Trading & Market-Making Primer](../trading-primer.md) for worked examples.
 
 ## Latency Timestamps
@@ -177,9 +231,9 @@ epoch, and live and shadow-live runs fill them; simulation leaves them empty.
 | 7 | The send to the venue starts | `send_start_ts` | Venue sender |
 | 8 | The send returns | `send_done_ts` | Venue sender |
 | 9 | Receipt polling starts | `receipt_poll_start_ts` | Venue receipt poller |
-| 10 | The venue's answer is observed | `answer_observed_ts` in `responses.csv` | Venue client or worker |
-| 11 | The venue's own time for the answer: the time in its message off chain, the block's on chain (whole seconds); empty where it gave none | `venue_ts` in `responses.csv` | Venue or chain |
-| 12 | Strategy applies the answer | `response_apply_ts` in `responses.csv` | Strategy |
+| 10 | The venue's answer is observed | `answer_observed_ts` in `responses.csv` and `fills.csv` | Venue client or worker |
+| 11 | The venue's own time for the answer: the time in its message off chain, the block's on chain (whole seconds); empty where it gave none | `venue_ts` in `responses.csv` and `fills.csv` | Venue or chain |
+| 12 | Strategy applies the answer | `response_apply_ts` in `responses.csv` and `fills.csv` | Strategy |
 
 Columns 4 to 9 are in `actions.csv`. Where #1 to #3 come from is in
 [Timestamps](../concepts/timestamps.md) and
@@ -211,13 +265,17 @@ Columns 4 to 9 are in `actions.csv`. Where #1 to #3 come from is in
 | Bitget | The frame's write to the private websocket (`place-order`, `cancel-order`, `batch-cancel`) | #10: when the `bitget-oe` worker had the answer (a `trade` or `error` reply, an `order` or `fill` push, or a watchdog or recovery REST read). #11: the reply's `ts` (`cTime` on a `gtc` acceptance), an `order` push's `updatedTime` / `createdTime`, or a fill's `execTime`; none for local refusals |
 | Bybit | The frame's write to the Trade WS (or the REST `cancel-all` request on shutdown) | #10: when the venue worker had the answer (a Trade WS reply or Private WS `order` / `execution` message). #11: an `order` update's `updatedTime` (or `createdTime`), an `execution`'s `execTime`, or a Trade WS reply's `header.Timenow` |
 | Coinbase | `POST /api/v3/brokerage/orders` or `batch_cancel` start, after JWT signing, and the HTTP response | #10: when the venue worker had the answer (REST reply or `user` WebSocket order update). #11: the `user` WebSocket message `timestamp`, or `last_fill_time` when recovery settles a filled order over REST; none for a REST submit/cancel reply or an unfilled recovery settlement |
+| EdgeX | Signed HTTP request through response | Worker observation time, with venue `updatedTime` on order status and `createdTime` on fills |
 | Extended | `POST /api/v1/user/order`, `DELETE /api/v1/user/order`, or `massCancel` start, once signed, and the HTTP response; a replace (`cancelId`) is timed under its new order | #10: when the `extended-oe` worker had the answer (REST reply or account WebSocket `ORDER` / `TRADE`). #11: an `ORDER` update's `updatedTime` or a `TRADE`'s `createdTime`; none for a REST refusal or local check |
 | Hyperliquid | The post's write to the websocket, once signed; a replace is timed under its new order | #10: when the venue worker had the answer (a post reply, order update, or fill). #11: a fill's `time` or an order update's `statusTimestamp`; none for a post reply. See [Hyperliquid timestamps](../venues/order-entry/hyperliquid.md#timestamps) |
 | Kraken | The `add_order` or `cancel_order` frame's write to the websocket | #10: when the venue worker had the answer (a reply, `executions` update, or REST recovery result). #11: `time_in` on WS replies, `timestamp` on `executions` updates, and `time` / `closetm` on REST recovery (`TradesHistory` / `QueryOrders`); none for local refusals |
+| Kraken Futures | Unified socket write of `add_order` or `cancel_order` | #10 when the worker receives the answer. #11 reply `time_in` or execution `timestamp` |
 | Lighter | The batch's `sendTx` or `sendTxBatch` start, once signed, and the API server's reply; a request waiting behind the batch in flight starts with the next | #10: when the venue worker had the answer (an order update, trade, or transaction outcome). #11: an order update's `transaction_time` or a trade's `timestamp`; none for a refused transaction |
 | OKX | The batch's write to the private websocket (`batch-orders`, `batch-amend-orders`, `batch-cancel-orders`); a replace is timed under its new order | #10: when the `okx-oe` worker had the answer (a reply or `orders` channel push). #11: the reply's `ts` / `outTime`, a fill's `fillTime`, or an `orders` push's `cTime` / `uTime`; none for local refusals |
 | Polymarket | `POST /order`, `DELETE /order`, or `DELETE /cancel-market-orders` start, once EIP-712 signed, and the HTTP response | #10: when the `polymarket-oe` worker had the answer (REST reply or User WebSocket `order` / `trade`). #11: `trade.match_time_micro` (falling back to `matchtime` / `timestamp`) or `order.timestamp`; none for REST replies or local checks |
+| Ondo Perps | Signed REST dispatch only. Socket write completion unavailable | Worker receipt of REST body or private frame. Venue creation, cancellation or fill time in ns when available. |
 | QFEX | Trade WS `add_order`, `modify_order`, or `cancel_order` write start and completion | #10: when the `qfex-oe` worker received the `order_response`, `fill_response`, or `err` frame. #11: `order_response.update_time` or `fill_response.timestamp` (Unix s → ns); none for local refusals or `err` frames |
+| Phoenix | The transaction's `sendTransaction` start, after the blockhash fetch and signing, and the node's reply (none after a transport error); a cancel waiting for its order's row starts when it goes out | #10: when the `phoenix-oe` worker had the answer (a `traderState` row or trade, a confirmed signature status, or the node's refusal). #11: a fill's `tradeHistory` `timestamp` (Unix s → ns, so whole seconds); none for acks, cancels, expiries, a fill read only from an order row's size, or local refusals |
 | Kalshi | REST `POST .../orders`, `POST .../amend`, or `DELETE .../orders/{id}` write start (after signing) and HTTP reply | #10: when the `kalshi-oe` worker received the REST response or User WS `fill` / `user_orders` frame. #11: `ts_ms` / `ts` on fills and `last_updated_ts_ms` / `created_ts_ms` on `user_order` updates when reported; none for local refusals |
 | Travix | `POST /api/v1/order` or `DELETE /api/v1/order/{id}` start and HTTP response | #10: when the `travix-oe` worker had the answer (REST reply, `v1_orders` update, or `GET /api/v1/order/trades` reconciliation). #11: trade `created_at` or `v1_orders` `updated_at`; none for local refusals or REST error replies |
 

@@ -33,6 +33,7 @@ Running a strategy (onboarding, config, env vars):
 - [Failures](#failures)
 - [Lost Replies](#lost-replies)
 - [Shutdown Sweep](#shutdown-sweep)
+- [Optional Maker Fees](#optional-maker-fees)
 - [Configuration](#configuration)
 - [Code Map](#code-map)
 
@@ -89,7 +90,8 @@ Running a strategy (onboarding, config, env vars):
     intent reverts with `StaleAuthorizationEpoch` stops and must restart.
 - The venue locks the account and every trading key at startup, so two
   strategies cannot share either.
-- `kuru2_onboard` grants a key and installs its delegation in one Relay
+- `kuru2_onboard` verifies the external owner signature on a time-limited
+  TRADE grant, grants a key and installs its delegation in one Relay
   message, on a socket for the account the grant is for. The key cannot
   trade the account yet, so it logs in wallet-only (no `uid`).
 
@@ -298,9 +300,14 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
     mainnet receipts). The worker finds the log with the intent's nonce and
     `clientOrderId` in the 300 blocks up to that block and polls that
     transaction's receipt, which answers the call as usual.
+- A read that fails in transit (no connection, a timeout, or HTTP 5xx or 429)
+  is repeated every 0.5 s within the same 10 s. Repeating a read is safe,
+  since it sends no order. Startup and the shutdown sweep repeat failed reads
+  of the finalized block the same way.
 - If none of that settles it (no finalized block past the deadline within
-  10 s, a used nonce with no such log, or a failed read), it is fatal, as
-  before, and the [shutdown sweep](#shutdown-sweep) cleans up.
+  10 s, a used nonce with no such log, a read the node refuses, or one that
+  still fails after 10 s), it is fatal, as before, and the
+  [shutdown sweep](#shutdown-sweep) cleans up.
 - The key sends nothing else meanwhile, so its next intent cannot land
   first. That is usually about 12 s. On a lagging or slow node it can reach
   about 22 s plus the reads, each capped at 5 s.
@@ -323,7 +330,9 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
      block until one is stamped strictly after that deadline (up to 10 s
      more), as in [Lost Replies](#lost-replies). After that block, no intent
      of this run can still land.
-  3. Read every slot pinned to that finalized block, cancel every occupied
+  3. Read the authorization epoch again, since a grant or revocation may be
+     what stopped the run.
+  4. Read every slot pinned to that finalized block, cancel every occupied
      slot with the first key, and read the slots again pinned to the cancel's
      receipt block, as startup does (up to three rounds). Logs read `resting
      at shutdown`. A cancel Relay's wrapper caught fails the sweep (and
@@ -335,6 +344,34 @@ Each key has its own nonce sequence, so N keys allow N calls in flight.
 - A process killed without a graceful shutdown skips the sweep; the next
   startup's cancels are the backstop, as before.
 - Direct order entry has no sweep.
+
+## Optional Maker Fees
+
+For an account with a Relay maker grant, use a nonblocking callback to read
+the strategy's current fees. This keeps Kuru-specific fees out of Monte's
+generic execution interface.
+
+```rust
+use monte_venues::kuru::KuruRelayFees;
+use std::num::NonZeroU128;
+
+let client = client.with_relay_fee_provider(|_cancels, _submits| KuruRelayFees {
+    prio_fee_wei: NonZeroU128::new(45_000_000_000),
+    fastlane_bid_wei: NonZeroU128::new(50_000_000_000_000_000),
+});
+```
+
+For dynamic fees, the callback can read from a shared struct. Update it on
+the strategy thread so another thread can't change fees between decision
+and submission. Monte reads fees synchronously before queuing each cancel-only
+or all-post-only packed call. Retries reuse those fees.
+
+IOC, taking-capable calls, onboarding and the shutdown sweep skip the callback.
+The optional fields are positive decimal strings at the top level of the
+WebSocket request, not part of the signed payload. Relay checks both supplied
+values against its limits, then uses `prioFeeWei` on ordinary routes or
+`fastlaneBidWei` on FastLane routes. Omit either with `None` to keep its
+default. Without a callback, the request is unchanged.
 
 ## Configuration
 

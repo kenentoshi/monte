@@ -8,6 +8,7 @@
 //!   the signal invalid. Defaults to `true`.
 //! - `max_depth_bps`: optional non-negative limit, in basis points from the
 //!   best level on the walked side. Omitted walks the whole displayed book.
+//! - `exclude_own_orders`: see `book_price`.
 //!
 //! Behavior:
 //! - Subscribes to book updates for `instrument`.
@@ -27,11 +28,11 @@
 
 use monte_config::SignalConfig;
 use monte_core::Side;
-use monte_feed::Feed;
 
 use super::book_price::{BookPriceSignal, BookSidePricer, book_price_metric};
+use crate::book_pricing::{BookPricingCache, PricedBook};
 use crate::{
-    BuildError, Signal, SignalContext, optional_bool_param, optional_f64_param, required_f64_param,
+    BookReach, BuildError, Signal, optional_bool_param, optional_f64_param, required_f64_param,
 };
 
 #[derive(Clone, Debug)]
@@ -42,14 +43,23 @@ struct SizePricer {
 }
 
 impl BookSidePricer for SizePricer {
-    fn price(&self, ctx: &SignalContext, feed: &Feed, side: Side) -> Option<f64> {
-        ctx.price_for_size(
-            feed,
+    fn price(
+        &self,
+        cache: &mut BookPricingCache,
+        book: &impl PricedBook,
+        side: Side,
+    ) -> Option<f64> {
+        cache.price_for_size(
+            book,
             side,
             self.target_qty,
             self.invalid_if_out_of_size,
             self.max_depth_bps,
         )
+    }
+
+    fn reach(&self) -> BookReach {
+        BookReach::bps(self.max_depth_bps)
     }
 }
 
@@ -245,55 +255,34 @@ mod tests {
     }
 
     #[test]
-    fn price_for_size_rejects_unknown_metric() {
-        let error = SignalGraph::from_configs(
-            &[signal_config(
-                "PriceForSize:depth",
-                "PriceForSize",
-                vec![
-                    ("instrument", Value::String("EX.A".to_owned())),
-                    ("target_qty", Value::from(7)),
-                    ("metric", Value::String("mid".to_owned())),
-                ],
-            )],
-            &SignalRegistry::with_builtins(),
-        )
-        .unwrap_err();
+    fn price_for_size_rejects_invalid_parameters() {
+        for (field, value, message) in [
+            ("metric", "mid", "must be 'bid', 'ask', or 'mean'"),
+            ("invalid_if_out_of_size", "false", "must be a boolean"),
+        ] {
+            let error = SignalGraph::from_configs(
+                &[signal_config(
+                    "PriceForSize:depth",
+                    "PriceForSize",
+                    vec![
+                        ("instrument", Value::from("EX.A")),
+                        ("target_qty", Value::from(7)),
+                        (field, Value::from(value)),
+                    ],
+                )],
+                &SignalRegistry::with_builtins(),
+            )
+            .unwrap_err();
 
-        assert_eq!(
-            error,
-            BuildError::InvalidField {
-                signal: Some(SignalId::from("PriceForSize:depth")),
-                field: "metric".to_owned(),
-                message: "must be 'bid', 'ask', or 'mean'".to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn price_for_size_rejects_non_bool_out_of_size_param() {
-        let error = SignalGraph::from_configs(
-            &[signal_config(
-                "PriceForSize:depth",
-                "PriceForSize",
-                vec![
-                    ("instrument", Value::String("EX.A".to_owned())),
-                    ("target_qty", Value::from(7)),
-                    ("invalid_if_out_of_size", Value::String("false".to_owned())),
-                ],
-            )],
-            &SignalRegistry::with_builtins(),
-        )
-        .unwrap_err();
-
-        assert_eq!(
-            error,
-            BuildError::InvalidField {
-                signal: Some(SignalId::from("PriceForSize:depth")),
-                field: "invalid_if_out_of_size".to_owned(),
-                message: "must be a boolean".to_owned(),
-            }
-        );
+            assert_eq!(
+                error,
+                BuildError::InvalidField {
+                    signal: Some(SignalId::from("PriceForSize:depth")),
+                    field: field.to_owned(),
+                    message: message.to_owned(),
+                }
+            );
+        }
     }
 
     #[test]

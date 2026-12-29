@@ -47,7 +47,7 @@ and OKX, and one per Databento `(dataset, schema)` subscription).
 
 | Kind | Venues | Writer | Can re-fetch the past |
 | --- | --- | --- | --- |
-| Websocket, level-based | Binance, Bitget, Bybit, CDC, Coinbase, Gate, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit | `RotatingAvroWriter` | No: a stopped recorder leaves a gap |
+| Websocket, level-based | Binance, Bitget, Bybit, CDC, Coinbase, Gate, Gum, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit | `RotatingAvroWriter` | No: a stopped recorder leaves a gap |
 | Websocket, level-based | HelloTrade | Its own archive writer | No |
 | Market-data API | Databento | `RotatingAvroWriter`; `databento_backfill` for history | Yes, through the historical API |
 | Market-data API, quotes only | [Pyth Pro](../venues/market-data/pyth.md) | `RotatingAvroWriter`; `pyth_backfill` for history | Yes, through the REST history API |
@@ -149,7 +149,7 @@ book.
 - **Binance (diff stream), Bitget, Bybit, CDC, Gate, Kraken, KuCoin, and
   Polymarket** recorders keep the book and write an image of it every minute
   into the event stream.
-- **Hyperliquid, non-MBO Databento (`MBP-1`, `CMBP-1`, `MBP-10`), HelloTrade,
+- **Gum, Hyperliquid, non-MBO Databento (`MBP-1`, `CMBP-1`, `MBP-10`), HelloTrade,
   PENDLELOB, QFEX, and Upbit** receive a full book snapshot on every book
   message, so every message is an image.
 - **Pyth Pro** sends one quote (best bid and ask) per feed per channel tick;
@@ -183,7 +183,13 @@ stop recorders with SIGINT and allow 60 seconds before killing them.
 
 ## Connections
 
-For live-only feeds, the recorder must exit with an error if any required
+For live-only feeds, a dropped connection can lose trades. Recorders that
+[reconnect in process](../operations/recorder-setup/README.md#reconnects)
+keep the segment open and publish and archive empty book snapshots at
+disconnect. Look for these markers when checking a segment for gaps.
+A new image restores the book. Trades lost during the gap stay missing.
+
+Other live-only recorders must exit with an error if any required
 WebSocket ends, sends a Close frame, or exceeds its silence deadline. Finalize
 the open segments so the gap is visible in their names. The service manager
 restarts the recorder.
@@ -227,6 +233,28 @@ consumers are in [Live Deployment Design](live-deployment-design.md).
   the envelope is published, so waking the writer thread never delays it.
   In the recorder latency benchmarks this added about 3 us to receive to
   publish at the median and lowered the p99.
+- Bitget, Crypto.com and Extended keep trades in exchange order. Avro marks
+  the first retained trade of each message with `batchStart`. NATS puts a
+  `RowBoundary` before each batch, including the first, and carries the
+  execution time in `trade_ts_ns`. For example, two Bitget messages with
+  trade IDs `12, 11` and `15, 14` reach the Engine as `11, 12, 14, 15` in
+  one packet when they share a socket read. Both parsers leave unmarked
+  trades in their existing order because older recorders ordered them.
+  Upgrade live and replay consumers before deploying these recorders.
+  Older consumers would apply the raw trades in exchange order.
+- To identify the exchange message behind a book change, inspect the
+  optional `source.book_rows` list in a NATS envelope. Each entry gives a
+  zero-based `update_index` and an `update_count` in the wire `updates`
+  array, counting boundary markers when locating the start. It carries the
+  row's `source_sequence` even when a later event sets the envelope's sequence.
+  OKX and Bitget also report `source_channel` and, when supplied,
+  `previous_final_update_id`. Gate and KuCoin provide `first_update_id` when
+  supplied. The corresponding Avro fields are `sourceChannel`,
+  `previousFinalUpdateId` and `firstUpdateId`. [Bitget](../venues/market-data/bitget.md)
+  keeps each depth message, including repeats. Its `book_mode` (Avro
+  `bookMode`) distinguishes these rows from older merged changes. A channel
+  name alone on an older recording only identifies the message that
+  triggered the merged change. Older recordings can lack these fields.
 - Each archive row records the `publisher_sequence` of the envelope that
   carried it, so the rows of one envelope share it.
 - Each envelope carries a `publisher_sequence` per instrument. A consumer
@@ -253,6 +281,9 @@ These apply to every on-chain recorder run with `END_BLOCK`:
   any 5xx, transport faults), backing off from 250 ms to 32 s over nine
   attempts. A 4xx or JSON-RPC error, such as `block range too large`, is not
   retried. `BATCH_BLOCKS` (default 100) sets the `eth_getLogs` span.
+  A recorder built with `--features mip16-backfill` reads a bounded backfill's
+  logs and headers through MIP-16 (`eth_queryLogs`, `eth_queryBlocks`) instead,
+  where the server sizes the pages and `BATCH_BLOCKS` does not apply.
 - A failed publish can leave a hidden `.partial` file. Inspect it before
   removing it and retrying.
 

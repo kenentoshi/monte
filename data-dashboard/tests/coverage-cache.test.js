@@ -80,3 +80,28 @@ test('daily squares include empty dates and union overlapping streams with clipp
   assert.deepEqual(midnight.daily_dates,['2026-06-22']);
   assert.deepEqual(midnight.exchanges[0].instruments[0].daily_coverage,[50]);
 });
+
+test('the family filter groups namespaced and pool instruments by their base asset', () => {
+  const {scanCatalogRows, summarizeCoverage} = require('../lib/coverage-core');
+  const rows=['HYPERLIQUID.XYZ.GOLDUSDCP','UNIV4.143.MONUSDC_500','KURU1.MONUSDC'].map(instrument_id=>({exchange:instrument_id.split('.')[0],instrument_id,segment_start_ns:0,segment_end_ns:10,stream:'events',object_key:instrument_id,byte_size:100}));
+  const coverage=scanCatalogRows({rows,sourceLabel:'test',startNs:0,endNs:10,generatedAtNs:0});
+  assert.equal(summarizeCoverage(coverage,['GOLD']).file_count,1);
+  assert.equal(summarizeCoverage(coverage,['MON']).file_count,2);
+});
+
+test('family filters group Pendle expiries and recognize native pool quotes', () => {
+  const { scanCatalogRows, summarizeCoverage } = require('../lib/coverage-core');
+  const rows = [
+    ['SLIPSTREAM', '99901.KNTQHYPE_200'],
+    ['PENDLE', '143.PT_SUSDE_28JAN2027_123456'],
+    ['PENDLELOB', '143.PT_SUSDE_25MAR2027_9BF15C'],
+    ['PENDLE', '143.YT_SUSDE_28JAN2027_123456'],
+  ].map(([exchange, venue_symbol]) => ({
+    exchange, venue_symbol, instrument_id: exchange + '.' + venue_symbol,
+    segment_start_ns: 0, segment_end_ns: 10, stream: 'events', object_key: venue_symbol, byte_size: 100,
+  }));
+  const coverage = scanCatalogRows({ rows, sourceLabel: 'test', startNs: 0, endNs: 10, generatedAtNs: 0 });
+  assert.equal(summarizeCoverage(coverage, ['KNTQ']).file_count, 1);
+  assert.equal(summarizeCoverage(coverage, ['PT-SUSDE']).file_count, 2);
+  assert.equal(summarizeCoverage(coverage, ['YT-SUSDE']).file_count, 1);
+});

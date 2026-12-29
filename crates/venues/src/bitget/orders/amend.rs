@@ -21,10 +21,11 @@
 
 use super::{
     BitgetOrders, Checked, Frame, InFlight, InFlightEntry, Now, Order, PUSH_TIMEOUT_MS,
-    SENT_TIMEOUT_MS, Tif, TradeLane, cancel_accepted, rejected,
+    SENT_TIMEOUT_MS, Tif, TradeLane, rejected,
 };
+use crate::recovery::live::Amend;
 use crate::worker::Stamp;
-use monte_core::{InternalOrderId, OrderType, Side, TimeInForce, VenueOrderId};
+use monte_core::{InternalOrderId, OrderType, Side, TimeInForce};
 use monte_execution::{
     ExecutionError, OrderEvent, RejectReason, ReplaceOrderRequest, Replacement, SubmitOrderRequest,
 };
@@ -209,7 +210,7 @@ impl Order {
 
     /// The strategy cancels `id`, one of the orders this stands for.
     pub(super) fn note_cancel(&mut self, id: &InternalOrderId) {
-        if *id == self.internal_order_id {
+        if id == self.live.id() {
             self.cancel_named_parent = false;
         } else if self.pending_child() == Some(id) {
             self.note_cancel_of_all();
@@ -224,17 +225,9 @@ impl Order {
         }
     }
 
-    /// The most Bitget can fill of it: either size, while a modify is open.
-    pub(super) fn fill_limit_steps(&self) -> u64 {
-        let target = self
-            .open_amend()
-            .map_or(0, |amend| amend.group.target_total_steps);
-        self.quantity_steps.max(target)
-    }
-
     /// The fills known of it, booked or not.
     fn known_steps(&self) -> u64 {
-        self.counted_steps().max(self.reported_steps)
+        self.counted_steps().max(self.live.reported())
     }
 }
 
@@ -259,7 +252,7 @@ impl BitgetOrders {
             && let Some(order) = self.orders.get_mut(&cloid)
         {
             // The manager holds the parent cancelling.
-            order.om_cancel_pending = true;
+            order.live.cancel();
             order.cancel_named_parent = false;
             if matches!(refusal, Refusal::CancelParent) {
                 self.requeue_cancel(&cloid, false);
@@ -281,11 +274,12 @@ impl BitgetOrders {
         let Some(order) = self.orders.get(&cloid) else {
             return not_live("Bitget order not found for modify");
         };
-        let filled = order.known_steps() >= order.quantity_steps;
-        if order.terminal || order.ending.is_some() || order.om_cancel_pending || filled {
+        let filled = order.known_steps() >= order.live.quantity();
+        let ended = order.live.complete() || order.live.ending();
+        if ended || order.wants_cancel() || filled {
             return Err(Refusal::ParentGone);
         }
-        if submit.instrument != self.instrument || submit.side != order.side {
+        if submit.instrument != self.instrument || submit.side != order.live.side() {
             return invalid("a modify keeps the contract and the side");
         }
         if self.by_internal.contains_key(&replacement.child) {
@@ -299,7 +293,7 @@ impl BitgetOrders {
         if order.reduce_only || submit.reduce_only {
             return invalid("a Bitget reduce-only order is not modified");
         }
-        if !order.accepted || order.om_pending_fill_ms.is_some() {
+        if !order.live.accepted() || order.om_pending_fill_ms.is_some() {
             return not_live("the Bitget order to modify is not resting");
         }
         if order.queued_amend.is_some() || order.is_amending() {
@@ -307,15 +301,15 @@ impl BitgetOrders {
         }
         let checked = self.units.check_order(submit.price, submit.quantity);
         let (ticks, _, steps, _) = checked.map_err(Refusal::Kept)?;
-        let away = match order.side {
+        let away = match order.live.side() {
             Side::Buy => ticks < order.price_ticks,
             Side::Sell => ticks > order.price_ticks,
         };
         if away {
             return Err(Refusal::CancelParent);
         }
-        let target = (ticks, order.filled_steps + steps);
-        if target == (order.price_ticks, order.quantity_steps) {
+        let target = (ticks, order.live.executed() + steps);
+        if target == (order.price_ticks, order.live.quantity()) {
             return Err(Refusal::Kept(RejectReason::BatchRolledBack));
         }
         // A late row of the state before the last modify would pass for this
@@ -355,7 +349,7 @@ impl BitgetOrders {
             return;
         };
         let at = Stamp::Local(self.now.wall);
-        let parent = order.internal_order_id.clone();
+        let parent = order.live.id().clone();
         self.queued_submits.retain(|queued| queued != cloid);
         self.by_internal.remove(&amend.child);
         let child = amend.child;
@@ -378,13 +372,13 @@ impl BitgetOrders {
             return;
         };
         let known = order.known_steps();
-        let is_full = known >= order.quantity_steps;
+        let is_full = known >= order.live.quantity();
         if !is_full && known < amend.target_total_steps {
             return;
         }
         self.drop_queued_amend(cloid, None);
         if let Some(order) = self.orders.get_mut(cloid) {
-            order.om_cancel_pending = true;
+            order.live.cancel();
         }
         if !is_full {
             self.requeue_cancel(cloid, false);
@@ -409,17 +403,20 @@ impl BitgetOrders {
             self.units.price_text(queued.target_px_ticks),
         );
         let ids = vec![queued.child.clone()];
+        let amend = Amend::new(queued.child.clone());
+        self.ledger
+            .sent_amend(&mut order.live, &amend, queued.target_total_steps);
         order.amend = Some(AmendInFlight {
             group: AmendGroup {
                 root: order.root.clone(),
-                parent: order.internal_order_id.clone(),
+                parent: order.live.id().clone(),
                 child: queued.child,
                 client_oid: cloid.clone(),
                 request_id: request_id.clone(),
                 conn_epoch: self.conn_epoch,
                 lane,
-                cum_at_encode_steps: order.filled_steps,
-                orig_total_steps: order.quantity_steps,
+                cum_at_encode_steps: order.live.executed(),
+                orig_total_steps: order.live.quantity(),
                 target_total_steps: queued.target_total_steps,
                 orig_px_ticks: order.price_ticks,
                 target_px_ticks: queued.target_px_ticks,
@@ -455,7 +452,7 @@ impl BitgetOrders {
     ) {
         let now = self.now;
         let order = self.orders.get_mut(cloid);
-        let Some(order) = order.filter(|order| !order.terminal) else {
+        let Some(order) = order.filter(|order| !order.live.complete()) else {
             return;
         };
         let known = order.known_steps();
@@ -491,10 +488,12 @@ impl BitgetOrders {
         amend.phase = AmendPhase::Rejected;
         let replacement = amend.group.replacement();
         self.by_internal.remove(&replacement.child);
-        let is_enough = order.filled_steps >= amend.group.target_total_steps;
-        if is_enough && order.filled_steps < order.quantity_steps {
+        self.ledger.drop_amend(&mut order.live, &replacement.child);
+        let filled = order.live.executed();
+        let is_full = filled >= order.live.quantity();
+        if filled >= amend.group.target_total_steps && !is_full {
             // All the modify asked for is filled: the rest goes.
-            order.om_cancel_pending = true;
+            order.live.cancel();
             order.cancel_named_parent = false;
             let is_cancelling = order.cancelling();
             let gone = rejected(at, &replacement.child, RejectReason::ReplacedOrderGone);
@@ -505,7 +504,7 @@ impl BitgetOrders {
             return;
         }
         // A parent cancelled or filled since does not go back to resting.
-        if order.om_cancel_pending || order.filled_steps >= order.quantity_steps {
+        if order.wants_cancel() || is_full {
             self.events.push(rejected(at, &replacement.child, reason));
         } else {
             let events = replacement.rejected(at.timestamp(), reason, None);
@@ -533,14 +532,14 @@ impl BitgetOrders {
             return;
         }
         amend.phase = AmendPhase::Unknown { since, reads: 0 };
-        let side = order.side;
+        let side = order.live.side();
         let orders = &self.orders;
         self.doubted_amends
             .retain(|doubted| is_doubted(orders.get(doubted)) && doubted != cloid);
         self.doubted_amends.push(cloid.to_owned());
         let same_side = |queued: &&String| {
             let order = self.orders.get(*queued);
-            order.is_some_and(|order| order.unsent() && order.side == side)
+            order.is_some_and(|order| order.unsent() && order.live.side() == side)
         };
         let queued: Vec<String> = self
             .queued_submits
@@ -557,7 +556,7 @@ impl BitgetOrders {
     pub(super) fn is_side_doubted(&self, side: Side) -> bool {
         self.doubted_amends.iter().any(|cloid| {
             let order = self.orders.get(cloid);
-            is_doubted(order) && order.is_some_and(|order| order.side == side)
+            is_doubted(order) && order.is_some_and(|order| order.live.side() == side)
         })
     }
 
@@ -596,10 +595,10 @@ impl BitgetOrders {
 
     /// What a state row of `cloid` says of its modify; `false` if the row is
     /// not to be applied, having ended the order without saying as which.
-    pub(super) fn on_amend_row(&mut self, cloid: &str, row: AmendRow) -> bool {
+    pub(super) fn on_amend_row(&mut self, cloid: &str, row: AmendRow) -> Checked<bool> {
         let at = Stamp::from_ms(row.updated_ms, self.now.wall);
         let Some(order) = self.orders.get_mut(cloid) else {
-            return true;
+            return Ok(true);
         };
         let newest = order.row_updated_ms;
         order.row_updated_ms = row.updated_ms.max(newest);
@@ -609,19 +608,19 @@ impl BitgetOrders {
             .zip(newest)
             .is_some_and(|(at, last)| at < last);
         let is_stale = row.active && is_older;
-        let current = (order.price_ticks, order.quantity_steps);
+        let current = (order.price_ticks, order.live.quantity());
         let Some(amend) = order.amend.as_mut() else {
-            return true;
+            return Ok(true);
         };
         let (original, target) = (amend.group.original(), amend.group.target());
         if !amend.is_open() {
             self.on_row_after_amend(cloid, row, (current, target), is_stale, at);
-            return true;
+            return Ok(true);
         }
         match row.terms {
             _ if is_stale => {}
             Some(terms) if terms == target => {
-                self.switch(cloid, at, row.filled_steps, row.updated_ms.is_some());
+                self.switch(cloid, at, row.filled_steps, row.updated_ms.is_some())?;
                 if row.active {
                     self.cancel_if_settled(cloid);
                 }
@@ -635,7 +634,8 @@ impl BitgetOrders {
                 // It ended before the modify could apply.
                 amend.phase = AmendPhase::Closed;
                 order.child_gone = Some(amend.group.child.clone());
-                order.om_cancel_pending = true;
+                order.live.close_amend();
+                order.live.cancel();
                 order.cancel_named_parent = false;
             }
             None if row.active => {}
@@ -646,17 +646,17 @@ impl BitgetOrders {
             }
             Some(_) if row.active => order.watch.look_up(self.now, true),
             _ => {
-                order.reported_steps = order.reported_steps.max(row.filled_steps);
+                order.live.observe(row.filled_steps, false)?;
                 let was_doubted = matches!(amend.phase, AmendPhase::Unknown { .. });
                 if was_doubted && row.from_rest {
                     order.watch.back_off(self.now);
                 } else {
                     self.doubt_amend(cloid);
                 }
-                return false;
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
 
     /// A row that comes once the modify is resolved: the first with a time
@@ -699,13 +699,13 @@ impl BitgetOrders {
         let Some(order) = self.orders.get(cloid) else {
             return;
         };
-        let steps = order.quantity_steps.saturating_sub(order.filled_steps);
+        let steps = order.live.quantity().saturating_sub(order.live.executed());
         if steps == 0 {
             return;
         }
         self.events.push(at.event(OrderEvent::AmendCapacity {
             timestamp: at.timestamp(),
-            internal_order_id: order.internal_order_id.clone(),
+            internal_order_id: order.live.id().clone(),
             remaining: self.units.steps_to_base(i128::from(steps)),
         }));
     }
@@ -751,57 +751,47 @@ impl BitgetOrders {
     /// gave the time) or by a fill: its `clientOid` stands for the new order
     /// from here on. With nothing left for that to fill the parent ends and it
     /// is refused, never resting at zero.
-    fn switch(&mut self, cloid: &str, at: Stamp, reported_steps: u64, is_dated: bool) {
+    fn switch(&mut self, cloid: &str, at: Stamp, reported_steps: u64, is_dated: bool) -> Checked {
         let Some(order) = self.orders.get_mut(cloid) else {
-            return;
+            return Ok(());
         };
+        let wants_cancel = order.wants_cancel();
         let Some(amend) = order.amend.as_mut() else {
-            return;
+            return Ok(());
         };
-        let (_, target_total) = amend.group.target();
+        let (target_px, target_total) = amend.group.target();
         let Replacement { parent, child } = amend.group.replacement();
-        // A filled parent has ended by its fills.
-        if order.filled_steps < order.quantity_steps {
-            self.events.push(cancel_accepted(at, &parent));
-        }
-        if order.filled_steps >= target_total || reported_steps > target_total {
+        let live = &mut order.live;
+        if live.executed() >= target_total || live.reported().max(reported_steps) > target_total {
             amend.phase = AmendPhase::Closed;
-            order.om_settled = true;
-            order.om_cancel_pending = true;
-            order.quantity_steps = target_total.max(order.filled_steps).max(reported_steps);
+            order.cancel_named_parent = false;
             self.by_internal.remove(&child);
-            let gone = rejected(at, &child, RejectReason::ReplacedOrderGone);
-            self.events.push(gone);
-            return;
+            self.ledger
+                .settle_amend(live, &child, reported_steps, at, &mut self.events);
+            return Ok(());
         }
         amend.phase = if is_dated {
             AmendPhase::Closed
         } else {
             AmendPhase::Applied
         };
-        order.internal_order_id = child.clone();
-        order.quantity_steps = target_total;
-        order.price_ticks = amend.group.target_px_ticks;
-        order.price = self.units.ticks_to_price(order.price_ticks);
+        let child_cancelled = amend.child_cancelled;
+        self.ledger
+            .apply_amend(live, &child, child_cancelled, cloid, at, &mut self.events)?;
+        order.price_ticks = target_px;
+        order.price = self.units.ticks_to_price(target_px);
         order.awaiting_end_ms = None;
         order.om_pending_fill_ms = None;
-        order.cancel_named_parent = order.om_cancel_pending && !amend.child_cancelled;
-        order.om_cancel_pending |= amend.child_cancelled;
-        let venue_order_id = order.order_id.as_deref().unwrap_or(cloid);
-        self.events.push(at.event(OrderEvent::Accepted {
-            timestamp: at.timestamp(),
-            internal_order_id: child,
-            venue_order_id: VenueOrderId::from(venue_order_id),
-            transaction_hash: None,
-        }));
+        order.cancel_named_parent = wants_cancel && !child_cancelled;
         self.by_internal.remove(&parent);
         self.report_capacity(cloid, at);
+        Ok(())
     }
 
     /// An order settled without its new one, and still on the book, goes.
     fn cancel_if_settled(&mut self, cloid: &str) {
         let order = self.orders.get(cloid);
-        if order.is_some_and(|order| order.om_settled && !order.cancelling()) {
+        if order.is_some_and(|order| order.live.settled() && !order.cancelling()) {
             self.requeue_cancel(cloid, false);
         }
     }
@@ -823,13 +813,13 @@ impl BitgetOrders {
         };
         let within = |ticks: u64| {
             let limit = self.units.ticks_to_price(ticks);
-            match order.side {
+            match order.live.side() {
                 Side::Buy => price <= limit * (1.0 + FILL_PRICE_TOLERANCE),
                 Side::Sell => price >= limit * (1.0 - FILL_PRICE_TOLERANCE),
             }
         };
-        let filled = order.filled_steps + steps;
-        if within(order.price_ticks) && filled <= order.quantity_steps {
+        let filled = order.live.executed() + steps;
+        if within(order.price_ticks) && filled <= order.live.quantity() {
             return Ok(());
         }
         let (target_px, target_total) = amend.group.target();
@@ -837,13 +827,12 @@ impl BitgetOrders {
             bail_account!(
                 PositionMismatch,
                 "Bitget fill {exec_id} of {steps} steps at {price} after {} fits neither order of {}",
-                order.filled_steps,
+                order.live.executed(),
                 amend.group
             );
         }
         let at = Stamp::Local(self.now.wall);
-        self.switch(cloid, at, 0, false);
-        Ok(())
+        self.switch(cloid, at, 0, false)
     }
 
     /// After a fill of `cloid`: a modify it left nothing to fill is read back,
@@ -852,7 +841,7 @@ impl BitgetOrders {
         let now = self.now;
         if let Some(order) = self.orders.get_mut(cloid)
             && let Some(amend) = order.open_amend()
-            && order.filled_steps >= amend.group.target_total_steps
+            && order.live.executed() >= amend.group.target_total_steps
         {
             order.watch.look_up(now, true);
         }
@@ -866,7 +855,8 @@ impl BitgetOrders {
         let Some(order) = self.orders.get_mut(cloid) else {
             return;
         };
-        order.om_cancel_pending = false;
+        order.live.cancel_refused();
+        order.cancel_named_parent = false;
         if let Some(amend) = order.amend.as_mut()
             && std::mem::take(&mut amend.child_cancelled)
         {
@@ -878,5 +868,5 @@ impl BitgetOrders {
 }
 
 fn is_doubted(order: Option<&Order>) -> bool {
-    order.is_some_and(|order| !order.terminal && order.amend_doubted_ms().is_some())
+    order.is_some_and(|order| !order.live.complete() && order.amend_doubted_ms().is_some())
 }

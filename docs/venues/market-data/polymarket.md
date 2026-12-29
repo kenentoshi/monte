@@ -6,11 +6,11 @@ Live-only level-book and trade feed for Polymarket CLOB prediction-market outcom
 | --- | --- |
 | **Products & IDs** | Binary and categorical prediction-market outcome tokens (`POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>`, e.g. `POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172`) |
 | **Book** | Full `book` snapshots (on subscribe and after trade matches) plus BBO-verified `price_change` deltas and 1-minute book images; **uncapped** (`caps_book_depth == false`) |
-| **Trades vs. book** | **Book leads** (`trades_lead_the_book == false`) — `last_trade_price` trails the matching book update by ~22 ms median |
+| **Trades vs. book** | **Book leads** (`trades_lead_the_book == false`) — `last_trade_price` trails the matching book update by ~22 ms median. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **Event-driven (not fixed-interval conflated)** — `price_change` fires per book change (multi-frame same-timestamp sweeps are coalesced by the recorder into one `L2Update`), `book` fires after trade matches, and `last_trade_price` fires per trade. |
 | **Same-event correlation** | **Partial (trades only)** — `last_trade_price` archives `transaction_hash` as `tradeId` (grouping prints settled in one tx); no venue sequence or shared ID links `price_change`/`book` updates to `last_trade_price`. |
 | **Venue time ⇒ distinct event** | **No** — `last_trade_price` carries its post-match publish `timestamp` (~24 ms median after the matching book update's `timestamp`), and synthetic minute images use `receivedTimestampNs`. |
-| **Clock** | Replay on `receivedTimestampNs`; millisecond venue `timestamp` in `timestampNs` (`venue_timestamp_ns` on replay; `supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; millisecond venue `timestamp` in `timestampNs` (`venue_timestamp_ns` on replay; `supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe/post-match snapshots and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
 | **Simulation & trading** | Simulatable (`QueueModel::Levels`, 50 ms book lead) · [Polymarket Order Entry](../order-entry/polymarket.md) |
 | **Units** | Base units (outcome shares in `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
@@ -20,7 +20,7 @@ Live-only level-book and trade feed for Polymarket CLOB prediction-market outcom
 ::: warning Watch out
 - **Multi-frame sweeps & NEX sequencing:** Polymarket splits multi-level crossing sweeps across consecutive same-timestamp `price_change` frames that all carry the *final* post-match BBO (and can transiently lock the book — `best_bid == best_ask` — mid-sweep). The recorder validates NEX `(epoch, seq)` per token, buffers same-timestamp frames until `LocalBook` is uncrossed and matches the reported BBO, and resyncs via `unsubscribe` + `subscribe` when a `price_change` reveals a gap or publisher restart, or when BBO verification fails or times out after 500 ms. A `book` from a new epoch replaces the book immediately.
 - **Dynamic tick sizes:** Polymarket shifts a market's tick size live (e.g. `0.01` → `0.001` near `0.04` / `0.96`). Float prices flow through without rescaling, and the active tick size is archived on every row in `tickSize`.
-- **Quiet long-dated markets:** Slow event markets can go > 30 s without book activity; live strategies consuming them should raise `max_feed_silence_seconds` ([Silent feeds](../../architecture/feed-validity.md#silent-feeds)).
+- **Quiet long-dated markets:** Slow event markets can go > 30 s without book activity; live strategies consuming them should raise `feed_settings.<instrument>.max_feed_silence_seconds` ([Silent feeds](../../architecture/feed-validity.md#silent-feeds)).
 - **Live-only:** Polymarket cannot be backfilled — a stopped recorder leaves a permanent gap.
 :::
 
@@ -44,6 +44,7 @@ Live-only level-book and trade feed for Polymarket CLOB prediction-market outcom
 - **Venue endpoint & subscription:** public CLOB market WebSocket (`wss://ws-subscriptions-clob.polymarket.com/ws/market`) subscribing with `{"assets_ids": [...], "type": "market"}` (`custom_feature_enabled` omitted / `false`; unsolicited `best_bid_ask`, `new_market`, and `market_resolved` frames are ignored cleanly).
 - **Snapshots (`book`):** initial subscribe replies arrive as a JSON array of `book` objects; post-match snapshots arrive as single objects. Wire bids arrive ascending and asks descending; the recorder canonicalizes them through `LocalBook` (bids descending, asks ascending, zero sizes dropped) and archives `hash` in `bookHash` and `tick_size` in `tickSize`.
 - **Incremental level updates (`price_change`):** each entry carries an absolute level size (`0` removes the level) plus the post-change `best_bid` and `best_ask`. Polymarket emits `price_change` entries for **both** sibling outcome tokens (`Yes`/`No` or `Up`/`Down`) of a condition even when only one is subscribed; the recorder filters strictly to subscribed `token_id`s.
+- **Rate:** about 400 to 660 book messages/s on active 5-minute crypto markets.
 - **Sweep coalescing:** consecutive same-timestamp `price_change` frames (~25–160 µs apart) are buffered until `LocalBook` is uncrossed and matches the reported BBO (or a following `book` snapshot supersedes them), then archived and published atomically.
 - **Dynamic tick sizes & one-sided books:** active tick size is seeded from `MarketDefinition.tick_size`, updated on `book.tick_size` and `tick_size_change.new_tick_size`, and archived in every row's `tickSize`. Near `0.01` or `0.99`, one side of a binary book can legitimately empty out; the recorder preserves one-sided books cleanly.
 - **Minute book images & depth cap:** every UTC minute, the recorder archives a full `Snapshot` row (`timestampNs == receivedTimestampNs`, so `venue_timestamp_ns` is `None`); live minute images keep the last real book receive time so frozen books do not mask feed-silence detection. Depth capping is disabled (`caps_book_depth == false`) because `(0, 1)` prices have ~100–1,000 levels total and bps capping near low probabilities would discard most of the book.
@@ -54,13 +55,12 @@ Live-only level-book and trade feed for Polymarket CLOB prediction-market outcom
 - **Fees:** taker fees are market-dependent and nonlinear in price (`C * p * feeRate * (p * (1 - p))^exponent`, where `C` is outcome shares and `p` is price in `(0, 1)`). Raw `fee_rate_bps` is preserved in `TradePayload.feeRateBps`, and `crates/venues/src/fees.rs` returns `None` for `POLYMARKET`.
 - **Book leads trades:** on the checked-in 95.7 s test recording of `POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172` (2026-12-11 08:31–08:32 UTC, 376 live trades), 356 of 376 trades (94.7%) had an exact passive level reduction on the book *before* `last_trade_price` arrived (median `trade_rx - book_rx = 21.6 ms`, median `trade_ts - book_ts = 24.0 ms`), and zero had an immediate exact reduction after arrival; see [Handling Leading Trades](../../analysis/leading-trades.md#polymarket).
 - **Local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `false` for `POLYMARKET`.
-- **Simulation:** simulatable with `QueueModel::Levels` (incremental level updates, 50 ms book lead so late-arriving trades match the level drops that already showed them); see [Level-Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md).
 
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Live runs on the strategy's receive time.
 - **Venue timestamps:** `timestampNs` stores Polymarket's millisecond `timestamp` converted to nanoseconds (exposed as `venue_timestamp_ns` on replay; `None` on synthetic minute images and timeout unseed markers).
-- **`supports_venue_time`:** `false` (`last_trade_price.timestamp` reflects post-match publish time ~24 ms after the book update rather than matching-engine time); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **`supports_venue_time`:** `true` (`last_trade_price.timestamp` reflects post-match publish time ~24 ms after the book update rather than matching-engine time); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 Observed `receivedTimestampNs - timestampNs` latencies on the checked-in test recording:
 
@@ -77,6 +77,20 @@ Observed `receivedTimestampNs - timestampNs` latencies on the checked-in test re
 - **Keepalive & silence:** sends text `"PING"` every 10 s and expects `"PONG"`. Any WebSocket error, EOF, `Close` frame, or 30 s without any incoming frame exits with an error so systemd restarts it and any recording gap shows in the segment filenames.
 - **Disconnects & backfill:** live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 50 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained reductions as
+cancels and estimates how much was ahead. A matching print within the lead replaces
+that estimate to avoid counting the reduction twice.
+
+The book usually shrinks before `last_trade_price` arrives. Its timestamp reflects
+publication after the match, so switching clocks can still leave the print behind
+the book. See [Level-Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md).
 
 ## Recording and Development
 

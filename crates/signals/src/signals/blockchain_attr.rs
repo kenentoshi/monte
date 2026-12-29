@@ -18,7 +18,7 @@ use monte_core::{InstrumentId, SignalId};
 use monte_feed::{Feed, FeedBookUpdate, FeedMultiLevelBookUpdate};
 
 use crate::{
-    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, required_id,
+    BuildError, MutableSignalState, Signal, SignalContext, SignalUpdate, SignalValue, ValueType, required_id,
     required_string_param,
 };
 
@@ -63,6 +63,15 @@ impl Signal for BlockchainAttrSignal {
         event: &FeedMultiLevelBookUpdate,
     ) -> SignalUpdate {
         self.update_from_book(event.feed)
+    }
+
+    fn value_type(&self, _ctx: &SignalContext) -> ValueType {
+        match self.attr {
+            BlockchainAttrKind::BlockNumber
+            | BlockchainAttrKind::TransactionIndex
+            | BlockchainAttrKind::LogIndex => ValueType::Integer,
+            BlockchainAttrKind::TransactionHash => ValueType::Text,
+        }
     }
 
     fn value(&self) -> SignalValue {

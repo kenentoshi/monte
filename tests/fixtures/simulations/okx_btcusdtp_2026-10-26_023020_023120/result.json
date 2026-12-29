@@ -3,10 +3,12 @@
   "instr_stats": {
     "OKX.BTCUSDTP": {
       "aggr_volume": 0.0,
-      "ending_mark_price": 79597.75,
+      "book_cross_volume": 0.004,
+      "ending_mark_price": 79597.7184473806,
       "ending_position": -0.003000000000000001,
       "max_position": 0.0,
       "min_position": -0.005000000000000001,
+      "num_book_cross_fills": 8,
       "num_cancel_attempts": 242,
       "num_cancel_rejects": 0,
       "num_cancel_successes": 233,
@@ -18,5 +20,7 @@
       "volume": 0.009000000000000001
     }
   },
-  "pnl": -0.3194726000001822
+  "max_drawdown": 0.3517056857994305,
+  "num_actions": 490,
+  "pnl": -0.3193779421419549
 }

@@ -55,7 +55,6 @@ Getting started: acquire [an API key](#api-key), then record. Coding agents can 
 ### Trades and book alignment
 
 - **No trades:** Pyth publishes aggregate quotes, not prints.
-- **Simulation:** `QueueModel::for_instrument` returns `None` for `SourceExchange::Other`, so simulations cannot place orders on `PYTH.*` instruments, though they can drive Signals (e.g. fair-value references).
 
 ### Clock and latency
 
@@ -71,6 +70,12 @@ Getting started: acquire [an API key](#api-key), then record. Coding agents can 
 - **Late ticks:** segments close 2 s after their window ends by the host clock; ticks stamped before the boundary arriving within that 2 s grace period are filed into their window, while later ticks are dropped and counted at exit.
 - **Backfill:** fills gaps from REST history in 1-minute windows; empty minutes are logged and counted without error.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). The feed
+supplies reference prices without executable depth or trades. The feed can still
+drive Signals in strategy simulation.
 
 ## Recording and Development
 

@@ -1,3 +1,4 @@
+use crate::sample_output::{OutputFormat, SampleOutput};
 use monte_config::SignalSamplingConfig;
 use monte_core::InstrumentId;
 use anyhow::{Context, Result, anyhow, bail};
@@ -43,7 +44,7 @@ pub(crate) fn resolve_output_path_with_root(
     let name = config.name.as_deref().context(
         "output_path is required in the spec or as --output-path unless name is provided",
     )?;
-    sampling_output_path(name, sampling_root)
+    sampling_output_path(name, OutputFormat::from_config(config)?, sampling_root)
 }
 
 fn resolve_confined_spec_output_path(spec_output_path: &str, sampling_root: &Path) -> Result<PathBuf> {
@@ -107,12 +108,20 @@ fn resolve_existing_prefix(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn sampling_output_path(name: &str, sampling_root: Option<&Path>) -> Result<PathBuf> {
+fn sampling_output_path(
+    name: &str,
+    format: OutputFormat,
+    sampling_root: Option<&Path>,
+) -> Result<PathBuf> {
     validate_sampling_name(name)?;
     let sampling_root = sampling_root.with_context(|| {
         format!("{SIGNAL_SAMPLING_ROOT_ENV} is required when name is provided without output_path")
     })?;
-    Ok(sampling_root.join(name).join("samples.csv"))
+    // Python's _sampling_output_path_value names the same paths.
+    Ok(sampling_root.join(name).join(match format {
+        OutputFormat::Csv => "samples.csv",
+        OutputFormat::Npy => "samples",
+    }))
 }
 
 fn validate_sampling_name(name: &str) -> Result<()> {
@@ -164,21 +173,24 @@ impl Drop for TempFileGuard {
     }
 }
 
-pub(crate) fn create_temp_output_file(output_path: &Path) -> Result<(File, TempFileGuard)> {
-    create_output_parent(output_path)?;
-    let parent = output_path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = output_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("output");
-    let pid = std::process::id();
+/// Give every temporary file in one batch the same suffix. Exclusive creation
+/// then checks destination aliases using the output filesystem's own rules.
+#[derive(Clone, Copy)]
+pub(crate) struct OutputBatch(u64);
 
-    for _ in 0..128 {
-        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+impl OutputBatch {
+    pub(crate) fn new() -> Self {
+        Self(TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn create(&self, output: &Path) -> io::Result<(File, TempFileGuard)> {
+        let name = output.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "sampling output requires a filename")
+        })?;
+        let mut temporary = std::ffi::OsString::from(".");
+        temporary.push(name);
+        temporary.push(format!(".{}.{}.tmp", std::process::id(), self.0));
+        let path = output.with_file_name(temporary);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -186,21 +198,34 @@ pub(crate) fn create_temp_output_file(output_path: &Path) -> Result<(File, TempF
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        match options.open(&temp_path) {
-            Ok(file) => return Ok((file, TempFileGuard { path: Some(temp_path) })),
+        let file = options.open(&path)?;
+        Ok((file, TempFileGuard { path: Some(path) }))
+    }
+}
+
+pub(crate) fn create_temp_output_file(output_path: &Path) -> Result<(File, TempFileGuard)> {
+    create_output_parent(output_path)?;
+    create_unique(output_path, |batch| batch.create(output_path))
+}
+
+pub(crate) fn create_sample_output(path: &Path, format: OutputFormat) -> Result<SampleOutput> {
+    SampleOutput::create_directory(path, format)?;
+    create_unique(path, |batch| SampleOutput::create(path, format, batch))
+}
+
+fn create_unique<T>(
+    output_path: &Path,
+    create: impl Fn(&OutputBatch) -> io::Result<T>,
+) -> Result<T> {
+    for _ in 0..128 {
+        match create(&OutputBatch::new()) {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("failed to create temporary file {}", temp_path.display())
-                });
-            }
+            result => return result.with_context(|| {
+                format!("failed to create temporary file for {}", output_path.display())
+            }),
         }
     }
-
-    bail!(
-        "failed to create unique temporary file in {}",
-        parent.display()
-    )
+    bail!("failed to create unique temporary file for {}", output_path.display())
 }
 
 #[derive(Default)]
@@ -209,6 +234,9 @@ pub(crate) struct Args {
     pub(crate) output_path: Option<PathBuf>,
     pub(crate) market_data_root: Option<PathBuf>,
     pub(crate) trace_json: bool,
+    /// Overrides every spec's `output_format`.
+    pub(crate) format: Option<String>,
+    pub(crate) additional: Vec<(PathBuf, PathBuf)>,
     pub(crate) viewer_instruments: Vec<InstrumentId>,
     pub(crate) book_depth: usize,
     pub(crate) viewer_instrument_depths: BTreeMap<InstrumentId, usize>,
@@ -235,6 +263,18 @@ impl Args {
                         &mut args,
                         "--market-data-root",
                     )?))
+                }
+                "--also-sample" => {
+                    let spec = required_arg(&mut args, "--also-sample")?;
+                    let output = required_arg(&mut args, "--also-sample")?;
+                    parsed.additional.push((spec.into(), output.into()));
+                }
+                "--format" => {
+                    let value = required_arg(&mut args, "--format")?;
+                    if !matches!(value.as_str(), "csv" | "npy") {
+                        bail!("--format must be csv or npy, got {value}");
+                    }
+                    parsed.format = Some(value);
                 }
                 "--trace-json" => parsed.trace_json = true,
                 "--viewer-instrument" => {
@@ -267,10 +307,19 @@ impl Args {
             }
         }
 
+        if parsed.trace_json && parsed.format.is_some() {
+            bail!("--format does not apply to --trace-json, which writes JSON");
+        }
         if parsed.book_depth == 0 {
             parsed.book_depth = 10;
         }
         Ok(parsed)
+    }
+
+    pub(crate) fn apply_format(&self, config: &mut SignalSamplingConfig) {
+        if self.format.is_some() {
+            config.output_format.clone_from(&self.format);
+        }
     }
 
     pub(crate) fn read_spec(&self) -> Result<String> {
@@ -313,7 +362,7 @@ where
 
 fn print_usage() {
     eprintln!(
-        "usage: signal_sampling [--spec <PATH>] [--output-path <PATH>] [--market-data-root <PATH>] [--trace-json [--viewer-instrument <INSTRUMENT>]... [--book-depth <N>] [--viewer-instrument-depth <INSTRUMENT=DEPTH>]...]"
+        "usage: signal_sampling [--spec <PATH>] [--output-path <PATH>] [--market-data-root <PATH>] [--format <csv|npy>] [--also-sample <SPEC> <OUTPUT>]... [--trace-json [--viewer-instrument <INSTRUMENT>]... [--book-depth <N>] [--viewer-instrument-depth <INSTRUMENT=DEPTH>]...]"
     );
 }
 
@@ -404,6 +453,24 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_uses_the_filesystems_filename_comparison() {
+        let base = make_temp_dir("batch-case");
+        fs::write(base.join("Probe"), "").unwrap();
+        let insensitive = base.join("probe").exists();
+        let batch = OutputBatch::new();
+        {
+            let _first = batch.create(&base.join("Bid.csv")).unwrap();
+            let second = batch.create(&base.join("bid.csv"));
+            if insensitive {
+                assert!(matches!(second, Err(err) if err.kind() == io::ErrorKind::AlreadyExists));
+            } else {
+                assert!(second.is_ok());
+            }
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

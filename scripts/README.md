@@ -10,6 +10,7 @@ operator workflow.
   commands. Most entry points delegate to `src/monte`.
 - `signal_sampling/` - replay, signal sampling research, and Signal Viewer
   helpers.
+- `simulation/` - checks on the strategy simulator.
 - `deployment/` - host and service deployment helpers.
 - `notebooks/` - notebook server helpers.
 - `research/` - checked-in research workflows and small artifacts that are
@@ -29,12 +30,11 @@ Keep these direct entrypoints working:
 - `scripts/market_data/check_instrument_metadata.py`
 - `scripts/market_data/fixture.py`
 - `scripts/market_data/sync.py`
-- `scripts/market_data/backpopulate_missing_kuru_data.py`
 - `scripts/market_data/hourly_market_stats.py`
 - `scripts/market_data/hourly_market_stats_db.py`
 - `scripts/market_data/hourly_spread.py`
-- `scripts/market_data/hourly_volume.py`
 - `scripts/notebooks/start_notebook_server.sh`
 - `scripts/research/kuru_xaut0usdc/fit_kuru_xaut0usdc_valuation.py`
 - `scripts/research/kuru_xaut0usdc/run_kuru_xaut0usdc_sims.py`
 - `scripts/signal_sampling/signal_viewer_sim.py`
+- `scripts/simulation/fuzz_batch_isolation.py`

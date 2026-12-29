@@ -6,11 +6,11 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 | --- | --- |
 | **Products & IDs** | Spot pairs (`KRAKEN.BTCUSD`, `KRAKEN.USDCUSD`) |
 | **Book** | CRC32-verified incremental diffs (`book`, depth 500 default) — non-crossed diffs publish live before local `BTreeMap` update + CRC32 (emitting an empty-snapshot unseed marker on mismatch) — plus synthetic removals for displaced levels and 1-minute verified book images; capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival |
+| **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **Near per-event (not guaranteed 1:1)** for book (`book` sends unthrottled incremental L2 diffs with no sequence numbers); **Aggregated** for trades (average-priced per trade, batched across taker orders in WebSocket frames). |
 | **Same-event correlation** | **No** — book rows have `sourceSequence = null` (Kraken numbers no book messages), trades carry `trade_id`, and no order or match ID links trades to each other or to a book update. |
 | **Venue time ⇒ distinct event** | **No** — `book` and `trade` carry separate channel-level microsecond `timestamp`s (book updates follow trades by ~0.2 ms median, up to 22 ms), and synthetic minute images use `receivedTimestampNs`. |
-| **Clock** | Replay on `receivedTimestampNs`; venue event time preserved in `timestampNs` (`supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; venue event time preserved in `timestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for an image, ≤ 60 s; replay ≤ 15 min lookback); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (0 book lead) · [Kraken Order Entry](../order-entry/kraken.md) |
 | **Units** | Base units only (`lot == "unit"`; no `instrument-metadata.json` entry needed) |
@@ -42,6 +42,13 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 - **Why `KRAKEN_BOOK_DEPTH=500` and no `ticker (bbo)` arbitration** (live WS v2 benchmark on 2026-12-13 across `BTC/USD`, `ETH/USD`, and `USDC/USD`):
   - `ticker` (`event_trigger: "bbo"`) carries the exact same microsecond venue timestamp as `book` (`0.00 ms` delta at p10/p50/p90/p99) and arrives *after* `book` on the same WebSocket even when subscribed first (`book` leads at p50 by `+0.01 ms`, `ticker` leads only `0.1–0.3%`), so arbitrating `ticker` adds bandwidth with zero latency gain.
   - `depth=10` (0.7–1.4 bps BTC, 1.5–2.9 bps ETH), `depth=25` (2.5 bps BTC, 3.2–5.9 bps ETH), and `depth=100` (10.6–17.6 bps BTC, 33.7–39.1 bps ETH) are all much shallower than the Engine's 200 bps `max_book_depth_bps` default while still displacing levels on ~36–40% of BTC/ETH updates. `depth=500` reaches ~454–504 bps on BTC, ~954–1,207 bps on ETH, and 100% of `USDC/USD` (~126b/103a) while halving subscribe snapshot, 1-minute image, and local `BTreeMap` size relative to `1000`.
+- **Rate:** about 123 book messages/s on BTC, 112 on ETH, and 4 on USDC (2026-11-11, at depth 1,000).
+- **Observed archive book reach** (minute images on 2026-11-11, at depth 1,000 rather than today's default of 500):
+
+  | BTC | ETH | USDC |
+  | --- | --- | --- |
+  | 1,000 levels/side (~330 bps on bids, ~900 on asks) | 1,000 (~1,500 bps on bids, ~2,050 on asks) | ~115 bids / 110 asks; bids reach near zero and asks pass $2,500,000 |
+
 - **Levels pushed out of depth:** Kraken does not send a removal for a level pushed outside the subscribed depth, so the recorder synthesizes one after applying the update to its local book. `USDC/USD` rests ~100–130 levels so this adds nothing there; `BTC/USD` and `ETH/USD` rest at the subscribed depth, and about 36–40% of messages displace a tail level. A replayed book matches the one the recorder verified.
 - **Book images:** Kraken's subscribe snapshot (once verified) and a minute image of the recorder's verified book every minute.
 - **Engine depth cap:** replay and live strategies retain only levels within `max_book_depth_bps` of the midpoint (200 bps default); see [How Much Book The Engine Keeps](../../concepts/market-data.md#how-much-book-the-engine-keeps).
@@ -54,12 +61,11 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
 - **Non-positive prints:** trades without a positive price and size are dropped by the normalizer (`level_events::is_print`); see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Trades lead the book on every pair recorded:** of 439 matched trades across `USDC/USD` (2026-11-11 from 05:29 UTC), `BTC/USD`, and `ETH/USD` (same day from 13:06 UTC), none came after the book change that showed it, and none hit an already-empty level. Book changes followed within 3.4 ms on `USDC/USD`, 22.2 ms on `BTC/USD`, and 6.0 ms on `ETH/USD` (0.2 ms or less at the median).
 - **Local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `true`, so the Engine applies each trade to its book on arrival; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md#kraken).
-- **Simulation:** uses `QueueModel::Levels` of changes with zero book lead (`QueueModel::for_instrument`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#kraken-spot).
 
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder's clock when the message arrived). Minute images are stamped when written. Live runs on the strategy's receive time; see [Which Clock A Packet Runs On](../../concepts/market-data.md#which-clock-a-packet-runs-on).
-- **Venue timestamps:** the venue's event time is preserved as `timestampNs`. `supports_venue_time` is `false` (recordings' venue-to-recorder delay runs negative and drifts by tens of milliseconds within an hour, so Kraken's venue clock disagrees with our clock).
+- **Venue timestamps:** the venue's event time is preserved as `timestampNs`. `supports_venue_time` is `true`. In recordings, venue-to-recorder delay runs negative and drifts by tens of milliseconds within an hour, so Kraken's venue clock disagrees with our clock.
 
 ## Gaps and Validity
 
@@ -69,6 +75,18 @@ Live-only CRC32-checksummed level-book and trade feed for Kraken spot pairs over
   - **Live** waits for a book image rather than seeding from level updates, so it is complete within 60 s. See [How each venue seeds](../../architecture/market-data-feeds.md#how-each-venue-seeds).
 - **Disconnects & exit conditions:** the recorder exits with an error for systemd to restart it on a `Close` frame, a request Kraken rejects, 15 s with no message (Kraken sends a heartbeat every second), or three book checksum mismatches with no verified update between them. The restart splits the window where data is missing. Kraken is live-only with no backfill (see [Data Backfill](../../operations/data-backfill/README.md)).
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+A trade can report an average price. The simulator sees that print and cannot
+reconstruct the exact volume executed at each underlying price. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#kraken-spot).
 
 ## Recording and Development
 

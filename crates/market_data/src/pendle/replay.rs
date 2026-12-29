@@ -16,6 +16,7 @@ use crate::clmm::replay::instrument_chain_segment;
 use crate::replay::continuation::ReplayContinuation;
 use crate::replay::onchain::{OnchainReplay, Seeded, load_packets};
 use crate::replay::recorded_markets::{RecordedMarket, recorded_market};
+use crate::replay::mark_received;
 use crate::replay::segments::Segments;
 use anyhow::{Context, Result, bail};
 use monte_core::{InstrumentId, Timestamp};
@@ -69,8 +70,14 @@ impl OnchainReplay for PendleReplay {
             snapshot: MarketDataUpdate::recorder_book_snapshot(book.book_snapshot(ts_u64)),
             book,
             timestamp_ns,
+            received_ns: snapshot.received_timestamp_ns,
             position: (u64::try_from(snapshot.block_number)?, u64::MAX),
         })
+    }
+
+    fn seed_scalars(book: &PendlePoolBook, timestamp_ns: i64) -> Result<Vec<MarketDataUpdate>> {
+        let timestamp_ns = u64::try_from(timestamp_ns)?;
+        Ok(Vec::from_iter(book.index_update(timestamp_ns)))
     }
 
     fn empty_book(&self) -> PendlePoolBook {
@@ -109,7 +116,7 @@ impl OnchainReplay for PendleReplay {
         &self,
         _root: &Path,
         book: &mut PendlePoolBook,
-        last_position: Option<Self::Position>,
+        last_position: &mut Option<Self::Position>,
         start_ns: i64,
     ) -> Result<Option<MarketDataPacket>> {
         let Some(snapshot) = self.snapshots.get(&start_ns) else {
@@ -122,17 +129,26 @@ impl OnchainReplay for PendleReplay {
         if book.pool().expiry == 0 {
             let seeded = self.seed(snapshot.clone())?;
             *book = seeded.book;
-            return Ok(Some(MarketDataPacket::new(vec![seeded.snapshot])));
+            *last_position = Some(seeded.position);
+            let mut updates = vec![seeded.snapshot];
+            updates.extend(book.index_update(u64::try_from(start_ns)?));
+            mark_received(&mut updates, snapshot.received_timestamp_ns);
+            return Ok(Some(MarketDataPacket::new(updates)));
         }
         let snap_state = from_stored_snapshot(snapshot)?;
         let emit_ts = u64::try_from(start_ns)?;
-        Ok(book
-            .refresh(snap_state, emit_ts, snap_block)
-            .map(|update| MarketDataPacket::new(vec![update])))
+        let snap_pos = (snap_block, u64::MAX);
+        *last_position = Some(last_position.map_or(snap_pos, |prev| prev.max(snap_pos)));
+        let mut updates = book.reconcile(snap_state, emit_ts, snap_block);
+        mark_received(&mut updates, snapshot.received_timestamp_ns);
+        Ok((!updates.is_empty()).then(|| MarketDataPacket::new(updates)))
     }
 }
 
-fn resolve_archived_market(root: &Path, instrument: &InstrumentId) -> Result<PendleMarket> {
+pub(super) fn resolve_archived_market(
+    root: &Path,
+    instrument: &InstrumentId,
+) -> Result<PendleMarket> {
     let chain = instrument_chain_segment(instrument).with_context(|| {
         format!("{VENUE} instrument {instrument} must have format {VENUE}.<chain_id>.<symbol>")
     })?;
@@ -232,6 +248,7 @@ mod tests {
             instrument: "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C".into(),
             token_kind: PendleTokenKind::Pt,
             pt_decimals: 18,
+            sy_decimals: 18,
         };
         let state = PendlePoolState {
             expiry: 1_801_094_400,

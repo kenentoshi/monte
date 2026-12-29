@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from monte.fitting import load_signal, save_signal, xgboost_to_signal
-from monte.signals import Constant, Midpoint, TreeEnsemble, deserialize_signal
+from monte.signals import Constant, Midpoint, TimeClock, TreeEnsemble, deserialize_signal
 from monte.strategy import Quoter, Strategy
 
 
@@ -54,14 +54,13 @@ def _sample_xgb_json(
     if num_parallel_tree is not None:
         gbtree_model["gbtree_model_param"] = {"num_parallel_tree": str(num_parallel_tree)}
 
+    booster: dict = {"name": booster_name, "model": gbtree_model}
     if booster_name == "dart":
-        # Real XGBoost DART JSON nests GBTree as `model.gbtree = {"name": "gbtree", "model": {...}}`.
-        gb_model: dict = {
+        booster = {
+            "name": "dart",
             "gbtree": {"name": "gbtree", "model": gbtree_model},
             "weight_drop": weight_drop if weight_drop is not None else [1.0] * len(trees),
         }
-    else:
-        gb_model = gbtree_model
 
     learner: dict = {
         "feature_names": feature_names if feature_names is not None else ["f_a", "f_unused", "f_c"],
@@ -72,10 +71,7 @@ def _sample_xgb_json(
             "num_target": str(num_target),
         },
         "objective": {"name": objective},
-        "gradient_booster": {
-            "name": booster_name,
-            "model": gb_model,
-        },
+        "gradient_booster": booster,
     }
     if attributes is not None:
         learner["attributes"] = attributes
@@ -100,6 +96,41 @@ class FakeEstimator:
 
 
 class XgboostFittingTests(unittest.TestCase):
+    def test_clock_round_trips_as_a_dependency(self) -> None:
+        clock = TimeClock(0.1)
+        sig = xgboost_to_signal(
+            _sample_xgb_json(feature_names=[]),
+            [Constant(1), Constant(2), Constant(3)],
+            clock=clock,
+        )
+        self.assertIn(clock, sig.dependencies())
+        self.assertEqual(sig.to_json()["clock"], clock.id)
+        rebuilt = deserialize_signal(sig.id, [s.to_json() for s in sig.closure()])
+        self.assertEqual(rebuilt.clock, clock)
+
+    def test_clock_contributes_required_instruments(self) -> None:
+        sig = TreeEnsemble(
+            signals=[Midpoint("KURU2.MONUSDC")],
+            trees=[],
+            clock=Midpoint("COINBASE.MONUSD"),
+        )
+        self.assertEqual(sig.required_instruments, {"KURU2.MONUSDC", "COINBASE.MONUSD"})
+
+    def test_rejects_serialized_clock(self) -> None:
+        with self.assertRaisesRegex(TypeError, "clock must be a Signal or None"):
+            TreeEnsemble(signals=[], trees=[], clock=TimeClock(0.1).to_json())
+
+    def test_tree_ensemble_rejects_serialized_feature(self) -> None:
+        feature = Midpoint("KURU2.MONUSDC")
+        with self.assertRaisesRegex(TypeError, r"signals\[1\] must be a Signal"):
+            TreeEnsemble(signals=[feature, feature.to_json()], trees=[])
+
+    def test_tree_ensemble_rejects_feature_mapping(self) -> None:
+        for signals in ({}, {"feature": Constant(1)}):
+            with self.subTest(signals=signals):
+                with self.assertRaisesRegex(TypeError, "signals must be a sequence"):
+                    TreeEnsemble(signals=signals, trees=[])
+
     def test_prunes_unused_features_and_remaps_split_indices(self) -> None:
         s_a = Midpoint("KURU2.MONUSDC")
         s_unused = Midpoint("BINANCE.MONUSDTP")
@@ -197,6 +228,20 @@ class XgboostFittingTests(unittest.TestCase):
         self.assertEqual(dart.trees[0]["split_conditions"], [0.1, -0.125, 1.5, 0.25, 0.625])
         # Tree 1 leaves scaled by 2.0.
         self.assertEqual(dart.trees[1]["split_conditions"], [0.0, -0.2, 0.4])
+
+    def test_dropout_weights_scale_leaves_in_gbtree_models(self) -> None:
+        features = {"f_a": Constant(1.0), "f_unused": Constant(2.0), "f_c": Constant(3.0)}
+        for version in ("3.3", "3.4"):
+            with self.subTest(xgboost=version):
+                payload = _sample_xgb_json()
+                booster = payload["learner"]["gradient_booster"]
+                weights_owner = booster if version == "3.3" else booster["model"]
+                weights_owner["weight_drop"] = [0.5, 2.0]
+                sig = xgboost_to_signal(payload, features)
+                self.assertEqual(
+                    [tree["split_conditions"] for tree in sig.trees],
+                    [[0.1, -0.125, 1.5, 0.25, 0.625], [0.0, -0.2, 0.4]],
+                )
 
     def test_early_stopping_best_iteration_and_iteration_range(self) -> None:
         features = {"f_a": Constant(1.0), "f_unused": Constant(2.0), "f_c": Constant(3.0)}
@@ -364,6 +409,23 @@ class XgboostFittingTests(unittest.TestCase):
             payload = _sample_xgb_json()
             payload["learner"]["gradient_booster"]["model"]["trees"][0]["leaf_vector"] = [0.1, 0.2]
             xgboost_to_signal(payload, features)
+
+        with self.assertRaisesRegex(ValueError, "vector leaves"):
+            payload = _sample_xgb_json()
+            payload["learner"]["gradient_booster"]["model"]["trees"][0]["tree_param"] = {
+                "size_leaf_vector": "2"
+            }
+            xgboost_to_signal(payload, features)
+
+        # XGBoost 2.1 writes size_leaf_vector="1" for scalar regression trees without leaf_vector.
+        scalar_v21 = _sample_xgb_json()
+        scalar_v21["learner"]["gradient_booster"]["model"]["trees"][0]["tree_param"] = {
+            "size_leaf_vector": "1"
+        }
+        self.assertEqual(
+            xgboost_to_signal(scalar_v21, features),
+            xgboost_to_signal(_sample_xgb_json(), features),
+        )
 
         with self.assertRaisesRegex(ValueError, "gradient_booster"):
             xgboost_to_signal(_sample_xgb_json(booster_name="gblinear"), features)

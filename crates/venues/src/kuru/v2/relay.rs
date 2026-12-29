@@ -374,30 +374,56 @@ impl RelayClient {
     }
 
     /// Submit `payload` as `method` on the socket, under a new message ID.
+    #[cfg(test)]
     pub(crate) fn submit(
         &mut self,
         method: &str,
         payload: &Value,
     ) -> Result<Submitted, RelayError> {
-        self.submit_with_authorization(method, payload, Value::Null)
+        self.submit_with_fees(method, payload, Default::default())
     }
 
-    /// [`Self::submit`], carrying a signed EIP-7702 `authorization7702`.
+    pub(super) fn submit_with_fees(
+        &mut self,
+        method: &str,
+        payload: &Value,
+        fees: crate::kuru::KuruRelayFees,
+    ) -> Result<Submitted, RelayError> {
+        self.send_envelope(method, payload, Value::Null, fees)
+    }
+
+    /// Submit with a signed EIP-7702 `authorization7702`.
     pub(crate) fn submit_with_authorization(
         &mut self,
         method: &str,
         payload: &Value,
         authorization7702: Value,
     ) -> Result<Submitted, RelayError> {
+        self.send_envelope(method, payload, authorization7702, Default::default())
+    }
+
+    fn send_envelope(
+        &mut self,
+        method: &str,
+        payload: &Value,
+        authorization7702: Value,
+        fees: crate::kuru::KuruRelayFees,
+    ) -> Result<Submitted, RelayError> {
         let token = self.token()?;
         // The socket's JWT names the wallet, so unlike REST there is no
         // `wallet`, and Relay assigns the `requestId`.
-        let message = json!({
+        let mut message = json!({
             "id": uuid_v7(now_ms(), rand::random()),
             "method": method,
             "payload": payload,
             "authorization7702": authorization7702,
         });
+        if let Some(priority) = fees.prio_fee_wei {
+            message["prioFeeWei"] = Value::String(priority.to_string());
+        }
+        if let Some(bid) = fees.fastlane_bid_wei {
+            message["fastlaneBidWei"] = Value::String(bid.to_string());
+        }
         let reply = self.socket()?.request(&token, message)?;
         submitted(&reply)
     }
@@ -683,6 +709,8 @@ pub(crate) mod tests {
             // The socket's token names the wallet; Relay assigns the request ID.
             assert_eq!(send.body.get("wallet"), None);
             assert_eq!(send.body.get("requestId"), None);
+            assert_eq!(send.body.get("prioFeeWei"), None);
+            assert_eq!(send.body.get("fastlaneBidWei"), None);
         }
         assert_ne!(received[2].body["id"], received[3].body["id"]);
     }
@@ -705,6 +733,40 @@ pub(crate) mod tests {
         assert_eq!(received[2].authorization.as_deref(), Some("Bearer jwt-1"));
         assert_eq!(received[5].socket, Some(1));
         assert_eq!(received[5].authorization.as_deref(), Some("Bearer jwt-2"));
+    }
+
+    #[test]
+    fn relay_fees_are_independent_and_do_not_leak_between_submissions() {
+        use crate::kuru::KuruRelayFees;
+        use std::num::NonZeroU128;
+
+        let mut script = login_script("2099-01-01T00:00:00Z");
+        for byte in ["aa", "bb", "cc"] {
+            script.push(broadcast(&hash(byte)));
+        }
+        let (url, server) = mock_relay(script);
+        let mut client = RelayClient::new(url, signer(), 77, Login::Account).unwrap();
+        let payload = json!({"header": {"nonce": "7"}});
+        for (priority, bid) in [(45_000_000_000, 0), (0, u128::MAX), (0, 0)] {
+            let fees = KuruRelayFees {
+                prio_fee_wei: NonZeroU128::new(priority),
+                fastlane_bid_wei: NonZeroU128::new(bid),
+            };
+            client
+                .submit_with_fees("wallet.execute_replace_by_slot_packed", &payload, fees)
+                .unwrap();
+        }
+        let received = server.join().unwrap();
+        let sends = &received[2..];
+        assert_eq!(sends[0].body["prioFeeWei"], "45000000000");
+        assert!(sends[0].body.get("fastlaneBidWei").is_none());
+        assert_eq!(sends[1].body["fastlaneBidWei"], u128::MAX.to_string());
+        assert!(sends[1].body.get("prioFeeWei").is_none());
+        assert!(sends[2].body.get("prioFeeWei").is_none());
+        assert!(sends[2].body.get("fastlaneBidWei").is_none());
+        for send in sends {
+            assert_eq!(send.body["payload"], payload);
+        }
     }
 
     #[test]

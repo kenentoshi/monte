@@ -363,6 +363,10 @@ fn is_int_or_long(node: &Node) -> bool {
 // ---------------------------------------------------------------------------
 
 enum LevelRootFieldOp {
+    BookMode(NullableKind),
+    SourceChannel(NullableKind),
+    PreviousFinalUpdateId(NullableKind),
+    SnapshotKind,
     ReceivedTimestampNs,
     TimestampNs,
     SourceSequence(NullableKind),
@@ -375,6 +379,11 @@ enum LevelTradeFieldOp {
     Price,
     Size,
     TradeId(NullableKind),
+    GumTransaction,
+    Buyer,
+    Seller,
+    BatchTradeId(NullableKind),
+    BatchStart,
     TradeType(NullableKind),
     TakerOrderId(NullableKind),
     MakerOrderId(NullableKind),
@@ -407,6 +416,7 @@ impl LevelArchivePlan {
         let mut has_ts = false;
         let mut payload_node = None;
         let mut root_fields = Vec::with_capacity(fields.len());
+        let raw_depths = fields.iter().any(|(name, _)| name == "bookMode");
         for (name, field_node) in fields {
             match name.as_str() {
                 "receivedTimestampNs" => {
@@ -422,6 +432,24 @@ impl LevelArchivePlan {
                     }
                     has_ts = true;
                     root_fields.push(LevelRootFieldOp::TimestampNs);
+                }
+                "bookMode" => root_fields.push(LevelRootFieldOp::BookMode(compile_nullable(
+                    plan,
+                    *field_node,
+                    |n| matches!(n, Node::String),
+                )?)),
+                "sourceChannel" if raw_depths => root_fields.push(LevelRootFieldOp::SourceChannel(
+                    compile_nullable(plan, *field_node, |n| matches!(n, Node::String))?,
+                )),
+                "previousFinalUpdateId" if raw_depths => {
+                    root_fields.push(LevelRootFieldOp::PreviousFinalUpdateId(compile_nullable(
+                        plan,
+                        *field_node,
+                        is_int_or_long,
+                    )?))
+                }
+                "snapshotKind" if is_int_or_long(&plan[*field_node]) => {
+                    root_fields.push(LevelRootFieldOp::SnapshotKind);
                 }
                 "sourceSequence" => root_fields.push(LevelRootFieldOp::SourceSequence(
                     compile_nullable(plan, *field_node, is_int_or_long)?,
@@ -461,11 +489,31 @@ impl LevelArchivePlan {
         let plan = &schema.plan;
         let mut received_timestamp_ns = 0i64;
         let mut timestamp_ns = 0i64;
+        let mut book_mode = None;
+        let mut source_channel = None;
+        let mut previous_final_update_id = None;
+        let mut snapshot_kind = 0;
         let mut source_sequence = None;
         let mut payload = None;
         for op in &self.root_fields {
             match op {
                 LevelRootFieldOp::ReceivedTimestampNs => received_timestamp_ns = read_long(input)?,
+                LevelRootFieldOp::BookMode(k) => {
+                    book_mode = read_nullable(*k, input, |i| {
+                        serde::Deserialize::deserialize(serde::de::value::StrDeserializer::new(
+                            read_str(i)?,
+                        ))
+                    })?
+                }
+                LevelRootFieldOp::SourceChannel(k) => {
+                    source_channel = read_nullable(*k, input, |i| {
+                        Ok(crate::bitget::book::BookChannel::parse(read_str(i)?)?)
+                    })?
+                }
+                LevelRootFieldOp::PreviousFinalUpdateId(k) => {
+                    previous_final_update_id = read_nullable(*k, input, read_long)?
+                }
+                LevelRootFieldOp::SnapshotKind => snapshot_kind = read_long(input)?,
                 LevelRootFieldOp::TimestampNs => timestamp_ns = read_long(input)?,
                 LevelRootFieldOp::SourceSequence(kind) => {
                     source_sequence = read_nullable(*kind, input, read_long)?;
@@ -475,6 +523,10 @@ impl LevelArchivePlan {
             }
         }
         Ok(ArchivedRecord {
+            book_mode,
+            source_channel,
+            previous_final_update_id,
+            snapshot_kind,
             received_timestamp_ns,
             timestamp_ns,
             source_sequence,
@@ -524,7 +576,11 @@ impl LevelArchivePlan {
                 let mut side = ArchivedSide::Buy;
                 let mut price = 0.0;
                 let mut size = 0.0;
+                let mut trade_id = None;
+                let mut buyer = None;
+                let mut seller = None;
                 let mut trade_id_core_seq = None;
+                let mut batch_start = false;
                 let mut trade_type = None;
                 let mut taker_order_id = None;
                 let mut maker_order_id = None;
@@ -542,15 +598,22 @@ impl LevelArchivePlan {
                         LevelTradeFieldOp::Side(map) => side = map.decode(input)?,
                         LevelTradeFieldOp::Price => price = read_double(input)?,
                         LevelTradeFieldOp::Size => size = read_double(input)?,
-                        LevelTradeFieldOp::TradeId(kind) => {
-                            trade_id_core_seq = read_nullable(*kind, input, |i| {
-                                Ok(
-                                    super::level_archive::ArchivedAtlasCoreSeq::from_str_inline(
-                                        read_str(i)?,
-                                    ),
-                                )
+                        LevelTradeFieldOp::BatchStart => batch_start = read_bool(input)?,
+                        LevelTradeFieldOp::BatchTradeId(kind) => {
+                            trade_id = read_nullable(*kind, input, |i| {
+                                Ok(crate::trade_order::TradeText::from_str_inline(read_str(i)?))
                             })?;
                         }
+                        LevelTradeFieldOp::TradeId(kind) => {
+                            trade_id_core_seq = read_nullable(*kind, input, |i| {
+                                Ok(crate::atlas::parse_trade_core_seq(read_str(i)?))
+                            })?.flatten();
+                        }
+                        LevelTradeFieldOp::GumTransaction => {
+                            trade_id = Some(crate::trade_order::TradeText::from_str_inline(read_str(input)?));
+                        }
+                        LevelTradeFieldOp::Buyer => buyer = Some(read_str(input)?.into()),
+                        LevelTradeFieldOp::Seller => seller = Some(read_str(input)?.into()),
                         LevelTradeFieldOp::TradeType(kind) => {
                             trade_type = read_nullable(*kind, input, |i| {
                                 Ok(ArchivedTradeType::from_str_inline(read_str(i)?))
@@ -602,7 +665,11 @@ impl LevelArchivePlan {
                     side,
                     price,
                     size,
+                    trade_id,
                     trade_id_core_seq,
+                    buyer,
+                    seller,
+                    batch_start,
                     trade_type,
                     taker_order_id,
                     maker_order_id,
@@ -629,6 +696,11 @@ fn compile_level_trade_fields(plan: &[Node], node: usize) -> Option<Vec<LevelTra
     let mut has_side = false;
     let mut has_price = false;
     let mut has_size = false;
+    // Only Gum needs the full transaction string. Other level archives
+    // continue parsing ATLAS sequence IDs in place without allocating.
+    let gum = ["buyer", "seller"].iter().all(|key| {
+        fields.iter().any(|(name, node)| name == *key && matches!(plan[*node], Node::String))
+    });
     let mut ops = Vec::with_capacity(fields.len());
     for (name, field_node) in fields {
         match name.as_str() {
@@ -650,6 +722,19 @@ fn compile_level_trade_fields(plan: &[Node], node: usize) -> Option<Vec<LevelTra
                 has_size = true;
                 ops.push(LevelTradeFieldOp::Size);
             }
+            "batchStart" if matches!(plan[*field_node], Node::Boolean) => {
+                ops.push(LevelTradeFieldOp::BatchStart)
+            }
+            "tradeId" if gum && matches!(plan[*field_node], Node::String) => {
+                ops.push(LevelTradeFieldOp::GumTransaction)
+            }
+            "buyer" if gum => ops.push(LevelTradeFieldOp::Buyer),
+            "seller" if gum => ops.push(LevelTradeFieldOp::Seller),
+            "tradeId" if fields.iter().any(|(name, _)| name == "batchStart") => {
+                ops.push(LevelTradeFieldOp::BatchTradeId(compile_nullable(
+                    plan, *field_node, |n| matches!(n, Node::String),
+                )?))
+            }
             "tradeId" => ops.push(LevelTradeFieldOp::TradeId(compile_nullable(
                 plan,
                 *field_node,
@@ -670,11 +755,9 @@ fn compile_level_trade_fields(plan: &[Node], node: usize) -> Option<Vec<LevelTra
                 *field_node,
                 |n| matches!(n, Node::String),
             )?)),
-            "blockTrade" => ops.push(LevelTradeFieldOp::BlockTrade(compile_nullable(
-                plan,
-                *field_node,
-                |n| matches!(n, Node::Boolean),
-            )?)),
+            "blockTrade" | "isBlockTrade" => ops.push(LevelTradeFieldOp::BlockTrade(
+                compile_nullable(plan, *field_node, |n| matches!(n, Node::Boolean))?,
+            )),
             "rpi" => ops.push(LevelTradeFieldOp::Rpi(compile_nullable(
                 plan,
                 *field_node,
@@ -729,6 +812,7 @@ enum BinanceRootFieldOp {
     ReceivedTimestampNs,
     TimestampNs,
     SourceSequence(NullableKind),
+    PreviousFinalUpdateId(NullableKind),
     FastDepth(NullableKind),
     Payload,
     Skip(SkipOp),
@@ -788,6 +872,13 @@ impl BinancePlan {
                 "sourceSequence" => root_fields.push(BinanceRootFieldOp::SourceSequence(
                     compile_nullable(plan, *field_node, is_int_or_long)?,
                 )),
+                "previousFinalUpdateId" => {
+                    root_fields.push(BinanceRootFieldOp::PreviousFinalUpdateId(compile_nullable(
+                        plan,
+                        *field_node,
+                        is_int_or_long,
+                    )?))
+                }
                 "fastDepth" => root_fields.push(BinanceRootFieldOp::FastDepth(compile_nullable(
                     plan,
                     *field_node,
@@ -835,6 +926,7 @@ impl BinancePlan {
         let mut received_timestamp_ns = 0i64;
         let mut timestamp_ns = 0i64;
         let mut source_sequence = None;
+        let mut previous_final_update_id = None;
         let mut fast_depth = None;
         let mut payload = None;
         for op in &self.root_fields {
@@ -845,6 +937,9 @@ impl BinancePlan {
                 BinanceRootFieldOp::TimestampNs => timestamp_ns = read_long(input)?,
                 BinanceRootFieldOp::SourceSequence(kind) => {
                     source_sequence = read_nullable(*kind, input, read_long)?;
+                }
+                BinanceRootFieldOp::PreviousFinalUpdateId(kind) => {
+                    previous_final_update_id = read_nullable(*kind, input, read_long)?;
                 }
                 BinanceRootFieldOp::FastDepth(kind) => {
                     fast_depth = read_nullable(*kind, input, read_bool)?;
@@ -857,6 +952,7 @@ impl BinancePlan {
             received_timestamp_ns,
             timestamp_ns,
             source_sequence,
+            previous_final_update_id,
             fast_depth,
             payload: payload.expect("compiled schema has payload field"),
         })

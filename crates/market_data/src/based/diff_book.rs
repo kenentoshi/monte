@@ -1,20 +1,15 @@
 //! Recording a Based diff-depth book, reusing [`crate::binance::book_sync::BookSync`]
 //! and [`crate::local_book::LocalBook`].
 
-use crate::binance::depth_snapshot::{self, DepthSnapshot, FIRST_RETRY_DELAY, MAX_RETRY_DELAY};
-use super::{
-    BasedEvent, BasedPayload, BookStream, CategoryApp, VENUE, WsDepth, levels_from_ws,
-};
-use crate::binance::book_sync::{
-    BookSync, DepthDiff, DepthSequencing, DiffOutcome, SnapshotRejection,
-};
-use crate::level_events::{Level, LevelChange};
+use crate::binance::depth_snapshot::{SnapshotRequest, SnapshotResult};
+use super::{BasedEvent, BasedPayload, BookStream, CategoryApp, VENUE, WsDepth, levels_from_ws};
+use crate::binance::book_sync::{BookSync, DepthDiff, DepthSequencing, DiffOutcome};
+use crate::level_events::Level;
 use crate::local_book::LocalBook;
 use crate::recorder_common::{next_image_ns, now_timestamp_ns, timestamp_ms_to_ns};
 use anyhow::Result;
-use monte_core::Side;
+use crate::binance::level_changes;
 use monte_venues::based::Category;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Duration, Instant};
 
 pub(super) const TICK: Duration = Duration::from_millis(100);
@@ -22,9 +17,7 @@ pub(super) const TICK: Duration = Duration::from_millis(100);
 pub(super) struct DiffBook {
     sync: BookSync<BasedEvent>,
     book: LocalBook,
-    fetch_in_flight: bool,
-    retry_at: Option<Instant>,
-    retry_delay: Duration,
+    request: SnapshotRequest,
     next_image_ns: Option<i64>,
     last_book_received_ns: Option<i64>,
 }
@@ -38,69 +31,12 @@ impl DiffBook {
         (stream == BookStream::Diff).then(|| Self {
             sync: BookSync::new(sequencing),
             book: LocalBook::default(),
-            fetch_in_flight: false,
-            retry_at: None,
-            retry_delay: FIRST_RETRY_DELAY,
+            request: SnapshotRequest::default(),
             next_image_ns: None,
             last_book_received_ns: None,
         })
     }
 
-    fn schedule_retry(&mut self, now: Instant) {
-        self.retry_at = Some(now + self.retry_delay);
-        self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
-    }
-}
-
-pub(super) struct SnapshotResult {
-    pub(super) symbol: String,
-    pub(super) snapshot: Result<DepthSnapshot>,
-}
-
-pub(super) struct SnapshotFetcher {
-    http: reqwest::Client,
-    base_url: String,
-    category: Category,
-    limit: u16,
-    results: UnboundedSender<SnapshotResult>,
-}
-
-impl SnapshotFetcher {
-    pub(super) fn new(
-        http: reqwest::Client,
-        base_url: String,
-        category: Category,
-        limit: u16,
-        results: UnboundedSender<SnapshotResult>,
-    ) -> Self {
-        Self {
-            http,
-            base_url,
-            category,
-            limit,
-            results,
-        }
-    }
-
-    fn spawn(&self, symbol: String) {
-        let http = self.http.clone();
-        let base_url = self.base_url.clone();
-        let category = self.category;
-        let limit = self.limit;
-        let results = self.results.clone();
-        tokio::spawn(async move {
-            let snapshot = depth_snapshot::fetch_for_venue(
-                &http,
-                VENUE,
-                &base_url,
-                category == Category::Perp,
-                &symbol,
-                limit,
-            )
-            .await;
-            let _ = results.send(SnapshotResult { symbol, snapshot });
-        });
-    }
 }
 
 impl CategoryApp {
@@ -182,9 +118,7 @@ impl CategoryApp {
                 request_snapshot
             }
         };
-        if request_snapshot && !diff_book.fetch_in_flight {
-            diff_book.fetch_in_flight = true;
-            diff_book.retry_at = None;
+        if request_snapshot && diff_book.request.start() {
             self.fetcher.spawn(symbol);
         }
         Ok(())
@@ -199,33 +133,15 @@ impl CategoryApp {
         ) else {
             return Ok(());
         };
-        diff_book.fetch_in_flight = false;
-        let snapshot = match snapshot {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                eprintln!("{error:#}; retrying");
-                diff_book.schedule_retry(Instant::now());
-                return Ok(());
-            }
+        let Some((snapshot, replay)) = diff_book.request.accept(
+            &mut diff_book.sync,
+            snapshot,
+            VENUE,
+            category.as_str(),
+            &symbol,
+        ) else {
+            return Ok(());
         };
-        let replay = match diff_book.sync.accept_snapshot(snapshot.last_update_id) {
-            Ok(replay) => replay,
-            Err(SnapshotRejection::NotAwaited) => return Ok(()),
-            Err(SnapshotRejection::DoesNotBridge {
-                last_update_id,
-                diff,
-            }) => {
-                eprintln!(
-                    "{VENUE} {} {symbol} snapshot lastUpdateId={last_update_id} does not \
-                     bridge buffered diff {diff}; fetching another",
-                    category.as_str()
-                );
-                diff_book.schedule_retry(Instant::now());
-                return Ok(());
-            }
-        };
-        diff_book.retry_delay = FIRST_RETRY_DELAY;
-        diff_book.retry_at = None;
         let accepted_ns = now_timestamp_ns()?;
         diff_book.book.reset(&snapshot.bids, &snapshot.asks);
         let event_timestamp_ns = snapshot
@@ -271,12 +187,7 @@ impl CategoryApp {
             if !self.markets.contains_key(symbol) {
                 continue;
             }
-            if diff_book.sync.awaiting_snapshot()
-                && !diff_book.fetch_in_flight
-                && diff_book.retry_at.is_some_and(|at| at <= now)
-            {
-                diff_book.fetch_in_flight = true;
-                diff_book.retry_at = None;
+            if diff_book.sync.awaiting_snapshot() && diff_book.request.retry_due(now) {
                 self.fetcher.spawn(symbol.clone());
             }
         }
@@ -337,25 +248,6 @@ fn snapshot_event(
         previous_final_update_id: None,
         payload: BasedPayload::Snapshot { bids, asks },
     }
-}
-
-fn level_changes(bids: Vec<Level>, asks: Vec<Level>) -> Vec<LevelChange> {
-    let mut changes = Vec::with_capacity(bids.len() + asks.len());
-    for level in bids {
-        changes.push(LevelChange {
-            side: Side::Buy,
-            price: level.price,
-            size: level.size,
-        });
-    }
-    for level in asks {
-        changes.push(LevelChange {
-            side: Side::Sell,
-            price: level.price,
-            size: level.size,
-        });
-    }
-    changes
 }
 
 fn apply_changes(book: &mut LocalBook, event: &BasedEvent) {

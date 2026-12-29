@@ -12,6 +12,7 @@
 //! - Uses `length = max(length, 2.0)` and `alpha = 2.0 / (length + 1.0)`.
 //! - Maintains decayed numerator `EMA(input * weight)` and denominator
 //!   `EMA(weight)`, then emits `numerator / denominator`.
+//! - A zero-weight sample leaves the output where it is.
 
 use monte_config::SignalConfig;
 use monte_core::SignalId;
@@ -44,6 +45,10 @@ impl Signal for WeightedEmaSignal {
 
     fn dependencies(&self) -> &[SignalId] {
         &self.dependencies
+    }
+
+    fn gating_clock(&self) -> Option<&SignalId> {
+        Some(self.clock.id())
     }
 
     fn resolve_dependencies(&mut self, ctx: &SignalContext) {
@@ -99,6 +104,13 @@ impl WeightedEmaSignal {
         let (numerator, denominator) = if self.is_valid {
             let alpha = ema_alpha(length);
             let decay = 1.0 - alpha;
+            if weight == 0.0 {
+                // Both sums shrink alike, so the average holds. Dividing them
+                // again would not hold it once they underflow.
+                self.numerator *= decay;
+                self.denominator *= decay;
+                return SignalUpdate::none();
+            }
             (
                 alpha * input * weight + decay * self.numerator,
                 alpha * weight + decay * self.denominator,
@@ -170,22 +182,8 @@ mod tests {
     fn weighted_ema_matches_ema_notional_over_ema_quantity_for_uneven_trades() {
         let mut runtime = SignalGraph::from_configs(
             &[
-                signal_config(
-                    "TradeAttrImpulse:price",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("price".to_owned())),
-                    ],
-                ),
-                signal_config(
-                    "TradeAttrImpulse:quantity",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("quantity".to_owned())),
-                    ],
-                ),
+                crate::test_support::trade_attr_input("price"),
+                crate::test_support::trade_attr_input("quantity"),
                 signal_config(
                     "Expression:clock",
                     "Expression",
@@ -287,58 +285,19 @@ mod tests {
     fn validity_only_clock_tick_updates_weighted_ema() {
         use crate::test_support::apply_book;
 
-        let mut runtime = SignalGraph::from_configs(
-            &[
-                signal_config(
-                    "Midpoint:a",
-                    "Midpoint",
-                    vec![("instrument", Value::String("EX.B".to_owned()))],
-                ),
-                signal_config(
-                    "TradeAttrImpulse:qty",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("quantity".to_owned())),
-                    ],
-                ),
-                signal_config(
-                    "Constant:one",
-                    "Constant",
-                    vec![("value", Value::from(1.0))],
-                ),
-                signal_config("Invalid:off", "Invalid", vec![]),
-                signal_config(
-                    "Cond:clock",
-                    "Cond",
-                    vec![
-                        (
-                            "condition",
-                            Value::String("TradeAttrImpulse:qty".to_owned()),
-                        ),
-                        ("signal_if_true", Value::String("Constant:one".to_owned())),
-                        ("signal_if_false", Value::String("Invalid:off".to_owned())),
-                    ],
-                ),
-                signal_config(
-                    "Constant:length",
-                    "Constant",
-                    vec![("value", Value::from(3.0))],
-                ),
-                signal_config(
-                    "WeightedEMA:a",
-                    "WeightedEMA",
-                    vec![
-                        ("input", Value::String("Midpoint:a".to_owned())),
-                        ("weight", Value::String("Constant:one".to_owned())),
-                        ("clock", Value::String("Cond:clock".to_owned())),
-                        ("length", Value::String("Constant:length".to_owned())),
-                    ],
-                ),
+        let mut configs = crate::test_support::validity_clock_inputs();
+        configs.push(signal_config(
+            "WeightedEMA:a",
+            "WeightedEMA",
+            vec![
+                ("input", Value::String("Midpoint:a".to_owned())),
+                ("weight", Value::String("Constant:one".to_owned())),
+                ("clock", Value::String("Cond:clock".to_owned())),
+                ("length", Value::String("Constant:length".to_owned())),
             ],
-            &SignalRegistry::with_builtins(),
-        )
-        .unwrap();
+        ));
+        let mut runtime =
+            SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins()).unwrap();
 
         apply_book(&mut runtime, "EX.B", 9.0, 11.0);
         runtime.on_after_packet();
@@ -357,22 +316,8 @@ mod tests {
     fn overflow_invalidates_weighted_ema_without_emitting_infinity() {
         let mut runtime = SignalGraph::from_configs(
             &[
-                signal_config(
-                    "TradeAttrImpulse:price",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("price".to_owned())),
-                    ],
-                ),
-                signal_config(
-                    "TradeAttrImpulse:quantity",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("quantity".to_owned())),
-                    ],
-                ),
+                crate::test_support::trade_attr_input("price"),
+                crate::test_support::trade_attr_input("quantity"),
                 signal_config(
                     "Constant:clock",
                     "Constant",
@@ -406,17 +351,51 @@ mod tests {
     }
 
     #[test]
+    fn zero_weight_samples_hold_the_average_until_the_next_weighted_one() {
+        let mut runtime = SignalGraph::from_configs(
+            &[
+                crate::test_support::trade_attr_input("price"),
+                crate::test_support::trade_attr_input("quantity"),
+                signal_config(
+                    "Constant:length",
+                    "Constant",
+                    vec![("value", Value::from(5.0))],
+                ),
+                signal_config(
+                    "WeightedEMA:a",
+                    "WeightedEMA",
+                    vec![
+                        ("input", Value::String("TradeAttrImpulse:price".to_owned())),
+                        (
+                            "weight",
+                            Value::String("TradeAttrImpulse:quantity".to_owned()),
+                        ),
+                        ("clock", Value::String("TradeAttrImpulse:price".to_owned())),
+                        ("length", Value::String("Constant:length".to_owned())),
+                    ],
+                ),
+            ],
+            &SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+
+        apply_trade(&mut runtime, 1, 100.0, 1.0);
+        for timestamp in 2..3_000 {
+            runtime.on_after_packet();
+            apply_trade(&mut runtime, timestamp, 200.0, 0.0);
+        }
+        assert_signal_number_close(&runtime, "WeightedEMA:a", 100.0);
+
+        runtime.on_after_packet();
+        apply_trade(&mut runtime, 3_000, 200.0, 1.0);
+        assert_signal_number_close(&runtime, "WeightedEMA:a", 200.0);
+    }
+
+    #[test]
     fn after_packet_impulse_reset_does_not_double_sample_with_persistent_clock() {
         let mut runtime = SignalGraph::from_configs(
             &[
-                signal_config(
-                    "TradeAttrImpulse:price",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("price".to_owned())),
-                    ],
-                ),
+                crate::test_support::trade_attr_input("price"),
                 signal_config(
                     "Constant:one",
                     "Constant",

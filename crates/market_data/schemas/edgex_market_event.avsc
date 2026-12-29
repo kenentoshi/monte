@@ -1,0 +1,198 @@
+{
+  "type": "record",
+  "name": "MarketEvent",
+  "namespace": "io.edgex.marketdata.v1",
+  "doc": "EdgeX V2 public depth and trades.",
+  "fields": [
+    {
+      "name": "eventType",
+      "type": {
+        "type": "enum",
+        "name": "EventType",
+        "symbols": [
+          "Reserved0",
+          "Snapshot",
+          "L2Update",
+          "Trade"
+        ]
+      },
+      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3. Reserved0 is invalid."
+    },
+    {
+      "name": "sequenceNumber",
+      "type": "long",
+      "doc": "Writer-local monotonic sequence number used to preserve websocket receive order per category/instrument."
+    },
+    {
+      "name": "sourceSequence",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null
+    },
+    {
+      "name": "eventTimestampNs",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null
+    },
+    {
+      "name": "timestampNs",
+      "type": "long"
+    },
+    {
+      "name": "receivedTimestampNs",
+      "type": "long",
+      "doc": "Local socket-read receive time in Unix epoch nanoseconds."
+    },
+    {
+      "name": "category",
+      "type": "string"
+    },
+    {
+      "name": "pair",
+      "type": "string"
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Normalized instrument symbol after the venue prefix, for example BTCUSDCP."
+    },
+    {
+      "name": "payload",
+      "type": [
+        {
+          "type": "record",
+          "name": "SnapshotPayload",
+          "fields": [
+            {
+              "name": "bids",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotBidLevel",
+                  "fields": [
+                    {
+                      "name": "price",
+                      "type": "double"
+                    },
+                    {
+                      "name": "size",
+                      "type": "double"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "asks",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotAskLevel",
+                  "fields": [
+                    {
+                      "name": "price",
+                      "type": "double"
+                    },
+                    {
+                      "name": "size",
+                      "type": "double"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "L2UpdatePayload",
+          "fields": [
+            {
+              "name": "changes",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "LevelChange",
+                  "fields": [
+                    {
+                      "name": "side",
+                      "type": {
+                        "type": "enum",
+                        "name": "BookSide",
+                        "symbols": [
+                          "Reserved0",
+                          "Buy",
+                          "Sell"
+                        ]
+                      }
+                    },
+                    {
+                      "name": "price",
+                      "type": "double"
+                    },
+                    {
+                      "name": "size",
+                      "type": "double",
+                      "doc": "Updated aggregate quantity at the price level. Zero removes the level."
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "TradePayload",
+          "fields": [
+            {
+              "name": "side",
+              "type": {
+                "type": "enum",
+                "name": "TradeSide",
+                "symbols": [
+                  "Reserved0",
+                  "Buy",
+                  "Sell"
+                ]
+              }
+            },
+            {
+              "name": "price",
+              "type": "double"
+            },
+            {
+              "name": "size",
+              "type": "double"
+            },
+            {
+              "name": "tradeId",
+              "type": "string"
+            },
+            {
+              "name": "makerOrder",
+              "type": "string"
+            },
+            {
+              "name": "takerOrder",
+              "type": "string"
+            },
+            {
+              "name": "value",
+              "type": "string"
+            }
+          ]
+        }
+      ],
+      "doc": "Event-specific payload. The branch must agree with eventType."
+    }
+  ]
+}

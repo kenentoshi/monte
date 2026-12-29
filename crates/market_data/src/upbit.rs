@@ -6,6 +6,7 @@ use crate::live_publish::{
     live_updates_from_market_data_updates, new_publisher_session_id,
 };
 use crate::recorded_instruments::{RECORDED_INSTRUMENTS_ENV, load_recorded};
+use crate::recorder_output;
 use crate::recorder_common::{
     AvroCodecChoice, ShutdownSignal, env_var_any, initial_lookback_env, market_data_root_env,
     now_timestamp_ns, optional_long_value, parse_segment_duration_env, rest_client,
@@ -300,27 +301,21 @@ impl App {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     /// Publishes every market's gathered live envelope, then queues the
     /// archive rows held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_each(
+            self.markets
+                .values_mut()
+                .map(|m| (&mut m.live, &mut m.writer)),
+        )
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
@@ -502,6 +497,7 @@ impl MarketRuntime {
             source_sequence: event.source_sequence.and_then(|s| u64::try_from(s).ok()),
             kind: match &event.payload {
                 LevelPayload::Snapshot { bids, asks } => LevelEventKind::Snapshot {
+                    snapshot_kind: 0,
                     bids: bids.clone(),
                     asks: asks.clone(),
                 },

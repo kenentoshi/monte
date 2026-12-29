@@ -16,6 +16,7 @@ struct ThreadedVenueState {
     /// Returned by the next poll on its own, ahead of `events`.
     first_poll: Vec<OrderEvent>,
     failure: Option<ExecutionError>,
+    failure_on_poll: Option<ExecutionError>,
     panic_on_cancel: bool,
     sweeps: usize,
 }
@@ -49,6 +50,9 @@ impl ExecutionVenue for ThreadedVenue {
 
     fn poll(&mut self) -> Vec<OrderEvent> {
         let mut state = self.state();
+        if let Some(error) = state.failure_on_poll.take() {
+            state.failure = Some(error);
+        }
         if !state.first_poll.is_empty() {
             return std::mem::take(&mut state.first_poll);
         }
@@ -76,7 +80,10 @@ impl LiveVenue for ThreadedVenue {
         Ok(Vec::new())
     }
 
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
+    fn sweep_after_shutdown(
+        &mut self,
+        _unresolved: Option<&BTreeSet<InstrumentId>>,
+    ) -> Result<Option<String>, CliError> {
         self.state().sweeps += 1;
         Ok(None)
     }
@@ -84,8 +91,16 @@ impl LiveVenue for ThreadedVenue {
 
 /// A runtime quoting on a seeded book, with its submits not yet acknowledged.
 fn quoting_runtime(venue: &ThreadedVenue) -> LiveRuntime<ThreadedVenue> {
+    quoting_runtime_with(venue, runtime_config_json())
+}
+
+/// [`quoting_runtime`] on `config_json`, a variant of `runtime_config_json`.
+fn quoting_runtime_with(
+    venue: &ThreadedVenue,
+    config_json: &str,
+) -> LiveRuntime<ThreadedVenue> {
     let runtime = quoting_strategy_runtime(
-        runtime_config_json(),
+        config_json,
         venue.clone(),
         &["OKX.XAUUSDTP", "BINANCE.XAUTUSDTP", "KURU2.XAUT0USDC"],
     );
@@ -140,6 +155,47 @@ fn venue_events_are_taken_while_the_feed_is_quiet() {
             .all(|status| *status == OrderStatus::Resting)
     );
     assert_eq!(stats.order_event_cycles, submitted.len() as u64);
+}
+
+#[test]
+fn venue_failure_during_poll_preserves_pruned_fill_details() {
+    let venue = ThreadedVenue::default();
+    let mut runtime = quoting_runtime(&venue);
+    let id = venue.state().submitted[0].clone();
+    let manager = &mut runtime.runner.engine.order_manager;
+    let order = manager.orders()[&id].clone();
+    manager
+        .apply_order_event(OrderEvent::Expired {
+            timestamp: now_timestamp_ns(),
+            internal_order_id: id.clone(),
+            transaction_hash: None,
+        })
+        .unwrap();
+    let now = manager.next_unfilled_prune_ns().unwrap();
+    manager.prune_ended_unfilled(now);
+    assert!(manager.live_order(&id).is_none());
+
+    venue.state().events = ["late-a", "late-b"]
+        .into_iter()
+        .map(|fill_id| OrderEvent::Filled {
+            timestamp: now,
+            internal_order_id: id.clone(),
+            fill_id: fill_id.to_owned(),
+            liquidity: monte_execution::FillLiquidity::Passive,
+            side: order.side,
+            price: order.price,
+            quantity: order.remaining_quantity / 2.0,
+            fee_quote: 0.0,
+            transaction_hash: None,
+            left_book: false,
+        })
+        .collect();
+    venue.state().failure_on_poll = Some(ExecutionError::new("worker failed"));
+
+    let error = drain_venue(&mut runtime, &mut ShadowLiveStats::default()).unwrap_err();
+    for detail in ["worker failed", "late-a", "late-b"] {
+        assert!(error.to_string().contains(detail), "{error}");
+    }
 }
 
 /// A venue that fails while the feed is quiet stops the run then, not at the
@@ -626,13 +682,34 @@ fn the_markout_timer_scores_fills_and_packets_do_not() {
     );
 }
 
-/// A fill is marked to its instrument's microprice without our own orders,
-/// not to the PnL mark: here a midpoint, which our own quotes on the top
-/// levels would hold at our quotes' middle.
+/// With no `pnl_mark_signal`, a fill is marked to its instrument's microprice
+/// without our own orders. A configured mark is used as it is: here a
+/// midpoint, which our own quotes on the top levels hold at their middle.
 #[test]
-fn markouts_mark_to_the_microprice_without_our_own_orders() {
+fn markouts_mark_to_the_pnl_mark() {
+    let mut config: serde_json::Value = serde_json::from_str(runtime_config_json()).unwrap();
+    let (bid, ask, quantity, at_fill) = markout_at_fill(&config.to_string());
+    let midpoint = quote_cents(quantity * ((bid + ask) / 2.0 - bid));
+    assert_eq!(at_fill, midpoint, "the configured midpoint");
+
+    let strategy = config["strategy"].as_object_mut().unwrap();
+    strategy.remove("pnl_mark_signal").expect("a configured mark");
+    let (bid, _, quantity, at_fill) = markout_at_fill(&config.to_string());
+    let microprice = (2399.0 * 3.0 + 2402.0) / 4.0;
+    assert_eq!(at_fill, quote_cents(quantity * (microprice - bid)), "unset");
+    assert_ne!(at_fill, midpoint);
+}
+
+/// `value` as markout snapshots round it.
+fn quote_cents(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0 + 0.0
+}
+
+/// Fills the bid of a strategy whose quotes are alone on the top levels, and
+/// returns the bid and ask prices, the filled quantity and the 0s markout.
+fn markout_at_fill(config_json: &str) -> (f64, f64, f64, f64) {
     let venue = ThreadedVenue::default();
-    let mut runtime = quoting_runtime(&venue);
+    let mut runtime = quoting_runtime_with(&venue, config_json);
     let comms = strategy_control::StrategyComms::offline("Strategy:test");
     let mut stats = ShadowLiveStats::default();
     let submitted = venue.state().submitted.clone();
@@ -710,16 +787,8 @@ fn markouts_mark_to_the_microprice_without_our_own_orders() {
     }];
     between_messages(&mut runtime, &comms, &mut stats).unwrap();
 
-    let microprice = (2399.0 * 3.0 + 2402.0) / 4.0;
-    let expected = bid.remaining_quantity * (microprice - bid.price);
     let at_fill = runtime.fill_markouts.snapshots()[0].markout_quote;
-    assert_eq!(at_fill, (expected * 100.0).round() / 100.0 + 0.0);
-    let midpoint = (bid.price + ask.price) / 2.0;
-    assert_ne!(
-        at_fill,
-        (bid.remaining_quantity * (midpoint - bid.price) * 100.0).round() / 100.0,
-        "not marked to the midpoint with our quotes in it"
-    );
+    (bid.price, ask.price, bid.remaining_quantity, at_fill)
 }
 
 #[test]

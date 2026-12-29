@@ -1,6 +1,5 @@
 use super::*;
 use crate::recorder_common::{AvroCodecChoice, now_timestamp_ns};
-use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::replay::HistoricalMarketDataReader;
 use crate::sequenced_obu::{CategoryApp, MarketConfig, ObuConfig};
 use apache_avro::{Reader, Schema, types::Value};
@@ -94,6 +93,7 @@ fn test_schema() -> &'static Schema {
 
 #[tokio::test]
 async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("spot-and-perp");
     let data_dir = root.join("kucoin");
     let now_ns = now_timestamp_ns().unwrap();
@@ -224,6 +224,25 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
             .await
             .unwrap();
 
+        // The same sell order also filled an RPI bid.
+        let rpi_trade = json!({
+            "T": "trade.FUTURES",
+            "P": now_ns + 26_000_000,
+            "d": {
+                "s": "XBTUSDTM",
+                "S": "sell",
+                "p": "50000.5",
+                "q": "10",
+                "E": 88002,
+                "ti": "88002",
+                "rpi": true,
+                "M": now_ns + 21_000_000
+            }
+        });
+        ws.send(Message::Binary(rpi_trade.to_string().into_bytes().into()))
+            .await
+            .unwrap();
+
         tokio::time::sleep(Duration::from_millis(400)).await;
     });
 
@@ -234,7 +253,7 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
         fast_obu_depth: None,
         run_seconds: Some(Duration::from_millis(300)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: None,
@@ -255,6 +274,10 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
     // Verify Avro header carries market_definition and eventTimestampNs is preserved
     let spot_files = find_avro_files(&data_dir.join("spot"));
     assert_eq!(spot_files.len(), 1);
+    let raw = crate::test_env::archived_rows(&spot_files[0]);
+    assert_eq!(raw[0]["firstUpdateId"], 100);
+    assert_eq!(raw[1]["firstUpdateId"], 101);
+    assert!(raw[2]["firstUpdateId"].is_null());
     let reader = Reader::new(File::open(&spot_files[0]).unwrap()).unwrap();
     let header_def = std::str::from_utf8(
         reader
@@ -321,7 +344,7 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
         .collect();
     assert_eq!(
         perp_trade_rpi,
-        vec![Value::Union(1, Box::new(Value::Boolean(false)))]
+        [false, true].map(|rpi| Value::Union(1, Box::new(Value::Boolean(rpi))))
     );
 
     // Replay Spot and Perp through HistoricalMarketDataReader
@@ -402,12 +425,27 @@ async fn records_spot_and_perp_binary_frames_and_replays_with_scaling() {
         )),
         "expected scaled perp trade quantity 0.05, got {perp_updates:?}"
     );
+    // 10 contracts * 0.001 BTC/contract = 0.01 BTC, flagged as off-book.
+    assert!(
+        perp_updates.iter().any(|u| matches!(
+            &u.payload,
+            MarketDataUpdatePayload::PublicTrade(trade @ PublicTradeUpdate::Rpi(t))
+                if !trade.is_book_trade() && t.side == Side::Sell && (t.size - 0.01).abs() < 1e-9
+        )),
+        "expected an off-book RPI trade, got {perp_updates:?}"
+    );
+    crate::test_env::assert_one_aggressor_order(
+        &InstrumentId::from("KUCOIN.BTCUSDTP"),
+        &perp_packets,
+        2,
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn resubscribes_on_sequence_gap_and_exits_after_three_consecutive_gaps() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("gap-resync");
     let data_dir = root.join("kucoin");
     let now_ns = now_timestamp_ns().unwrap();
@@ -473,7 +511,7 @@ async fn resubscribes_on_sequence_gap_and_exits_after_three_consecutive_gaps() {
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
         fast_obu_depth: None,
         run_seconds: Some(Duration::from_secs(5)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: Some("spot"),
@@ -518,8 +556,7 @@ async fn resubscribes_on_sequence_gap_and_exits_after_three_consecutive_gaps() {
 
 #[tokio::test]
 async fn exits_with_error_on_websocket_close_frame() {
-    // With in-process reconnects off, a Close frame ends the recorder.
-    let _env = crate::test_env::env_guard(&[(RECONNECT_LIMIT_ENV, Some("0"))]);
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("ws-close");
     let data_dir = root.join("kucoin");
 
@@ -540,7 +577,7 @@ async fn exits_with_error_on_websocket_close_frame() {
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
         fast_obu_depth: None,
         run_seconds: Some(Duration::from_secs(5)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: Some("spot"),
@@ -555,6 +592,82 @@ async fn exits_with_error_on_websocket_close_frame() {
     );
     server.await.unwrap();
     let _ = fs::remove_dir_all(&root);
+}
+
+/// One socket read can hold trades from several match times and a later book
+/// change, and its envelope records only the last event's time.
+#[test]
+fn live_trades_keep_their_rpi_flag_and_own_venue_time() {
+    use super::parse::KucoinTradeExtra;
+    use crate::level_events::{ArchivedTradeSide, LevelChange, LevelPayload};
+    use crate::live_consume::parse_market_data_envelope;
+    use crate::live_publish::{LiveEnvelopeMeta, encode_envelope_payload};
+
+    let instrument = InstrumentId::from("KUCOIN.BTCUSDTP");
+    let sent = [
+        (Some(false), 1050),
+        (Some(true), 1050),
+        (None, 1060),
+        (Some(true), 1060),
+    ];
+    let mut updates = Vec::new();
+    for (rpi, venue_time) in sent {
+        let payload = LevelPayload::Trade {
+            side: Side::Sell,
+            price: 50_000.0,
+            size: 12.0,
+            trade_id: "t".to_owned(),
+            extra: KucoinTradeExtra { rpi },
+        };
+        updates.extend(payload.live_updates_for(
+            ArchivedTradeSide::Aggressor,
+            &instrument,
+            1100,
+            Some(venue_time),
+        ));
+    }
+    let book: LevelPayload<KucoinTradeExtra> = LevelPayload::L2Update {
+        changes: vec![LevelChange {
+            side: Side::Buy,
+            price: 50_000.0,
+            size: 3.0,
+        }],
+    };
+    updates.extend(book.live_updates_for(
+        ArchivedTradeSide::Aggressor,
+        &instrument,
+        1100,
+        Some(1070),
+    ));
+
+    let meta = LiveEnvelopeMeta::new("KUCOIN", "BTCUSDTP", 1, "session", 1070, 1100);
+    let bytes = encode_envelope_payload(&meta, &updates, 1200).unwrap();
+    let packet = parse_market_data_envelope(&bytes)
+        .unwrap()
+        .unwrap()
+        .packet
+        .unwrap();
+    assert_eq!(packet.updates().len(), sent.len() + 1);
+    // The first two trades share a venue time, so they are one order.
+    let order = monte_engine::MarketDataPacket::new(packet.updates()[..2].to_vec());
+    crate::test_env::assert_one_aggressor_order(&instrument, &[order], 2);
+    for (update, (rpi, venue_time)) in packet.updates().iter().zip(sent) {
+        assert_eq!(update.header.timestamp_ns, 1100);
+        assert_eq!(update.header.venue_timestamp_ns, Some(venue_time as u64));
+        let MarketDataUpdatePayload::PublicTrade(trade) = &update.payload else {
+            panic!("expected a trade");
+        };
+        assert_eq!(trade.is_book_trade(), rpi != Some(true));
+        // A consumer built before `Rpi` can still read the others.
+        assert_eq!(
+            matches!(trade, PublicTradeUpdate::TradeUpdate(_)),
+            rpi != Some(true)
+        );
+        // 12 contracts * 0.001 BTC/contract = 0.012 BTC
+        let trade = trade.trade_update();
+        assert_eq!((trade.side, trade.price), (Side::Sell, 50_000.0));
+        assert!((trade.size - 0.012).abs() < 1e-12);
+    }
 }
 
 #[test]
@@ -691,6 +804,7 @@ fn config_from_env_filters_category_and_validates_depth() {
 
 #[tokio::test]
 async fn arbitrates_depth1_bbo_over_increment_10ms() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("bbo-arbitrate");
     let data_dir = root.join("kucoin");
     let now_ns = now_timestamp_ns().unwrap();
@@ -794,7 +908,7 @@ async fn arbitrates_depth1_bbo_over_increment_10ms() {
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
         fast_obu_depth: Some(config::DEFAULT_FAST_OBU_DEPTH.to_string()),
         run_seconds: Some(Duration::from_millis(250)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: Some("spot"),
@@ -856,6 +970,7 @@ fn fast_obu_depth_env_supports_none_and_rejects_invalid() {
 
 #[tokio::test]
 async fn increment_gap_keeps_depth1_bbo_live_and_resubscribes_increment_only() {
+    let _env = crate::test_env::recorder_env();
     let root = temp_dir("gap-live-bbo");
     let data_dir = root.join("kucoin");
     let now_ns = now_timestamp_ns().unwrap();
@@ -962,7 +1077,7 @@ async fn increment_gap_keeps_depth1_bbo_live_and_resubscribes_increment_only() {
         obu_depth: config::DEFAULT_OBU_DEPTH.to_string(),
         fast_obu_depth: Some(config::DEFAULT_FAST_OBU_DEPTH.to_string()),
         run_seconds: Some(Duration::from_millis(150)),
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         initial_lookback: Duration::from_secs(60),
         avro_codec: AvroCodecChoice::Zstandard { level: 3 },
         category: Some("spot"),

@@ -1,3 +1,5 @@
+mod direct;
+
 use super::continuation::ReplayContinuation;
 use super::segments::Segments;
 use crate::avro_decode::{Hex, UnscaledDecimal, read_rows_while};
@@ -75,12 +77,13 @@ impl KuruHistoricalSource {
         #[cfg(feature = "profiling")]
         let seed_normalize_start = replay_profile_start(profile.as_deref());
         if let Some(raw_event) = seed_snapshot {
-            let updates = book.apply_to_updates(
+            let mut updates = book.apply_to_updates(
                 raw_event.kind,
                 raw_event.timestamp_ns,
                 raw_event.blockchain_attrs,
                 instrument.clone(),
             )?;
+            mark_received(&mut updates, raw_event.received_timestamp_ns);
             if !updates.is_empty() {
                 packets.push(MarketDataPacket::new(updates));
             }
@@ -179,7 +182,8 @@ impl KuruHistoricalSource {
         }
         segments.retain(&paths);
         for path in &paths {
-            read_incrementals(segments.rows(path)?, start_ns, end_ns, events)?;
+            let rows = segments.rows_with(path, direct::compile, direct::decode)?;
+            read_incrementals(rows, start_ns, end_ns, events)?;
         }
         Ok(())
     }
@@ -238,7 +242,7 @@ fn read_latest_snapshot_file(
         orders.extend(snapshot_orders(row.asks, Side::Sell)?);
         *latest = Some(KuruRawBookEvent {
             timestamp_ns,
-            received_timestamp_ns: None,
+            received_timestamp_ns: row.received_timestamp_ns,
             blockchain_attrs: None,
             chain_position,
             kind: KuruBookEventKind::Snapshot { orders },
@@ -259,6 +263,9 @@ struct ArchivedSnapshot {
     last_log_index: Option<i64>,
     bids: Vec<ArchivedSnapshotOrder>,
     asks: Vec<ArchivedSnapshotOrder>,
+    /// Absent from rows written before the field existed.
+    #[serde(default)]
+    received_timestamp_ns: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -313,6 +320,7 @@ fn read_incrementals(
 }
 
 /// An archived incremental record, as far as replay reads it.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArchivedRecord {
@@ -329,6 +337,7 @@ struct ArchivedRecord {
     received_timestamp_ns: Option<i64>,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Clone, Copy, Deserialize)]
 enum ArchivedSourceEventType {
     OrderCreated,
@@ -351,6 +360,7 @@ impl From<ArchivedSourceEventType> for KuruSourceEventType {
 }
 
 /// The payload union, read by branch index in schema order.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Deserialize)]
 enum ArchivedPayload {
     OrderCreated(ArchivedOrderCreated),
@@ -358,6 +368,7 @@ enum ArchivedPayload {
     Trade(ArchivedTrade),
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArchivedOrderCreated {
@@ -375,6 +386,7 @@ struct ArchivedOrderCreated {
     flipped_price: Option<UnscaledDecimal>,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArchivedOrderCanceled {
@@ -388,6 +400,7 @@ struct ArchivedOrderCanceled {
     size: UnscaledDecimal,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArchivedTrade {

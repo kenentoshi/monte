@@ -13,9 +13,10 @@ use super::rest::{CATEGORY, name, with_backoff};
 use super::{DEAD_MAN_SWITCH_SECS, Session, Transport, VENUE, lease_term, open_session};
 use crate::bitget::dcp_lease::ArmedTerm;
 use crate::live_session::{
-    SessionEnd, drain_commands_during_recovery, fatal, position_confirmed,
-    reject_command_during_recovery, retry_until_or_shutdown,
+    SessionEnd, drain_commands_during_recovery, fatal, reject_command_during_recovery,
+    retry_until_or_shutdown,
 };
+use crate::recovery::native::{Book, Recovery};
 use futures_util::stream::FuturesUnordered;
 use monte_execution::{ExecutionError, FatalKind};
 use serde_json::{Value, json};
@@ -43,7 +44,7 @@ impl<T: Transport> Session<T> {
         T::drop_connections(self, &reason);
         self.reads = FuturesUnordered::new();
         self.finish_refresh().await;
-        self.orders.clear_on_disconnect(self.now());
+        self.orders.clear_on_disconnect(self.now()).map_err(fatal)?;
         self.report(Ok(()))?;
         self.untimed.drain(&self.output);
 
@@ -55,15 +56,27 @@ impl<T: Transport> Session<T> {
         timeout_at(deadline, self.reconcile(deadline))
             .await
             .map_err(|_| give_up("recovery deadline exceeded".to_owned()))??;
-        self.reject_ready_commands()?;
         eprintln!("{VENUE} recovered");
         Ok(())
     }
 
     async fn reconcile(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
         self.sweep(deadline).await.map_err(give_up)?;
-        self.settle_tracked(deadline).await?;
-        self.confirm_position(deadline).await?;
+
+        let mut recovery =
+            Recovery::new(VENUE, deadline, self.config.dead_man_switch).map_err(fatal)?;
+
+        recovery
+            .run(
+                self,
+                |s| &s.orders.ledger,
+                async |s| s.read_orders(deadline).await,
+                Self::read_account,
+                async |s| T::wait_poll(s).await,
+                fatal,
+            )
+            .await?;
+
         if self.config.dead_man_switch {
             let (rest, lease) = (self.rest.clone(), self.config.dcp_lease.clone());
             // Asked before every attempt: the engine can stall during one.
@@ -80,8 +93,12 @@ impl<T: Transport> Session<T> {
             if term.is_some() {
                 self.armed_at = Some(Instant::now());
             }
+            // A lease run out leaves it unarmed on purpose: placements that open
+            // wait for the refresh that arms it.
+            recovery.armed().map_err(fatal)?;
         }
-        Ok(())
+        self.reject_ready_commands()?;
+        recovery.drained().map_err(fatal)
     }
 
     /// Cancel our own orders, by ID, and nothing else on the contract.
@@ -136,50 +153,51 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    async fn settle_tracked(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
-        loop {
-            self.reject_ready_commands()?;
-            let mut still_open = Vec::new();
-            let open = self.orders.open_orders().map(|(cloid, _)| cloid.clone());
-            for client_oid in open.collect::<Vec<_>>() {
-                let read = self.rest.read_order(&client_oid).await;
-                let open = self.orders.on_read(&client_oid, &read, true, self.now());
-                let open = self.report(open)?;
-                match read {
-                    Ok((info, _)) if open => {
-                        still_open.extend(info.iter().map(|row| name(CATEGORY, row)));
-                    }
-                    Ok(_) => {}
-                    Err(error) => eprintln!("{VENUE} recovery read failed: {error}"),
+    async fn read_orders(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
+        self.reject_ready_commands()?;
+        let mut still_open = Vec::new();
+        let open = self.orders.open_orders().map(|(cloid, _)| cloid.clone());
+        for client_oid in open.collect::<Vec<_>>() {
+            let read = self.rest.read_order(&client_oid).await;
+            let open = self.orders.on_read(&client_oid, &read, true, self.now());
+            let open = self.report(open)?;
+            match read {
+                Ok((info, _)) if open => {
+                    still_open.extend(info.iter().map(|row| name(CATEGORY, row)));
                 }
+                Ok(_) => {}
+                Err(error) => eprintln!("{VENUE} recovery read failed: {error}"),
             }
-            if !self.orders.has_open_orders() {
-                return Ok(());
-            }
-            if let Err(error) = self.rest.cancel_orders(&still_open, deadline).await {
-                eprintln!("{VENUE} recovery: {error}");
-            }
-            if Instant::now() >= deadline {
-                let left = self.orders.open_orders().count();
-                return Err(give_up(format!("recovery left {left} orders unsettled")));
-            }
-            T::wait_poll(self).await?;
         }
+        if !still_open.is_empty()
+            && let Err(error) = self.rest.cancel_orders(&still_open, deadline).await
+        {
+            eprintln!("{VENUE} recovery: {error}");
+        }
+        Ok(())
     }
 
-    async fn confirm_position(&mut self, deadline: Instant) -> Result<(), SessionEnd> {
+    async fn read_account(&mut self, recovery: &mut Recovery) -> Result<bool, SessionEnd> {
         let units = self.orders.units.clone();
-        loop {
-            self.reject_ready_commands()?;
-            let read = self.rest.position_steps(&units).await;
-            let late = Instant::now() + self.limits.poll >= deadline;
-            let expected = self.orders.position_steps;
-            let text = |steps| units.steps_to_base(steps).to_string();
-            if position_confirmed(VENUE, read, expected, late, text).map_err(fatal)? {
-                return Ok(());
-            }
-            T::wait_poll(self).await?;
-        }
+        let deadline = recovery.deadline();
+        self.reject_ready_commands()?;
+        let book = Book::after_sweep(
+            VENUE,
+            self.orders.has_open_orders(),
+            self.rest
+                .open_orders(CATEGORY, Some(&units.symbol))
+                .await
+                .map_err(|error| error.text),
+            async |open| self.rest.cancel_orders(&open, deadline).await,
+        )
+        .await;
+        let read = self.rest.position_steps(&units).await;
+        let late = Instant::now() + self.limits.poll >= deadline;
+        let expected = self.orders.position_steps;
+        let text = |steps| units.steps_to_base(steps).to_string();
+        recovery
+            .position(book, read, expected, late, text)
+            .map_err(fatal)
     }
 }
 

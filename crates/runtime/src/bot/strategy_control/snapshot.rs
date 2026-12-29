@@ -1,6 +1,6 @@
-use monte_core::Timestamp;
+use monte_core::{InstrumentId, SignalId, Timestamp};
 pub(crate) use monte_core::strategy_telemetry::{
-    StrategyFeedSnapshot, StrategyOrderSnapshot, StrategyPositionSnapshot,
+    StrategyActorSnapshot, StrategyFeedSnapshot, StrategyOrderSnapshot, StrategyPositionSnapshot,
 };
 use monte_execution::{LiveOrder, OrderStatus};
 use monte_market_data::shm::ShmWakeMode;
@@ -8,10 +8,11 @@ use monte_signals::{SignalSnapshot, SignalValue};
 use monte_strategy::{StrategyEngine, StrategyMetrics, StrategyMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::collections::BTreeMap;
 use std::sync::PoisonError;
 
 use super::SharedWakeMode;
-use super::markouts::{FillMarkouts, StrategyMarkoutSnapshot};
+use crate::markouts::{FillMarkouts, StrategyMarkoutSnapshot};
 
 #[derive(Clone, Debug)]
 pub(crate) struct StrategyStatusContext {
@@ -62,6 +63,8 @@ pub(crate) struct StrategyStatusSnapshot {
     #[serde(default)]
     pub(crate) wallets: Vec<crate::wallet_telemetry::WalletSnapshot>,
     pub(crate) mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) active_holds: Vec<String>,
     pub(crate) positions: Vec<StrategyPositionSnapshot>,
     pub(crate) pnl: Option<f64>,
     pub(crate) high_water_mark: f64,
@@ -81,6 +84,9 @@ pub(crate) struct StrategyStatusSnapshot {
     /// One per horizon in `MARKOUT_HORIZONS_SECONDS`, shortest first.
     #[serde(default)]
     pub(crate) markouts: Vec<StrategyMarkoutSnapshot>,
+    /// What each instrument's positions and markouts are marked to.
+    #[serde(default)]
+    pub(crate) pnl_mark_signals: BTreeMap<InstrumentId, SignalId>,
     /// False while a feed is still waiting for its first snapshot, which is
     /// also why the strategy is submitting nothing.
     pub(crate) feeds_valid: bool,
@@ -95,17 +101,6 @@ pub(crate) struct StrategyStatusSnapshot {
     /// The loop looks for frames every 200 us because nothing wakes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) shm_wake_degraded: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct StrategyActorSnapshot {
-    pub(crate) actor_id: String,
-    pub(crate) actor_type: String,
-    pub(crate) instrument: String,
-    pub(crate) valuation: String,
-    pub(crate) fair_value: Option<JsonValue>,
-    pub(crate) fair_value_number: Option<f64>,
-    pub(crate) fair_value_is_valid: bool,
 }
 
 pub(crate) fn build_status_snapshot(
@@ -127,6 +122,17 @@ pub(crate) fn build_status_snapshot(
         .shm_wake_mode
         .as_ref()
         .map(|mode| *mode.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut active_orders = Vec::new();
+    let mut recently_filled_orders = Vec::new();
+    for order in engine.order_manager.ordered_values() {
+        if order.is_open() {
+            active_orders.push(order_snapshot(order));
+        } else if order.status == OrderStatus::Filled
+            && timestamp_ns.saturating_sub(order.updated_timestamp) < 3_000_000_000
+        {
+            recently_filled_orders.push(order_snapshot(order));
+        }
+    }
     StrategyStatusSnapshot {
         schema_version: 1,
         message_type: "strategy_status".to_owned(),
@@ -139,7 +145,8 @@ pub(crate) fn build_status_snapshot(
         sequence,
         wallet: wallets.first().cloned(),
         wallets,
-        mode: strategy_mode_text(engine.strategy.state.mode).to_owned(),
+        mode: strategy_mode_text(engine.strategy.effective_mode()).to_owned(),
+        active_holds: engine.strategy.active_holds().map(str::to_owned).collect(),
         positions: positions(engine),
         pnl: last_metrics.map(|metrics| metrics.pnl),
         high_water_mark: engine.strategy.state.high_water_mark,
@@ -156,26 +163,12 @@ pub(crate) fn build_status_snapshot(
         fill_volume_quote: action_diagnostics.fill_volume_quote,
         gas_spent_mon: action_diagnostics.gas_spent_mon,
         markouts: markouts.snapshots(),
+        pnl_mark_signals: engine.pnl_mark_signals.clone(),
         feeds_valid: engine.feeds_valid(),
         feeds: feed_snapshots(engine),
         actors: actor_snapshots(engine),
-        active_orders: engine
-            .order_manager
-            .orders()
-            .values()
-            .filter(|order| order.is_open())
-            .map(order_snapshot)
-            .collect(),
-        recently_filled_orders: engine
-            .order_manager
-            .orders()
-            .values()
-            .filter(|order| {
-                order.status == OrderStatus::Filled
-                    && timestamp_ns.saturating_sub(order.updated_timestamp) < 3_000_000_000
-            })
-            .map(order_snapshot)
-            .collect(),
+        active_orders,
+        recently_filled_orders,
         shm_wake_mode,
         shm_wake_degraded: matches!(
             shm_wake_mode,

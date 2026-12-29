@@ -18,6 +18,7 @@ use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
 use crate::recorded_instruments::{RECORDED_INSTRUMENTS_ENV, load_recorded};
+use crate::recorder_output;
 use crate::recorder_common::{
     AvroCodecChoice, ShutdownSignal, WsLevel, WsStr, env_var_any, initial_lookback_env,
     market_data_root_env, now_timestamp_ns, optional_long_value, optional_string_value,
@@ -604,18 +605,15 @@ impl App {
     }
 
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_each(
+            self.markets
+                .values_mut()
+                .map(|m| (&mut m.live, &mut m.writer)),
+        )
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     fn close_writers(&mut self) -> Result<()> {
@@ -641,7 +639,12 @@ fn record_event(
     received_ns: i64,
     payload: QfexPayload,
 ) -> Result<()> {
-    let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
+    let updates = payload.live_updates_for(
+        ArchivedTradeSide::Aggressor,
+        market.live.instrument_id(),
+        received_ns,
+        crate::replay::venue_time(timestamp_ns, received_ns),
+    );
     let venue_symbol = market.config.venue_symbol.clone();
     let sequence_number = market
         .live
@@ -694,7 +697,12 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        crate::test_env::with_env(&[("MARKET_DATA_SEGMENT_SPOOL", Some("none"))], || {
+        let (nats_url, payloads) = crate::test_env::capturing_nats();
+        let vars = [
+            ("MARKET_DATA_SEGMENT_SPOOL", Some("none")),
+            ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+        ];
+        crate::test_env::with_env(&vars, || {
             let data_dir = dir.join("qfex");
             let schema = Box::leak(Box::new(
                 Schema::parse_str(include_str!("../schemas/qfex_market_event.avsc")).unwrap(),
@@ -782,6 +790,7 @@ mod tests {
                 }
                 other => panic!("expected PublicTrade, got {other:?}"),
             }
+            crate::test_env::assert_live_matches_archive(&payloads, &dir, "QFEX.NVDAUSDP");
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

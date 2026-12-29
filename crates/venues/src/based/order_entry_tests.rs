@@ -5,7 +5,7 @@ use super::Category;
 use super::live::{
     BasedLiveConfig, RecoveryLimits, spawn_live_venue_configured, spawn_live_venue_with,
 };
-use crate::worker::{WorkerVenue, wait_for_timings};
+use crate::worker::WorkerVenue;
 use futures_util::{SinkExt, StreamExt};
 use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
 use monte_execution::{
@@ -42,6 +42,9 @@ struct FakeState {
     open_orders: Vec<FakeOrder>,
     all_orders: HashMap<String, FakeOrder>,
     trades: Vec<Value>,
+    delayed_trade_reads: usize,
+    late_open: bool,
+    stale_after_history: bool,
     perp_position: String,
     next_oid: u64,
     next_place_error: Option<(u16, i64, String)>,
@@ -283,6 +286,10 @@ fn dispatch_rest(
             }),
         ),
         ("GET", "/fapi/v1/openOrders") => {
+            if std::mem::take(&mut st.late_open) {
+                assert_eq!(params.get("symbol").map(String::as_str), Some("BTCUSDT"));
+                return (200, json!([{"symbol": "BTCUSDT", "orderId": 9123}]));
+            }
             let arr: Vec<Value> = st
                 .open_orders
                 .iter()
@@ -468,7 +475,9 @@ fn dispatch_rest(
         }
         ("GET", "/fapi/v1/order") => {
             let cloid = params.get("origClientOrderId").cloned().unwrap_or_default();
+            let stale = st.delayed_trade_reads == 1 && std::mem::take(&mut st.stale_after_history);
             if let Some(o) = st.all_orders.get(&cloid) {
+                let executed = if stale { "0" } else { o.executed_qty.as_str() };
                 return (
                     200,
                     json!({
@@ -477,7 +486,7 @@ fn dispatch_rest(
                         "clientOrderId": o.client_order_id,
                         "status": o.status,
                         "origQty": o.qty,
-                        "executedQty": o.executed_qty,
+                        "executedQty": executed,
                         "updateTime": 1_793_585_075_000u64,
                     }),
                 );
@@ -485,6 +494,10 @@ fn dispatch_rest(
             (400, json!({"code": -2013, "msg": "Order does not exist."}))
         }
         ("GET", "/fapi/v1/userTrades") => {
+            if st.delayed_trade_reads > 0 {
+                st.delayed_trade_reads -= 1;
+                return (200, json!([]));
+            }
             let from_id: Option<u64> = params.get("fromId").and_then(|s| s.parse().ok());
             let filtered: Vec<Value> = st
                 .trades
@@ -611,6 +624,7 @@ fn submit_fill_cancel_modify_and_post_only_reject_keeps_parent() {
         .client_order_id
         .clone();
     let oid1 = fake.state.lock().unwrap().open_orders[0].order_id;
+    fake.state.lock().unwrap().open_orders[0].executed_qty = "0.001".into();
     fake.push_ws(json!({
         "e": "ORDER_TRADE_UPDATE",
         "E": 1_793_585_072_100u64,
@@ -800,15 +814,14 @@ fn every_request_is_timed_sent_or_not() {
     venue.cancel(cancel_req("good1", Side::Buy)).unwrap();
     let _ = wait_events(&mut venue, 1);
 
-    let timings = wait_for_timings(&mut venue, 4);
-    assert_eq!(
-        timings,
-        vec![
-            ("bad_tick".into(), false),
-            ("good1".into(), true),
-            ("good1".into(), true),
-            ("good1".into(), false),
-        ]
+    crate::worker::assert_timings(
+        &mut venue,
+        [
+            ("bad_tick", false),
+            ("good1", true),
+            ("good1", true),
+            ("good1", false),
+        ],
     );
 
     // Also test disconnect recovery keeps session healthy.
@@ -882,6 +895,71 @@ fn early_cancel_2011_after_submit_accepted_defers_and_drains() {
     let deferred = orders.drain_deferred_cancels();
     assert_eq!(deferred.len(), 1);
     assert_eq!(deferred[0].internal_order_id, o1);
+}
+
+/// Fills arrive on another socket, so the refusal can come first. The order
+/// must wait for its fill: three `OrderNotLive` stop the strategy.
+#[test]
+fn a_cancel_refused_after_a_fill_waits_for_the_fill() {
+    use super::orders::RestCallResult;
+    let mut orders = test_based_orders();
+    let o1 = InternalOrderId::from("o1");
+    orders
+        .submit(&submit_req("o1", Side::Buy, 48000.0, 0.002, true), 10)
+        .unwrap();
+    let accepted = RestCallResult::Ok(json!({"orderId": 42, "updateTime": 100}));
+    orders.on_submit_reply(&o1, accepted, 11).unwrap();
+    orders.cancel(&cancel_req("o1", Side::Buy), 12).unwrap();
+    let missing = RestCallResult::ApiError {
+        status: Some(400),
+        code: -2011,
+        msg: "Unknown order sent".into(),
+    };
+    let events = orders.on_cancel_reply(&o1, missing, 13).unwrap();
+    assert!(
+        matches!(
+            &events[0].event,
+            OrderEvent::CancelRejected {
+                reason: RejectReason::OrderAlreadyFilled,
+                ..
+            }
+        ),
+        "{:?}",
+        events[0].event
+    );
+}
+
+/// `-2011` covers every refused cancel. Unless it says the order is unknown,
+/// the order may still rest, so the strategy must be able to cancel it again.
+#[test]
+fn a_cancel_refused_for_another_reason_can_be_retried() {
+    use super::orders::RestCallResult;
+    let mut orders = test_based_orders();
+    let o1 = InternalOrderId::from("o1");
+    orders
+        .submit(&submit_req("o1", Side::Buy, 48000.0, 0.002, true), 10)
+        .unwrap();
+    let accepted = RestCallResult::Ok(json!({"orderId": 42, "updateTime": 100}));
+    orders.on_submit_reply(&o1, accepted, 11).unwrap();
+    orders.cancel(&cancel_req("o1", Side::Buy), 12).unwrap();
+    let refused = RestCallResult::ApiError {
+        status: Some(400),
+        code: -2011,
+        msg: "Market is closed.".into(),
+    };
+    let events = orders.on_cancel_reply(&o1, refused, 13).unwrap();
+    assert!(
+        matches!(
+            &events[0].event,
+            OrderEvent::CancelRejected {
+                reason: RejectReason::OrderNotLive(_),
+                ..
+            }
+        ),
+        "{:?}",
+        events[0].event
+    );
+    assert!(orders.cancel(&cancel_req("o1", Side::Buy), 14).is_ok());
 }
 
 #[test]
@@ -1150,7 +1228,12 @@ fn stream_gap_clears_trade_watermark_and_replace_validates_tif_and_post_only() {
             14,
         )
         .unwrap();
-    orders.orders.get_mut(&p).unwrap().terminal = true;
+    orders
+        .orders
+        .get_mut(&p)
+        .unwrap()
+        .end(0, true, crate::worker::Stamp::Local(14), &mut Vec::new())
+        .unwrap();
     assert!(orders.open_order_client_ids().is_empty());
     let ev = orders.settle_orphaned_modify_children(15);
     assert_eq!(ev.len(), 1);
@@ -1201,14 +1284,18 @@ fn price_only_modify_detected_in_recovery_and_after_dropped_amendment() {
         )
         .unwrap();
     let status = RestOrderStatus {
+        executed: 2,
         order_id: 1001,
         status: "FILLED".to_owned(),
         update_time_ms: Some(200),
         orig_qty: Some("0.00200".to_owned()),
         price: Some("48005".to_owned()),
     };
-    let (active_id, ev) = orders.resolve_rest_status(&p1, &status, 13);
-    assert_eq!(active_id, c1, "price-only modify must transfer to child in recovery");
+    let (active_id, ev) = orders.resolve_rest_status(&p1, &status, 13).unwrap();
+    assert_eq!(
+        active_id, c1,
+        "price-only modify must transfer to child in recovery"
+    );
     assert!(ev.iter().any(|e| matches!(
         e.event,
         OrderEvent::Accepted { ref internal_order_id, .. } if internal_order_id == &c1
@@ -1449,3 +1536,561 @@ fn cancel_all_emits_expired_for_unrequested_and_defers_for_inflight_submit() {
     assert!(orders.drain_deferred_cancels().is_empty());
 }
 
+#[test]
+fn cancel_all_preserves_pending_fill_after_individual_cancel_rejection() {
+    check_late_cancel_reply(-2011, "Unknown order sent.", false);
+}
+
+#[test]
+fn late_cancel_auth_error_is_fatal_while_waiting_for_fills() {
+    check_late_cancel_reply(-2015, "Invalid API-key, IP, or permissions.", true);
+}
+
+fn check_late_cancel_reply(code: i64, message: &str, expect_fatal: bool) {
+    use super::orders::RestCallResult;
+    use monte_actors::OrderIntent;
+    use monte_execution::{OrderManager, OrderRequest};
+
+    let mut orders = test_based_orders();
+    let mut manager = OrderManager::new("s");
+    let instrument = InstrumentId::from("BASED.BTCUSDTP");
+    let OrderRequest::Submit(req) = manager
+        .apply_intents(
+            [OrderIntent::SubmitLimit {
+                actor_id: "quoter".into(),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                price: 48_000.0,
+                quantity: 0.002,
+                post_only: true,
+            }],
+            10,
+        )
+        .unwrap()
+        .remove(0)
+    else {
+        panic!("expected a submit")
+    };
+    let o_other = req.internal_order_id.clone();
+    let sub_other = orders.submit(&req, 10).unwrap();
+    let cloid_other = sub_other
+        .params
+        .iter()
+        .find(|(k, _)| *k == "newClientOrderId")
+        .unwrap()
+        .1
+        .clone();
+    let accepted = orders
+        .on_submit_reply(
+            &o_other,
+            RestCallResult::Ok(json!({ "orderId": 2001, "status": "NEW", "updateTime": 100 })),
+            11,
+        )
+        .unwrap();
+
+    for e in accepted {
+        manager.apply_order_event(e.event).unwrap();
+    }
+    let OrderRequest::Cancel(c) = manager
+        .apply_intents(
+            [OrderIntent::CancelOrder {
+                actor_id: "quoter".into(),
+                instrument,
+                internal_order_id: o_other.clone(),
+            }],
+            12,
+        )
+        .unwrap()
+        .remove(0)
+    else {
+        panic!("expected an individual cancel")
+    };
+    orders.cancel(&c, 12).unwrap();
+
+    // The shutdown batch for a second order also cancels the first on the venue.
+    let o_inflight = InternalOrderId::from("o_inflight");
+    let _ = orders
+        .submit(
+            &submit_req("o_inflight", Side::Buy, 48001.0, 0.002, true),
+            12,
+        )
+        .unwrap();
+
+    let (covered, uncovered) = orders.prepare_cancel_all(&[cancel_req("o_inflight", Side::Buy)]);
+    assert_eq!(covered, vec![o_inflight]);
+    assert!(uncovered.is_empty());
+
+    let ev = orders
+        .on_stream_event(
+            &json!({
+                "e": "ORDER_TRADE_UPDATE",
+                "E": 200,
+                "o": {
+                    "s": "BTCUSDT",
+                    "c": cloid_other,
+                    "i": 2001,
+                    "x": "CANCELED",
+                    "X": "CANCELED",
+                    "p": "48000",
+                    "q": "0.00200",
+                    "l": "0",
+                    "L": "0",
+                    "z": "0.001",
+                    "n": "0",
+                    "N": "USDT",
+                    "m": false,
+                    "t": -1,
+                    "T": 200
+                }
+            }),
+            13,
+        )
+        .unwrap();
+    assert!(ev.is_empty());
+    let reply = orders.on_cancel_reply(
+        &o_other,
+        RestCallResult::ApiError {
+            status: Some(400),
+            code,
+            msg: message.into(),
+        },
+        14,
+    );
+    if expect_fatal {
+        let error = reply.unwrap_err();
+        assert_eq!(
+            error.message(),
+            format!("Based authentication/permission error on cancel ({code}): {message}")
+        );
+    } else {
+        assert!(reply.unwrap().is_empty());
+    }
+    let events = orders
+        .on_stream_event(
+            &json!({
+                "e": "ORDER_TRADE_UPDATE", "E": 190, "T": 190,
+                "o": {
+                    "s": "BTCUSDT", "c": cloid_other, "S": "BUY", "o": "LIMIT", "f": "GTX",
+                    "q": "0.002", "p": "48000", "x": "TRADE", "X": "PARTIALLY_FILLED",
+                    "i": 2001, "l": "0.001", "z": "0.001", "L": "48000",
+                    "N": "USDT", "n": "0.0072", "T": 190, "t": 9001, "m": true
+                }
+            }),
+            15,
+        )
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Filled { .. }));
+    assert!(matches!(events[1].event, OrderEvent::CancelAccepted { .. }));
+    for event in events {
+        manager.apply_order_event(event.event).unwrap();
+    }
+    assert_eq!(
+        manager.live_order(&o_other).unwrap().status,
+        monte_execution::OrderStatus::Canceled
+    );
+}
+
+#[test]
+fn modify_api_error_does_not_rollback_parent_with_pending_cancel_ending() {
+    use super::orders::RestCallResult;
+    use monte_actors::OrderIntent;
+    use monte_execution::{OrderManager, OrderRequest, OrderStatus};
+
+    let mut orders = test_based_orders();
+    let mut manager = OrderManager::new("s");
+    let instrument = InstrumentId::from("BASED.BTCUSDTP");
+    let OrderRequest::Submit(req) = manager
+        .apply_intents(
+            [OrderIntent::SubmitLimit {
+                actor_id: "quoter".into(),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                price: 48_000.0,
+                quantity: 0.002,
+                post_only: true,
+            }],
+            10,
+        )
+        .unwrap()
+        .remove(0)
+    else {
+        panic!("expected submit")
+    };
+    let parent_id = req.internal_order_id.clone();
+    let sub = orders.submit(&req, 10).unwrap();
+    let parent_cloid = sub
+        .params
+        .iter()
+        .find(|(k, _)| *k == "newClientOrderId")
+        .unwrap()
+        .1
+        .clone();
+    for ev in orders
+        .on_submit_reply(
+            &parent_id,
+            RestCallResult::Ok(json!({ "orderId": 3001, "status": "NEW", "updateTime": 100 })),
+            11,
+        )
+        .unwrap()
+    {
+        manager.apply_order_event(ev.event).unwrap();
+    }
+
+    let OrderRequest::Replace(rep) = manager
+        .apply_intents(
+            [OrderIntent::ModifyLimit {
+                actor_id: "quoter".into(),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                price: 48_001.0,
+                quantity: 0.002,
+            }],
+            12,
+        )
+        .unwrap()
+        .remove(0)
+    else {
+        panic!("expected replace")
+    };
+    let child_id = rep.submit.internal_order_id.clone();
+    orders.replace(&rep, 12).unwrap();
+
+    // Shutdown cancel-all cancels the parent with a partial fill before the
+    // TRADE frame arrives and before the modify API error returns.
+    let cancel_ev = orders
+        .on_stream_event(
+            &json!({
+                "e": "ORDER_TRADE_UPDATE",
+                "E": 200,
+                "o": {
+                    "s": "BTCUSDT",
+                    "c": parent_cloid,
+                    "i": 3001,
+                    "x": "CANCELED",
+                    "X": "CANCELED",
+                    "p": "48000",
+                    "q": "0.00200",
+                    "l": "0",
+                    "L": "0",
+                    "z": "0.001",
+                    "n": "0",
+                    "N": "USDT",
+                    "m": false,
+                    "t": -1,
+                    "T": 200
+                }
+            }),
+            13,
+        )
+        .unwrap();
+    assert!(cancel_ev.is_empty());
+
+    // Modify refusal must reject only the child and leave the parent waiting
+    // for its pending fill instead of emitting CancelRejected(BatchRolledBack).
+    let mod_ev = orders
+        .on_modify_reply(
+            &parent_id,
+            &child_id,
+            RestCallResult::ApiError {
+                status: Some(400),
+                code: -5022,
+                msg: "Due to the order could not be executed as maker, the Post Only order will be rejected.".into(),
+            },
+            14,
+        )
+        .unwrap();
+    assert_eq!(mod_ev.len(), 1);
+    assert!(matches!(
+        &mod_ev[0].event,
+        OrderEvent::Rejected { internal_order_id, .. } if internal_order_id == &child_id
+    ));
+    for ev in mod_ev {
+        manager.apply_order_event(ev.event).unwrap();
+    }
+
+    // Trailing partial fill flushes the parent's deferred CancelAccepted.
+    let fill_ev = orders
+        .on_stream_event(
+            &json!({
+                "e": "ORDER_TRADE_UPDATE",
+                "E": 190,
+                "T": 190,
+                "o": {
+                    "s": "BTCUSDT",
+                    "c": parent_cloid,
+                    "S": "BUY",
+                    "o": "LIMIT",
+                    "f": "GTX",
+                    "q": "0.002",
+                    "p": "48000",
+                    "x": "TRADE",
+                    "X": "PARTIALLY_FILLED",
+                    "i": 3001,
+                    "l": "0.001",
+                    "z": "0.001",
+                    "L": "48000",
+                    "N": "USDT",
+                    "n": "0.0072",
+                    "T": 190,
+                    "t": 9002,
+                    "m": true
+                }
+            }),
+            15,
+        )
+        .unwrap();
+    assert_eq!(fill_ev.len(), 2);
+    for ev in fill_ev {
+        manager.apply_order_event(ev.event).unwrap();
+    }
+    let parent = manager.live_order(&parent_id).unwrap();
+    assert_eq!(parent.status, OrderStatus::Canceled);
+    assert!((parent.filled_quantity - 0.001).abs() < 1e-12);
+}
+
+/// An IOC as `OrderManager` builds a strategy's: both fields say so.
+#[test]
+fn a_strategy_ioc_is_sent_as_ioc() {
+    let ioc = SubmitOrderRequest {
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        ..submit_req("ioc", Side::Buy, 48000.0, 0.002, false)
+    };
+    let sent = test_based_orders().submit(&ioc, 10).unwrap();
+    assert!(sent.params.contains(&("timeInForce", "IOC".to_owned())), "{sent:?}");
+}
+
+#[test]
+fn recovery_waits_for_history_before_expiring_a_partially_filled_order() {
+    let fake = FakeBased::start();
+    let (mut venue, _) = spawn_live_venue_with(fake.config(), fast_limits()).unwrap();
+    venue
+        .submit(submit_req("late", Side::Buy, 48000.0, 0.01, true))
+        .unwrap();
+    assert!(matches!(
+        wait_events(&mut venue, 1).as_slice(),
+        [OrderEvent::Accepted { .. }]
+    ));
+    let before = {
+        let mut state = fake.state.lock().unwrap();
+        let mut order = state.open_orders.remove(0);
+        order.executed_qty = "0.002".into();
+        order.status = "CANCELED".into();
+        state.trades.push(json!({
+            "id": 9100u64, "orderId": order.order_id,
+            "price": order.price, "qty": "0.002", "commission": "0.0144",
+            "commissionAsset": "USDT", "maker": true, "time": 1_793_585_075_000u64
+        }));
+        state
+            .all_orders
+            .insert(order.client_order_id.clone(), order);
+        state.perp_position = "0.002".into();
+        // The first query reports a partial execution. A stale replica
+        // then returns zero while the trade is still missing.
+        state.delayed_trade_reads = 2;
+        state.stale_after_history = true;
+        state.late_open = true;
+        (state.cancel_all_calls, state.countdown_calls.len())
+    };
+    fake.drop_ws();
+    let events = wait_events(&mut venue, 2);
+    assert!(
+        matches!(events.as_slice(),
+            [OrderEvent::Filled { quantity, .. }, OrderEvent::Expired { .. }] if *quantity == 0.002
+        ),
+        "{events:?}"
+    );
+    // Reconnect arms once. A late open after trade settlement requires
+    // another sweep before the final re-arm.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fake.state.lock().unwrap().countdown_calls.len() < before.1 + 2
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let state = fake.state.lock().unwrap();
+    assert!(state.countdown_calls.len() >= before.1 + 2);
+    assert!(!state.stale_after_history);
+    assert!(state.cancel_all_calls >= before.0 + 5);
+    drop(state);
+    assert!(venue.poll().is_empty());
+    assert!(venue.check_health().is_ok());
+}
+
+#[test]
+fn generated_based_sweep_histories() {
+    use super::orders::RestCallResult;
+    for schedule in crate::recovery::generated::schedules() {
+        let mut orders = test_based_orders();
+        let id = InternalOrderId::from("p1");
+        orders
+            .submit(&submit_req("p1", Side::Buy, 48000., 0.010, true), 10)
+            .unwrap();
+        orders
+            .on_submit_reply(
+                &id,
+                RestCallResult::Ok(json!({"orderId": 500, "updateTime": 100})),
+                12,
+            )
+            .unwrap();
+        crate::binance_compat::sweep::replay(&schedule, "Based", true, |trades, report| {
+            let mut events = orders.settle_trades(trades, 3_000).unwrap();
+            if let Some(report) = report {
+                events.extend(orders.settle_order(&id, report, 4_000));
+            }
+            let projection =
+                (!orders.has_open_orders()).then(|| orders.expected_perp_position_steps());
+            (
+                events.into_iter().map(|event| event.event).collect(),
+                projection,
+            )
+        });
+    }
+}
+
+#[test]
+fn final_trade_first_waits_for_the_missing_execution_and_accepts_once() {
+    let mut orders = test_based_orders();
+    orders
+        .submit(&submit_req("p", Side::Buy, 48000.0, 0.010, true), 10)
+        .unwrap();
+    let cloid = orders.orders[&InternalOrderId::from("p")]
+        .client_order_id
+        .clone();
+    let trade = |id: u64, last: &str, cumulative: &str, status: &str| {
+        json!({
+            "e":"ORDER_TRADE_UPDATE", "T":100, "E":100,
+            "o":{"s":"BTCUSDT", "c":cloid, "i":500, "x":"TRADE", "X":status,
+                 "q":"0.010", "l":last, "L":"48000", "z":cumulative, "t":id, "T":100,
+                 "n":"0", "N":"USDT", "m":true}
+        })
+    };
+    let events = orders
+        .on_stream_event(&trade(202, "0.004", "0.010", "FILLED"), 11)
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+    assert!(matches!(
+        events[1].event,
+        OrderEvent::Filled {
+            left_book: false,
+            ..
+        }
+    ));
+    assert!(orders.has_open_orders());
+    assert!(
+        orders
+            .on_stream_event(&trade(201, "0.007", "0.007", "PARTIALLY_FILLED"), 12)
+            .is_err()
+    );
+    assert_eq!(orders.expected_perp_position_steps(), 4);
+    assert_eq!(orders.last_trade_id(), None);
+    let events = orders
+        .on_stream_event(&trade(201, "0.006", "0.006", "PARTIALLY_FILLED"), 13)
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events[0].event,
+        OrderEvent::Filled {
+            left_book: true,
+            ..
+        }
+    ));
+    assert_eq!(orders.last_trade_id(), Some(202));
+    assert_eq!(orders.expected_perp_position_steps(), 10);
+    assert!(!orders.has_open_orders());
+}
+
+/// A fill at the old limit, then a modify to a lower buy limit and a fill
+/// there, all missed: each order gets the fill its own limit allows.
+#[test]
+fn recovery_splits_fills_around_a_modify_that_lowered_a_buy() {
+    use super::orders::{RestCallResult, RestOrderStatus, RestTrade};
+    let mut orders = test_based_orders();
+    let parent = InternalOrderId::from("p1");
+    orders
+        .submit(&submit_req("p1", Side::Buy, 48000.0, 0.010, true), 10)
+        .unwrap();
+    orders
+        .on_submit_reply(
+            &parent,
+            RestCallResult::Ok(json!({"orderId": 1001, "status": "NEW", "updateTime": 100})),
+            11,
+        )
+        .unwrap();
+    orders
+        .replace(
+            &ReplaceOrderRequest {
+                cancel: cancel_req("p1", Side::Buy),
+                submit: submit_req("c1", Side::Buy, 47000.0, 0.010, true),
+            },
+            12,
+        )
+        .unwrap();
+    let trade = |trade_id, price, qty: &str| RestTrade {
+        trade_id,
+        order_id: 1001,
+        price,
+        qty_str: qty.into(),
+        commission: 0.0,
+        commission_asset: Some("USDT".into()),
+        is_maker: true,
+        time_ms: 150,
+    };
+    let trades = [trade(301, 48000.0, "0.004"), trade(302, 47000.0, "0.006")];
+    let status = RestOrderStatus {
+        executed: 10,
+        order_id: 1001,
+        status: "FILLED".into(),
+        update_time_ms: Some(200),
+        orig_qty: Some("0.010".into()),
+        price: Some("47000".into()),
+    };
+    // An incomplete history settles nothing, and the next read starts over.
+    orders.resolve_rest_status(&parent, &status, 13).unwrap();
+    assert!(orders.settle_trades(&trades[1..], 14).unwrap().is_empty());
+    assert_eq!(orders.last_trade_id(), None);
+
+    let (owner, events) = orders.resolve_rest_status(&parent, &status, 15).unwrap();
+    assert_eq!(owner.as_str(), "c1");
+    assert!(events.is_empty());
+    let fills: Vec<_> = orders
+        .settle_trades(&trades, 16)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.event {
+            OrderEvent::Filled {
+                internal_order_id,
+                price,
+                ..
+            } => Some((internal_order_id.to_string(), price)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills, [("p1".into(), 48000.0), ("c1".into(), 47000.0)]);
+    assert!(orders.settle_order(&owner, &status, 17).is_empty());
+    assert!(!orders.has_open_orders());
+    assert_eq!(orders.expected_perp_position_steps(), 10);
+}
+
+#[test]
+fn recovery_retains_exact_total_across_rest_queries() {
+    let mut orders = test_based_orders();
+    let id = InternalOrderId::from("p1");
+    orders
+        .submit(&submit_req("p1", Side::Buy, 48000.0, 0.010, true), 10)
+        .unwrap();
+    let mut status = super::orders::RestOrderStatus {
+        executed: 2,
+        order_id: 1001,
+        status: "CANCELED".into(),
+        update_time_ms: Some(200),
+        orig_qty: Some("0.010".into()),
+        price: None,
+    };
+    orders.resolve_rest_status(&id, &status, 11).unwrap();
+    status.executed = 10;
+    assert!(orders.resolve_rest_status(&id, &status, 12).is_err());
+    assert!(orders.has_open_orders());
+}

@@ -1,6 +1,6 @@
 # Fitting A Model
 
-Model fitting turns a sampled feature/target table (`samples.csv`) into a
+Model fitting turns a sampled feature/target table into a
 runtime **valuation Signal** — a fair-value formula that predicts future price
 moves from current order-book Signals and runs identically in simulation and
 live trading. For runnable end-to-end examples, see
@@ -150,10 +150,27 @@ spec = SignalSamplingSpec(
     init_ts="2026-11-10T00:00:00Z",
     start_ts="2026-11-10T00:05:00Z",
     end_ts="2026-11-11T00:00:00Z",
-    output_path="target/samples/fit_samples.csv",
-    output_format="csv",
+    output_path="target/samples/fit_samples",
+    output_format="npy",
 )
 ```
+
+`output_format="npy"` writes [NumPy arrays](signal-sampling.md#npy-output)
+into the `output_path` directory. A fit reads one large numeric table, which
+loads far faster this way than from a CSV. Run the spec, then load it:
+
+```python
+from monte.fitting import read_sample_table
+from monte.signal_sampling import SignalSampling, load_npy_samples
+
+SignalSampling.run(spec, env={"MARKET_DATA_ROOT": "/data/market_data/fal"})
+df = read_sample_table(spec.output_path)        # a pandas DataFrame
+samples = load_npy_samples(spec.output_path)    # or the arrays themselves
+```
+
+With `samples.values` as the matrix, `samples.columns` names its columns. For
+a CSV, use `read_sample_table` too, because pandas' default parser can drop
+digits.
 
 Set `init_ts` before `start_ts` when signals need warmup; EMA, Hold,
 relative-price, and clocked signals can otherwise start the run invalid or

@@ -1,13 +1,6 @@
-//! Assembling the Kraken Spot live venue from runtime config and the
-//! environment.
-//!
-//! The pair's precisions, tick size, and minimums (`ordermin`, `costmin`) come
-//! from Kraken's `AssetPairs`; the config names the instrument, its websocket
-//! v2 pair (`native_id`), its tick, and `target_base_quantity`. The two
-//! credentials come from the `--secrets-env` file: the public API key
-//! (`api_key_env`, default `KRAKEN_API_KEY`) and the base64 API secret
-//! (`private_key_env`, default `STRATEGY_PRIVATE_KEY`). Startup refuses an API
-//! key another live strategy already holds.
+//! Assemble Kraken spot and futures venues from runtime config.
+//! Spot positions use a target base balance. Perpetuals use the private
+//! positions snapshot. Both require exclusive use of the configured API key.
 
 use crate::RuntimeBuildError;
 use crate::order_rules::kraken_order_rules;
@@ -52,20 +45,12 @@ pub fn kraken_account(venue_config: &VenueConfig) -> Result<String, String> {
     Ok(format!("kraken:{}", api_key_fingerprint(creds.api_key())))
 }
 
-/// Connect to Kraken Spot and start the venue. Startup checks the pair and
-/// tick, cancels any orders resting on the pair, reads the starting base
-/// balance, and subscribes to `executions`; it places no order.
+/// Start the spot or futures worker after claiming the shared Kraken API key.
 pub fn build_kraken_live_venue(
     venue_config: &VenueConfig,
 ) -> Result<(WorkerLiveExecutionVenue, OrderSizeRules), RuntimeBuildError> {
     let venue = kraken_venue_config(venue_config)?;
-    let instrument = venue
-        .instrument
-        .clone()
-        .ok_or(RuntimeBuildError::MissingField("venue.instrument"))?;
-    let tick_size = venue
-        .tick_size
-        .ok_or(RuntimeBuildError::MissingField("venue.tick_size"))?;
+    let (instrument, tick_size) = crate::instrument_and_tick_size(venue_config)?;
     let pair = venue
         .native_id
         .clone()
@@ -74,19 +59,26 @@ pub fn build_kraken_live_venue(
     let api_secret_b64 =
         strategy_key::from_env_named(venue_config.private_key_env()).map_err(venue_error)?;
     // Validate credentials before claiming the lock or connecting.
-    KrakenCredentials::new(&api_key, &api_secret_b64).map_err(venue_error)?;
+    let credentials = KrakenCredentials::new(&api_key, &api_secret_b64).map_err(venue_error)?;
     let fingerprint = api_key_fingerprint(&api_key);
     crate::wallet_lock::claim_kraken_api_key(&fingerprint)?;
 
-    let (live, definition) = connect_kraken_live_venue(KrakenLiveConfig {
-        instrument,
-        pair,
-        tick_size,
-        rest_url: DEFAULT_REST_URL.to_owned(),
-        websocket_url: DEFAULT_WS_AUTH_URL.to_owned(),
-        api_key,
-        api_secret_b64,
-    })
+    let (live, definition) = if venue.is_perp() {
+        let account = monte_venues::kraken::account_fingerprint(DEFAULT_REST_URL, &credentials)
+            .map_err(venue_error)?;
+        crate::wallet_lock::claim_kraken_futures_account(&account)?;
+        monte_venues::kraken_futures::connect_live(instrument, pair, tick_size, credentials)
+    } else {
+        connect_kraken_live_venue(KrakenLiveConfig {
+            instrument,
+            pair,
+            tick_size,
+            rest_url: DEFAULT_REST_URL.to_owned(),
+            websocket_url: DEFAULT_WS_AUTH_URL.to_owned(),
+            api_key,
+            api_secret_b64,
+        })
+    }
     .map_err(|error| venue_error(error.to_string()))?;
     let order_rules = kraken_order_rules(&definition);
     Ok((

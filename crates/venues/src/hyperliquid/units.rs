@@ -226,6 +226,11 @@ mod tests {
     #[test]
     fn sizes_are_whole_lots() {
         let btc = btc();
+        for size in [0.0004099999999999996, 0.00041000000000000037] {
+            let lots = btc.quantity(size).unwrap();
+            assert_eq!(lots, 41);
+            assert_eq!(btc.quantity_text(lots), "0.00041");
+        }
         assert_eq!(btc.quantity(0.001).unwrap(), 100);
         assert_eq!(btc.quantity_text(100), "0.001");
         assert!(btc.quantity(0.000001).is_err());

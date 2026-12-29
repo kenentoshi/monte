@@ -77,6 +77,7 @@ impl StrategyEngine {
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         let timestamp = self.market_data.cycle_timestamp(timestamp);
         self.serve_deadline(timestamp);
+        self.capture_valuations();
         let signal_notifications = self.market_data.set_now_ns(timestamp);
         let force_actor_evaluation = !self.strategy.state.launch_fair_value_initialized;
         self.collect_cycle(
@@ -112,7 +113,7 @@ impl StrategyEngine {
             fair_values,
             CycleBooks::Shared {
                 books,
-                market_data: shared_market_data,
+                feeds: shared_market_data.into(),
             },
             feeds_valid,
         )

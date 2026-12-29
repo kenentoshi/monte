@@ -3,20 +3,29 @@
 //! Downstream crates with custom signals can register them on a
 //! [`SignalRegistry`] and call [`run_cli`] from a thin binary wrapper.
 
+mod batch;
 mod cli;
 mod csv;
+mod event_groups;
+mod feed_silence;
 mod gas;
 mod handler;
+mod holder_rewards;
+mod idle_cases;
 mod lookahead;
+mod maker_rewards;
 mod output;
 mod profile;
 mod records;
 mod run;
+mod settlement;
 mod spec;
 mod summary;
+mod venue_stream;
 
 pub(crate) use spec::{
-    FeeBpsSpec, build_order_rules, resolve_fees_for_instruments, validate_order_size_inputs,
+    FeeBpsSpec, LevelQueueModelSpec, build_order_rules, resolve_fees_for_instruments,
+    validate_order_size_inputs,
 };
 
 use anyhow::Result;

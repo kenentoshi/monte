@@ -106,6 +106,20 @@ impl TradeExtra for KucoinTradeExtra {
     fn avro_fields(self) -> Vec<(String, Value)> {
         vec![("rpi".to_string(), optional_bool_value(self.rpi))]
     }
+
+    /// Every trade goes out whole, not just RPI ones, so that each keeps its
+    /// own match time. One taker order can fill both kinds, and
+    /// `AggressorTradeImpulse` groups its fills by that time.
+    fn live_public_trade(
+        &self,
+        trade: monte_feed::TradeUpdate,
+    ) -> Option<monte_feed::PublicTradeUpdate> {
+        Some(if self.rpi == Some(true) {
+            monte_feed::PublicTradeUpdate::Rpi(trade)
+        } else {
+            monte_feed::PublicTradeUpdate::TradeUpdate(trade)
+        })
+    }
 }
 
 pub(crate) fn parse_message(raw: &str) -> Result<ParsedMessage<KucoinTradeExtra>> {
@@ -178,6 +192,7 @@ pub(crate) fn parse_message(raw: &str) -> Result<ParsedMessage<KucoinTradeExtra>
             depth,
             incremental,
             full,
+            first_update_id: Some(obu.seq_start),
             first_seq: obu.seq_start,
             last_seq: obu.seq_end,
             timestamp_ns: normalize_ns(obu.match_ns),

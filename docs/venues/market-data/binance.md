@@ -6,13 +6,13 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
 | --- | --- |
 | **Products & IDs** | Spot (`BINANCE.BTCUSDT`) and USD-M perpetuals (`BINANCE.BTCUSDTP`) |
 | **Book** | Level diffs (`@depth@100ms`, or Spot SBE `@depth` at 20 ms → 10 ms) seeded from a 1,000-level REST snapshot + 1-minute full book images, overlaid with real-time `@bookTicker` / SBE `@bestBidAsk` and (on USD-M) arbitrated `@depth@0ms`; capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **Trades lead** — the Engine applies each trade to the book on arrival |
+| **Trades vs. book** | **Book leads** on spot and on BTC and several other large perpetuals (`@bookTicker` shows the fill first); trades lead on some perpetuals, such as MON — the Engine does not subtract trades from the book. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): USD-M trades are flagged and leave the book alone, and the recorded book leaves RPI orders out. Spot trades carry no trade type, so whether spot has them is unknown |
 | **Per-event updates** | **No** for full book (`@depth@100ms` JSON / 10–20 ms Spot SBE `@depth` are time-conflated; USD-M `@depth@0ms` fast diffs still batch `[U, u]` ranges; `@bookTicker` / SBE `@bestBidAsk` only fire on BBO changes, with server auto-culling on SBE); **Yes** for trades (`@trade` / SBE `Trades` emit one row per fill). |
 | **Same-event correlation** | **Partial (book vs. book only)** — book diffs, `@depth@0ms`, and `Bbo` share Binance's book `updateId` (`sourceSequence = u`, plus `firstUpdateId = U` and USD-M `previousFinalUpdateId = pu` on diffs), linking a `Bbo` or fast diff to its containing canonical diff; **No** for trade vs. trade or trade vs. book (`tradeId` and book `updateId` are disjoint, with no order/match ID). |
 | **Venue time ⇒ distinct event** | **No** — Spot book rows use publish `E`/`eventTime` (or `receivedTimestampNs` on JSON `@bookTicker` / legacy `@depth20`) while trades use `T`/`transactTime`; USD-M batched diffs carry one `T` for multiple events (and synthetic minute images use `receivedTimestampNs`). |
-| **Clock** | Replay on `receivedTimestampNs`; venue `T` and `E` preserved (`supports_venue_time`: **yes** for USD-M perps, **no** for spot) |
+| **Clock** | Replay on `receivedTimestampNs`; venue `T` and `E` preserved (`supports_venue_time`: **yes** for USD-M perps and spot) |
 | **Seeding & backfill** | Seeds from 1-minute book images (live ≤ 60 s, replay ≤ 15 min lookback); **live-only** (no backfill) |
-| **Simulation & trading** | `Levels` queue model (0 book lead) · [Binance Order Entry](../order-entry/binance.md) |
+| **Simulation & trading** | `Levels` queue model (10 ms book lead) · [Binance Order Entry](../order-entry/binance.md) |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |
@@ -46,6 +46,7 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
   - A `@depth@0ms` gap or stall falls back to `@depth@100ms` without clearing the book or requesting a REST snapshot.
   - Meanwhile, fast diffs past the canonical book are held as one contiguous run (at most 256; a break in the run keeps only what follows it). When a canonical diff reaches into the run, the rest of the run is emitted right after it, stamped with its receive time, so the live envelope and the replay packet match, and the fast path resumes from there. A lost canonical diff, or a new REST snapshot, drops the run.
   - The first gap per market is logged at once; later gaps, with the bridges that ended them, are summarized at most once a minute.
+  - Archived minute images hold only the `@depth@100ms` book, so a replay that starts from one ignores fast frames until `@depth@100ms` catches up to them.
 - **Spot SBE (Simple Binary Encoding) binary streams (auto-enabled when `BINANCE_SBE_API_KEY` is set):** connects to `wss://stream-sbe.binance.com:9443` with an Ed25519 API key in `X-MBX-APIKEY` and decodes `stream_1_0.xml` binary frames (`@bestBidAsk` with server-side auto-culling — dropping superseded intermediate BBO updates during bursts so consumers stay at the latest touch — and microsecond `eventTime`, `@depth` at 20 ms → 10 ms, and `@trade`).
 - **Minute book images** — In diff mode, the recorder publishes a venue snapshot at startup and after recovering from a lost diff. While in sync, it archives a full book image every UTC minute and publishes a `RecorderBookSnapshot` with the last book receive time. Late subscribers can seed from this image. Valid live feeds skip it unless reseeding, so an older book timestamp does not trigger an out-of-order venue snapshot warning.
 - **NATS payload size** — A tagged image with 25,000 levels can exceed the default 1 MB limit. The [NATS server configuration](../../operations/nats-server.md) sets `max_payload` to 8 MB for local and deployed servers.
@@ -62,14 +63,11 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
 ### Trades and book alignment
 
 - **One message per fill (`@trade`):** carries consecutive per-symbol trade IDs and `m` (buyer is maker → `Sell` aggressor when `true`). We subscribe to `@trade` rather than `@aggTrade` to preserve per-fill timestamps, unbroken trade IDs, and the `X` trade-type field.
-- **Non-book trade filtering:** only `X: MARKET` trades printed on the book reach consumers (`level_events::is_book_trade_type`, shared by replay and live). `X: NA`, `ADL` (auto-deleveraging), and `INSURANCE_FUND` (insolvency/liquidation closeouts settled outside the public order book) trades are archived and consume a `publisher_sequence` (published as an empty envelope so feeds see no gap), but emit no updates.
+- **RPI trades:** on USD-M, `X: RPI` marks a trade that filled a Retail Price Improvement (RPI) order, which the depth streams leave out. It reaches consumers as `PublicTradeUpdate::Rpi`: trade signals see it, the visible book and queues do not change, and it fills only simulated orders [priced better than it](../../concepts/simulator-fill-model/level-venues.md#off-book-trades). Only some symbols have them: in seven minutes on 2026-12-27, 11 of 474 `MONUSDT` trades and 2 of 1,845 `DOGEUSDT` trades were RPI, and none on `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `XRPUSDT` or `HYPEUSDT`. Recordings from before 2026-10-26 hold no trade type, so their RPI trades replay as ordinary ones.
+- **Non-book trade filtering:** apart from RPI trades, only `X: MARKET` trades printed on the book reach consumers (`level_events::is_book_trade_type`, shared by replay and live). `X: NA`, `ADL` (auto-deleveraging), and `INSURANCE_FUND` (insolvency/liquidation closeouts settled outside the public order book) trades are archived and consume a `publisher_sequence` (published as an empty envelope so feeds see no gap), but emit no updates.
   - On USD-M, `X: NA` trades appear ~8 times/min per symbol with `price = 0, size = 0` (some with trade IDs interleaved between fills of one taker order). In the perpetual simulation fixture's minute, 9 of 12,644 trades were zero prints.
   - `ADL` and `INSURANCE_FUND` are documented for options and have not appeared on USD-M.
-- **Trades lead the book:**
-  - In 30 minutes of BTCUSDT perp on 2026-10-22 (218,780 trades), no book image stamped after a trade arrived before it; 470 (0.21%) arrived after an image stamped in the same millisecond.
-  - In 30 minutes of spot BTCUSDT on 2026-10-25, 21,213 level-clearing trades arrived before the book image reflecting them.
-  - Accordingly, `SourceExchange::trades_lead_the_book` is `true`, so the Engine applies each trade to its local book on arrival; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades) and [Handling Leading Trades](../../analysis/leading-trades.md#binance-exact-batch-examples).
-- **Simulation:** uses `QueueModel::Levels` with zero book lead (`QueueModel::for_instrument`). Trades often print at levels posted and traded between images; resting orders at that price fill first. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#binance-spot-and-perpetual).
+- **The book leads on most volume:** `@bookTicker` shows most spot and BTC perpetual trades before they arrive, so the Engine does not subtract them again. Some perpetuals differ: on MON, 99% of matched trades come first. Others change by day, such as ETH, so the setting stays off for the whole venue. See the [December 2026 recheck](../../analysis/leading-trades.md#december-2026-recheck). Monte's own recordings from before 2026-12-13, and any made with `BINANCE_BOOK_TICKER=false`, have no `@bookTicker`, and trades lead. Set `trades_lead_the_book: true` in `feed_settings` to replay them. This changes only the Engine's book: the simulator keeps its 10 ms book lead. The setting covers a whole run, so split a date range that spans 2026-12-13 into two runs. [Tardis](tardis.md) recordings can include `book_ticker` before that date. See [Handling Leading Trades](../../analysis/leading-trades.md#binance-exact-batch-examples).
 
 ### Clock and latency
 
@@ -77,7 +75,7 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
 - **Venue timestamps:** `T` (trade/transaction time) is archived as `timestampNs` and `E` (event publish time) as `eventTimestampNs`. Observed `E - T`:
   - Trades: p50 1 ms / p99 28 ms on spot; p50 0 ms / p99 6 ms on USD-M.
   - USD-M partial depth: p50 2 ms / p99 22 ms.
-- **Spot partial book exception:** spot `@depth20@100ms` carries no venue timestamp, so `timestampNs` falls back to `receivedTimestampNs` and `supports_venue_time` is `false` for spot (and `true` for USD-M perps); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **Spot partial book exception:** spot `@depth20@100ms` carries no venue timestamp, so `timestampNs` falls back to `receivedTimestampNs` and the simulator uses the preceding venue time when available; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 
@@ -95,6 +93,20 @@ Live-only level-book and trade feed for Binance spot and USD-M perpetuals.
 | --- | --- |
 | **2026-10-28** | Recorded `@depth20@100ms` (20-level partial snapshots) instead of `@depth@100ms` diffs. |
 | **2026-10-26** | Trade records had no `tradeType` (`X`) field. Replay drops non-positive price/size prints (`level_events::is_print`), which filters out `X: NA` trades, though any hypothetical `ADL`/`INSURANCE_FUND` print with positive price/size would replay as a normal print. |
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 10 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained book reductions as
+cancels, estimating how much canceled size was ahead. A trade within the lead that
+explains the reduction replaces that estimate.
+
+The model reads partial depth as images until the first diff. A price can appear and
+trade between images, leaving a simulated order first in line. Spot partial images
+lack venue timestamps and generally inherit the preceding venue time. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#binance-spot-and-perpetual).
 
 ## Recording and Development
 
@@ -197,7 +209,7 @@ Combined streams (`/stream?streams=...`) wrap each message as `{"stream": "<name
 | `q` | yes | yes | Quantity | `0` on every `X: NA` trade | Archived as `size` |
 | `m` | yes | yes | Buyer is maker | | Archived as `buyerIsMaker` and aggressor `side` (`Sell` when `true`) |
 | `M` | yes | no | Documented as "Ignore" | Always `true` | Archived as `ignore` |
-| `X` | no | yes | Trade type | `MARKET` or `NA` | Archived as `tradeType`; non-`MARKET` normalizes to no updates |
+| `X` | no | yes | Trade type | `MARKET`, `RPI` or `NA` | Archived as `tradeType`; other values than `MARKET` and `RPI` normalize to no updates |
 | `st` | no | yes | Undocumented | Always `1` | Archived as `st` |
 
 #### Diff depth fields (`@depth@100ms`)

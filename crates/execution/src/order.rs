@@ -66,7 +66,13 @@ pub struct LiveOrder {
     /// The order replacing this one, while a modify of it is outstanding. A
     /// rejected cancel clears it: that modify failed and left this one resting.
     pub replaced_by: Option<InternalOrderId>,
+    /// Present only on a closed accounting record for an ambiguous fill.
+    pub group_members: Option<Box<[InternalOrderId]>>,
+    /// Numeric suffix assigned at submit, used to index resting orders oldest first.
+    pub(crate) nonce: u64,
     pub(crate) fill_ids: BTreeSet<String>,
+    /// The members of `fill_ids` the venue has since cancelled.
+    pub(crate) reversed_fill_ids: BTreeSet<String>,
 }
 
 impl LiveOrder {

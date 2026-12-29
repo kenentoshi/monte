@@ -366,7 +366,11 @@ async fn run_loop(
     output: &mut WorkerOutput,
 ) {
     let mut untimed = UntimedRequests::default();
-    let limits = RecoveryLimits::default();
+    // Bound time to cleanup after reconnect to one REST request timeout.
+    let limits = RecoveryLimits {
+        settle: super::rest::HTTP_TIMEOUT,
+        ..RecoveryLimits::default()
+    };
 
     loop {
         let end = run_connected_session(&mut state, socket, &mut commands, output, &mut untimed)
@@ -534,13 +538,19 @@ async fn handle_command(
             };
             match res {
                 Ok(resp) => {
-                    let events = state.tracker.on_submit_accepted(
-                        &internal_id,
-                        &resp,
-                        is_ioc,
-                        event_ts,
-                    );
-                    output.emit_all(events);
+                    let events =
+                        state
+                            .tracker
+                            .on_submit_accepted(&internal_id, &resp, is_ioc, event_ts);
+                    match events {
+                        Ok(events) => output.emit_all(events),
+                        Err(error) => {
+                            return Some(SessionEnd::Fatal {
+                                error,
+                                connected: true,
+                            });
+                        }
+                    }
                 }
                 Err(err) if err.is_ambiguous() => {
                     return Some(SessionEnd::Disconnected(format!(
@@ -603,10 +613,16 @@ async fn handle_command(
             };
             match res {
                 Ok(resp) => {
-                    let events = state
-                        .tracker
-                        .on_amend_accepted(&prepared, &resp, event_ts);
-                    output.emit_all(events);
+                    let events = state.tracker.on_amend_accepted(&prepared, &resp, event_ts);
+                    match events {
+                        Ok(events) => output.emit_all(events),
+                        Err(error) => {
+                            return Some(SessionEnd::Fatal {
+                                error,
+                                connected: true,
+                            });
+                        }
+                    }
                 }
                 Err(err) if err.is_ambiguous() => {
                     return Some(SessionEnd::Disconnected(format!(
@@ -697,7 +713,15 @@ async fn handle_single_cancel(
             let events = state
                 .tracker
                 .on_cancel_accepted(&internal_id, &resp, event_ts);
-            output.emit_all(events);
+            match events {
+                Ok(events) => output.emit_all(events),
+                Err(error) => {
+                    return Some(SessionEnd::Fatal {
+                        error,
+                        connected: true,
+                    });
+                }
+            }
         }
         Err(err) if err.is_ambiguous() => {
             return Some(SessionEnd::Disconnected(format!(
@@ -794,7 +818,10 @@ async fn handle_ws_text(
                     return None;
                 }
                 let events = state.tracker.on_ws_user_order(&msg, now);
-                output.emit_all(events);
+                match events {
+                    Ok(events) => output.emit_all(events),
+                    Err(error) => return Some(error),
+                }
             }
         }
         _ => {}
@@ -829,16 +856,76 @@ async fn recover_session(
     let Some(reconnected_res) = new_socket else {
         return Ok(false);
     };
-    let reconnected = reconnected_res.map_err(|msg| {
-        ExecutionError::new(format!("Kalshi reconnect timed out: {msg}"))
-    })?;
+    let reconnected = reconnected_res
+        .map_err(|msg| ExecutionError::new(format!("Kalshi reconnect timed out: {msg}")))?;
     *socket = reconnected;
 
+    let mut recovery =
+        crate::recovery::native::Recovery::new(VENUE_NAME, Instant::now() + limits.settle, false)?;
+    recovery.watch(output, state.tracker.exposure()?);
+    tokio::time::timeout_at(
+        recovery.deadline(),
+        reconcile_session(state, socket, commands, output, recovery),
+    )
+    .await
+    .map_err(|_| ExecutionError::new("Kalshi reconciliation timed out, stopping for cleanup"))?
+}
+
+async fn drain_recovery_frames(
+    state: &mut SessionState,
+    socket: &mut Socket,
+    output: &mut WorkerOutput,
+) -> Result<(), ExecutionError> {
+    // Only Pending means the stream is idle. EOF is a second disconnect.
+    while let Some(frame) = socket.next().now_or_never() {
+        match frame {
+            Some(Ok(Message::Text(text))) => {
+                if let Some(fatal) = handle_ws_text(state, &text, output, false).await {
+                    return Err(fatal);
+                }
+            }
+            Some(Ok(Message::Ping(payload))) => {
+                futures_util::SinkExt::send(socket, Message::Pong(payload))
+                    .await
+                    .map_err(|e| {
+                        ExecutionError::new(format!("Kalshi recovery pong failed: {e}"))
+                    })?;
+            }
+            Some(Ok(Message::Close(_))) | None => {
+                return Err(ExecutionError::new("Kalshi User WS closed during recovery"));
+            }
+            Some(Err(e)) => {
+                return Err(ExecutionError::new(format!(
+                    "Kalshi User WS failed during recovery: {e}"
+                )));
+            }
+            Some(Ok(_)) => {}
+        }
+    }
+    Ok(())
+}
+
+async fn reconcile_session(
+    state: &mut SessionState,
+    socket: &mut Socket,
+    commands: &mut mpsc::Receiver<WorkerCommand>,
+    output: &mut WorkerOutput,
+    mut recovery: crate::recovery::native::Recovery,
+) -> Result<bool, ExecutionError> {
     let mut last_venue_pos = 0.0_f64;
     let mut last_expected_pos = 0.0_f64;
     let uncertain = state.tracker.uncertain_write();
     let mut confirmed_resting = None;
-    for attempt in 0..RECONCILE_MAX_ATTEMPTS {
+    'attempts: for attempt in 0..RECONCILE_MAX_ATTEMPTS {
+        // The outage that dropped the session can fail a read too.
+        let retry_read = |read: &str, error: String| {
+            let error = format!("Kalshi reconnect {read} failed: {error}");
+            if attempt + 1 == RECONCILE_MAX_ATTEMPTS {
+                return Err(ExecutionError::new(error));
+            }
+            eprintln!("{error}; retrying");
+            Ok(())
+        };
         let delay = if attempt == 0 {
             REST_SETTLE_DELAY
         } else {
@@ -852,20 +939,7 @@ async fn recover_session(
         }
         // Drain any immediately-ready WS frames before polling REST so fills
         // already pushed on the new socket are folded into tracker state.
-        while let Some(frame) = socket.next().now_or_never().flatten() {
-            match frame {
-                Ok(Message::Text(text)) => {
-                    if let Some(fatal) = handle_ws_text(state, &text, output, false).await {
-                        return Err(fatal);
-                    }
-                }
-                Ok(Message::Ping(payload)) => {
-                    let _ = futures_util::SinkExt::send(socket, Message::Pong(payload)).await;
-                }
-                Ok(Message::Close(_)) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
+        drain_recovery_frames(state, socket, output).await?;
 
         let now = now_timestamp_ns();
         // 1. Reconcile fills since the session lookback watermark.
@@ -877,13 +951,14 @@ async fn recover_session(
                 Some(state.min_fill_ts_secs),
                 state.config.subaccount,
             )
-            .await
-            .map_err(|e| {
-                ExecutionError::new(format!(
-                    "Kalshi reconnect list_fills failed: {}",
-                    e.summary()
-                ))
-            })?;
+            .await;
+        let fills = match fills {
+            Ok(fills) => fills,
+            Err(e) => {
+                retry_read("list_fills", e.summary())?;
+                continue;
+            }
+        };
         for mut f in fills {
             if f.ticker.eq_ignore_ascii_case(&state.config.ticker)
                 && state.tracker.needs_order_lookup(
@@ -892,18 +967,22 @@ async fn recover_session(
                     f.client_order_id.as_deref(),
                 )
             {
-                f.client_order_id = Some(
-                    state
-                        .rest
-                        .fill_client_id(
-                            state.config.category,
-                            &f.order_id,
-                            &state.config.ticker,
-                            state.config.subaccount,
-                        )
-                        .await
-                        .map_err(ExecutionError::new)?,
-                );
+                let client_id = state
+                    .rest
+                    .fill_client_id(
+                        state.config.category,
+                        &f.order_id,
+                        &state.config.ticker,
+                        state.config.subaccount,
+                    )
+                    .await;
+                match client_id {
+                    Ok(id) => f.client_order_id = Some(id),
+                    Err(e) => {
+                        retry_read("order lookup", e)?;
+                        continue 'attempts;
+                    }
+                }
             }
             let events = state
                 .tracker
@@ -920,13 +999,14 @@ async fn recover_session(
                 &state.config.ticker,
                 state.config.subaccount,
             )
-            .await
-            .map_err(|e| {
-                ExecutionError::new(format!(
-                    "Kalshi reconnect get_position failed: {}",
-                    e.summary()
-                ))
-            })?;
+            .await;
+        let venue_pos = match venue_pos {
+            Ok(position) => position,
+            Err(e) => {
+                retry_read("get_position", e.summary())?;
+                continue;
+            }
+        };
         let expected_pos = signed_lots_to_contracts(state.tracker.position_lots());
         last_venue_pos = venue_pos;
         last_expected_pos = expected_pos;
@@ -938,17 +1018,40 @@ async fn recover_session(
                     Some(&state.config.ticker),
                     state.config.subaccount,
                 )
-                .await
-                .map_err(|e| {
-                    ExecutionError::new(format!(
-                        "Kalshi reconnect list_open_orders failed: {}",
-                        e.summary()
-                    ))
-                })?;
+                .await;
+            let resting = match resting {
+                Ok(resting) => resting,
+                Err(e) => {
+                    retry_read("list_open_orders", e.summary())?;
+                    continue;
+                }
+            };
+            // Keep newly discovered cancellation IDs across retries and timeouts.
+            if let Some(write) = &uncertain {
+                let events = state.tracker.bind_resting_write(write, &resting, now_timestamp_ns())?;
+                output.emit_all(events);
+            }
+            // Frames queued during REST can close the socket or change position.
+            drain_recovery_frames(state, socket, output).await?;
+            last_expected_pos = signed_lots_to_contracts(state.tracker.position_lots());
+            if (venue_pos - last_expected_pos).abs() > POSITION_TOLERANCE {
+                continue;
+            }
+            let mut book = state.tracker.recovery_book(&resting)?;
             if uncertain
                 .as_ref()
-                .is_none_or(|write| state.tracker.write_confirmed(write, &resting))
+                .is_some_and(|write| !state.tracker.write_confirmed(write, &resting))
             {
+                book.pending();
+            }
+            if recovery.balance(
+                book,
+                "contracts",
+                Ok(venue_pos),
+                last_expected_pos,
+                POSITION_TOLERANCE,
+                false,
+            )? {
                 confirmed_resting = Some(resting);
                 break;
             }
@@ -972,13 +1075,14 @@ async fn recover_session(
 
     // 3. Reconcile open orders now that fills and position have converged.
     let now = now_timestamp_ns();
-    let settled = state.tracker.reconcile_open_orders(&resting, now);
+    let settled = state.tracker.reconcile_open_orders(&resting, now)?;
     output.emit_all(settled);
 
     if drain_commands_during_recovery(commands, output, VENUE_NAME) {
         return Ok(false);
     }
 
+    recovery.drained()?;
     Ok(true)
 }
 

@@ -58,6 +58,10 @@ impl Signal for TradeAttrImpulseSignal {
         true
     }
 
+    fn after_packet_only_when_updated(&self) -> bool {
+        true
+    }
+
     fn on_trade_update(&mut self, _ctx: &SignalContext, event: &FeedTradeUpdate) -> SignalUpdate {
         let side = side_sign(event.update.side);
         let next = match self.attr {
@@ -152,38 +156,10 @@ mod tests {
     fn trade_attr_impulse_reads_trade_update_attrs() {
         let mut runtime = SignalGraph::from_configs(
             &[
-                signal_config(
-                    "TradeAttrImpulse:side",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("side".to_owned())),
-                    ],
-                ),
-                signal_config(
-                    "TradeAttrImpulse:price",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("price".to_owned())),
-                    ],
-                ),
-                signal_config(
-                    "TradeAttrImpulse:quantity",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("quantity".to_owned())),
-                    ],
-                ),
-                signal_config(
-                    "TradeAttrImpulse:signed_quantity",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("signed_quantity".to_owned())),
-                    ],
-                ),
+                crate::test_support::trade_attr_input("side"),
+                crate::test_support::trade_attr_input("price"),
+                crate::test_support::trade_attr_input("quantity"),
+                crate::test_support::trade_attr_input("signed_quantity"),
             ],
             &SignalRegistry::with_builtins(),
         )
@@ -251,14 +227,7 @@ mod tests {
     fn trade_attr_impulse_resets_after_packet_and_updates_dependencies() {
         let mut runtime = SignalGraph::from_configs(
             &[
-                signal_config(
-                    "TradeAttrImpulse:signed_quantity",
-                    "TradeAttrImpulse",
-                    vec![
-                        ("instrument", Value::String("EX.A".to_owned())),
-                        ("attr", Value::String("signed_quantity".to_owned())),
-                    ],
-                ),
+                crate::test_support::trade_attr_input("signed_quantity"),
                 signal_config(
                     "LinearCombination:tai1",
                     "LinearCombination",
@@ -324,14 +293,7 @@ mod tests {
     #[test]
     fn trade_attr_impulse_notifies_on_repeated_values() {
         let mut runtime = SignalGraph::from_configs(
-            &[signal_config(
-                "TradeAttrImpulse:signed_quantity",
-                "TradeAttrImpulse",
-                vec![
-                    ("instrument", Value::String("EX.A".to_owned())),
-                    ("attr", Value::String("signed_quantity".to_owned())),
-                ],
-            )],
+            &[crate::test_support::trade_attr_input("signed_quantity")],
             &SignalRegistry::with_builtins(),
         )
         .unwrap();

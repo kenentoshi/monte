@@ -2,15 +2,60 @@
 //! a file (a hand-written scenario, or a seed's plan saved to rerun).
 
 use super::rng::Rng;
+use monte_core::InstrumentId;
+use monte_core::venue_capabilities::venue_capabilities_for_instrument;
 use serde::{Deserialize, Serialize};
 
-/// The instrument the strategy trades. Its venue's book arrives as whole
-/// snapshots, as the simulated market publishes it, and the venue has a
-/// native modify, so every `price_change_mode` trades it.
-pub(super) const TRADED: &str = "HYPERLIQUID.MONUSDCP";
-/// The reference instrument a valuation may read.
-pub(super) const REFERENCE: &str = "COINBASE.MONUSD";
+/// Defaults for hand-written plans that omit instrument names.
+pub(super) const DEFAULT_TRADED: &str = "HYPERLIQUID.MONUSDCP";
+pub(super) const DEFAULT_REFERENCE: &str = "COINBASE.MONUSD";
 pub(super) const TICK_SIZE: f64 = 0.000_001;
+
+/// Representative tradable venues spanning all four live-stream kinds:
+/// - full snapshot on every book update (`HYPERLIQUID`, `HELLOTRADE`);
+/// - one subscribe snapshot then level deltas (`COINBASE`, `OKX`, `LIGHTER`);
+/// - periodic minute snapshots plus level deltas (`BINANCE`, `KRAKEN`, `BYBIT`);
+/// - order-by-order periodic recorder snapshots plus order updates (`KURU2`, `CRYSTAL`).
+pub(super) const TRADED_INSTRUMENTS: &[&str] = &[
+    "HYPERLIQUID.MONUSDCP",
+    "HELLOTRADE.MONUSDCP",
+    "COINBASE.MONUSD",
+    "OKX.MONUSDT",
+    "LIGHTER.MONUSDCP",
+    "BINANCE.MONUSDTP",
+    "KRAKEN.MONUSD",
+    "BYBIT.MONUSDTP",
+    "KURU2.MONUSDC",
+    "CRYSTAL.MONUSDC",
+];
+
+/// Representative reference instruments a plan may pair with the traded venue,
+/// including an off-chain order-by-order feed (`XNAS.DBMBO.MON`).
+pub(super) const REFERENCE_INSTRUMENTS: &[&str] = &[
+    "HYPERLIQUID.MONUSDCP",
+    "HELLOTRADE.MONUSDCP",
+    "COINBASE.MONUSD",
+    "OKX.MONUSDT",
+    "LIGHTER.MONUSDCP",
+    "BINANCE.MONUSDTP",
+    "KRAKEN.MONUSD",
+    "BYBIT.MONUSDTP",
+    "KURU2.MONUSDC",
+    "CRYSTAL.MONUSDC",
+    "XNAS.DBMBO.MON",
+];
+
+fn default_traded_instrument() -> String {
+    DEFAULT_TRADED.to_owned()
+}
+
+fn default_reference_instrument() -> String {
+    DEFAULT_REFERENCE.to_owned()
+}
+
+fn default_level_change_rate() -> f64 {
+    0.2
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +95,10 @@ pub(super) struct RunPlan {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MarketPlan {
+    #[serde(default = "default_traded_instrument")]
+    pub(super) traded_instrument: String,
+    #[serde(default = "default_reference_instrument")]
+    pub(super) reference_instrument: String,
     pub(super) start_price: f64,
     /// Volatility of the hidden true price, in bps per square-root second.
     pub(super) volatility_bps: f64,
@@ -71,6 +120,9 @@ pub(super) struct BookPlan {
     pub(super) levels: usize,
     pub(super) level_spacing_bps: f64,
     pub(super) level_quantity: (f64, f64),
+    /// Chance a level the last book also had changes its quantity.
+    #[serde(default = "default_level_change_rate")]
+    pub(super) level_change_rate: f64,
     /// How often an update to this instrument also prints a trade.
     pub(super) trade_rate: f64,
     pub(super) trade_quantity: (f64, f64),
@@ -138,6 +190,9 @@ pub(super) struct VenuePlan {
     /// Chance the venue rejects a submit.
     #[serde(default)]
     pub(super) reject_rate: f64,
+    /// Chance the venue refuses an order's first cancel, leaving it resting.
+    #[serde(default)]
+    pub(super) cancel_reject_rate: f64,
     /// Chance a request is slow, landing `slow_ms` later than its latency.
     /// It holds up later requests naming the same order.
     #[serde(default)]
@@ -177,6 +232,8 @@ pub(super) struct ControlCommand {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct RestartPlan {
+    /// Require each restarted process to submit after a traded book snapshot.
+    pub(super) require_submit_after_snapshot: bool,
     /// From the process dying to the next one starting up.
     pub(super) delay_ms: u64,
     /// An operator sets `Normal` this long after a restart.
@@ -187,6 +244,7 @@ pub(super) struct RestartPlan {
 impl Default for RestartPlan {
     fn default() -> Self {
         Self {
+            require_submit_after_snapshot: false,
             delay_ms: 6_000,
             resume_after_ms: None,
         }
@@ -207,17 +265,40 @@ impl Plan {
                 level_spacing_bps: field("level_spacing_bps").pick(&[1.0, 2.0, 5.0]),
                 level_quantity: field("level_quantity")
                     .pick(&[(100.0, 1_000.0), (1_000.0, 50_000.0)]),
+                level_change_rate: field("level_change_rate").pick(&[0.05, 0.2, 1.0]),
                 trade_rate: field("trade_rate").pick(&[0.0, 0.1, 0.3, 0.7]),
                 trade_quantity: field("trade_quantity").pick(&[(10.0, 500.0), (500.0, 20_000.0)]),
             }
         };
+        let traded_instrument = at("market.traded_instrument").pick(TRADED_INSTRUMENTS);
+        let reference_candidates: Vec<&str> = REFERENCE_INSTRUMENTS
+            .iter()
+            .copied()
+            .filter(|instrument| *instrument != traded_instrument)
+            .collect();
+        let reference_instrument = at("market.reference_instrument").pick(&reference_candidates);
+        let capabilities =
+            venue_capabilities_for_instrument(&InstrumentId::from(traded_instrument));
+        let post_only = capabilities.requires_post_only || at("strategy.post_only").bool(0.5);
+        let modes: &[&str] = if capabilities.allows_modify(post_only) {
+            &[
+                "cancel_then_submit",
+                "cancel_and_submit",
+                "submit_then_cancel",
+                "modify",
+            ]
+        } else {
+            &[
+                "cancel_then_submit",
+                "cancel_and_submit",
+                "submit_then_cancel",
+            ]
+        };
         let duration_ms = at("run.duration_ms").pick(&[5_000, 30_000, 120_000]);
-        let price_change_mode = at("strategy.price_change_mode").pick(&[
-            "cancel_then_submit",
-            "cancel_and_submit",
-            "submit_then_cancel",
-            "modify",
-        ]);
+        // Offset within the UTC minute so shorter runs also cross a minute
+        // boundary where periodic-snapshot and order-by-order venues snapshot.
+        let start_offset_s = at("run.start_offset_s").pick(&[0u64, 15, 30, 45]);
+        let price_change_mode = at("strategy.price_change_mode").pick(modes);
         // Up to `count` times in the run, about a third of the time.
         let times = |path: &str, count: u64| -> Vec<u64> {
             let mut rng = at(path);
@@ -230,7 +311,11 @@ impl Plan {
             times.sort_unstable();
             times
         };
-        let instrument = |path: &str| at(path).pick(&[TRADED, REFERENCE]).to_owned();
+        let instrument = |path: &str| {
+            at(path)
+                .pick(&[traded_instrument, reference_instrument])
+                .to_owned()
+        };
         let control = times("control", 6)
             .into_iter()
             .enumerate()
@@ -239,15 +324,42 @@ impl Plan {
                 command: control_command(&mut at(&format!("control.{index}"))),
             })
             .collect();
+        let venue = VenuePlan {
+            latency_ms: at("venue.latency_ms").pick(&[
+                (1, 1),
+                (20, 20),
+                (400, 400),
+                (1, 50),
+                (20, 2_000),
+            ]),
+            report_ms: at("venue.report_ms").pick(&[(0, 0), (0, 0), (0, 20), (0, 500)]),
+            reject_rate: at("venue.reject_rate").pick(&[0.0, 0.0, 0.01, 0.2]),
+            cancel_reject_rate: at("venue.cancel_reject_rate").pick(&[0.0, 0.0, 0.05, 0.2]),
+            slow_rate: at("venue.slow_rate").pick(&[0.0, 0.0, 0.002, 0.02]),
+            slow_ms: at("venue.slow_ms").pick(&[(500, 3_000), (2_000, 9_500)]),
+        };
+        let slow_max_ms = if venue.slow_rate > 0.0 {
+            venue.slow_ms.1
+        } else {
+            0
+        };
+        // Cover an in-flight submit landing and being acknowledged plus the
+        // shutdown cancel round trip, and its retry if the venue refuses it
+        // (any of which may hit `slow_ms`).
+        let round_trips = if venue.cancel_reject_rate > 0.0 { 3 } else { 2 };
+        let shutdown_grace_ms =
+            5_000.max(round_trips * (venue.latency_ms.1 + venue.report_ms.1 + slow_max_ms) + 1_000);
         Self {
             description: None,
             seed,
             run: RunPlan {
-                start_ns: 1_800_000_000_000_000_000,
+                start_ns: 1_800_000_000_000_000_000 + start_offset_s * 1_000_000_000,
                 duration_ms,
-                shutdown_grace_ms: 5_000,
+                shutdown_grace_ms,
             },
             market: MarketPlan {
+                traded_instrument: traded_instrument.to_owned(),
+                reference_instrument: reference_instrument.to_owned(),
                 start_price: at("market.start_price").pick(&[0.025, 0.031_25, 1.0]),
                 volatility_bps: at("market.volatility_bps").pick(&[1.0, 10.0, 50.0]),
                 update_interval_ms: at("market.update_interval_ms").pick(&[
@@ -291,19 +403,7 @@ impl Plan {
                     .bool(0.1)
                     .then(|| at("feed.disconnect_at_ms").int(0, duration_ms)),
             },
-            venue: VenuePlan {
-                latency_ms: at("venue.latency_ms").pick(&[
-                    (1, 1),
-                    (20, 20),
-                    (400, 400),
-                    (1, 50),
-                    (20, 2_000),
-                ]),
-                report_ms: at("venue.report_ms").pick(&[(0, 0), (0, 0), (0, 20), (0, 500)]),
-                reject_rate: at("venue.reject_rate").pick(&[0.0, 0.0, 0.01, 0.2]),
-                slow_rate: at("venue.slow_rate").pick(&[0.0, 0.0, 0.002, 0.02]),
-                slow_ms: at("venue.slow_ms").pick(&[(500, 3_000), (2_000, 9_500)]),
-            },
+            venue,
             strategy: StrategyPlan {
                 valuation_instrument: instrument("strategy.valuation_instrument"),
                 quantity: at("strategy.quantity").pick(&[10.0, 250.0, 5_000.0]),
@@ -314,11 +414,12 @@ impl Plan {
                 prop_skew_exit: at("strategy.prop_skew_exit").pick(&[0.0, 0.15, 0.5]),
                 prop_maintain: at("strategy.prop_maintain").pick(&[0.0, 0.1, 0.5]),
                 price_change_mode: price_change_mode.to_owned(),
-                post_only: at("strategy.post_only").bool(0.5),
+                post_only,
             },
             control,
             crashes_at_ms: times("crashes", 2),
             restart: RestartPlan {
+                require_submit_after_snapshot: false,
                 delay_ms: at("restart.delay_ms").pick(&[5_500, 6_000, 8_000, 20_000]),
                 resume_after_ms: at("restart.resume_after_ms").pick(&[
                     None,

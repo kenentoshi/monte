@@ -5,7 +5,7 @@ use super::recorded_markets::find_market_dir;
 use super::segments::Segments;
 use super::{ArchivedSide, collect_packets};
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
-use crate::level_events::{BOOK_TRADE_TYPE, Level, LevelChange, is_print};
+use crate::level_events::{BOOK_TRADE_TYPE, Level, LevelChange, RPI_TRADE_TYPE, is_print};
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{MarketDataPacket, MarketDataUpdate};
 use monte_feed::TradeUpdate;
@@ -172,6 +172,7 @@ struct BinanceReplayEvent {
     timestamp_ns: i64,
     venue_timestamp_ns: Option<i64>,
     source_sequence: Option<i64>,
+    previous_final_update_id: Option<i64>,
     fast_depth: bool,
     kind: BinanceReplayEventKind,
 }
@@ -189,6 +190,7 @@ enum BinanceReplayEventKind {
         price: f64,
         size: f64,
         book_trade: bool,
+        rpi: bool,
         buyer_is_maker: Option<bool>,
     },
     Bbo {
@@ -217,7 +219,13 @@ impl BinanceReplayEvent {
             (BinanceReplayEventKind::L2Update { changes }, Some(book_state)) => {
                 if self.fast_depth {
                     if let Some(u) = self.source_sequence {
-                        book_state.apply_fast_l2_update_replay(timestamp, instrument, u, &changes)
+                        book_state.apply_fast_l2_update_replay(
+                            timestamp,
+                            instrument,
+                            u,
+                            self.previous_final_update_id,
+                            &changes,
+                        )
                     } else {
                         Vec::new()
                     }
@@ -256,31 +264,50 @@ impl BinanceReplayEvent {
                     price,
                     size,
                     book_trade,
+                    rpi,
                     ..
                 },
                 _,
-            ) if !is_print(price, size) || !book_trade => Vec::new(),
+            ) if !is_print(price, size) || !(book_trade || rpi) => Vec::new(),
             (
                 BinanceReplayEventKind::Trade {
                     side,
                     price,
                     size,
                     buyer_is_maker,
+                    rpi,
                     ..
                 },
                 _,
             ) => vec![MarketDataUpdate::public_trade_update(
                 instrument,
-                monte_feed::PublicTradeUpdate::Binance(monte_feed::BinanceTradeUpdate {
-                    trade_update: TradeUpdate::new(timestamp, side, price, size).with_venue_time(
+                public_trade(
+                    TradeUpdate::new(timestamp, side, price, size).with_venue_time(
                         venue_timestamp_ns.and_then(|ns| Timestamp::try_from(ns).ok()),
                     ),
                     buyer_is_maker,
-                }),
+                    rpi,
+                ),
             )],
         };
         super::mark_venue_time(&mut updates, venue_timestamp_ns);
         Ok(updates)
+    }
+}
+
+/// A Binance trade as live and replay both send it.
+pub(crate) fn public_trade(
+    trade_update: TradeUpdate,
+    buyer_is_maker: Option<bool>,
+    rpi: bool,
+) -> monte_feed::PublicTradeUpdate {
+    if rpi {
+        monte_feed::PublicTradeUpdate::Rpi(trade_update)
+    } else {
+        monte_feed::PublicTradeUpdate::Binance(monte_feed::BinanceTradeUpdate {
+            trade_update,
+            buyer_is_maker,
+        })
     }
 }
 
@@ -291,6 +318,8 @@ pub(super) struct ArchivedRecord {
     pub(super) timestamp_ns: i64,
     #[serde(default)]
     pub(super) source_sequence: Option<i64>,
+    #[serde(default)]
+    pub(super) previous_final_update_id: Option<i64>,
     #[serde(default)]
     pub(super) fast_depth: Option<bool>,
     pub(super) payload: ArchivedPayload,
@@ -405,7 +434,12 @@ fn to_event(record: &ArchivedRecord) -> BinanceReplayEvent {
             side: (*side).into(),
             price: *price,
             size: *size,
-            book_trade: trade_type.is_none_or(|kind| kind.matches(BOOK_TRADE_TYPE)),
+            book_trade: trade_type
+                .as_ref()
+                .is_none_or(|kind| kind.matches(BOOK_TRADE_TYPE)),
+            rpi: trade_type
+                .as_ref()
+                .is_some_and(|kind| kind.matches(RPI_TRADE_TYPE)),
             buyer_is_maker: *buyer_is_maker,
         },
         ArchivedPayload::Bbo {
@@ -424,6 +458,7 @@ fn to_event(record: &ArchivedRecord) -> BinanceReplayEvent {
         timestamp_ns,
         venue_timestamp_ns: super::venue_time(record.timestamp_ns, timestamp_ns),
         source_sequence: record.source_sequence,
+        previous_final_update_id: record.previous_final_update_id,
         fast_depth: record.fast_depth.unwrap_or(false),
         kind,
     }
@@ -445,30 +480,17 @@ fn market_dir(market_data_root: &Path, instrument: &InstrumentId) -> Result<Path
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replay::recorded_markets::write_legacy_market;
     use serde_json::json;
 
     #[test]
     fn a_sidecar_names_a_market_recorded_before_headers() {
-        let root = std::env::temp_dir().join(format!("binance_sidecar_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        write_legacy_market(
-            &root.join("binance/usdm/events/MONUSDT"),
+        crate::replay::recorded_markets::assert_legacy_market_dir(
             "binance",
+            "binance/usdm/events/MONUSDT",
             "BINANCE.MONUSDTP",
             json!({"category": "perp", "symbol": "MONUSDT"}),
-            json!({}),
+            &["BINANCE.MONUSDT", "BINANCE_PERP.MONUSDT"],
+            market_dir,
         );
-        assert_eq!(
-            market_dir(&root, &InstrumentId::from("BINANCE.MONUSDTP")).unwrap(),
-            root.join("binance/usdm/events/MONUSDT")
-        );
-        for other in ["BINANCE.MONUSDT", "BINANCE_PERP.MONUSDT"] {
-            assert!(
-                market_dir(&root, &InstrumentId::from(other)).is_err(),
-                "{other} should not resolve"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

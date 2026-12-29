@@ -20,6 +20,10 @@
 //! request sent before the backoff began (a burst is refused in one go), so it
 //! does not count. A venue that refuses nothing for twice the last wait starts
 //! over at the first step.
+//!
+//! A cancel refused because the venue is recovering its connection
+//! ([`RejectReason::Reconnecting`]) waits 250 ms the same way, but is not a
+//! step: the reconnect has its own time limit.
 use monte_actors::OrderIntent;
 use monte_core::{InstrumentId, InternalOrderId, Timestamp};
 use monte_execution::{LiveOrder, OrderEvent, OrderManager, RejectReason};
@@ -113,6 +117,13 @@ impl Backoff {
         self.last_wait_ns = wait_ns;
         outcome
     }
+
+    /// Wait without counting a refusal.
+    fn hold(&mut self, now: Timestamp, wait_ns: Timestamp) {
+        if !self.waiting(now) {
+            self.until = Some(now.saturating_add(wait_ns));
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -146,6 +157,10 @@ pub(crate) struct RateLimitBackoff {
 }
 
 impl RateLimitBackoff {
+    pub(crate) fn is_idle(&self) -> bool {
+        self.venues.is_empty() && self.release_due_ns.is_none()
+    }
+
     /// Count a rate-limit refusal among the applied order events. Returns why
     /// the strategy stops, if this refusal comes after the last step and the
     /// strategy is not `already_stopped`. That is read from the strategy's
@@ -164,7 +179,7 @@ impl RateLimitBackoff {
                 ..
             } => (RequestKind::Submit, reason),
             OrderEvent::CancelRejected {
-                reason: reason @ RejectReason::RateLimited(_),
+                reason: reason @ (RejectReason::RateLimited(_) | RejectReason::Reconnecting(_)),
                 ..
             } => (RequestKind::Cancel, reason),
             _ => return None,
@@ -179,6 +194,10 @@ impl RateLimitBackoff {
                 .refused_cancels
                 .insert(order.internal_order_id.clone());
             venue.owed_cancels.insert(order.internal_order_id.clone());
+        }
+        if matches!(reason, RejectReason::Reconnecting(_)) {
+            venue.cancels.hold(now, CANCEL_DELAYS_NS[0]);
+            return None;
         }
         let backoff = match kind {
             RequestKind::Submit => &mut venue.submits,
@@ -304,6 +323,7 @@ impl RateLimitBackoff {
                     }
                 }
                 OrderIntent::Cancel { instrument, .. }
+                | OrderIntent::CancelAllForSide { instrument, .. }
                 | OrderIntent::CancelOrder { instrument, .. }
                 | OrderIntent::CancelAllForActor { instrument, .. } => {
                     if self.cancels_delayed(instrument, now) {
@@ -384,6 +404,11 @@ fn cancel_targets(intent: &OrderIntent, manager: &OrderManager) -> Vec<InternalO
             actor_id,
             instrument,
             side,
+        }
+        | OrderIntent::CancelAllForSide {
+            actor_id,
+            instrument,
+            side,
         } => order.actor_id == *actor_id && order.instrument == *instrument && order.side == *side,
         OrderIntent::CancelOrder {
             internal_order_id, ..
@@ -395,8 +420,7 @@ fn cancel_targets(intent: &OrderIntent, manager: &OrderManager) -> Vec<InternalO
         _ => false,
     };
     manager
-        .orders()
-        .values()
+        .ordered_values()
         .filter(|order| order.is_resting() && matches(order))
         .map(|order| order.internal_order_id.clone())
         .collect()

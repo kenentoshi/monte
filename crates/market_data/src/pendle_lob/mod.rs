@@ -13,6 +13,7 @@
 //! live updates match `LevelArchive` replay byte for byte.
 
 pub(crate) mod config;
+pub(crate) mod fills;
 mod parse;
 mod ws;
 
@@ -60,6 +61,18 @@ struct InstrumentRuntime {
     config: InstrumentConfig,
     live: LiveBatcher,
     writer: BackgroundAvroWriter,
+    receive_floor_ns: i64,
+    crossed: bool,
+}
+
+impl InstrumentRuntime {
+    fn flush(&mut self) -> Result<()> {
+        self.live.flush();
+        // Replay groups rows by receive time. Preserve ties within a batch,
+        // but never merge an older queued fill into a published envelope.
+        self.receive_floor_ns = self.receive_floor_ns.saturating_add(1);
+        self.writer.release()
+    }
 }
 
 fn new_background(
@@ -98,6 +111,10 @@ fn new_background(
 struct App {
     config: Config,
     instruments: Vec<InstrumentRuntime>,
+    /// Lower bound enforced on every dispatched snapshot/fill timestamp so a
+    /// fill delayed across a segment rotation tick can never reopen a finalized
+    /// Avro segment.
+    last_rotation_ns: i64,
 }
 
 impl App {
@@ -136,11 +153,14 @@ impl App {
                 config: inst.clone(),
                 live,
                 writer,
+                receive_floor_ns: 0,
+                crossed: false,
             });
         }
         Ok(Self {
             config,
             instruments,
+            last_rotation_ns: recording_start_ns,
         })
     }
 
@@ -153,8 +173,9 @@ impl App {
 
     async fn run_loop(&mut self) -> Result<()> {
         let mut shutdown = ShutdownSignal::new()?;
-        let mut opening = self.open_connections().fuse();
+        let mut opening = self.open_connections(now_timestamp_ns()?).fuse();
         let mut connections = Vec::new();
+        let mut fill_rx = fills::spawn_fill_watchers(self.config.fill_chains.clone());
         let stop_at = self
             .config
             .run_seconds
@@ -166,8 +187,11 @@ impl App {
         loop {
             tokio::select! {
                 _ = rotate_tick.tick() => {
+                    let now_ns = now_timestamp_ns()?;
+                    // A matured market goes quiet for good. Keep the others.
+                    connections.retain(|conn: &MarketConnection| !self.matured(&conn.targets, now_ns));
                     check_liveness(&connections)?;
-                    self.close_expired_writers(now_timestamp_ns()?)?;
+                    self.close_expired_writers(now_ns)?;
                 }
                 _ = shutdown.recv() => break,
                 _ = async {
@@ -177,12 +201,35 @@ impl App {
                         std::future::pending::<()>().await;
                     }
                 } => break,
+                fill_msg = async {
+                    match fill_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let batch = fill_msg
+                        .ok_or_else(|| anyhow::anyhow!("{VENUE} on-chain fill watcher stopped unexpectedly"))??;
+                    let mut touched = Vec::new();
+                    let min_received_ns = self.last_rotation_ns;
+                    for item in batch {
+                        let inst = &mut self.instruments[item.target_index];
+                        record_trade(inst, item.received_ns, min_received_ns, item.block_ns, item.fill);
+                        if !touched.contains(&item.target_index) {
+                            touched.push(item.target_index);
+                        }
+                    }
+                    flush_targets(&touched, &mut self.instruments)?;
+                }
                 // Service completed rooms while other upgrades are in flight.
                 Some(result) = opening.next() => connections.push(result?),
                 (conn_idx, first_msg) = AnyConnection {
                     connections: &mut connections,
                     start: poll_start,
                 } => {
+                    if self.matured(&connections[conn_idx].targets, now_timestamp_ns()?) {
+                        connections.remove(conn_idx);
+                        continue;
+                    }
                     poll_start = (conn_idx + 1) % connections.len();
                     let conn = &mut connections[conn_idx];
                     conn.last_inbound = Instant::now();
@@ -197,6 +244,7 @@ impl App {
                         let label = conn.label.clone();
                         let room = conn.room.clone();
                         let targets = conn.targets.clone();
+                        let min_received_ns = self.last_rotation_ns;
                         let instruments = &mut self.instruments;
                         let mut state = conn.state;
                         let mut silence_update: Option<(u64, u64)> = None;
@@ -214,6 +262,7 @@ impl App {
                                     instruments,
                                     &mut state,
                                     conn.last_inbound,
+                                    min_received_ns,
                                     &mut silence_update,
                                     &mut outbound,
                                     text,
@@ -241,12 +290,28 @@ impl App {
         Ok(())
     }
 
-    fn open_connections(&self) -> impl Stream<Item = Result<MarketConnection>> + use<> {
+    fn matured(&self, targets: &[usize], now_ns: i64) -> bool {
+        targets
+            .iter()
+            .all(|&idx| self.instruments[idx].config.expiry_ns <= now_ns)
+    }
+
+    fn open_connections(
+        &self,
+        now_ns: i64,
+    ) -> impl Stream<Item = Result<MarketConnection>> + use<> {
         // Group instruments by unique `(chain_id, market_address, precision_decimal)`
         // room so paired PT/YT share one Socket.IO connection while separate
         // markets stay isolated.
         let mut by_room: BTreeMap<(u64, String, i8), (String, Vec<usize>)> = BTreeMap::new();
         for (idx, inst) in self.instruments.iter().enumerate() {
+            if inst.config.expiry_ns <= now_ns {
+                eprintln!(
+                    "{VENUE} {}: matured, not recording its book",
+                    inst.config.instrument_symbol
+                );
+                continue;
+            }
             let key = (
                 inst.config.chain_id,
                 inst.config.market_address.clone(),
@@ -272,13 +337,13 @@ impl App {
 
     fn flush_all(&mut self) -> Result<()> {
         for inst in &mut self.instruments {
-            inst.live.flush();
-            inst.writer.release()?;
+            inst.flush()?;
         }
         Ok(())
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
+        self.last_rotation_ns = self.last_rotation_ns.max(now_ns);
         for inst in &mut self.instruments {
             inst.writer.close_expired(now_ns)?;
         }
@@ -337,6 +402,7 @@ fn handle_text(
     instruments: &mut [InstrumentRuntime],
     state: &mut HandshakeState,
     inbound: Instant,
+    min_received_ns: i64,
     silence_update: &mut Option<(u64, u64)>,
     outbound: &mut Vec<String>,
     text: &str,
@@ -379,18 +445,20 @@ fn handle_text(
             *last_book = inbound;
             for &idx in targets {
                 let inst = &mut instruments[idx];
-                match normalize_book(&payload, inst.config.pt_decimals, inst.config.token_kind)? {
-                    NormalizedBook::Crossed { best_bid, best_ask } => {
-                        eprintln!(
-                            "{VENUE} {}: crossed snapshot (PT best_bid={best_bid}, PT best_ask={best_ask}); publishing an empty book so consumers unseed",
-                            inst.config.instrument_symbol
-                        );
-                        record_snapshot(inst, received_ns, Vec::new(), Vec::new());
-                    }
-                    NormalizedBook::Valid { bids, asks } => {
-                        record_snapshot(inst, received_ns, bids, asks);
-                    }
+                let book =
+                    normalize_book(&payload, inst.config.pt_decimals, inst.config.token_kind)?;
+                // Some markets stay crossed for days. Report only the change.
+                let crossed = matches!(book, NormalizedBook::Crossed { .. });
+                if crossed && !inst.crossed {
+                    eprintln!(
+                        "{VENUE} {}: the book is crossed; the Feed holds strategies until it uncrosses",
+                        inst.config.instrument_symbol
+                    );
                 }
+                inst.crossed = crossed;
+                let (NormalizedBook::Valid { bids, asks } | NormalizedBook::Crossed { bids, asks }) =
+                    book;
+                record_snapshot(inst, received_ns, min_received_ns, bids, asks);
             }
         }
     }
@@ -399,31 +467,84 @@ fn handle_text(
 
 fn record_snapshot(
     inst: &mut InstrumentRuntime,
-    received_ns: i64,
+    raw_received_ns: i64,
+    min_received_ns: i64,
     bids: Vec<crate::level_events::Level>,
     asks: Vec<crate::level_events::Level>,
 ) {
+    let received_ns = raw_received_ns
+        .max(min_received_ns)
+        .max(inst.receive_floor_ns);
+    inst.receive_floor_ns = received_ns;
     let payload: PendleLobPayload = LevelPayload::Snapshot { bids, asks };
     let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
     let sequence_number = inst.live.add(received_ns, received_ns, None, updates);
     let symbol = inst.config.instrument_symbol.clone();
     let precision = i32::from(inst.config.precision_decimal);
     inst.writer.hold_with(received_ns, move || {
-        encode_avro_event(sequence_number, received_ns, &symbol, precision, payload)
+        encode_avro_event(
+            sequence_number,
+            received_ns,
+            received_ns,
+            &symbol,
+            precision,
+            payload,
+        )
+    });
+}
+
+fn record_trade(
+    inst: &mut InstrumentRuntime,
+    raw_received_ns: i64,
+    min_received_ns: i64,
+    block_ns: i64,
+    fill: fills::NormalizedFill,
+) {
+    let received_ns = raw_received_ns
+        .max(min_received_ns)
+        .max(inst.receive_floor_ns);
+    inst.receive_floor_ns = received_ns;
+    let payload: PendleLobPayload = LevelPayload::Trade {
+        side: fill.side,
+        price: fill.price,
+        size: fill.size,
+        trade_id: fill.trade_id,
+        extra: (),
+    };
+    // One envelope can hold fills from several blocks. Preserve each
+    // trade's own pricing time even when they share a receive timestamp.
+    let mut update = monte_engine::MarketDataUpdate::trade_update(
+        inst.live.instrument_id().clone(),
+        monte_feed::TradeUpdate::new(received_ns as u64, fill.side, fill.price, fill.size),
+    );
+    update.header.venue_timestamp_ns = (block_ns != received_ns).then_some(block_ns as u64);
+    let updates = crate::live_publish::live_updates_from_market_data_updates(vec![update]);
+    let sequence_number = inst.live.add(block_ns, received_ns, None, updates);
+    let symbol = inst.config.instrument_symbol.clone();
+    let precision = i32::from(inst.config.precision_decimal);
+    inst.writer.hold_with(received_ns, move || {
+        encode_avro_event(
+            sequence_number,
+            block_ns,
+            received_ns,
+            &symbol,
+            precision,
+            payload,
+        )
     });
 }
 
 fn flush_targets(targets: &[usize], instruments: &mut [InstrumentRuntime]) -> Result<()> {
     for &idx in targets {
         let inst = &mut instruments[idx];
-        inst.live.flush();
-        inst.writer.release()?;
+        inst.flush()?;
     }
     Ok(())
 }
 
 fn encode_avro_event(
     sequence_number: i64,
+    event_ns: i64,
     received_ns: i64,
     symbol: &str,
     precision_decimal: i32,
@@ -432,7 +553,7 @@ fn encode_avro_event(
     Value::Record(vec![
         ("eventType".to_owned(), payload.event_type()),
         ("sequenceNumber".to_owned(), Value::Long(sequence_number)),
-        ("timestampNs".to_owned(), Value::Long(received_ns)),
+        ("timestampNs".to_owned(), Value::Long(event_ns)),
         ("receivedTimestampNs".to_owned(), Value::Long(received_ns)),
         ("symbol".to_owned(), Value::String(symbol.to_owned())),
         ("precisionDecimal".to_owned(), Value::Int(precision_decimal)),

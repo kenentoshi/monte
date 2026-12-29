@@ -14,6 +14,9 @@ trading, shadow trading, and simulation.
   that must rest passively as maker and reject if they would cross the opposite
   BBO). Live validation, the order manager, and the simulator all read it so
   simulation matches live behavior.
+- **Post-only and IOC are mutually exclusive.** A post-only order must rest
+  on the book, while an IOC order must execute immediately or expire. If a
+  replacement requests both, execution rejects it before canceling the parent.
 - **At most one cancel in flight per order:** nothing is queued behind an
   unanswered cancel (except where a venue explicitly supports pipelined
   modifies).
@@ -100,7 +103,8 @@ ID.
 | `PendingSubmitAndCancel` | Accepted | `PendingCancel` |
 | `PendingSubmitAndCancel` | Rejected | `Rejected` |
 | `PendingSubmitAndCancel` | Cancel accepted | `Canceled` |
-| `PendingSubmitAndCancel` | Cancel rejected | `PendingSubmit` |
+| `PendingSubmitAndCancel` | Cancel rejected as `order already filled` | `PendingFill` |
+| `PendingSubmitAndCancel` | Cancel rejected for any other reason | `PendingSubmit` |
 | `Resting` | Cancel or modify sent | `PendingCancel` |
 | `PendingCancel` | Cancel accepted | `Canceled` |
 | `PendingCancel` | Cancel rejected as `order already filled` | `PendingFill` |
@@ -117,8 +121,14 @@ ID.
   state, in market time, so a long run does not keep every order it placed.
   A fill that arrives for a canceled order later than that no longer
   matches it.
-- A later event for a pruned order is ignored. An event for an order the
-  manager never created is still an error.
+- The order manager ignores later non-fill events for a pruned order. If it
+  receives a fill for that order, it returns `OrderManagerError::PrunedOrderFill`
+  with the fill ID for reconciliation. The runner applies and records the
+  other valid fills in the same live poll without running Actors or sending
+  requests, then reports the error. On KURU2, a market-data fill that cannot
+  be matched after pruning can expire with a warning before it reaches the
+  order manager. An event for an order the manager never created still
+  returns `OrderManagerError::UnknownOrder`.
 - `Filled` orders are kept.
 
 ```mermaid
@@ -129,6 +139,7 @@ stateDiagram-v2
         PendingSubmit --> Resting: accepted, or partial fill
         PendingSubmit --> PendingSubmitAndCancel: cancel sent, if the venue allows it
         PendingSubmitAndCancel --> PendingSubmit: cancel rejected
+        PendingSubmitAndCancel --> PendingFill: cancel rejected as already filled
         PendingSubmitAndCancel --> PendingCancel: accepted, or partial fill
         Resting --> PendingCancel: cancel or modify sent
         PendingCancel --> Resting: cancel rejected
@@ -232,7 +243,7 @@ requote stacks another order.
 
 | Venue | Sends a replace as |
 | --- | --- |
-| Simulator | One modify, visible after `modify_latency_to_md_ms`, answered as the instrument's venue answers (the capability table). |
+| Simulator | One modify using the longer of the replacement’s submit delay and the cancel delay, including [speed bumps](execution-and-simulator-semantics.md#latency-parameters). The capability table determines the response. |
 | KURU2 | Post-only Quoter only: one `replaceBySlotPacked` transaction that cancels the parent and rests the new order in its slot. If the parent already left the book, its cancel is answered as already filled (it waits in `PendingFill` for its fill) and the new order still rests. If the new order would cross, the parent is still cancelled and nothing rests. Not post-only: rejected at startup, since the cancel and submit would go out as separate transactions. |
 | Crystal | One `replaceOrder` transaction. The new order keeps the parent's cloid and takes it over when the replace executes: fills before then are the parent's, fills after are the new order's. |
 | Binance | Spot: `order.cancelReplace` (`STOP_ON_FAILURE`); USD-M perps: `order.modify` (same order ID and cloid). On both, a post-only replacement that would cross cancels the parent and rests nothing. See [Binance Order Entry](../venues/order-entry/binance.md#orders). |
@@ -294,6 +305,11 @@ price, `remaining_quantity`, `filled_quantity`, status, and
 `parent_internal_order_id` for the new order of a modify. Actors see
 `PendingSubmitAndCancel` and `PendingFill` as `PendingCancel`.
 
+For each Actor and instrument, the order manager lists resting orders oldest
+first by creation nonce, even when several share a timestamp or the venue
+acknowledges them out of order. A cancel or modify that specifies only a
+side targets the oldest eligible order on that side.
+
 While a modify is in flight, an Actor sees both orders: the parent in
 `PendingCancel` and the new order in `PendingSubmit`. A Quoter treats the new
 order as its quote. Short-position limits count the pair once, as the larger of
@@ -333,7 +349,7 @@ four kinds:
 | Local check | Refused before anything was sent. The same order fails the same way every time. | `InvalidPrice`, `InvalidSize`, `BelowMinimumValue`, `InvalidOrder` |
 | Expected | What a moving market does to orders — for example, a post-only order (maker-only limit) arriving after the opposite BBO moved across its price (`PostOnlyWouldCross`). Routine, so they never stop the strategy. | `PostOnlyWouldCross`, `OrderAlreadyFilled`, `OrderNotLive`, `ReplacedOrderGone`, `BatchRolledBack`, `NoFreeSlot`, `LocalPacerDropped` |
 | Unexpected | The venue refused for another reason. | `Reverted`, `RateLimited`, `VenueError` |
-| Unknown outcome | Not known to have reached the venue. | `NotSent` |
+| Unknown outcome | Unsent or without a confirmed outcome. | `NotSent`, `Reconnecting` |
 
 ### Submit rejects
 
@@ -346,14 +362,14 @@ these rules at once, in simulation and live (all but `RateLimited`,
 | Hold the identical order | The same submit or modify is held back for 5 s; a held modify cancels the side's resting order. | Every submit reject except `ReplacedOrderGone`, `OrderNotLive`, `RateLimited`, and `LocalPacerDropped` | Time |
 | Block the side | 3 rejects on one Actor's side within 10 s block submits on that side for 30 s; Quoters cancel stale resting orders on that side while blocked and re-quote when the block ends. | Every submit reject except `PostOnlyWouldCross`, `ReplacedOrderGone`, `OrderNotLive`, `RateLimited`, and `LocalPacerDropped` | Time |
 | Space out crossing orders | From the 5th `PostOnlyWouldCross` on one Actor's side within 5 s, each one blocks submits on that side for 250 ms. | `PostOnlyWouldCross` only | Time |
-| Run stop, per kind | Rejects of one kind in a row on one Actor's side stop the strategy: **3 local checks, 25 unexpected, or 10 of unknown outcome.** | Those three kinds except `RateLimited`, each in its own count | Only a submit accepted on that side |
-| Burst stop | 6 rejects for one Actor and instrument within 10 s stop the strategy. | Local check, unexpected, and unknown-outcome rejects. **Not expected ones.** | Time |
+| Run stop, per kind | Rejects of one kind in a row on one Actor's side stop the strategy: **3 local checks, 25 unexpected, or 10 of unknown outcome.** | Those three kinds except `RateLimited` and `Reconnecting`, each in its own count | Only a submit accepted on that side |
+| Burst stop | 6 rejects for one Actor and instrument within 10 s stop the strategy. | Local check, unexpected, and unknown-outcome rejects except `RateLimited` and `Reconnecting`. **Not expected ones.** | Time |
 
 How the rules relate:
 
 - **Only the run stop is per kind.** It keeps a separate count for each kind
   on each Actor's side. The hold and the side block apply to most expected
-  rejects. Neither stop counts them.
+  rejects. Neither stop counts them, nor rate limits or local recovery refusals.
 - **Kinds do not reset each other.** Two local checks with reverts between
   them still stop the strategy at the third local check. Only an accepted
   submit on that side resets that side's counts.
@@ -372,6 +388,14 @@ How the rules relate:
 - **`ReplacedOrderGone` and `OrderNotLive`** skip both cooldowns. A modify
   can receive either when its parent has already left the book or has yet
   to reach the venue. Neither counts toward any rule.
+  An `OrderNotLive` refusal alone does not make the Actor send the modify
+  again. The Actor rechecks its quotes on its next input, such as a
+  fair-value change or an answer to another of its orders.
+- **`Reconnecting`** means the venue worker refused a new request locally
+  during connection recovery. These submit rejects trigger both cooldowns
+  and neither advance nor clear either stop counter. Once recovery succeeds
+  and cooldowns expire, the Actor can submit fresh quotes. Orders with
+  uncertain outcomes still count under `NotSent`.
 - **An IOC is never held back**, by either cooldown or by a rate-limit mute: it
   rests nothing, and it may be what closes a position. Its rejects still count
   toward the stops.
@@ -402,6 +426,7 @@ than `Stopped` mode. The live process counts cancel rejects per order.
 | Any reason not below | Counts for that order: 3 start a graceful shutdown, 6 stop the process at once. The count clears when the order's cancel is accepted, it expires, or it is rejected. |
 | `BatchRolledBack`: rolled back with its batch, including a failed modify's parent | Not counted. The order rests untouched and is cancelled on its own (below). |
 | `RateLimited` | Not counted; the [rate-limit backoff](../architecture/prod-strategy-architecture.md#rate-limits) delays the venue's cancels. |
+| `Reconnecting` | Not counted. The cancel is sent again every 250 ms until the venue's connection is back. |
 | `ModifyOvertaken` | Not counted. The surviving quote returns to `Resting` and the Quoter reevaluates it. |
 | `OrderAlreadyFilled`, `ModifyFillPending` | Not counted. If the order remains in `PendingFill` for 60 seconds, the process starts a graceful shutdown. |
 

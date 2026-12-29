@@ -53,9 +53,12 @@ impl Consumer {
         mut seen: impl FnMut(&QueueTracker, &MarketDataUpdate),
     ) {
         let envelope = parse_market_data_envelope(envelope).unwrap().unwrap();
-        let sequence_change = self
-            .health
-            .observe_envelope(&mut self.market_data, &envelope, now_ns);
+        let sequence_change = self.health.observe_envelope(
+            &mut self.market_data,
+            envelope.as_feed_health_ref(),
+            envelope.packet.as_ref(),
+            now_ns,
+        );
         if sequence_change.is_some() {
             self.lose_place();
         }
@@ -67,7 +70,7 @@ impl Consumer {
         match self.health.prepare_packet(
             &mut self.market_data,
             packet,
-            Some(&envelope.meta),
+            Some(envelope.meta.as_feed_health_ref()),
             now_ns,
         ) {
             PreparePacketOutcome::DroppedOutOfOrder(_) => {

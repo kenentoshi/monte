@@ -6,7 +6,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin by default) and HI
 | --- | --- |
 | **Products & IDs** | Main-dex perpetuals (`HYPERLIQUID.BTCUSDCP`, `BTC`) and HIP-4 outcomes (`HYPERLIQUID.OUTCOME.71338_YES`, `#713380`) · spot pairs (`@107`) and builder-dex perps (`xyz:TSLA`) refused |
 | **Transport** | Signed L1 actions as WS `post`s (`hyperliquid-oe` worker) |
-| **Auth & gas** | API wallet ECDSA key (`STRATEGY_PRIVATE_KEY`) for `account_address` · no gas |
+| **Auth & gas** | API wallet ECDSA key (`STRATEGY_PRIVATE_KEY`) for `account_address` or `vault_address` · no gas |
 | **Order types** | Limit `Gtc`, post-only `Alo`, `Ioc` (`post_only` not required) |
 | **Reduce-only** | Perps only (`"r": true` for a `reduce_only` order; refused on HIP-4 outcomes) |
 | **Priority fee** | Per order (`priority_fee_rate`, sent as `"grouping": {"p": rate}`): `Ioc`, or `Alo` that is not reduce-only; refused on HIP-4 outcomes and modifies. See [Priority Fees](#priority-fees) |
@@ -22,7 +22,7 @@ Live trading on Hyperliquid main-dex perpetuals (cross margin by default) and HI
 | **Market data** | [Hyperliquid Market Data](../market-data/hyperliquid.md) |
 
 ::: warning Watch out
-- **Never re-approve a replaced API wallet address:** Hyperliquid may prune nonce state for a replaced API wallet, allowing old signed actions to be replayed. Always approve a fresh API wallet per strategy (`STRATEGY_PRIVATE_KEY` + `account_address`).
+- **Never re-approve a replaced API wallet address:** Hyperliquid may prune nonce state for a replaced API wallet, allowing old signed actions to be replayed. Always approve a fresh API wallet per strategy.
 - **Mind the address request budget:** Hyperliquid allows 10,000 actions + 1 per USDC traded, then 1 every 10 s; every order and cancel counts, batched or not. A `modify` Quoter spends 1 action per reprice vs. 2 for `cancel_and_submit`. Startup logs budget used.
 - **No local pacing & strict price/notional checks:** perp orders under 10 USDC or off the 5-significant-figure tick grid (and HIP-4 outcome orders under 1 USDC, outside `(0, 1)`, or with fractional shares) fail fast as local checks (3 in a row stop the strategy). Rate-limit rejections trigger strategy backoff via `rate_limited`.
 - **HIP-4 auto-settlement at expiry:** HyperCore automatically settles expired outcome shares into USDC (removing `+<encoding>` from `spotClearinghouseState`). Flatten and shut down strategy processes before expiry so settlement does not surface as an unexplained position change during recovery.
@@ -82,7 +82,7 @@ Every startup reconciles the account before allowing new orders.
 
 1. Reads coin from `meta` (perps) or `outcomeMeta` (HIP-4 outcomes), checks instrument ID, USDC quote (outcomes), leverage (perps), and `tick_size` (for perps, checked against `allMids`; for outcomes, any tick in `(0, 1)` with ≤ 5 decimals is valid without requiring a mid).
 2. Lists `openOrders`, cancels orders on this coin by `oid`, and confirms they are gone. Orders on other coins stop startup.
-3. Sets the margin mode and leverage for perps and logs the request budget.
+3. Sets the margin mode and leverage for perps, logs the request budget, and warns if the [account mode](#account--funding) makes orders slower.
 4. Opens the WebSocket and subscribes to `orderUpdates` and `userFills`.
 5. Repeats the open-order check and cancellation to catch orders that became visible during setup.
 6. Reads the current position as the new session's starting position (`clearinghouseState` for perps, `spotClearinghouseState` under `+<encoding>` for outcomes). A failed position read stops startup.
@@ -111,7 +111,7 @@ Shutdown:
 | --- | --- | --- |
 | **Rate limits** (budget / L1 congestion) | Backoff | Text-matched (`is_rate_limited`) → `rate_limited` backoff; other refusals map to `venue_error` |
 | **Missing post reply** | Recoverable | After 15 seconds, reconnect and settle outstanding orders even if other WebSocket traffic continues. |
-| **Ambiguous modify history** | Fatal | If multiple unanswered requests match the same venue order after reconnect, cancel and stop to avoid misattributing fills. |
+| **Ambiguous modify history** | Conditional | Recover identical unanswered modifies together when all versions were canceled or filled and trades explain each venue order’s filled size. A modify missing from history is ruled out by [invalidating its nonce](#recovering-lost-placement-and-modify-replies). Stop on conflicting evidence or timeout. |
 | **Lost or silent WS** | Recoverable | Routine (Hyperliquid drops sockets without notice): rejects submits meanwhile, reconnects, cancels open orders by cloid, checks `openOrders`, settles via WebSocket updates, `orderStatus`, `historicalOrders` and fill history, verifies position, and re-arms `scheduleCancel` if enabled |
 | **Failed `scheduleCancel` refresh** | Recoverable | Treated as health failure: triggers reconnect recovery; fatal if `scheduleCancel` cannot be re-armed |
 | **Unexpected open order on this coin** | Recoverable | Block new orders, cancel by venue order ID, and reconcile. An unresolved order or unexpected fill stops the worker. A late update for one of the last 2,000 orders this session ended is not one, and is dropped. |
@@ -130,9 +130,36 @@ flat position cannot establish the outcome of a sent placement or modify.
 During recovery the worker retries cancels by venue order ID for resting
 orders on the coin. Trading resumes only after terminal outcomes and fills
 agree, the position matches and a fresh read shows no orders resting on the coin.
+Even when the worker has no local orders, it checks `openOrders` after
+reading the position. It requests cancellation of any resting orders on
+the coin and retains their venue IDs. A newly discovered ID invalidates
+the position check. Recovery must account for it through local order
+history or verify its terminal status and check fill history before
+repeating both account checks. An untracked fill stops trading even if
+another fill offsets it.
+
+If several unanswered requests under one `cloid` share a price and size,
+recovery waits for one distinct canceled or filled venue order per request. Each
+`oid` must have exactly its filled quantity (`origSz - sz`) accounted for
+by distinct trades. A repeated trade ID counts once. Missing trades keep
+the group pending. Contradictory quantities, sides, fees or trade IDs stop
+recovery, even if the net position agrees. Recovery compares buffered socket
+trades with REST fill history in the same poll. It books the group only
+after the account position matches the projected inventory and the venue
+reports no resting orders. An unmatched socket open needs its own terminal
+confirmation.
+
+The order manager books these trades on a closed accounting record per
+venue order. It releases the original requests without guessing which
+one traded. Each fill still affects inventory, fees and PnL. In response
+CSV, filter `response_detail=ambiguous_modify` out of analyses that join
+fills to individual submissions. The `venue_order_id` and `fill_id` remain
+the exchange IDs. JSONL records include `group_members` (candidate request
+IDs) and `group_venue_order_id`. The accounting ID ends in `|group-<oid>`.
 
 Order settlement and position confirmation each have a 30-second retry
-budget. Each phase reads immediately and then waits 1, 2, 4 and up to 8
+budget. Losing the replacement socket keeps the remaining budget for the
+current phase. Each phase reads immediately and then waits 1, 2, 4 and up to 8
 seconds between passes, shortening the final wait at the deadline. Fill
 history starts five seconds before the oldest unresolved order. A failed
 read or an untracked venue order ID restores the original recovery window.
@@ -154,6 +181,54 @@ is missing or `openOrders` has yet to list it. Trading stays blocked until
 the venue confirms cancellation, the position matches and the account has
 no resting orders. If recovery stopped with unresolved orders, use
 the IDs in the shutdown log to check order history and fills before restarting.
+
+### Recovering lost placement and modify replies
+
+A connection can drop after Monte writes a batch of orders but before it
+receives a reply. For example, if neither quote in a two-sided batch, or a
+modify that would have repriced one, appears in the exchange history, Monte
+still has to rule out delayed execution.
+On both mainnet and testnet, Monte automatically attempts
+[nonce invalidation](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#invalidate-pending-nonce-noop)
+for eligible batches. If the outcome remains unknown at the settlement
+deadline, the worker stops.
+
+Each fresh placement batch gets a 10-second
+`expiresAfter` deadline. Expiration limits how late the action can execute.
+It cannot tell us whether it already executed. A stale action costs five
+times the usual address rate limit.
+
+A nonce is a number the exchange accepts once per signer. When every client
+order ID in an unanswered batch returns `unknownOid` in one pass and there
+is no conflicting evidence, recovery tries one `noop` using that batch's
+nonce. This action consumes the nonce without placing an order. Monte
+requires an explicit success and a subsequent successful fill read.
+
+Modifies keep the client order ID of the order they replace, so `orderStatus`
+cannot look up one version. A modify counts as missing when a successful
+`historicalOrders` read has no order that matches it. Recovery then tries the
+same one-time `noop` with the modify batch's nonce. Success proves that the
+modify never ran. The order it would have replaced still has to be settled
+separately. An order update or fill that is not yet matched to a request blocks
+this step.
+
+Monte keeps pending batches and successful `noop` replies while it reconciles
+other orders. If a resting order appears only in a REST snapshot, Monte
+queries its venue order ID even while the batch is unresolved. When several
+identical modifies share a client ID, their history can account for a fill
+as a group. The group must match the fill history before that fill stops
+blocking invalidation. Monte still waits for account confirmation before
+booking the group’s trades. It never sends a second `noop` for the same batch.
+
+Confirmed invalidations produce `Reconnecting` rejections. They apply retry
+cooldowns without counting toward a strategy stop. A missing or ambiguous
+reply, including a duplicate nonce error, leaves the normal settlement rules
+in force. Cancels stay on their usual path. Trading still requires
+a matching position and a fresh check for resting orders.
+
+The ignored test `hyperliquid_testnet_placement_invalidation_race` sends
+immediate-or-cancel buys to testnet in both arrival orders. Use an isolated,
+funded testnet signer in `HYPERLIQUID_TESTNET_KEY`. These orders can fill.
 
 ## Timestamps
 
@@ -211,7 +286,8 @@ HIP-4 outcome market (`encoding = 10 * outcome + side` with `side ∈ {0, 1}`; e
 | `tick_size` | Yes | — | Perps: must fit Hyperliquid's 5-sig-fig price grid around mid. HIP-4 outcomes: strictly in `(0, 1)` with ≤ 5 decimals |
 | `leverage` | Perps only | — | Whole number ≤ `maxLeverage` for main-dex perps; refused for fully-collateralized HIP-4 outcomes |
 | `target_base_quantity` | HIP-4 outcomes only | — | Neutral outcome-share balance held when flat (`>= 0`); refused for perps |
-| `account_address` | When using API wallet | Signer address | Account traded; wallet lock claims both key and account |
+| `account_address` | When an API wallet trades the master account directly | Signer address | Account traded; wallet lock claims both key and account |
+| `vault_address` | When trading sub-account/vault | *(none)* | Sub-account or vault address (`vaultAddress` on every signed action); signed by master key/API wallet; mutually exclusive with `account_address` |
 | `network` | No | `"mainnet"` | `"mainnet"` or `"testnet"` |
 | `shutdown_grace_secs` | No | `10` | Seconds to wait for shutdown cancels |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
@@ -244,6 +320,8 @@ A host that builds `HyperliquidLiveConfig` itself can also set two fields the st
 
 - For main-dex perps, fund the account's perp balance with USDC before running. For HIP-4 outcomes, fund the account's spot balance (`spotClearinghouseState`) with USDC (and any initial `+<encoding>` outcome shares reflected in `target_base_quantity`).
 - Approve one dedicated API wallet per strategy on Hyperliquid's API page (can trade, cannot withdraw) and store its key in `STRATEGY_PRIVATE_KEY` in `--secrets-env`.
+- Keep the account in **Manual (Standard)** mode, set under **Account Type** on Hyperliquid's portfolio page. The [account mode](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/account-abstraction-modes) decides whether spot and perp balances are shared. In **Unified** or **Portfolio margin** mode, cancels and post-only orders [lose the priority](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/optimizing-latency) that normally puts them ahead of other orders, so stale quotes stay exposed for longer. Startup warns about these modes but still trades. It does not notice a later change, and Hyperliquid's website can offer to switch an account to Unified.
+- With an API wallet, set `account_address` only when trading the master account directly. To trade a sub-account or vault, replace `account_address` in the examples with `vault_address` and supply the sub-account or vault address.
 
 ## Implementation Notes
 
@@ -254,8 +332,8 @@ A host that builds `HyperliquidLiveConfig` itself can also set two fields the st
 | Testnet / live checks | Perps: `hyperliquid_testnet_takes_our_signed_orders_and_cancels`, `hyperliquid_testnet_takes_our_modifies`, `hyperliquid_testnet_recovers_our_signer_from_our_signature` (`#[ignore]`; real perp orders have also traded live). HIP-4 outcomes: `hyperliquid_live_hip4_outcome_orders_modifies_and_cancels` (`#[ignore]`; verified live on mainnet with GTC post-only submit, `batchModify`, `cancelByCloid`, 1 USDC minimum notional, IOC Buy/Sell fills, and `spotClearinghouseState` balance reconciliation) plus in-process fake-venue lifecycle/recovery tests in `order_entry_tests.rs`. |
 
 ::: details Nonces
-Two nonces must never repeat, and neither does:
+The signer uses two kinds of nonce.
 
-- **Action nonce (ms):** Hyperliquid's replay guard comes from one strictly increasing counter per signer. The wallet lock keeps a second process off the same key.
+- **Action nonce (ms):** Hyperliquid's replay guard comes from one strictly increasing counter per signer. The recovery `noop` competes for an existing placement nonce without changing the counter. The wallet lock keeps a second process off the same key.
 - **ECDSA nonce `k`:** derived deterministically via RFC 6979 (never random), matching `eth_account` byte for byte. Every signature is checked against recent ones; any signature reusing an earlier `r` over a different digest is never sent and stops the venue.
 :::

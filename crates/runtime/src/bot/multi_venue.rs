@@ -73,19 +73,39 @@ impl LiveVenueSlot {
     }
 
     /// Through Relay, sweep the KURU2 account's slots (see
-    /// `KuruAsyncExecutionClient::sweep_after_shutdown`); other venues have
-    /// nothing to sweep.
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
-        let Self::Kuru2(venue) = self else {
-            return Ok(None);
-        };
-        let swept = venue
-            .inner
-            .client_mut()
-            .inner_mut()
-            .sweep_after_shutdown()
-            .map_err(|error| CliError::Live(format!("KURU2 shutdown sweep failed: {error}")))?;
-        Ok(swept.map(|cancels| format!("kuru2_shutdown_sweep_cancels={cancels}")))
+    /// `KuruAsyncExecutionClient::sweep_after_shutdown`). For a `Worker` venue
+    /// with unresolved orders after shutdown grace expires, run its on-chain
+    /// sweep hook so slow cancels do not leave resting orders unmanaged.
+    fn sweep_after_shutdown(&mut self, sweep_worker: bool) -> Result<Option<String>, CliError> {
+        match self {
+            Self::Kuru2(venue) => {
+                let swept = venue
+                    .inner
+                    .client_mut()
+                    .inner_mut()
+                    .sweep_after_shutdown()
+                    .map_err(|error| {
+                        CliError::Live(format!("KURU2 shutdown sweep failed: {error}"))
+                    })?;
+                Ok(swept.map(|cancels| format!("kuru2_shutdown_sweep_cancels={cancels}")))
+            }
+            Self::Worker(venue) => {
+                venue.inner_mut().verify_shutdown().map_err(|error| CliError::Live(error.to_string()))?;
+                if !sweep_worker {
+                    return Ok(None);
+                }
+                let label = venue.inner().name().to_ascii_lowercase();
+                let swept = venue
+                    .inner_mut()
+                    .sweep_after_shutdown()
+                    .map_err(|error| {
+                        CliError::Live(format!("{label} shutdown sweep failed: {error}"))
+                    })?;
+                Ok(swept.map(|cancels| format!("{label}_shutdown_sweep_cancels={cancels}")))
+            }
+            // A run with hooks ends in their takeover, not in this sweep.
+            Self::Wrapped { .. } => Ok(None),
+        }
     }
 }
 
@@ -233,22 +253,76 @@ impl ExecutionVenue for MultiLiveVenue {
         self.route(request.instrument())?.slot.venue().send(request)
     }
 
-    /// The venue's own cancel-all, where it has one.
+    /// Forward `cancel_all` to each inner venue so venues with native cancel-all
+    /// send one batch request rather than falling back to per-order cancels.
     fn cancel_all(&mut self, cancels: Vec<CancelOrderRequest>) -> Result<(), BatchSendError> {
-        let Some(instrument) = cancels.first().map(|cancel| cancel.instrument.clone()) else {
-            return Ok(());
-        };
-        let shutting_down = self.shutting_down;
-        let venue = self.route(&instrument)?;
-        if venue.failed.is_some() {
+        if cancels.is_empty() {
             return Ok(());
         }
-        match venue.slot.venue().cancel_all(cancels) {
-            Err(error) if shutting_down => {
-                Self::set_aside(venue, &error.error);
-                Ok(())
+        if let [venue] = self.venues.as_mut_slice()
+            && venue.failed.is_none()
+        {
+            return venue.slot.venue().cancel_all(cancels);
+        }
+        let refused = |error| BatchSendError {
+            error,
+            sent_internal_order_ids: Vec::new(),
+        };
+        let first_index = self.index_of(&cancels[0].instrument).map_err(refused)?;
+        let mut one_venue = true;
+        for cancel in &cancels[1..] {
+            if self.index_of(&cancel.instrument).map_err(refused)? != first_index {
+                one_venue = false;
             }
-            result => result,
+        }
+        if one_venue {
+            let shutting_down = self.shutting_down;
+            let venue = &mut self.venues[first_index];
+            if venue.failed.is_some() {
+                return Ok(());
+            }
+            return match venue.slot.venue().cancel_all(cancels) {
+                Err(error) if shutting_down => {
+                    Self::set_aside(venue, &error.error);
+                    Ok(())
+                }
+                result => result,
+            };
+        }
+        let mut batches: Vec<Vec<CancelOrderRequest>> = vec![Vec::new(); self.venues.len()];
+        for cancel in cancels {
+            let index = self.index_of(&cancel.instrument).map_err(refused)?;
+            batches[index].push(cancel);
+        }
+        let shutting_down = self.shutting_down;
+        let mut sent_internal_order_ids = Vec::new();
+        let mut first_error = None;
+        for (venue, batch) in self.venues.iter_mut().zip(batches) {
+            if batch.is_empty() || venue.failed.is_some() {
+                continue;
+            }
+            let ids: Vec<InternalOrderId> = batch
+                .iter()
+                .map(|cancel| cancel.internal_order_id.clone())
+                .collect();
+            match venue.slot.venue().cancel_all(batch) {
+                Ok(()) => sent_internal_order_ids.extend(ids),
+                Err(error) => {
+                    sent_internal_order_ids.extend(error.sent_internal_order_ids);
+                    if shutting_down {
+                        Self::set_aside(venue, &error.error);
+                    } else if first_error.is_none() {
+                        first_error = Some(error.error);
+                    }
+                }
+            }
+        }
+        match first_error {
+            None => Ok(()),
+            Some(error) => Err(BatchSendError {
+                error,
+                sent_internal_order_ids,
+            }),
         }
     }
 
@@ -299,6 +373,12 @@ impl ExecutionVenue for MultiLiveVenue {
     fn poll_venue_times(&mut self) -> Vec<monte_execution::VenueTime> {
         self.venues_mut()
             .flat_map(|slot| slot.venue().poll_venue_times())
+            .collect()
+    }
+
+    fn poll_funding(&mut self) -> Vec<monte_execution::FundingPayment> {
+        self.venues_mut()
+            .flat_map(|slot| slot.venue().poll_funding())
             .collect()
     }
 
@@ -469,7 +549,7 @@ impl LiveVenue for MultiLiveVenue {
                 // Matching is by instrument and venue order id, and the fills
                 // are this account's, which no other venue of ours trades.
                 let orders: Vec<&LiveOrder> =
-                    runner.engine.order_manager.orders().values().collect();
+                    runner.engine.order_manager.ordered_values().collect();
                 let unmatched =
                     kuru2_unmatched_own_fills(packet, &venue.instrument, &orders, account_id);
                 kuru.hold_fills(unmatched, wall_now_ns);
@@ -486,13 +566,13 @@ impl LiveVenue for MultiLiveVenue {
 
     fn sync_positions(&mut self, engine: &StrategyEngine) {
         let wall_now_ns = now_timestamp_ns();
-        let orders = engine.order_manager.orders();
         for venue in &mut self.venues {
             if let LiveVenueSlot::Kuru2(kuru) = &mut venue.slot {
                 kuru.prune_expired_held_fills(wall_now_ns);
                 let position = engine.strategy.position_for_instrument(&venue.instrument);
-                let open_ids: BTreeSet<u64> = orders
-                    .values()
+                let open_ids: BTreeSet<u64> = engine
+                    .order_manager
+                    .unordered_values()
                     .filter(|order| order.instrument == venue.instrument && order.is_open())
                     .filter_map(|order| {
                         order
@@ -527,11 +607,25 @@ impl LiveVenue for MultiLiveVenue {
     }
 
     /// Every venue's sweep, even after one fails.
-    fn sweep_after_shutdown(&mut self) -> Result<Option<String>, CliError> {
+    fn sweep_after_shutdown(
+        &mut self,
+        unresolved: Option<&BTreeSet<InstrumentId>>,
+    ) -> Result<Option<String>, CliError> {
+        // A slow placement confirmation on one market must not delay
+        // the start of another worker's final sweep.
+        for slot in self.venues_mut() {
+            if let LiveVenueSlot::Worker(venue) = slot {
+                venue.inner_mut().request_verified_shutdown();
+            }
+        }
         let mut swept = Vec::new();
         let mut errors = Vec::new();
-        for slot in self.venues_mut() {
-            match slot.sweep_after_shutdown() {
+        for venue in &mut self.venues {
+            let sweep_worker = unresolved
+                .is_none_or(|instruments| instruments.contains(&venue.instrument))
+                || venue.failed.is_some()
+                || venue.slot.venue().check_health().is_err();
+            match venue.slot.sweep_after_shutdown(sweep_worker) {
                 Ok(Some(summary)) => swept.push(summary),
                 Ok(None) => {}
                 Err(error) => errors.push(error.to_string()),
@@ -568,7 +662,7 @@ pub(super) fn live_runtime(
     let mut starting_positions = BTreeMap::new();
     let mut order_rules = BTreeMap::new();
     let mut shutdown_grace = Duration::ZERO;
-    for venue_config in &config.venues {
+    for (index, venue_config) in config.venues.iter().enumerate() {
         let instrument = venue_config
             .instrument()
             .cloned()
@@ -588,15 +682,18 @@ pub(super) fn live_runtime(
             | VenueConfig::Crystal(_)
             | VenueConfig::HelloTrade(_)
             | VenueConfig::Hyperliquid(_)
+            | VenueConfig::EdgeX(_)
             | VenueConfig::Extended(_)
             | VenueConfig::Kraken(_)
             | VenueConfig::Lighter(_)
             | VenueConfig::Okx(_)
+            | VenueConfig::Phoenix(_)
             | VenueConfig::Based(_)
             | VenueConfig::Binance(_)
             | VenueConfig::Bitget(_)
             | VenueConfig::Bybit(_)
             | VenueConfig::Coinbase(_)
+            | VenueConfig::Ondo(_)
             | VenueConfig::Qfex(_)
             | VenueConfig::Travix(_)
             | VenueConfig::Polymarket(_)
@@ -607,7 +704,11 @@ pub(super) fn live_runtime(
                     Some(_) => LiveVenueHandles::for_venue(venue_config),
                     None => LiveVenueHandles::for_plain_run(venue_config),
                 };
-                let (venue, grace, rules) = build_worker_live_venue_with(venue_config, &handles)?;
+                let (venue, grace, rules) = build_worker_live_venue_with(
+                    venue_config,
+                    &config.venues[index + 1..],
+                    &handles,
+                )?;
                 let slot = match hooks {
                     None => {
                         engine_leases.extend(handles.dcp_lease);
@@ -679,7 +780,7 @@ pub(super) fn live_runtime(
             prod_strategy_id,
             starting_positions,
             order_rules,
-            true,
+            ExecutionMode::Live,
             hooks,
         )
     })?;
@@ -750,10 +851,32 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
         return Ok(());
     }
     let mut by_address: BTreeMap<String, Vec<&VenueConfig>> = BTreeMap::new();
+    let multiple_futures = config
+        .venues
+        .iter()
+        .filter(|venue| matches!(venue, VenueConfig::Kraken(v) if v.is_perp()))
+        .count()
+        > 1;
     for venue in &config.venues {
         let address = match venue {
-            VenueConfig::Kraken(_) => crate::kraken::kraken_account(venue)
-                .map_err(|error| CliError::Live(format!("{}: {error}", venue.venue_type())))?,
+            VenueConfig::Kraken(kraken) => {
+                if multiple_futures && kraken.is_perp() {
+                    // Check all accounts before any startup sweep, including
+                    // different keys that control the same account.
+                    let creds = crate::kraken::kraken_credentials(venue).map_err(CliError::Live)?;
+                    let fp = monte_venues::kraken::account_fingerprint(
+                        monte_venues::kraken::DEFAULT_REST_URL,
+                        &creds,
+                    )
+                    .map_err(|error| CliError::Live(error.to_string()))?;
+                    by_address
+                        .entry(format!("kraken:account:{fp}"))
+                        .or_default()
+                        .push(venue);
+                }
+                crate::kraken::kraken_account(venue)
+                    .map_err(|error| CliError::Live(format!("{}: {error}", venue.venue_type())))?
+            }
             VenueConfig::Okx(okx) => {
                 let key = strategy_key::from_env_named(okx.api_key_env())
                     .map_err(|error| CliError::Live(format!("Okx: {error}")))?;
@@ -803,6 +926,17 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     .map_err(|error| CliError::Live(format!("{}: {error}", venue.venue_type())))?;
                 format!("coinbase:{}", strategy_key::api_key_fingerprint(&key_name))
             }
+            VenueConfig::EdgeX(v) => {
+                let account = crate::edgex::account(v).map_err(CliError::Live)?;
+                let api_fp = strategy_key::api_key_fingerprint(&account.api_key);
+                by_address.entry(format!("edgex:account:{}", v.account_id))
+                    .or_default().push(venue);
+                by_address.entry(format!("edgex:api:{api_fp}"))
+                    .or_default().push(venue);
+                let key = strategy_key::from_env_named(venue.private_key_env())
+                    .map_err(CliError::Live)?;
+                strategy_key::address(&key).map_err(CliError::Live)?
+            }
             VenueConfig::Extended(ext) => {
                 let api_key = strategy_key::from_env_named(ext.api_key_env())
                     .map_err(|error| CliError::Live(format!("Extended: {error}")))?;
@@ -837,6 +971,19 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                 by_address.entry(funder_fp).or_default().push(venue);
                 signer_addr
             }
+            VenueConfig::Ondo(v) => {
+                let account = crate::wallet_telemetry::ondo_account(v).map_err(CliError::Live)?;
+                by_address
+                    .entry(format!("ondo:account:{}", v.account_id))
+                    .or_default()
+                    .push(venue);
+                format!("ondo:api:{}", account.fingerprint())
+            }
+            VenueConfig::Phoenix(_) => {
+                let authority = crate::phoenix::phoenix_authority(venue)
+                    .map_err(|error| CliError::Live(format!("Phoenix: {error}")))?;
+                format!("solana:{authority}")
+            }
             VenueConfig::Qfex(qfex) => {
                 let creds = crate::qfex::qfex_credentials(qfex)
                     .map_err(|error| CliError::Live(format!("QFEX: {error}")))?;
@@ -858,6 +1005,20 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     by_address.entry(sub_key).or_default().push(venue);
                 }
                 format!("kalshi:api:{key_fp}")
+            }
+            VenueConfig::Lighter(lighter) => {
+                strategy_key::from_env_named(venue.private_key_env())
+                    .map_err(|error| CliError::Live(format!("Lighter: {error}")))?;
+                let account = crate::lighter::lighter_account(lighter)
+                    .map_err(|error| CliError::Live(format!("Lighter: {error}")))?;
+                // Lighter numbers an account's API keys, and each has its own nonces.
+                let key = |index: u8| format!("lighter:account:{account}:key:{index}");
+                if let Some(taker) = lighter.taker_key() {
+                    by_address.entry(key(taker.api_key_index)).or_default().push(venue);
+                }
+                let index = crate::lighter::lighter_api_key_index(lighter)
+                    .map_err(|error| CliError::Live(format!("Lighter: {error}")))?;
+                key(index)
             }
             VenueConfig::Hyperliquid(hl) => {
                 let signer_addr = strategy_key::from_env_named(venue.private_key_env())
@@ -884,17 +1045,34 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                     "{count} Bitget venues trade one account ({uid}); give each its own"
                 )));
             }
+            if let Some(account) = address.strip_prefix("hyperliquid:account:") {
+                let field = if venues.iter().any(|venue| {
+                    matches!(venue, VenueConfig::Hyperliquid(hl) if hl.vault_address.is_some())
+                }) {
+                    "vault_address"
+                } else {
+                    "account_address"
+                };
+                return Err(CliError::Live(format!(
+                    "{} Hyperliquid venues share one balance ({field} {account}). Give each venue its own account.",
+                    venues.len()
+                )));
+            }
             let names: Vec<_> = venues
                 .iter()
                 .map(|venue| {
                     let key_env = match venue {
-                        VenueConfig::Kraken(kraken) => kraken.api_key_env(),
+                        VenueConfig::Kraken(kraken) => {
+                            kraken.api_key_env()
+                        }
                         VenueConfig::Okx(okx) => okx.api_key_env(),
                         VenueConfig::Based(based) => based.api_key_env(),
                         VenueConfig::Binance(binance) => binance.api_key_env(),
                         VenueConfig::Bybit(bybit) => bybit.api_key_env(),
                         VenueConfig::Bitget(bitget) => bitget.api_key_env(),
                         VenueConfig::Coinbase(cb) => cb.api_key_name_env(),
+                        VenueConfig::EdgeX(_) if address.starts_with("edgex:account:") => "account_id",
+                        VenueConfig::EdgeX(v) if address.starts_with("edgex:api:") => v.api_key_env(),
                         VenueConfig::Extended(_) if address.starts_with("extended:stark:") => {
                             venue.private_key_env()
                         }
@@ -905,15 +1083,17 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                         VenueConfig::Polymarket(_) if address.starts_with("polymarket:funder:") => {
                             "funder_address"
                         }
-                        VenueConfig::Hyperliquid(_)
-                            if address.starts_with("hyperliquid:account:") =>
-                        {
-                            "account_address"
+                        VenueConfig::Ondo(_) if address.starts_with("ondo:account:") => {
+                            "account_id"
                         }
+                        VenueConfig::Ondo(v) => v.api_key_env(),
                         VenueConfig::Qfex(_) if address.starts_with("qfex:account:") => {
                             "account_id"
                         }
                         VenueConfig::Qfex(qfex) => qfex.api_key_env(),
+                        VenueConfig::Phoenix(phoenix) if phoenix.keypair_path.is_some() => {
+                            "keypair_path"
+                        }
                         VenueConfig::Kalshi(_) if address.starts_with("kalshi:subaccount:") => {
                             "subaccount"
                         }

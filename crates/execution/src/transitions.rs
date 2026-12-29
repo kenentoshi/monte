@@ -1,5 +1,5 @@
 use crate::{FillLiquidity, LiveOrder, OrderManagerError, OrderStatus, RejectReason};
-use monte_core::{Side, Timestamp, VenueOrderId};
+use monte_core::{Side, TimeInForce, Timestamp, VenueOrderId};
 
 /// The submit reached the book. A cancel sent before the ack is still in
 /// flight; a late ack after a fill only records the venue order ID.
@@ -29,6 +29,7 @@ pub(crate) fn apply_accepted(
             order.updated_timestamp = timestamp;
             Ok(true)
         }
+        OrderStatus::Canceled | OrderStatus::Filled | OrderStatus::Expired => Ok(false),
         _ => Err(invalid_transition(order, "accepted")),
     }
 }
@@ -98,7 +99,11 @@ pub(crate) fn apply_cancel_rejected(
             Ok(true)
         }
         OrderStatus::PendingSubmitAndCancel => {
-            order.status = OrderStatus::PendingSubmit;
+            order.status = if *reason == RejectReason::OrderAlreadyFilled {
+                OrderStatus::PendingFill
+            } else {
+                OrderStatus::PendingSubmit
+            };
             order.replaced_by = None;
             order.updated_timestamp = timestamp;
             Ok(true)
@@ -122,7 +127,7 @@ pub(crate) fn apply_cancel_rejected(
 /// 1182.8 leaves 2.3e-13. An absolute `f64::EPSILON` only covers either for
 /// quantities below about 1, so the slack scales with the order. A fill within
 /// it fills what is left, and a remainder within it is no remainder.
-fn fill_slack(order_quantity: f64) -> f64 {
+pub fn fill_slack(order_quantity: f64) -> f64 {
     f64::EPSILON.max(order_quantity.abs() * 1e-12)
 }
 
@@ -140,17 +145,56 @@ fn aggressive_price_slack(order_price: f64) -> f64 {
     f64::EPSILON.max(order_price.abs() * 2e-3)
 }
 
+/// Whether time alone can carry this order's fills past its submitted price.
+///
+/// A resting `PENDLELOB` order is an implied rate, not a price. As maturity
+/// nears, the price of a rate rises for `PT` and falls for `YT`, so a `PT` bid
+/// and a `YT` ask fill at a worse price than the one submitted, at the same rate.
+fn price_drifts_past_limit(order: &LiveOrder) -> bool {
+    let token = order
+        .instrument
+        .as_str()
+        .strip_prefix("PENDLELOB.")
+        .and_then(|rest| rest.split_once('.'))
+        .map(|(_chain, token)| token);
+    let drifting = match order.side {
+        Side::Buy => "PT_",
+        Side::Sell => "YT_",
+    };
+    token.is_some_and(|token| token.starts_with(drifting))
+}
+
+/// How far settling whole token units can move the price of a passive fill.
+///
+/// `PENDLELOB` settles markets with 6 decimals in units of 0.000001, and rounds
+/// against the maker: a sale pays up to a unit less, a purchase costs up to a
+/// unit more. On a fill of a few `YT`, that is far more than the price slack.
+fn settlement_slack(order: &LiveOrder, quantity: f64) -> f64 {
+    if order.instrument.as_str().starts_with("PENDLELOB.") {
+        1e-6 / quantity
+    } else {
+        0.0
+    }
+}
+
 fn validate_fill_price(
     order: &LiveOrder,
     liquidity: FillLiquidity,
     price: f64,
+    quantity: f64,
 ) -> Result<(), OrderManagerError> {
     // Both passive (including CLMM LP-range fills that execute strictly better
     // than order.price) and aggressive fills must not execute worse than the
     // order's limit price. Untrusted KURU2 market-data passive fills enforce
     // an additional two-sided match against order.price at the runtime boundary.
+    // The price of a Pendle rate never leaves `(0, 1)`, however long it drifts.
+    if liquidity == FillLiquidity::Passive && price < 1.0 && price_drifts_past_limit(order) {
+        return Ok(());
+    }
     let slack = match liquidity {
-        FillLiquidity::Passive => passive_price_slack(order.price),
+        FillLiquidity::Passive => {
+            passive_price_slack(order.price) + settlement_slack(order, quantity)
+        }
         FillLiquidity::Aggressive | FillLiquidity::Unknown => aggressive_price_slack(order.price),
     };
     let violates_limit = match order.side {
@@ -168,6 +212,23 @@ fn validate_fill_price(
         });
     }
     Ok(())
+}
+
+/// Polymarket spends the USDC of an IOC buy's quantity at its limit price, so
+/// a better price brings more shares. The simulator fills only the quantity.
+pub(crate) fn add_better_price_shares(order: &mut LiveOrder, price: f64, quantity: f64) {
+    if order.instrument.as_str().starts_with("POLYMARKET.")
+        && order.side == Side::Buy
+        && order.time_in_force == TimeInForce::Ioc
+        && price < order.price
+    {
+        // The last 0.0001 USDC covers how the venue rounds each match.
+        let extra = (quantity * (order.price - price) + 1e-4) / order.price;
+        order.quantity += extra;
+        if order.is_open() {
+            order.remaining_quantity += extra;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -217,7 +278,7 @@ pub(crate) fn apply_fill(
             message: "fill side does not match order side".to_owned(),
         });
     }
-    validate_fill_price(order, liquidity, price)?;
+    validate_fill_price(order, liquidity, price, quantity)?;
     if quantity > order.remaining_quantity + fill_slack(order.quantity) {
         return Err(OrderManagerError::InvalidOrder {
             field: "quantity",
@@ -294,7 +355,7 @@ fn apply_fill_after_cancel(
             message: "fill side does not match order side".to_owned(),
         });
     }
-    validate_fill_price(order, liquidity, price)?;
+    validate_fill_price(order, liquidity, price, quantity)?;
     let unfilled = order.quantity - order.filled_quantity;
     if quantity > unfilled + fill_slack(order.quantity) {
         return Err(OrderManagerError::InvalidOrder {
@@ -305,6 +366,47 @@ fn apply_fill_after_cancel(
     order.fill_ids.insert(fill_id.to_owned());
     order.filled_quantity += quantity;
     order.fee_quote += fee_quote;
+    order.updated_timestamp = timestamp;
+    Ok(true)
+}
+
+/// The venue cancelled a trade after reporting it. The fill comes off the
+/// order's totals once, however often the venue repeats the cancellation. Its
+/// ID stays known, so a repeat of the original fill cannot bring it back.
+pub(crate) fn apply_fill_reversed(
+    order: &mut LiveOrder,
+    timestamp: Timestamp,
+    fill_id: &str,
+    side: Side,
+    quantity: f64,
+    fee_quote: f64,
+) -> Result<bool, OrderManagerError> {
+    validate_positive_finite("quantity", quantity)?;
+    let invalid = |field: &'static str, message: &str| OrderManagerError::InvalidOrder {
+        field,
+        message: message.to_owned(),
+    };
+    if !order.fill_ids.contains(fill_id) {
+        return Err(invalid("fill_id", "reversed fill was never applied"));
+    }
+    if order.side != side {
+        return Err(invalid(
+            "side",
+            "reversed fill side does not match order side",
+        ));
+    }
+    if order.reversed_fill_ids.contains(fill_id) {
+        return Ok(false);
+    }
+    if quantity > order.filled_quantity + fill_slack(order.quantity) {
+        return Err(invalid(
+            "quantity",
+            "reversal exceeds the order's filled quantity",
+        ));
+    }
+    order.reversed_fill_ids.insert(fill_id.to_owned());
+    order.filled_quantity = (order.filled_quantity - quantity).max(0.0);
+    order.fee_quote -= fee_quote;
     order.updated_timestamp = timestamp;
     Ok(true)
 }

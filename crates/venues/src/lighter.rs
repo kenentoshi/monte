@@ -19,7 +19,7 @@ mod signing;
 mod tx;
 mod units;
 
-pub use live::{LighterLiveConfig, connect_lighter_live_venue};
+pub use live::{LighterKeyMode, LighterLiveConfig, connect_lighter_live_venue};
 
 use serde::{Deserialize, Serialize};
 

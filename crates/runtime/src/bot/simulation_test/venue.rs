@@ -8,8 +8,9 @@
 //! land behind their orders; others land independently, so a slow one
 //! delays only itself and what names its orders. The strategy hears of each
 //! outcome `report_ms` after it happened, in order, as from one order-update
-//! stream. Submits can be rejected at the plan's rate. A cancel of a live
-//! order always succeeds, as on Hyperliquid.
+//! stream. Submits can be rejected at the plan's rate, and an order's first
+//! cancel refused at the plan's rate, leaving it resting; a later cancel of
+//! a live order always succeeds.
 //!
 //! Matching: an order that crosses the public book fills at once, in full,
 //! at the best price (a post-only one is rejected instead). A resting order
@@ -21,9 +22,11 @@
 //! a new process numbers its orders from 1 again, and tells each process
 //! only of its own.
 
+use super::book_truth::BookTruthOracle;
 use super::market::{MarketEvent, MarketEventKind};
-use super::plan::{Plan, TRADED, VenuePlan};
+use super::plan::{Plan, VenuePlan};
 use super::rng::Rng;
+use super::safety::SafetyMonitor;
 use super::*;
 use monte_core::{Side, TimeInForce};
 use monte_execution::{FillLiquidity, RejectReason, ReplaceOrderRequest};
@@ -43,6 +46,8 @@ enum Request {
 }
 
 struct Resting {
+    /// Whether the venue has refused a cancel of this order.
+    cancel_refused: bool,
     side: Side,
     price: f64,
     remaining: f64,
@@ -51,11 +56,13 @@ struct Resting {
 }
 
 pub(super) struct Venue {
-    traded: &'static str,
+    traded: String,
     plan: VenuePlan,
+    safety: Rc<RefCell<SafetyMonitor>>,
     latency_rng: Rng,
     report_rng: Rng,
     reject_rng: Rng,
+    cancel_reject_rng: Rng,
     slow_rng: Rng,
     market: Rc<Vec<MarketEvent>>,
     market_cursor: usize,
@@ -81,14 +88,20 @@ pub(super) struct Venue {
 }
 
 impl Venue {
-    pub(super) fn new(plan: &Plan, market: Rc<Vec<MarketEvent>>) -> Self {
+    pub(super) fn new(
+        plan: &Plan,
+        market: Rc<Vec<MarketEvent>>,
+        safety: Rc<RefCell<SafetyMonitor>>,
+    ) -> Self {
         let rng = |name: &str| Rng::new(plan.seed, &format!("venue:{name}"));
         Self {
-            traded: TRADED,
+            traded: plan.market.traded_instrument.clone(),
             plan: plan.venue.clone(),
+            safety,
             latency_rng: rng("latency"),
             report_rng: rng("report"),
             reject_rng: rng("reject"),
+            cancel_reject_rng: rng("cancel_reject"),
             slow_rng: rng("slow"),
             market,
             market_cursor: 0,
@@ -245,12 +258,19 @@ impl Venue {
                 side,
                 price,
                 quantity,
+                best_after,
             } => {
                 // An aggressive sell reaches resting buys at or above its
                 // price, an aggressive buy resting sells at or below.
                 let resting_side = match side {
-                    Side::Buy => Side::Sell,
-                    Side::Sell => Side::Buy,
+                    Side::Buy => {
+                        self.best_ask = *best_after;
+                        Side::Sell
+                    }
+                    Side::Sell => {
+                        self.best_bid = *best_after;
+                        Side::Buy
+                    }
                 };
                 self.fill_reached(event.at_ns, resting_side, *price, *quantity);
             }
@@ -419,19 +439,33 @@ impl Venue {
         self.resting.insert(
             key,
             Resting {
+                cancel_refused: false,
                 side: submit.side,
                 price: submit.price,
                 remaining: submit.quantity,
                 sequence: self.sequence,
             },
         );
+        let resting_on_side = self
+            .resting
+            .values()
+            .filter(|order| order.side == submit.side)
+            .count();
+        self.safety
+            .borrow_mut()
+            .on_order_rested(at_ns, process, submit.side, resting_on_side);
     }
 
     fn apply_cancel(&mut self, at_ns: u64, key: Key) {
         let (process, id) = key.clone();
         self.log.push(format!("{at_ns} cancel {process}:{id}"));
-        let resting = self.resting.contains_key(&key);
-        let reason = if resting {
+        let reason = if let Some(order) = self.resting.get_mut(&key)
+            && !order.cancel_refused
+            && self.cancel_reject_rng.bool(self.plan.cancel_reject_rate)
+        {
+            order.cancel_refused = true;
+            RejectReason::Reverted("transient cancel refusal".to_owned())
+        } else if self.resting.contains_key(&key) {
             self.resting.remove(&key);
             self.log
                 .push(format!("{at_ns} cancel_accepted {process}:{id}"));
@@ -559,17 +593,33 @@ fn signed(side: Side, quantity: f64) -> f64 {
 /// One process's view of the venue.
 pub(super) struct SimVenue {
     venue: Rc<RefCell<Venue>>,
+    book_truth: Rc<RefCell<BookTruthOracle>>,
+    safety: Rc<RefCell<SafetyMonitor>>,
     process: usize,
 }
 
 impl SimVenue {
-    pub(super) fn new(venue: Rc<RefCell<Venue>>, process: usize) -> Self {
-        Self { venue, process }
+    pub(super) fn new(
+        venue: Rc<RefCell<Venue>>,
+        book_truth: Rc<RefCell<BookTruthOracle>>,
+        safety: Rc<RefCell<SafetyMonitor>>,
+        process: usize,
+    ) -> Self {
+        Self {
+            venue,
+            book_truth,
+            safety,
+            process,
+        }
     }
 }
 
 impl ExecutionVenue for SimVenue {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
+        let now = Venue::now_ns();
+        self.safety
+            .borrow_mut()
+            .on_submit(now, self.process, &request);
         self.venue
             .borrow_mut()
             .send(self.process, Request::Submit(request));
@@ -577,6 +627,10 @@ impl ExecutionVenue for SimVenue {
     }
 
     fn cancel(&mut self, request: CancelOrderRequest) -> Result<(), ExecutionError> {
+        let now = Venue::now_ns();
+        self.safety
+            .borrow_mut()
+            .on_cancel(now, self.process, &request.internal_order_id);
         self.venue
             .borrow_mut()
             .send(self.process, Request::Cancel(request.internal_order_id));
@@ -584,6 +638,10 @@ impl ExecutionVenue for SimVenue {
     }
 
     fn replace(&mut self, request: ReplaceOrderRequest) -> Result<(), ExecutionError> {
+        let now = Venue::now_ns();
+        self.safety
+            .borrow_mut()
+            .on_replace(now, self.process, &request);
         self.venue
             .borrow_mut()
             .send(self.process, Request::Replace(request));
@@ -591,7 +649,30 @@ impl ExecutionVenue for SimVenue {
     }
 
     fn poll(&mut self) -> Vec<OrderEvent> {
-        self.venue.borrow_mut().poll(self.process)
+        let events = self.venue.borrow_mut().poll(self.process);
+        // An empty poll with nothing in flight comes after the strategy has
+        // answered every outcome, so a reprice's overlap must be gone.
+        let venue = self.venue.borrow();
+        if events.is_empty() && venue.arrivals.is_empty() && venue.reports.is_empty() {
+            for side in [Side::Buy, Side::Sell] {
+                let resting_on_side = venue
+                    .resting
+                    .values()
+                    .filter(|order| order.side == side)
+                    .count();
+                self.safety.borrow_mut().on_settled(
+                    Venue::now_ns(),
+                    self.process,
+                    side,
+                    resting_on_side,
+                );
+            }
+        }
+        drop(venue);
+        self.safety
+            .borrow_mut()
+            .on_venue_poll(self.process, &events);
+        events
     }
 }
 
@@ -605,9 +686,16 @@ impl LiveVenue for SimVenue {
     }
 
     fn on_market_data_packet(
-        _runner: &mut LiveRunner<Self>,
-        _packet: &MarketDataPacket,
+        runner: &mut LiveRunner<Self>,
+        packet: &MarketDataPacket,
     ) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError> {
+        runner.venue.book_truth.borrow_mut().before_packet(packet);
         Ok(Vec::new())
+    }
+
+    fn after_market_data_packet(&self, engine: &StrategyEngine) {
+        self.book_truth
+            .borrow_mut()
+            .after_packet(&engine.market_data);
     }
 }

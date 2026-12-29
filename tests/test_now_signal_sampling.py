@@ -15,8 +15,9 @@ import unittest
 from monte.signal_sampling import (
     BookSampler, ClockSampler, SignalSampling, SignalSamplingSpec, TradeSampler,
 )
-from monte.signals import BookField, Expression, Now, TimeClock, TradeAttrImpulse
+from monte.signals import Expression, Now, TimeClock
 from tests.signal_sampling_fixture import assert_matches_fixture
+from tests.venue_sampling import book_level_fields, trade_fields
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
@@ -27,12 +28,8 @@ WINDOW_START_NS = 1_792_421_220_000_000_000
 
 def sampling_spec(output_path):
     fields = [
-        BookField(INSTRUMENT, "bid", "price", 0),
-        BookField(INSTRUMENT, "bid", "quantity", 0),
-        BookField(INSTRUMENT, "ask", "quantity", 0),
-        BookField(INSTRUMENT, "ask", "price", 0),
-        TradeAttrImpulse(INSTRUMENT, "signed_quantity"),
-        TradeAttrImpulse(INSTRUMENT, "price"),
+        *book_level_fields(INSTRUMENT),
+        *trade_fields(INSTRUMENT),
         TimeClock(2),
         Now(),
         # Seconds since 14:47:00. Depends on `Now`, so its sampler-tick rows
@@ -88,9 +85,8 @@ class NowSignalSamplingTests(unittest.TestCase):
         # Block times are whole seconds.
         self.assertTrue(packet_rows)
         self.assertTrue(all(int(row[now]) % 1_000_000_000 == 0 for row in packet_rows))
-        # The two-second grid strictly inside the window: the sampler's first
-        # tick comes after `start_ts`, and `end_ts` is exclusive.
-        self.assertEqual(len(time_clock_rows), 59)
+        # The two-second grid from `start_ts` up to `end_ts`, which is exclusive.
+        self.assertEqual(len(time_clock_rows), 60)
         # Sampler ticks between blocks advance `Now`, and its dependents, on
         # their own.
         elapsed = column("Expression")

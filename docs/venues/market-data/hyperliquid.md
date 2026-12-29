@@ -6,11 +6,11 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 | --- | --- |
 | **Products & IDs** | Main-dex perps (`HYPERLIQUID.MONUSDCP`), builder-dex perps (`HYPERLIQUID.XYZ.TSLAUSDCP`), spot (`HYPERLIQUID.HYPEUSDC`), and HIP-4 outcomes (`HYPERLIQUID.OUTCOME.71338_YES`) |
 | **Book** | Top 20 aggregate levels/side from `l2` (~540 ms snapshot + diffs, materialized into `L2Book` rows) overlaid with per-block `bbo` (~80–130 ms on BTC) on perps/spot; **HIP-4 outcomes use `l2` only** (no `bbo`); not depth-capped |
-| **Trades vs. book** | **Book leads** (~0.1 ms) on perps/spot; HIP-4 outcomes use `l2` (~540 ms) + per-block `trades` — the Engine does not apply trades to the book |
+| **Trades vs. book** | **Book leads** (~0.1 ms) on perps/spot; HIP-4 outcomes use `l2` (~540 ms) + per-block `trades` — the Engine does not apply trades to the book. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27 |
 | **Per-event updates** | **No** — block-based/conflated (`bbo` updates once per block when top changes on perps/spot; `trades` emits per-fill entries per block; `l2` conflates deeper book updates every ~540 ms). |
 | **Same-event correlation** | **Partial** — trades archive `hash` (tx hash; all-zero for TWAP slices) linking fills from one transaction, and `bbo`/`trades` share the block's `time` (`timestampNs`, grouping a block that may contain multiple transactions); no venue sequence or block number links `l2` to `bbo`/`trades`. |
 | **Venue time ⇒ distinct event** | **Yes at block granularity between `bbo` and `trades`** (shared block clock), **No across `l2` vs. `bbo`/`trades`** (`l2` refreshes every ~540 ms, so an event's deeper-book change carries a later `l2` timestamp). |
-| **Clock** | Replay on receive time (segments also cut on it); `supports_venue_time`: **yes** for perps/spot, **no** for HIP-4 outcomes |
+| **Clock** | Replay on receive time (segments also cut on it); `supports_venue_time`: **yes** for perps, spot and HIP-4 outcomes |
 | **Seeding & backfill** | Every `L2Book` row replays as a `BookSnapshot` (complete from first image, no seeding step); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (20 levels/side, book first, 5 ms book lead for perps/spot; 0 ms for HIP-4 outcomes) · [Hyperliquid Order Entry](../order-entry/hyperliquid.md) *(main-dex perps and HIP-4 outcomes)* |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
@@ -61,6 +61,7 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 - **`l2` stream -> `L2Book` rows:** the recorder subscribes to Hyperliquid's `l2` channel (`{"type": "l2", "c": "<coin>"}`), which sends an initial 20-level venue snapshot (`s`) followed by incremental diffs (`u` uncompressed or `c` base64-encoded raw DEFLATE, RFC 1951) every ~540 ms. The recorder maintains the raw `l2` book separately from `bbo` corrections (so index-based removals in `r` always match the prior `l2` message) and emits each update as a full `L2Book` row for both the live stream and Avro archive. On BTC, levels are whole dollars.
 - **Duplicate/older `l2` states are ignored:** a subscription can send its initial snapshot and then the diff that already produced that same venue timestamp. Applying that diff twice corrupts positional removal indexes. Only strictly newer `l2` diffs advance the raw book; `bbo` timestamps remain independent.
 - **Book reach:** 20 levels reach only about 2 bps on BTC, 8 bps on ETH, and 15 to 19 bps on MON. Not capped by `max_book_depth_bps` — Hyperliquid is a shallow 20-level venue; see [How far a book reaches](../../architecture/venue-book-messages.md#how-far-a-book-reaches).
+- **Rate:** about 4 book messages/s on ETH and 2 on MON (2026-10-24, on the older `l2Book` stream).
 - **Order counts (`numOrders`):** `l2` diffs (`WsL2Diff`) carry only price and size, not per-level order count `n`. The initial `s` venue snapshot preserves `numOrders`; diff-derived `L2Book` rows write `numOrders = -1`, which replay and live publishing decode as `order_count: None` so stale counts are never reported.
 - **`bbo` top-of-book overlay (perps & spot only):** `bbo` updates on every block that changes the top (~80–130 ms on BTC) and is applied atomically to the latest `L2Book` baseline — setting the reported best levels and removing stale levels better than them. Once seeded by an `L2Book` row, `bbo` emits compact level updates (`MultiLevelBookUpdate` in replay, `BookDelta`s on the live stream); a `bbo` before the first `L2Book` emits a `BookSnapshot`. Top-of-book signals stay consistent between `l2` updates. On HIP-4 outcomes, `bbo` is not subscribed (and ignored on replay) because it omits complemented dual-side liquidity.
 - **Live/replay parity:** the recorder runs each message through the shared replay normalizer on receive time and publishes what it builds. A `bbo` that repeats the top publishes an envelope with no updates, which consumers parse to no packet; it still takes a publisher sequence number.
@@ -69,15 +70,14 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 
 ### Trades and book alignment
 
-- **Trade rows:** prints from `trades`, often several per message. Side codes normalize as `B`/`Buy` -> `Buy` and `A`/`Sell` -> `Sell`. Any trade without a positive price and size is dropped by the normalizer, as on every level venue; see [Trades](../../architecture/venue-book-messages.md#trades).
+- **Trade rows:** prints from `trades`, often several per message. The recorder remembers the last 64 distinct `(time, tid)` pairs per coin across reconnects so overlapping subscription batches do not repeat trades in live data or replay. Side codes normalize as `B`/`Buy` -> `Buy` and `A`/`Sell` -> `Sell`. Any trade without a positive price and size is dropped by the normalizer, as on every level venue; see [Trades](../../architecture/venue-book-messages.md#trades).
 - **Liquidations are not marked:** first-line (market) liquidations match on the book and print on `trades` as ordinary trades; backstop liquidations (taken over off-book by the HLP liquidator vault) and ADL (auto-deleveraging) never print on `trades` at all. The `liquidation` marker only exists on per-account `userFills`, so trade signals cannot tell liquidations apart from ordinary trades (an all-zero `hash` marks a TWAP slice — an order automatically sliced over time — not a liquidation).
 - **Book leads trades:** each block's image arrived about a tenth of a millisecond before that block's trades for all 205 matched BTC trades (2026-10-26). Accordingly, the Engine does not apply trades to the book; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` with 20 levels/side, book first, and a 5 ms book lead for perps/spot (0 ms for HIP-4 outcomes, which do not subscribe to `bbo`); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#hyperliquid).
 
 ### Clock and latency
 
 - **Replay clock:** runs on the recorder's receive time (the clock a live strategy ran on); segments also cut on it. See [Timestamps](../../concepts/timestamps.md).
-- **Venue time (`supports_venue_time`):** `true` for perps and spot (Hyperliquid stamps its book and trades on one clock, and recent recordings show a steady delay that grows in bursts, so the simulator supports matching on `SimulatorClock::Venue`; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time)); `false` for HIP-4 outcomes until multi-hour trade recordings characterize `l2`-only vs. per-block trade clock ordering.
+- **Venue time (`supports_venue_time`):** `true` for perps, spot and HIP-4 outcomes. Hyperliquid stamps its book and trades on one clock, and recent recordings show a steady delay that grows in bursts, so the simulator supports matching on `SimulatorClock::Venue`; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time). For HIP-4 outcomes, check clock ordering between `l2` images and per-block trades.
 
 ## Gaps and Validity
 
@@ -92,6 +92,29 @@ Live-only 20-level book, per-block BBO, and trade feed for Hyperliquid main-dex 
 | --- | --- |
 | **2026-12-09** | Subscribed to legacy `l2Book` instead of `l2`, so depth below the top of book refreshed only about every 5.4 s (~5–12 s). |
 | **2026-12-01** | The live stream also skipped `bbo` (sending a status update with no prices), so a live book moved only on ~5.4 s `l2Book` images while replay moved on every `bbo`. |
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 5 ms for perpetuals and spot and 0 ms for HIP-4 outcomes. A resting
+order joins behind displayed size. Trades at its price consume that estimate first.
+The model treats unexplained reductions as cancels and estimates how much was ahead.
+A matching print within the lead replaces that estimate to avoid counting the
+reduction twice.
+
+On spot and perpetuals, best bid and offer (BBO) updates and trades from
+the same block share an exchange timestamp. Within the 5 ms window, the
+simulator [matches delayed trades](../../concepts/simulator-fill-model/level-venues.md#which-reduction-can-a-delayed-trade-explain)
+to BBO reductions with that exact timestamp. The slower 20-level snapshots
+can combine changes from several blocks, so their reductions use receipt
+order. A trade without a block timestamp also uses receipt order.
+
+HIP-4 outcomes receive only the slower snapshots. With a
+[book lead of 0 ms](../../concepts/simulator-fill-model/level-venue-measurements.md#hyperliquid),
+the simulator treats reductions as cancellations without waiting for a
+delayed trade.
 
 ## Recording and Development
 

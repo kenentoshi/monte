@@ -14,7 +14,8 @@
 //! A recorder that loses its connection reconnects in process instead of
 //! exiting: see [`record_connections`].
 
-use crate::recorder_common::ShutdownSignal;
+use crate::background_avro_writer::WriterQueue;
+use crate::recorder_common::{ShutdownSignal, now_timestamp_ns};
 use futures_util::{FutureExt, Stream, StreamExt};
 use monte_venues::tcp_dial::{dial, quick_ack};
 use std::{
@@ -207,6 +208,10 @@ impl Drop for BufferedOnly<'_> {
     }
 }
 
+/// How long a venue may take to answer a recorder's handshake. Longer than the
+/// limits some recorders set themselves.
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 60 });
+
 /// Connect a recorder's websocket to the nearest of the venue's addresses
 /// (see [`dial`]), with a [`WEBSOCKET_READ_BUFFER_BYTES`] read buffer, and
 /// return the clock its messages are stamped with. Every recorder connects
@@ -228,7 +233,10 @@ where
         unacked: false,
     };
     let config = WebSocketConfig::default().read_buffer_size(WEBSOCKET_READ_BUFFER_BYTES);
-    let (ws, _) = client_async_tls_with_config(request, stream, Some(config), None).await?;
+    let handshake = client_async_tls_with_config(request, stream, Some(config), None);
+    let (ws, _) = tokio::time::timeout(HANDSHAKE_LIMIT, handshake)
+        .await
+        .map_err(|_| WsError::Io(io::ErrorKind::TimedOut.into()))??;
     Ok((
         ws,
         ReceiveClock {
@@ -417,11 +425,7 @@ impl Reconnects {
 
     /// The wait before reconnecting after `error` ended a connection (or a
     /// reconnect), `healthy` or not, or the error to stop with.
-    pub(crate) fn next_delay(
-        &mut self,
-        error: anyhow::Error,
-        healthy: bool,
-    ) -> anyhow::Result<Duration> {
+    pub(crate) fn next_delay(&mut self, error: anyhow::Error, healthy: bool) -> anyhow::Result<Duration> {
         self.in_a_row = if healthy { 0 } else { self.in_a_row };
         let limit = self.limit;
         if !is_lost(&error) || limit == 0 {
@@ -458,13 +462,28 @@ pub(crate) type Session<'a> = (
 pub(crate) async fn record_connections<A, S, C, Connect, Record, Forget>(
     run_seconds: Option<Duration>,
     app: &mut A,
-    mut state: S,
-    (mut connect, mut record, mut forget_books): (Connect, Record, Forget),
+    state: S,
+    steps: (Connect, Record, Forget),
 ) -> anyhow::Result<()>
 where
     Connect: AsyncFnMut(&mut A) -> anyhow::Result<C>,
     Record: AsyncFnMut(&mut A, C, &mut S, Session<'_>) -> anyhow::Result<()>,
-    Forget: FnMut(&mut A) -> anyhow::Result<()>,
+    Forget: FnMut(&mut A) -> anyhow::Result<Vec<WriterQueue>>,
+{
+    record_connections_with_policy(run_seconds, app, state, steps, true).await
+}
+
+pub(crate) async fn record_connections_with_policy<A, S, C, Connect, Record, Forget>(
+    run_seconds: Option<Duration>,
+    app: &mut A,
+    mut state: S,
+    (mut connect, mut record, mut forget_books): (Connect, Record, Forget),
+    reconnect: bool,
+) -> anyhow::Result<()>
+where
+    Connect: AsyncFnMut(&mut A) -> anyhow::Result<C>,
+    Record: AsyncFnMut(&mut A, C, &mut S, Session<'_>) -> anyhow::Result<()>,
+    Forget: FnMut(&mut A) -> anyhow::Result<Vec<WriterQueue>>,
 {
     let mut shutdown = ShutdownSignal::new()?;
     let mut reconnects = Reconnects::from_env()?;
@@ -482,8 +501,26 @@ where
         let Err(error) = record(app, connection, &mut state, session).await else {
             return Ok(());
         };
-        let mut delay = reconnects.next_delay(error, health.is_healthy())?;
-        forget_books(app)?;
+        // Even the last allowed connection may have seeded fresh books.
+        // A zero limit preserves the legacy exit without a marker.
+        if !reconnect || reconnects.limit == 0 || !is_lost(&error) {
+            return Err(error);
+        }
+        let writers = forget_books(app)?;
+        let mut delay = reconnects.next_delay(error, health.healthy)?;
+        // Keep one timer across attempts. Rotation must neither cancel an
+        // in-flight handshake nor restart the delay after a failed attempt.
+        let rotation = async {
+            let mut tick = skip_interval(Duration::from_millis(if cfg!(test) { 100 } else { 1_000 }));
+            loop {
+                tick.tick().await;
+                let now_ns = now_timestamp_ns()?;
+                for writer in &writers {
+                    writer.close_expired(now_ns)?;
+                }
+            }
+        };
+        tokio::pin!(rotation);
         connection = loop {
             let attempt = async {
                 tokio::time::sleep(delay).await;
@@ -494,6 +531,7 @@ where
                 biased;
                 () = shutdown.recv() => return Ok(()),
                 () = tokio::time::sleep_until(stop_at.unwrap_or_else(Instant::now)), if stop_at.is_some() => return Ok(()),
+                result = &mut rotation => return result,
                 attempt = attempt => match attempt {
                     Ok(Ok(connection)) => break connection,
                     Ok(Err(error)) => error,
@@ -511,6 +549,19 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use std::time::Duration;
     use tokio_tungstenite::tungstenite::{Message, error::UrlError};
+
+    /// A venue that accepts the connection but never answers must not hold the
+    /// recorder.
+    #[tokio::test]
+    async fn an_unanswered_handshake_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let connected = tokio::time::timeout(Duration::from_secs(10), connect_websocket(&url)).await;
+        assert!(matches!(
+            connected,
+            Ok(Err(WsError::Io(error))) if error.kind() == io::ErrorKind::TimedOut
+        ));
+    }
 
     /// After a frame it waited for, a recorder takes the rest of that read
     /// without waiting, stamped alike, and stops once it is used up, even
@@ -776,7 +827,7 @@ mod tests {
                 counts[1] += 1;
                 Err(lost("closed"))
             },
-            |_: &mut [usize; 2]| Ok(()),
+            |_: &mut [usize; 2]| Ok(Vec::new()),
         );
         let run = record_connections(run_seconds, &mut counts, (), steps);
         let ended = tokio::time::timeout(RECONNECT_TIMEOUT / 2, run).await;

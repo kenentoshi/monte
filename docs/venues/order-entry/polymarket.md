@@ -1,6 +1,6 @@
 # Polymarket Order Entry
 
-Live trading on Polymarket CLOB prediction-market outcome tokens using EIP-712 CLOB V2/V3 order signatures and L2 HMAC-SHA256 authentication over REST with real-time order and trade updates over the User WebSocket, and no gas on order placement or cancellation. Each instrument is a binary outcome share priced in `(0, 1)` USDC (settling to `$1` if the event occurs or `$0` otherwise), so Polymarket's taker fee scales with `min(price, 1 - price)` — peaking at `0.50` and shrinking toward zero near `0` or `1` where price certainty leaves little room for fee drag.
+Live trading on Polymarket CLOB prediction-market outcome tokens using EIP-712 CLOB V2/V3 order signatures and L2 HMAC-SHA256 authentication over REST with real-time order and trade updates over the User WebSocket, and no gas on order placement or cancellation. Each instrument is a binary outcome share priced in `(0, 1)` USDC (settling to `$1` if the event occurs or `$0` otherwise), so Polymarket's taker fee scales with `price * (1 - price)` — peaking at `0.50` and shrinking toward zero near `0` or `1` where price certainty leaves little room for fee drag.
 
 | | |
 | --- | --- |
@@ -11,11 +11,11 @@ Live trading on Polymarket CLOB prediction-market outcome tokens using EIP-712 C
 | **Client order IDs** | No (`POST /order` returns CLOB-assigned `orderID`; cancels address `orderID`) |
 | **Native modify** | No (`price_change_mode: modify` refused; repricing uses cancel + submit) |
 | **Fills** | User WS `trade` events (`MATCHED`, deduplicated across `CONFIRMED` and legacy `MINED`) and REST `GET /data/trades` on reconnect recovery |
-| **Fees** | Reported per trade via `fee_rate_bps` and `trader_side` (`fills_report_fees: true`; fee config keys refused) |
+| **Fees** | The market's own taker fee, read at startup from `GET /clob-markets/{condition_id}` (`fills_report_fees: true`; fee config keys refused) |
 | **Position & margin** | Spot outcome shares: starting position is `CONDITIONAL` share balance (`GET /balance-allowance`) minus `target_base_quantity`; collateral is USDC/pUSD (`COLLATERAL`) |
 | **Startup** | Verifies instrument, `token_id`, and `tick_size` against `/book` and `/markets/{condition_id}`; cancels own market via `/cancel-market-orders`; resting orders in another market stop startup |
 | **Shutdown** | `DELETE /cancel-market-orders` scoped to `(condition_id, token_id)` (if resting orders remain); waits `shutdown_grace_secs` (`10` s) |
-| **Dead-man switch** | Optional — `POST /v1/heartbeats` every `5` s when `enable_heartbeats: true` |
+| **Dead-man switch** | `POST /v1/heartbeats` every `5` s unless `enable_heartbeats: false` |
 | **Reconnect & recovery** | Rejects submits while reconnecting; reconnects User WS, cancels resting orders on the market, polls `GET /data/trades`, `GET /data/order/{id}`, and `CONDITIONAL` share balance until settled |
 | **Market data** | [Polymarket Market Data](../market-data/polymarket.md) |
 
@@ -38,7 +38,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Order IDs** | CLOB-assigned `orderID` returned synchronously by `POST /order`; cancels address `DELETE /order` (`{"orderID": ...}`) |
 | **Order types & TIF** | Limit `Gtc` -> `"GTC"`, `Ioc` -> `"FAK"` (Fill-and-Kill, Polymarket's name for IOC); `post_only: true` sets `postOnly: true` on `GTC` (rejected locally on `FAK`) |
 | **Post-only** | Crossing post-only orders return `"invalid post-only order: crosses book"` (mapped to `PostOnlyWouldCross`); `503` with `post_only_mode` during NEX restart windows also maps to `PostOnlyWouldCross` as a definitive reject |
-| **IOC** | Unmatched `FAK` (`status: "unmatched"` or `"canceled"`) emits `Accepted` followed by `Expired` |
+| **IOC** | An unmatched `FAK` expires: refused with HTTP `400` (`no orders found to match with FAK order`) it emits `Expired`, not counted as a submit rejection; answered with `status: "unmatched"` or `"canceled"` it emits `Accepted` followed by `Expired`. A buy [spends the USDC](https://docs.polymarket.com/trading/place-orders) of its quantity at its limit price, so a fill below the limit brings more shares than ordered and can take the position past a limit by that much. The simulator fills only the quantity |
 | **Modify** | Unsupported (`ModifySupport::Unsupported`); `Replace` requests are rejected locally with `InvalidOrder` |
 | **Price grid** | Supports Polymarket's six tick sizes (`0.1`, `0.01`, `0.005`, `0.0025`, `0.001`, `0.0001`) with prices strictly in `(0, 1)`; off-tick or out-of-range prices are rejected locally (`InvalidPrice`) |
 | **Size limits** | Must be aligned to `0.01`-share lots (`100` units/share) and `>= min_order_size` locally before signing (`InvalidSize`), matching `recorded_size_rules` in simulation |
@@ -48,13 +48,13 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 ## Fills and Fees
 
 - **User WebSocket (`wss://ws-subscriptions-clob.polymarket.com/ws/user`):** delivers authenticated `order` (`PLACEMENT`, `UPDATE`, `CANCELLATION`, including `INVALID` exchange removals) and `trade` (`MATCHED`, `CONFIRMED`, `FAILED`) events for the market's `condition_id` (10 s text `"PING"` / `"PONG"`, 30 s silence timeout).
-- **Fills:** applied once per `(trade_id, venue_order_id)` on `MATCHED`/`CONFIRMED` (deduplicated across status updates and REST `GET /data/trades` reconciliation, never by `transaction_hash`). Both taker legs (`taker_order_id`) and maker legs (`maker_orders[]`) are matched against tracked orders.
-- **Fees:** `fills_report_fees: true` (`maker_fee_bps` and `taker_fee_bps` are refused in live config). Maker fills record `fee_quote = 0.0` (maker rebates are paid out-of-band); taker fills record Polymarket's symmetric CTF Exchange fee `fee_quote = (fee_rate_bps / 10_000) * min(price, 1 - price) * quantity` (peaking at `0.50` and tapering toward `0` and `1`; BUY taker fees are deducted in outcome shares from net balance reconciliation).
+- **Fills:** applied once per `(trade_id, venue_order_id)` on `MATCHED`/`CONFIRMED` (deduplicated across status updates and REST `GET /data/trades` reconciliation, never by `transaction_hash`). Both taker legs (`taker_order_id`) and maker legs (`maker_orders[]`) are matched against tracked orders. A taker fill is booked at the average price of the maker orders it matched, or at the trade's own price if their sizes do not add up to the fill.
+- **Fees:** `fills_report_fees: true` (`maker_fee_bps` and `taker_fee_bps` are refused in live config). Maker fills record `fee_quote = 0.0` (maker rebates are paid out-of-band); taker fills record [the market's fee](https://docs.polymarket.com/trading/fees) `fee_quote = quantity * rate * (price * (1 - price))^exponent`, rounded to `0.00001` USDC for each maker order matched and then summed (peaking at `0.50` and tapering toward `0` and `1`). It is charged in USDC on top of the trade, so a BUY receives every share it bought. The `fee_rate_bps` on trades is deprecated and not the fee charged, so it is ignored. A builder's own taker fee is not included.
 - **Simulation default fees:** `default_fee_bps` returns `None` for `POLYMARKET` because Polymarket's fee schedule is market-dependent and nonlinear in price; simulation specs must set `fees_bps.<instrument>.maker` / `fees_bps.<instrument>.taker` explicitly.
 
 ## Position and Margin
 
-- **Spot outcome shares:** requires `target_base_quantity` in `runtime.json`. Starting position is the account's `CONDITIONAL` share balance (`GET /balance-allowance?asset_type=CONDITIONAL&token_id=...`) minus `target_base_quantity` (see [Position At Startup](../../operations/live-strategies.md#position-at-startup)).
+- **Spot outcome shares:** requires `target_base_quantity` in `runtime.json`. Starting position is the account's `CONDITIONAL` share balance (`GET /balance-allowance?asset_type=CONDITIONAL&token_id=...`, or `CONDITIONAL-V2` for a Protocol V2 position) minus `target_base_quantity` (see [Position At Startup](../../operations/live-strategies.md#position-at-startup)).
 - **Wallet balance telemetry:** reports `[instrument ("deposited"), "USDC" ("deposited")]` via `GET /balance-allowance`.
 - **One account, one strategy:** wallet locks claim the API key fingerprint, EOA signing address, and (when distinct) smart-wallet `funder_address`; `KeyUse::Unshared` prevents sharing keys across venues in a multi-venue strategy.
 
@@ -65,15 +65,17 @@ Startup, before any order:
 1. Claims API key, EOA signer, and (if distinct) funder account wallet locks.
 2. Resolves `token_id` via `GET /book?token_id=...` and `GET /markets/{condition_id}`, verifying the canonical instrument ID, active order book (`!closed`, `!archived`), and configured `tick_size`.
 3. Lists all open orders via `GET /data/orders`: cancels resting orders on this `token_id` via `DELETE /cancel-market-orders` and refuses to start if any order rests on another asset.
-4. Seeds existing trade IDs from `GET /data/trades` and reads the starting `CONDITIONAL` share balance from `GET /balance-allowance`.
-5. Opens and subscribes to the authenticated User WebSocket for `condition_id`.
+4. Reads the market's taker fee from `GET /clob-markets/{condition_id}`. A failed request stops startup after resting orders have been cancelled.
+5. Seeds existing trade IDs from `GET /data/trades` and reads the starting `CONDITIONAL` share balance from `GET /balance-allowance`.
+6. Opens and subscribes to the authenticated User WebSocket for `condition_id`.
+7. When heartbeats are enabled, requires an accepted heartbeat before accepting orders. The timer covers all markets sharing the API key.
 
 Shutdown:
 
 | Event | Behavior |
 | --- | --- |
 | **Graceful shutdown** | Sends `DELETE /cancel-market-orders` scoped to `(condition_id, token_id)` if resting orders remain; waits `shutdown_grace_secs` (`10` s) |
-| **Dead-man switch** | Optional `POST /v1/heartbeats` every `5` s when `enable_heartbeats: true` |
+| **Dead-man switch** | `POST /v1/heartbeats` every `5` s unless `enable_heartbeats: false` |
 | **Fatal / drop sweep** | Sends best-effort `DELETE /cancel-market-orders` for `(condition_id, token_id)` |
 
 ## Failures and Recovery
@@ -82,7 +84,9 @@ Shutdown:
 | --- | --- | --- |
 | **Local price / tick / size check failure** | Reject | Rejected immediately without hitting REST (`InvalidPrice`, `InvalidSize`, `InvalidOrder`) |
 | **Definitive REST reject** (e.g. post-only cross, `503 post_only_mode`, `425 Too Early`, `429`) | Reject / Backoff | Maps to specific `RejectReason`; `429` and `425` trigger strategy backoff |
-| **User WS disconnect or 30 s silence** | Recoverable | Rejects submits while reconnecting (`NotSent`), reconnects User WS with backoff (up to `60` s), reconciles missed fills (`GET /data/trades`) and open orders (`GET /data/order/{id}`), verifies `CONDITIONAL` share balance |
+| **Heartbeat timeout** | Recovery or stop | Each heartbeat, including any ID retry, has a five-second deadline. A timeout blocks startup or resumption of trading. During trading it triggers recovery. If a slow request could have crossed the ten-second expiry threshold, the worker reconciles orders and fills before accepting another submit. |
+| **Heartbeat ID mismatch** | Retry once | Retries with the ID returned by the venue. On reconnect, keeps the last ID and requires a successful heartbeat before resuming order entry. If that fails, stops trading. |
+| **User WS disconnect or 30 s silence** | Recoverable | Rejects submits while reconnecting (`Reconnecting`), reconnects User WS with backoff (up to `60` s), reconciles missed fills (`GET /data/trades`) and open orders (`GET /data/order/{id}`), verifies `CONDITIONAL` share balance |
 | **Reconnect timeout (`60` s)** | Fatal | Cancels market orders and stops |
 | **Unknown placement or fill on strategy `token_id`** | Fatal | Cancels market orders and stops. This includes unknown maker orders identified by the configured API key on Mint/Merge trades, even when the taker trades the complementary token. |
 | **Tracked trade reports `FAILED`** | Warning / Recovery | Non-terminal on NEX (may retry to `CONFIRMED`); triggers recovery after 90 s without confirmation. Recovery extends its normal 30 s settlement deadline to at least 90 s after the oldest pending failure. The extension covers retries after transient REST errors and the balance check after confirmation. Recovery stops if settlement remains unresolved at the deadline. |
@@ -118,7 +122,7 @@ Shutdown:
 | `funder_address` | Smart wallets | — | `0x...` funder/deposit wallet address; required when `signature_type != "eoa"` |
 | `builder_code` | No | *(none)* (`0x00…00`) | Optional `0x`-prefixed 64-hex-char `bytes32` builder attribution code included in signed V2/V3 orders (`Order.builder`) |
 | `use_exchange_v3` | No | `false` | Sign against Protocol V2 `ExchangeV3` (domain version `"3"`) instead of CTF Exchange V2 (`"2"`) |
-| `enable_heartbeats` | No | `false` | Send `POST /v1/heartbeats` every 5 s |
+| `enable_heartbeats` | No | `true` | Send `POST /v1/heartbeats` every 5 s |
 | `api_key_env` | No | `"POLYMARKET_API_KEY"` | Env var holding `POLY_API_KEY` UUID |
 | `api_secret_env` | No | `"POLYMARKET_API_SECRET"` | Env var holding L2 HMAC base64 secret |
 | `api_passphrase_env` | No | `"POLYMARKET_API_PASSPHRASE"` | Env var holding `POLY_PASSPHRASE` |

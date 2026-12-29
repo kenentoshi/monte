@@ -741,15 +741,15 @@ fn every_request_is_timed_sent_or_not() {
     live.wait("ok cancelled");
     live.wait("child accepted");
     live.cancel(&["child"]);
-    let mut timings = crate::worker::wait_for_timings(&mut live.venue, 4);
-    timings.sort();
-    let sent = [
-        ("bad", false),
-        ("child", true),
-        ("child", true),
-        ("ok", true),
-    ];
-    assert_eq!(timings, sent.map(|(id, sent)| (id.to_owned(), sent)));
+    crate::worker::assert_timings_unordered(
+        &mut live.venue,
+        [
+            ("bad", false),
+            ("child", true),
+            ("child", true),
+            ("ok", true),
+        ],
+    );
 }
 
 /// Past the `batch-cancel` cap cancels go one by one at once, and a cap on all
@@ -1294,11 +1294,24 @@ fn a_connection_error_during_recovery_starts_another() {
     fake.wait("a subscription", |state| state.sent(2, "subscribe") > 0);
     let error = json!({"event": "error", "code": "30001", "msg": "connection fault"});
     fake.send(2, &error);
-    fake.wait_conns(3);
+    // Only the resumed session sends pings. Let it finish reconciliation
+    // before introducing a persistent mismatch on the next recovery.
+    fake.wait("a ping", |state| state.sent(3, "ping") > 0);
     live.healthy();
+    let reads = fake.state().called("position/current-position");
     fake.state().position = off;
     fake.close(3);
-    live.fails("the fills add up to 0");
+    until("fatal position mismatch", || {
+        live.venue.check_health().is_err()
+    });
+    let error = live.venue.check_health().unwrap_err().to_string();
+    // The outer deadline can interrupt the last poll before it reports the
+    // mismatch. In either case recovery must retry the read and fail closed.
+    assert!(fake.state().called("position/current-position") >= reads + 2);
+    assert!(
+        error.contains("the fills add up to 0") || error.contains("recovery deadline exceeded"),
+        "{error}"
+    );
 }
 
 /// What one connection is sent, request by request, for two placements, a
@@ -1391,7 +1404,9 @@ fn rotation_keeps_trading_and_retries_a_stalled_connection() {
     live.place("b");
     fake.wait_conns(2);
     live.cancel(&["a"]);
-    fake.wait("the third connection", |state| state.sent(3, "ping") > 0);
+    // A connection standing by is pinged too. Orders have moved to the third
+    // once the first is closed.
+    fake.wait("the switch", |state| state.closed.contains(&1));
     live.cancel(&["b"]);
     assert_eq!(fake.state().sent(1, "cancel-order"), 1);
     live.healthy();

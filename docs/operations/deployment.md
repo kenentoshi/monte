@@ -26,6 +26,7 @@ Related docs:
   - [Pull and rebuild](#pull-and-rebuild)
   - [Build on another host](#build-on-another-host)
   - [Running commit](#running-commit)
+- [Releases](#releases)
 - [Reference](#reference)
   - [Services config](#services-config)
   - [Recorded instruments](#recorded-instruments)
@@ -77,9 +78,10 @@ flowchart LR
 - **Never build as `root`:** the `monte` user owns `/srv/monte` and builds all
   binaries; `root` only installs systemd units and OS-level config.
 - **Rebuilds never auto-restart services:** pull and build safely while
-  recorders and strategies run, then restart units explicitly. Live strategies
-  and recorders are also excluded from `needrestart` so unattended OS upgrades
-  do not kill them.
+  recorders and strategies run, then restart units explicitly. Live
+  strategies, recorders, and NATS are also excluded from `needrestart` so
+  unattended OS upgrades do not kill them
+  ([one exception](#automatic-restarts)).
 
 ## Set Up a Host
 
@@ -120,6 +122,14 @@ SSH.
    fal,"Falkenstein, Germany (Hetzner fsn1)"
    tok,"Tokyo, Japan (AWS ap-northeast-1)"
    ```
+
+   For consistency with the examples, use `fal` for Falkenstein, `tok` for Tokyo,
+   `nova` for Northern Virginia and `lon` for London. Reserve `trds` for the
+   Tardis archive. [Tardis fallback](../venues/market-data/tardis.md#choose-the-archive)
+   uses the primary colo to estimate when data would arrive there. A name like
+   `tokyo` works for recording and primary-only replay, but fallback won't
+   recognize it. Give other locations their own names so replay never applies
+   another location's latency estimate.
 
    Both `services.py validate` and `hosts.py` refuse unlisted colos. See
    [Colos](../architecture/segment-index.md#colos).
@@ -212,6 +222,9 @@ SSH into the **target host** for the remaining steps.
      enabled) and `DATABENTO_API_KEY` (for Databento recorders).
    - Any venue API credentials required by your recorders.
 
+   A line here overrides the same setting on every unit, so keep a single
+   recorder's settings in its `extra_env`.
+
    Restart the recorders so they pick up the env file:
 
    ```sh
@@ -284,12 +297,11 @@ What you run — and where — depends on what changed:
 | --- | --- | --- |
 | Code (single host) | `build-release.sh --pull` *(target host)* | Yes — restart each service manually |
 | Code (multi-host, or avoid build CPU on prod) | `ship-release.py --execute` *(control host)* | Yes — restart each service manually |
-| Recorder `instruments` list | Commit + `hosts.py --execute` *(control host)* | Only for recorders that do not hot-reload\* |
+| Recorder `instruments` list | Commit + `hosts.py --execute` *(control host)* | To remove an instrument, or if the recorder does not hot-reload\* |
 | Services config (new recorder, jobs, tuning) | Commit + `hosts.py --execute` *(control host)* | Helper restarts affected recorders; restart strategies manually |
 
-\*The 16 recorders marked *Hot-reloads* in
-[Exact entry shape by venue](#exact-entry-shape-by-venue) pick up newly added
-`instruments` automatically without a restart.
+\*The [recorder table](recorder-setup/README.md#venues) shows which recorders
+hot-reload, meaning they pick up added `instruments` without a restart.
 
 ### Pull and rebuild
 
@@ -374,6 +386,65 @@ same line. `monte_bot` posts this line to the strategy log shown in LiveViewer.
 journalctl -u monte-recorder-kuru2 -o cat --no-pager | grep git_commit= | tail -1
 ```
 
+## Releases
+
+Releases are GitHub Releases of `monte`, versioned from the Conventional Commit
+titles merged to `main`.
+
+- Every push to `main` updates the Release PR, which bumps the version in
+  `pyproject.toml`, `Cargo.toml`, and `Cargo.lock`. Merging it starts the
+  release: its run builds the release commit, then waits for approval.
+- Version: a breaking change (`!` or `BREAKING CHANGE`) or a `feat` bumps the
+  minor version; any other type bumps the patch. The major version changes only
+  by hand: put `Release-As: X.0.0` in a squash commit's body.
+- Release notes list `feat`, `fix`, `perf`, and `revert` changes, plus breaking
+  changes of any type, such as `refactor(simulator)!: …`. Each commit on `main`
+  gets one entry, worded as the PR title. They are on the GitHub Release only;
+  [the changelog](../changelog.md) stays curated by hand.
+- Release notes are grouped by topic, then by type of change. The first scope in
+  the PR title picks the topic: `fix(binance): …` goes under Venues.
+  `scripts/release/topics.cjs` lists the scopes and their topics, and the PR
+  Title check rejects a scope it doesn't list.
+- The release commit is built without caches for `x86_64-unknown-linux-gnu`
+  (on Ubuntu 24.04, so glibc 2.39 or newer) and `aarch64-apple-darwin`, with
+  `build-release.sh --stage`.
+- Approval: a reviewer of the `release` environment approves the run's
+  `publish-release` job; the person who merged the Release PR cannot. Read the
+  release notes in the run's summary first. Build archives are kept 7 days, so
+  approve within that.
+- After approval, `publish-release` creates the `v<version>` tag and a draft,
+  uploads the assets, and publishes only if the draft holds exactly those
+  assets with the build's digests, with the notes from the run's summary.
+- Only `publish-release` can create `v*` tags: the Release PR job's GitHub App
+  cannot.
+- A failed or rejected release does not restart on a later push: re-run the
+  Release PR merge's run. A re-run keeps that run's workflow file, so if the
+  release needs a workflow fix merged since, start it by hand instead:
+  `gh workflow run release-please.yml --ref main`. This uses `main`'s current
+  workflows and `scripts/release/`, and still needs approval. The source and
+  `build-release.sh` still come from the release commit, so later fixes to them
+  do not apply. Only the person who merged the Release PR can start or re-run
+  it, so that they cannot approve their own merge. Its attestations name the
+  `main` commit the run started from; the archive's `COMMIT` file names the
+  release commit.
+- No new Release PR opens while a merged one is unpublished; runs on later
+  pushes show a warning naming the release they wait for. Once it is published,
+  the `refresh-release-pr` job opens the next Release PR if anything releasable
+  merged in the meantime.
+- A published release is immutable. Its assets are
+  `monte-<tag>-<target>.tar.gz`, each with a `.sha256`, a combined
+  `SHA256SUMS`, and build provenance attestations. Verify an archive with:
+
+  ```sh
+  gh attestation verify <archive> -R monad-xyz/monte \
+    --signer-workflow monad-xyz/monte/.github/workflows/release-please.yml \
+    --source-ref refs/heads/main \
+    --deny-self-hosted-runners
+  ```
+- The same build runs on PRs that change the release workflows,
+  `build-release.sh`, or `rust-toolchain.toml`; weekly on `main`; and by hand
+  from the Release Build workflow.
+
 ## Reference
 
 ### Services config
@@ -442,62 +513,33 @@ To add or remove instruments on a host:
      --execute
    ```
 
-4. **Restart the recorder if needed** *(target host)*. The 16 venues marked
-   *Hot-reloads* below pick up changes automatically without a restart. For
-   other venues, restart the unit:
+4. **Restart the recorder if needed** *(target host)*. Most recorders
+   *hot-reload*: they start recording an added instrument without a
+   restart, within about a minute by default. Restart the unit if you removed an instrument, or if the
+   [recorder table](recorder-setup/README.md#venues) says the venue does not
+   hot-reload:
 
    ```sh
    sudo systemctl restart monte-recorder-<name>
    ```
 
-#### Exact entry shape by venue
+#### Find a venue's entry
 
-Defined by `NATIVE_ID_RECORDERS` in
-`src/monte/deployment/recorded_instruments.py`. In the table below, `spot` vs.
-`perp` / `linear` / `-SWAP` are each venue's own names for spot (direct token)
-vs. perpetual-futures categories:
-
-| Venue(s) | Recorder binary | Entry to add to `"instruments"` | Notes |
-| --- | --- | --- | --- |
-| Kuru, KURU2, Crystal | `kuru_recorder`, `kuru2_recorder`, `crystal_recorder` | `{"market_address": "0x...", "comment": "KURU2.MONUSDC"}` | `"comment"` is optional and ignored |
-| HelloTrade | `hellotrade_recorder` | `{"native_id": "BTC"}` | Same name used in strategy venue config |
-| SLIPSTREAM | `slipstream_recorder` | `{"chain_id": 99901, "pool_address": "0x...", "factory_address": "0x...", "expected_instrument": "SLIPSTREAM.99901.KNTQHYPE_200", "comment": "..."}` | Optional `factory_address`, `expected_instrument`, and ignored `"comment"` |
-| Aftermath Perps | `aftermath_perps_recorder` | `{"clearing_house_id": "0x...", "comment": "..."}` | `"comment"` is optional and ignored |
-| ATLAS | `atlas_recorder` | `{"market_id": 4294967297}` | Read at startup; restart to add/remove markets |
-| Based (Atlas) | `based_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BASED_CATEGORY`; hot-reloads |
-| Binance | `binance_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BINANCE_CATEGORY`; hot-reloads |
-| Bitget | `bitget_recorder` | `{"category": "spot" \| "perp", "symbol": "BTCUSDT"}` | Must match unit's `BITGET_CATEGORY`; hot-reloads |
-| Bybit | `bybit_recorder` | `{"category": "spot" \| "linear", "symbol": "BTCUSDT"}` | Must match unit's `BYBIT_CATEGORY`; hot-reloads |
-| Coinbase | `coinbase_recorder` | `{"product_id": "MON-USD"}` | Hot-reloads |
-| Crypto.com (CDC) | `cdc_recorder` | `{"instrument_name": "BTC_USD"}` or `{"instrument_name": "BTCUSD-PERP"}` | Hot-reloads |
-| Extended | `extended_recorder` | `{"market": "BTC-USD"}` or `{"market": "BTCSPOT-USD"}` | Read at startup; restart to add/remove markets |
-| Gate | `gate_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC_USDT"}` | Must match unit's `GATE_CATEGORY`; hot-reloads |
-| Hyperliquid | `hyperliquid_recorder` | `{"coin": "MON"}` or `{"coin": "xyz:ANT"}` | Hot-reloads |
-| Kraken | `kraken_recorder` | `{"pair": "BTC/USD"}` | Hot-reloads |
-| KuCoin | `kucoin_recorder` | `{"category": "spot" \| "perp", "symbol": "BTC-USDT" \| "XBTUSDTM"}` | Must match unit's `KUCOIN_CATEGORY`; hot-reloads |
-| Lighter | `lighter_recorder` | `{"market_index": 91}` | Hot-reloads |
-| OKX | `okx_recorder` | `{"inst_id": "BTC-USDT-SWAP"}` | Must match unit's `OKX_CATEGORY`; hot-reloads |
-| PENDLE | `pendle_recorder` | `{"chain_id": 143, "market_address": "0x...", "kind": "both", "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", "expected_yt_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C", "comment": "..."}` | Optional `kind` (`"both"` default, `"pt"`, `"yt"`), `factory_address`, `router_address`, `expected_*`, and ignored `"comment"` |
-| PENDLELOB | `pendle_lob_recorder` | `{"chain_id": 143, "market_address": "0x...", "kind": "both", "precision_decimal": 3, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C", "expected_yt_instrument": "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C", "comment": "..."}` | Optional `kind` (`"both"` default, `"pt"`, `"yt"`), `precision_decimal` (`-3..=3`, default `3`), `expected_*`, and ignored `"comment"`; multi-chain in one unit |
-| Polymarket | `polymarket_recorder` | `{"token_id": "<clob_token_id>", "comment": "..."}` | Hot-reloads; `"comment"` is optional and ignored |
-| QFEX | `qfex_recorder` | `{"symbol": "AAPL-USD"}` | Hot-reloads |
-| Kalshi | `kalshi_recorder` | `{"category": "event", "ticker": "KXBTC-26DEC31-T100000"}` or `{"category": "perp", "ticker": "KXBTCPERP"}` | Restart |
-| Travix | `travix_recorder` | `{"symbol": "BTC-USDC"}` | Hot-reloads |
-| UNIV3 | `univ3_recorder` | `{"chain_id": 143, "pool_address": "0x...", "factory_address": "0x...", "expected_instrument": "UNIV3.143.MONUSDC_3000", "comment": "..."}` | Optional `factory_address`, `expected_instrument`, and ignored `"comment"` |
-| UNIV4 | `univ4_recorder` | `{"chain_id": 143, "pool_id": "0x...", "currency0": "0x...", "currency1": "0x...", "fee": 500, "tick_spacing": 10, "hooks": "0x...", "pool_manager_address": "0x...", "expected_instrument": "UNIV4.143.MONUSDC_500", "comment": "..."}` | Pool ID plus hash key; optional `pool_manager_address`, `expected_instrument`, and ignored `"comment"` |
-| Upbit | `upbit_recorder` | `{"market": "KRW-BTC"}` | Hot-reloads |
-| Databento | `databento_recorder` | `{"raw_symbol": "SPY"}` | Within `DATABENTO_DATASET` |
-| Pyth Pro | `pyth_recorder` | `{"pyth_lazer_id": 346, "comment": "PYTH.METAL.XAUUSD"}` | Within `PYTH_PRO_CHANNEL`; `"comment"` is optional and ignored |
+Each venue's page has a recorder entry you can copy, with its optional fields
+and environment variables, under **Recording and Development**. For example, see
+[Binance](../venues/market-data/binance.md#configuration). The
+[recorder table](recorder-setup/README.md#venues) links to every venue's page
+and lists its binary, required fields, and whether it hot-reloads.
 
 - **No checked-in market configs:** recorder entries reject `config_env` and
   `config_path`. For opaque addresses/IDs, add a `"comment"` field naming the
   market (see [On-chain venues](recorder-setup/onchain.md) and
   [Recorder Setup](recorder-setup/README.md#venues)).
 - **How it reaches the recorder:** `services.py validate` checks entry shape,
-  duplicates, and single-category matches (`BASED_CATEGORY`, `BINANCE_CATEGORY`,
-  `BITGET_CATEGORY`, `BYBIT_CATEGORY`, `GATE_CATEGORY`, `KUCOIN_CATEGORY`,
-  `OKX_CATEGORY`); whether an ID exists on the venue is checked by the recorder
-  at startup. `generate` writes each unit's list to
+  duplicates, and, for a venue whose units each record one category, such as
+  spot or perpetuals, that each entry matches the unit's category (for example
+  `BINANCE_CATEGORY`). The recorder checks at startup whether an ID exists on
+  the venue. `generate` writes each unit's list to
   `/etc/monte/recorded-instruments/<name>.json` and sets
   `MARKET_DATA_RECORDED_INSTRUMENTS` on that unit only (never in the shared env
   file).
@@ -514,7 +556,7 @@ vs. perpetual-futures categories:
 | `monte-catalog-upload.timer`, `monte-manifest-export.timer` | Object-storage backup and historical fetch | Always enabled; disable if not using `rclone_remote` |
 | `monte-hourly-market-stats.timer` | Hourly stats on Data Dashboard | When `market_stats_job.enabled` and host `market_stats_job` is unset/true |
 | `monte-live-viewer.service` | LiveViewer | When `viewer_service.enabled` |
-| `/etc/needrestart/conf.d/monte.conf` | Prevent OS upgrades from restarting `monte-*` | Yes, where `needrestart` is installed |
+| `/etc/needrestart/conf.d/monte.conf` | Keep `needrestart` from restarting `monte-*` and `nats-server` | Yes, where `needrestart` is installed |
 | `/etc/tmpfiles.d/monte-wallets.conf` | Provision `/run/monte-wallets` (`0700 monte:monte`) at boot | Yes, and applied immediately via `systemd-tmpfiles --create` |
 
 - The minimum needed to record is the env file, recorders, and spool ingestion.
@@ -594,15 +636,21 @@ Ubuntu unattended upgrades run `needrestart`, which restarts services whose
 binary or libraries changed. Because rebuilding replaces binaries in place,
 without an exclusion the 06:00–07:00 UTC upgrade window would restart every
 `monte-*` service still running an older binary (returning strategies to
-`Stopped` and splitting recorder segments mid-window).
+`Stopped` and splitting recorder segments mid-window). A `libc6` upgrade would
+also restart `nats-server`, which shuts down every live strategy.
 
-`hosts.py` writes `/etc/needrestart/conf.d/monte.conf`:
+`hosts.py` writes `/etc/needrestart/conf.d/monte.conf` (only the first line on a
+research host, which runs no NATS):
 
 ```perl
 $nrconf{override_rc}->{qr(^monte-)} = 0;
+$nrconf{override_rc}->{qr(^nats-server)} = 0;
 ```
 
-- `needrestart` then reports `monte-*` units under "Service restarts being
+- `needrestart` then reports these units under "Service restarts being
   deferred" (inspect with `sudo needrestart -r l`).
 - Restart services yourself when convenient: recorders at a 15-minute window
-  boundary, strategies when an operator can re-enable their mode.
+  boundary, strategies when an operator can re-enable their mode, and NATS in
+  the order given in [Restarting](nats-server.md#restarting).
+- An unattended upgrade of the `nats-server` package itself still restarts
+  NATS, because the package's own install script does it.

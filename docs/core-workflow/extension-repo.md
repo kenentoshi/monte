@@ -31,7 +31,7 @@ simulation, dry-run, shadow-live, and live trading.
 
 `monte-signals` exports the same helpers built-in Signals use:
 
-- `Signal`, `SignalContext`, `SignalUpdate`, `SignalValue`, `Dependency`,
+- `Signal`, `SignalContext`, `SignalUpdate`, `SignalValue`, `ValueType`, `Dependency`,
   `BuildError`, `MutableSignalState`, `SignalConstructor`, `SignalRegistry`
 - Parameter parsers: `required_id`, `required_string_param`,
   `required_f64_param`, `optional_f64_param`, `optional_bool_param`,

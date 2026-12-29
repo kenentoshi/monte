@@ -1,6 +1,7 @@
 //! End-to-end tests for QFEX order entry against an in-process fake QFEX
 //! Trade WebSocket + REST server (`/refdata`, `/user/positions`).
 
+use super::recovery::Recovery;
 use crate::live_session::RecoveryLimits;
 use crate::qfex::live::{QfexLiveConfig, connect_qfex_live_venue_with_limits};
 use crate::qfex::orders::{
@@ -10,6 +11,7 @@ use crate::qfex::orders::{
 use crate::qfex::wire::classify_err_response;
 use crate::qfex::signing::{QfexCredentials, sign_hmac_hex};
 use crate::qfex::{DEFINITION_SCHEMA_VERSION, MarketDefinition};
+use crate::recovery::{Reply, Step};
 use futures_util::{SinkExt, StreamExt};
 use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, VenueOrderId};
 use monte_execution::{
@@ -23,6 +25,12 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
+
+enum AfterNotice {
+    Close,
+    Stall,
+    Reply,
+}
 
 #[derive(Default)]
 struct FakeState {
@@ -38,8 +46,16 @@ struct FakeState {
     ws_connections: usize,
     /// If true, drop the next WS connection immediately after receiving an add_order
     drop_after_next_add: bool,
+    drop_after_next_cancel: bool,
+    delayed_cancel: Option<String>,
+    cancel_after_trade_response: bool,
+    notice_after_trades: Option<Value>,
     /// If set, auto-fill the order when `drop_after_next_add` fires (simulating missed fill across disconnect)
     fill_on_drop_qty: Option<(f64, f64)>,
+    /// Drop this many connections that ask for open orders
+    drop_order_queries: usize,
+    // Inject a live notice before handling one command.
+    notice: Option<(&'static str, Value, AfterNotice)>,
     /// If true, next modify_order returns CANNOT_MODIFY_ALO_WOULD_CROSS
     reject_next_modify_cross: bool,
     /// Counter for synthetic order IDs
@@ -178,8 +194,21 @@ impl FakeServer {
                                 continue;
                             };
                             let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-                            {
-                                st.lock().unwrap().received_commands.push(val.clone());
+                            let notice = {
+                                let mut state = st.lock().unwrap();
+                                state.received_commands.push(val.clone());
+                                state.notice.take_if(|(query, _, _)| *query == kind)
+                            };
+                            if let Some((_, frame, after)) = notice {
+                                ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+                                match after {
+                                    AfterNotice::Close => {
+                                        let _ = ws.close(None).await;
+                                        break;
+                                    }
+                                    AfterNotice::Stall => continue,
+                                    AfterNotice::Reply => {}
+                                }
                             }
                             match kind {
                                 "auth" => {
@@ -223,6 +252,16 @@ impl FakeServer {
                                     }
                                 }
                                 "get_user_orders" => {
+                                    let drop_now = {
+                                        let mut g = st.lock().unwrap();
+                                        let left = g.drop_order_queries;
+                                        g.drop_order_queries = left.saturating_sub(1);
+                                        left > 0
+                                    };
+                                    if drop_now {
+                                        let _ = ws.close(None).await;
+                                        return;
+                                    }
                                     let sym_filter = val["params"]
                                         .get("symbol")
                                         .and_then(Value::as_str)
@@ -254,14 +293,27 @@ impl FakeServer {
                                         .await;
                                 }
                                 "get_user_trades" => {
+                                    // The active-order snapshot still included this order.
+                                    let cancelled = {
+                                        let mut g = st.lock().unwrap();
+                                        g.delayed_cancel.take().and_then(|id| g.active_orders.remove(&id))
+                                    };
                                     let trades = st.lock().unwrap().user_trades.clone();
-                                    let _ = ws
-                                        .send(Message::Text(
-                                            json!({ "user_trades_response": trades })
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await;
+                                    let mut frames = vec![json!({ "user_trades_response": trades })];
+                                    if let Some(mut order) = cancelled {
+                                        order["status"] = json!("CANCELLED");
+                                        frames.push(json!({ "order_response": order }));
+                                        if !st.lock().unwrap().cancel_after_trade_response {
+                                            frames.reverse();
+                                        }
+                                    }
+                                    if let Some(frame) = st.lock().unwrap().notice_after_trades.take() {
+                                        frames.push(frame);
+                                    }
+                                    for frame in frames {
+                                        ws.feed(Message::Text(frame.to_string().into())).await.unwrap();
+                                    }
+                                    ws.flush().await.unwrap();
                                 }
                                 "add_order" => {
                                     let p = &val["params"];
@@ -403,6 +455,11 @@ impl FakeServer {
                                     let id_type = p["cancel_order_id_type"].as_str().unwrap_or("order_id");
                                     let removed = {
                                         let mut g = st.lock().unwrap();
+                                        if g.drop_after_next_cancel {
+                                            g.drop_after_next_cancel = false;
+                                            g.delayed_cancel = Some(id.to_owned());
+                                            break;
+                                        }
                                         if id_type == "order_id" {
                                             g.active_orders.remove(id)
                                         } else {
@@ -542,6 +599,86 @@ fn startup_cancels_resting_orders_and_refuses_other_market() {
 }
 
 #[test]
+fn startup_reports_liquidation_when_subscription_disconnects_before_cleanup() {
+    for (notice, expected) in [
+        (order_liquidation(), "USER_IN_LIQUIDATION"),
+        (fill_liquidation(), "LIQUIDATION on fill_response"),
+    ] {
+        let server = FakeServer::start(FakeState {
+            notice: Some(("subscribe", notice, AfterNotice::Close)),
+            ..Default::default()
+        });
+        let error = connect_qfex_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .err()
+            .expect("subscription loss must prevent startup");
+        assert!(error.message().contains(expected), "{error}");
+        assert!(error.message().contains("closed the connection"), "{error}");
+        assert!(error.message().contains("cleanup unconfirmed"), "{error}");
+    }
+}
+
+#[test]
+fn startup_reports_liquidation_when_cleanup_stalls() {
+    let server = FakeServer::start(FakeState {
+        notice: Some(("get_user_orders", order_liquidation(), AfterNotice::Stall)),
+        ..Default::default()
+    });
+    let error = super::live::connect_with_startup_timeout(
+        server.config(),
+        RecoveryLimits::default(),
+        Duration::from_secs(3),
+    )
+    .err()
+    .expect("a stalled sweep must prevent startup");
+    assert!(error.message().contains("USER_IN_LIQUIDATION"), "{error}");
+    assert!(error.message().contains("cleanup unconfirmed"), "{error}");
+    assert!(error.message().contains("order query timed out"), "{error}");
+}
+
+#[test]
+fn startup_liquidation_still_cancels_own_orders_before_refusing_to_trade() {
+    for (command, notice) in [
+        ("get_user_orders", order_liquidation()),
+        ("get_user_orders", fill_liquidation()),
+        ("cancel_order", order_liquidation()),
+        ("subscribe", order_liquidation()),
+    ] {
+        let mut initial = FakeState {
+            notice: Some((command, notice, AfterNotice::Reply)),
+            ..Default::default()
+        };
+        for (id, symbol) in [("own", "AAPL-USD"), ("other", "NVDA-USD")] {
+            initial.active_orders.insert(
+                id.to_owned(),
+                json!({"order_id": id, "symbol": symbol, "status": "ACK"}),
+            );
+        }
+        let server = FakeServer::start(initial);
+        let mut config = server.config();
+        config.cancel_on_disconnect = false;
+        config.strict_other_market_check = false;
+        let error = connect_qfex_live_venue_with_limits(config, RecoveryLimits::default())
+            .err()
+            .expect("liquidation must prevent startup");
+        assert!(
+            error.message().contains("LIQUIDATION"),
+            "{command}: {error}"
+        );
+        let state = server.state.lock().unwrap();
+        assert!(!state.active_orders.contains_key("own"), "{command}");
+        assert!(state.active_orders.contains_key("other"), "{command}");
+        assert!(
+            state
+                .received_commands
+                .iter()
+                .filter(|c| c["type"] == "get_user_orders")
+                .count()
+                >= 2
+        );
+    }
+}
+
+#[test]
 fn submit_native_modify_reject_and_cancel_lifecycle() {
     let server = FakeServer::start(FakeState::default());
     let mut cfg = server.config();
@@ -665,6 +802,43 @@ fn submit_native_modify_reject_and_cancel_lifecycle() {
 }
 
 #[test]
+fn buffered_cancel_confirmation_precedes_inferred_rejection() {
+    check_cancel_confirmation(false);
+}
+
+#[test]
+fn cancel_confirmation_queued_after_trade_response_precedes_inferred_rejection() {
+    check_cancel_confirmation(true);
+}
+
+fn check_cancel_confirmation(cancel_after_trade_response: bool) {
+    let server = FakeServer::start(FakeState {
+        drop_after_next_cancel: true,
+        cancel_after_trade_response,
+        ..Default::default()
+    });
+    let (mut venue, _) =
+        connect_qfex_live_venue_with_limits(server.config(), RecoveryLimits::default()).unwrap();
+    venue.submit(submit_req("pending", Side::Buy, 200.0, 1.25, true)).unwrap();
+    let events = wait_for_events(&mut venue, 1, Duration::from_secs(3));
+    let OrderEvent::Accepted { venue_order_id, .. } = &events[0] else {
+        panic!("expected acceptance, got {events:?}");
+    };
+    venue.cancel(CancelOrderRequest {
+        timestamp: 2_000,
+        internal_order_id: InternalOrderId::from("pending"),
+        venue_order_id: Some(venue_order_id.clone()),
+        actor_id: ActorId::from("quoter"),
+        instrument: InstrumentId::from("QFEX.AAPLUSDP"),
+        side: Side::Buy,
+    }).unwrap();
+    let events = wait_for_events(&mut venue, 1, Duration::from_secs(5));
+    assert!(matches!(events.as_slice(), [OrderEvent::CancelAccepted { .. }]), "{events:?}");
+    assert!(server.state.lock().unwrap().ws_connections >= 2);
+    venue.check_health().unwrap();
+}
+
+#[test]
 fn reconnect_recovery_reconciles_missed_fill_and_position() {
     let mut initial = FakeState::default();
     initial.drop_after_next_add = true;
@@ -705,6 +879,113 @@ fn reconnect_recovery_reconciles_missed_fill_and_position() {
 }
 
 #[test]
+fn reconnect_recovery_survives_losing_the_new_connection() {
+    let mut initial = FakeState::default();
+    initial.drop_after_next_add = true;
+    initial.fill_on_drop_qty = Some((200.0, 1.25));
+    let server = FakeServer::start(initial);
+    let limits = RecoveryLimits {
+        reconnect: Duration::from_secs(5),
+        settle: Duration::from_secs(5),
+        poll: Duration::from_millis(50),
+    };
+    let (mut venue, _) = connect_qfex_live_venue_with_limits(server.config(), limits).unwrap();
+    server.state.lock().unwrap().drop_order_queries = 1;
+    venue
+        .submit(submit_req("ord-drop", Side::Buy, 200.0, 1.25, true))
+        .unwrap();
+
+    let evs = wait_for_events(&mut venue, 2, Duration::from_secs(5));
+    venue.check_health().unwrap();
+    assert!(
+        evs.iter().any(|e| matches!(e, OrderEvent::Filled { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(server.state.lock().unwrap().ws_connections, 3);
+}
+
+#[test]
+fn liquidation_before_recovery_socket_loss_stops_the_worker() {
+    for query in ["subscribe", "get_user_orders", "get_user_trades"] {
+        assert_liquidation_stops_recovery(query, true, order_liquidation());
+    }
+}
+
+#[test]
+fn liquidation_stops_recovery_without_waiting_for_a_query_reply() {
+    for query in ["subscribe", "get_user_orders", "get_user_trades"] {
+        assert_liquidation_stops_recovery(query, false, order_liquidation());
+        assert_liquidation_stops_recovery(query, false, fill_liquidation());
+    }
+}
+
+#[test]
+fn liquidation_after_trade_reply_stops_recovery_before_another_query() {
+    assert_liquidation_stops_recovery("after_trades", false, fill_liquidation());
+}
+
+fn fill_liquidation() -> Value {
+    json!({"fill_response": {
+        "execution_type": "LIQUIDATION", "trade_id": "liq",
+        "price": 200.0, "quantity": 1.25, "side": "SELL"
+    }})
+}
+
+fn order_liquidation() -> Value {
+    json!({"order_response": {"status": "USER_IN_LIQUIDATION"}})
+}
+
+fn assert_liquidation_stops_recovery(query: &'static str, close: bool, frame: Value) {
+    let server = FakeServer::start(FakeState {
+        drop_after_next_add: true,
+        // Without the notice, the next connection could reconcile this fill.
+        fill_on_drop_qty: Some((200.0, 1.25)),
+        ..Default::default()
+    });
+    let (mut venue, _) =
+        connect_qfex_live_venue_with_limits(server.config(), RecoveryLimits::default()).unwrap();
+    let after = if close {
+        AfterNotice::Close
+    } else {
+        AfterNotice::Stall
+    };
+    if query == "after_trades" {
+        server.state.lock().unwrap().notice_after_trades = Some(frame);
+    } else {
+        server.state.lock().unwrap().notice = Some((query, frame, after));
+    }
+    venue
+        .submit(submit_req("ord-drop", Side::Buy, 200.0, 1.25, true))
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Err(error) = venue.check_health() {
+            assert!(error.message().contains("LIQUIDATION"), "{error}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still healthy during {query}, close={close}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.ws_connections, 2);
+    if query == "after_trades" {
+        // One startup snapshot and one recovery snapshot.
+        assert_eq!(
+            state
+                .received_commands
+                .iter()
+                .filter(|cmd| cmd["type"] == "get_user_orders")
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
 fn every_request_is_timed_sent_or_not() {
     let server = FakeServer::start(FakeState::default());
     let (mut venue, _) =
@@ -729,18 +1010,7 @@ fn every_request_is_timed_sent_or_not() {
     ));
     assert!(matches!(&evs[1], OrderEvent::Accepted { .. }));
 
-    let timings = venue.poll_action_lifecycle_timestamps();
-    let bad = timings
-        .iter()
-        .find(|t| t.internal_order_id.as_str() == "bad-tick")
-        .expect("bad-tick must be timed");
-    assert!(bad.timing.send_start_ts.is_none());
-    let good = timings
-        .iter()
-        .find(|t| t.internal_order_id.as_str() == "good-1")
-        .expect("good-1 must be timed");
-    assert!(good.timing.send_start_ts.is_some());
-    assert!(good.timing.send_done_ts.is_some());
+    crate::worker::assert_timings_unordered(&mut venue, [("bad-tick", false), ("good-1", true)]);
 }
 
 #[test]
@@ -772,48 +1042,52 @@ fn tracker_handles_soft_liquidation_fills_and_reject_classification() {
         .to_string();
 
     // ACK
-    let ack_evs = tracker.on_order_response(
-        &QfexOrderResponse {
-            order_id: Some("vid-1".to_string()),
-            client_order_id: Some(cloid.clone()),
-            symbol: Some("AAPL-USD".to_string()),
-            status: "ACK".to_string(),
-            quantity: Some(1.0),
-            quantity_remaining: Some(1.0),
-            price: Some(200.0),
-            side: Some("SELL".to_string()),
-            order_type: Some("ALO".to_string()),
-            time_in_force: Some("GTC".to_string()),
-            reduce_only: Some(false),
-            order_origin: None,
-            update_time: Some(1_797_057_500.5),
-            trade_id: None,
-        },
-        200,
-    );
+    let ack_evs = tracker
+        .on_order_response(
+            &QfexOrderResponse {
+                order_id: Some("vid-1".to_string()),
+                client_order_id: Some(cloid.clone()),
+                symbol: Some("AAPL-USD".to_string()),
+                status: "ACK".to_string(),
+                quantity: Some(1.0),
+                quantity_remaining: Some(1.0),
+                price: Some(200.0),
+                side: Some("SELL".to_string()),
+                order_type: Some("ALO".to_string()),
+                time_in_force: Some("GTC".to_string()),
+                reduce_only: Some(false),
+                order_origin: None,
+                update_time: Some(1_797_057_500.5),
+                trade_id: None,
+            },
+            200,
+        )
+        .unwrap();
     assert_eq!(ack_evs.len(), 1);
     assert_eq!(ack_evs[0].venue_ts, Some(1_797_057_500_500_000_000));
 
     // Unsolicited soft-liquidation reduce_only conversion
-    let conv_evs = tracker.on_order_response(
-        &QfexOrderResponse {
-            order_id: Some("vid-1".to_string()),
-            client_order_id: Some(cloid.clone()),
-            symbol: Some("AAPL-USD".to_string()),
-            status: "MODIFIED".to_string(),
-            quantity: Some(1.0),
-            quantity_remaining: Some(1.0),
-            price: Some(200.0),
-            side: Some("SELL".to_string()),
-            order_type: Some("ALO".to_string()),
-            time_in_force: Some("GTC".to_string()),
-            reduce_only: Some(true),
-            order_origin: Some("SET_REDUCE_ONLY_ALL".to_string()),
-            update_time: Some(1_797_057_501.0),
-            trade_id: None,
-        },
-        300,
-    );
+    let conv_evs = tracker
+        .on_order_response(
+            &QfexOrderResponse {
+                order_id: Some("vid-1".to_string()),
+                client_order_id: Some(cloid.clone()),
+                symbol: Some("AAPL-USD".to_string()),
+                status: "MODIFIED".to_string(),
+                quantity: Some(1.0),
+                quantity_remaining: Some(1.0),
+                price: Some(200.0),
+                side: Some("SELL".to_string()),
+                order_type: Some("ALO".to_string()),
+                time_in_force: Some("GTC".to_string()),
+                reduce_only: Some(true),
+                order_origin: Some("SET_REDUCE_ONLY_ALL".to_string()),
+                update_time: Some(1_797_057_501.0),
+                trade_id: None,
+            },
+            300,
+        )
+        .unwrap();
     assert!(conv_evs.is_empty());
 
     // Subsequent modify must send reduce_only: true
@@ -939,11 +1213,26 @@ fn unrelated_submit_reject_does_not_hijack_pending_modify_and_empty_cloid_ignore
     let w1 = tracker
         .prepare_submit(&submit_req("o1", Side::Buy, 200.0, 1.0, true), 100)
         .unwrap();
-    let c1 = w1["params"]["client_order_id"].as_str().unwrap().to_string();
-    tracker.on_order_response(
-        &order_resp("vid-1", &c1, "ACK", "BUY", 200.0, 1.0, false, None, 1_797_057_500.0),
-        150,
-    );
+    let c1 = w1["params"]["client_order_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tracker
+        .on_order_response(
+            &order_resp(
+                "vid-1",
+                &c1,
+                "ACK",
+                "BUY",
+                200.0,
+                1.0,
+                false,
+                None,
+                1_797_057_500.0,
+            ),
+            150,
+        )
+        .unwrap();
 
     // Start a native modify on order 1 -> child o1_mod.
     tracker
@@ -967,11 +1256,26 @@ fn unrelated_submit_reject_does_not_hijack_pending_modify_and_empty_cloid_ignore
     let w2 = tracker
         .prepare_submit(&submit_req("o2", Side::Sell, 201.0, 1.0, true), 210)
         .unwrap();
-    let c2 = w2["params"]["client_order_id"].as_str().unwrap().to_string();
-    let evs = tracker.on_order_response(
-        &order_resp("vid-2", &c2, "FAILED_MARGIN_CHECK", "SELL", 201.0, 1.0, false, None, 1_797_057_500.1),
-        220,
-    );
+    let c2 = w2["params"]["client_order_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let evs = tracker
+        .on_order_response(
+            &order_resp(
+                "vid-2",
+                &c2,
+                "FAILED_MARGIN_CHECK",
+                "SELL",
+                201.0,
+                1.0,
+                false,
+                None,
+                1_797_057_500.1,
+            ),
+            220,
+        )
+        .unwrap();
     // Must reject o2 (NOT hijack o1_mod!).
     assert_eq!(evs.len(), 1);
     assert!(matches!(
@@ -980,10 +1284,22 @@ fn unrelated_submit_reject_does_not_hijack_pending_modify_and_empty_cloid_ignore
     ));
 
     // Now MODIFIED arrives for o1_mod with empty string client_order_id and new vid-1b.
-    let mod_evs = tracker.on_order_response(
-        &order_resp("vid-1b", "", "MODIFIED", "BUY", 200.1, 1.0, false, None, 1_797_057_500.2),
-        230,
-    );
+    let mod_evs = tracker
+        .on_order_response(
+            &order_resp(
+                "vid-1b",
+                "",
+                "MODIFIED",
+                "BUY",
+                200.1,
+                1.0,
+                false,
+                None,
+                1_797_057_500.2,
+            ),
+            230,
+        )
+        .unwrap();
     assert!(mod_evs.iter().any(|e| matches!(
         &e.event,
         OrderEvent::Accepted { internal_order_id, venue_order_id, .. }
@@ -1049,11 +1365,26 @@ fn err_response_handles_string_incoming_message_and_soft_liq_modify_race() {
     let w3 = tracker
         .prepare_submit(&submit_req("o3", Side::Sell, 201.0, 1.0, true), 200)
         .unwrap();
-    let c3 = w3["params"]["client_order_id"].as_str().unwrap().to_string();
-    tracker.on_order_response(
-        &order_resp("vid-3", &c3, "ACK", "SELL", 201.0, 1.0, false, None, 1_797_057_501.0),
-        210,
-    );
+    let c3 = w3["params"]["client_order_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tracker
+        .on_order_response(
+            &order_resp(
+                "vid-3",
+                &c3,
+                "ACK",
+                "SELL",
+                201.0,
+                1.0,
+                false,
+                None,
+                1_797_057_501.0,
+            ),
+            210,
+        )
+        .unwrap();
     tracker
         .prepare_replace(
             &ReplaceOrderRequest {
@@ -1080,34 +1411,38 @@ fn err_response_handles_string_incoming_message_and_soft_liq_modify_race() {
     assert_eq!(o3_open.2, c3);
 
     // Exchange flips parent to reduce_only=true while modify is in flight.
-    tracker.on_order_response(
-        &order_resp(
-            "vid-3",
-            &c3,
-            "MODIFIED",
-            "SELL",
-            201.0,
-            1.0,
-            true,
-            Some("SET_REDUCE_ONLY_ALL"),
-            1_797_057_501.1,
-        ),
-        225,
-    );
-    let race_evs = tracker.on_order_response(
-        &order_resp(
-            "vid-3",
-            &c3,
-            "CANNOT_MODIFY_NO_SUCH_ORDER",
-            "SELL",
-            201.1,
-            1.0,
-            false,
-            None,
-            1_797_057_501.2,
-        ),
-        230,
-    );
+    tracker
+        .on_order_response(
+            &order_resp(
+                "vid-3",
+                &c3,
+                "MODIFIED",
+                "SELL",
+                201.0,
+                1.0,
+                true,
+                Some("SET_REDUCE_ONLY_ALL"),
+                1_797_057_501.1,
+            ),
+            225,
+        )
+        .unwrap();
+    let race_evs = tracker
+        .on_order_response(
+            &order_resp(
+                "vid-3",
+                &c3,
+                "CANNOT_MODIFY_NO_SUCH_ORDER",
+                "SELL",
+                201.1,
+                1.0,
+                false,
+                None,
+                1_797_057_501.2,
+            ),
+            230,
+        )
+        .unwrap();
     assert!(race_evs.iter().any(|e| matches!(
         &e.event,
         OrderEvent::CancelRejected { internal_order_id, .. } if internal_order_id.as_str() == "o3"
@@ -1118,6 +1453,145 @@ fn err_response_handles_string_incoming_message_and_soft_liq_modify_race() {
     )));
 }
 
+fn cancel_req(id: &str) -> CancelOrderRequest {
+    CancelOrderRequest {
+        timestamp: 1_000,
+        internal_order_id: InternalOrderId::from(id),
+        venue_order_id: None,
+        actor_id: ActorId::from("quoter"),
+        instrument: InstrumentId::from("QFEX.AAPLUSDP"),
+        side: Side::Buy,
+    }
+}
+
+/// A tracker with `o1` resting as `vid-1` and its modify into `o2` unanswered,
+/// and the client order ID the two share.
+fn tracker_with_unanswered_modify() -> (QfexOrderTracker, String) {
+    let rules = QfexMarketRules::from_definition(&aapl_def()).unwrap();
+    let mut tracker = QfexOrderTracker::new(rules, false, "sess".to_string(), 0);
+    let submit = tracker
+        .prepare_submit(&submit_req("o1", Side::Buy, 200.0, 1.0, true), 100)
+        .unwrap();
+    let cloid = submit["params"]["client_order_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tracker
+        .on_order_response(&buy_resp("vid-1", &cloid, "ACK"), 110)
+        .unwrap();
+    tracker
+        .prepare_replace(
+            &ReplaceOrderRequest {
+                cancel: cancel_req("o1"),
+                submit: submit_req("o2", Side::Buy, 200.1, 1.0, true),
+            },
+            120,
+        )
+        .unwrap();
+    (tracker, cloid)
+}
+
+fn buy_resp(oid: &str, cloid: &str, status: &str) -> QfexOrderResponse {
+    order_resp(oid, cloid, status, "BUY", 200.0, 1.0, false, None, 1_797_057_500.0)
+}
+
+fn only_event(events: Vec<crate::worker::VenueEvent>) -> OrderEvent {
+    assert_eq!(events.len(), 1, "{events:?}");
+    events.into_iter().next().unwrap().event
+}
+
+#[test]
+fn the_new_order_of_an_unanswered_modify_can_be_cancelled() {
+    let (mut tracker, cloid) = tracker_with_unanswered_modify();
+    let wire = tracker.prepare_cancel(&cancel_req("o2"), 130).unwrap();
+    assert_eq!(wire["params"]["cancel_order_id_type"], "client_order_id");
+    assert_eq!(wire["params"]["order_id"], cloid);
+
+    // The modify lands first, so the cancel ends the new order.
+    tracker
+        .on_order_response(&buy_resp("vid-2", &cloid, "MODIFIED"), 140)
+        .unwrap();
+    let event = only_event(
+        tracker
+            .on_order_response(&buy_resp("vid-2", &cloid, "CANCELLED"), 150)
+            .unwrap(),
+    );
+    assert!(
+        matches!(&event, OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "o2"),
+        "{event:?}"
+    );
+    assert!(!tracker.has_open_orders());
+}
+
+/// QFEX holds a LIMIT modify for 500 ms and a cancel not at all.
+#[test]
+fn a_cancel_that_overtakes_its_modify_ends_both_orders() {
+    let (mut tracker, cloid) = tracker_with_unanswered_modify();
+    tracker.prepare_cancel(&cancel_req("o2"), 130).unwrap();
+
+    let event = only_event(
+        tracker
+            .on_order_response(&buy_resp("vid-1", &cloid, "CANCELLED"), 140)
+            .unwrap(),
+    );
+    assert!(
+        matches!(&event, OrderEvent::CancelAccepted { internal_order_id, .. } if internal_order_id.as_str() == "o1"),
+        "{event:?}"
+    );
+    let event = only_event(
+        tracker
+            .on_order_response(
+                &buy_resp("vid-1", &cloid, "CANNOT_MODIFY_NO_SUCH_ORDER"),
+                640,
+            )
+            .unwrap(),
+    );
+    assert!(
+        matches!(&event, OrderEvent::Rejected { internal_order_id, reason: RejectReason::ReplacedOrderGone, .. } if internal_order_id.as_str() == "o2"),
+        "{event:?}"
+    );
+    assert!(!tracker.has_open_orders());
+}
+
+/// The old order's own cancel was not refused: it is still being replaced.
+#[test]
+fn a_refused_cancel_of_a_pending_new_order_names_that_order() {
+    let refused = |event: OrderEvent| match event {
+        OrderEvent::CancelRejected { internal_order_id, .. } => internal_order_id.to_string(),
+        other => panic!("expected CancelRejected, got {other:?}"),
+    };
+
+    let (mut tracker, cloid) = tracker_with_unanswered_modify();
+    let wire = tracker.prepare_cancel(&cancel_req("o2"), 130).unwrap();
+    let err = QfexErrResponse {
+        error_code: "RateLimited".to_string(),
+        message: None,
+        incoming_message: Some(wire),
+    };
+    assert_eq!(
+        refused(only_event(tracker.on_err_response(&err, 140))),
+        "o2"
+    );
+
+    tracker.prepare_cancel(&cancel_req("o2"), 150).unwrap();
+    let events = tracker
+        .on_order_response(&buy_resp("", &cloid, "NO_SUCH_ORDER"), 160)
+        .unwrap();
+    assert_eq!(refused(only_event(events)), "o2");
+
+    // Neither refusal decided the modify, and the cancel is no longer waiting.
+    let events = tracker
+        .on_order_response(&buy_resp("vid-2", &cloid, "MODIFIED"), 170)
+        .unwrap();
+    assert_eq!(events.len(), 2, "{events:?}");
+    let event = only_event(
+        tracker
+            .on_order_response(&buy_resp("vid-2", &cloid, "CANCELLED"), 180)
+            .unwrap(),
+    );
+    assert!(matches!(event, OrderEvent::Expired { .. }), "{event:?}");
+}
+
 #[test]
 fn partial_fill_blocks_modify_and_fill_dedup_unknown_wrong_symbol() {
     let rules = QfexMarketRules::from_definition(&aapl_def()).unwrap();
@@ -1125,11 +1599,26 @@ fn partial_fill_blocks_modify_and_fill_dedup_unknown_wrong_symbol() {
     let w1 = tracker
         .prepare_submit(&submit_req("o1", Side::Buy, 200.0, 2.0, true), 100)
         .unwrap();
-    let c1 = w1["params"]["client_order_id"].as_str().unwrap().to_string();
-    tracker.on_order_response(
-        &order_resp("vid-1", &c1, "ACK", "BUY", 200.0, 2.0, false, None, 1_797_057_500.0),
-        110,
-    );
+    let c1 = w1["params"]["client_order_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tracker
+        .on_order_response(
+            &order_resp(
+                "vid-1",
+                &c1,
+                "ACK",
+                "BUY",
+                200.0,
+                2.0,
+                false,
+                None,
+                1_797_057_500.0,
+            ),
+            110,
+        )
+        .unwrap();
 
     let fill = QfexFillResponse {
         trade_id: "tr-1".to_string(),
@@ -1224,11 +1713,26 @@ fn reconnect_modify_landed_and_partial_fill_without_cloid() {
     let w1 = tracker
         .prepare_submit(&submit_req("o1", Side::Buy, 200.0, 2.0, true), 100)
         .unwrap();
-    let c1 = w1["params"]["client_order_id"].as_str().unwrap().to_string();
-    tracker.on_order_response(
-        &order_resp("vid-1", &c1, "ACK", "BUY", 200.0, 2.0, false, None, 1_797_057_500.0),
-        110,
-    );
+    let c1 = w1["params"]["client_order_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tracker
+        .on_order_response(
+            &order_resp(
+                "vid-1",
+                &c1,
+                "ACK",
+                "BUY",
+                200.0,
+                2.0,
+                false,
+                None,
+                1_797_057_500.0,
+            ),
+            110,
+        )
+        .unwrap();
     tracker
         .prepare_replace(
             &ReplaceOrderRequest {
@@ -1248,7 +1752,7 @@ fn reconnect_modify_landed_and_partial_fill_without_cloid() {
 
     // Disconnect happens; on reconnect, get_user_orders shows the replacement
     // resting under new order_id "vid-2" with the same client_order_id.
-    let active = vec![order_resp(
+    let mut active = vec![order_resp(
         "vid-2",
         &c1,
         "PARTIAL_FILL",
@@ -1259,13 +1763,8 @@ fn reconnect_modify_landed_and_partial_fill_without_cloid() {
         None,
         1_797_057_501.0,
     )];
-    let sync_evs = tracker.sync_active_orders_before_trades(&active, 200);
-    assert!(sync_evs.iter().any(|e| matches!(
-        &e.event,
-        OrderEvent::Accepted { internal_order_id, venue_order_id, .. }
-            if internal_order_id.as_str() == "o1_mod" && venue_order_id.as_str() == "vid-2"
-    )));
-
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
     // get_user_trades returns a partial fill on "vid-2" with NO client_order_id.
     let trade = crate::qfex::orders::QfexUserTrade {
         trade_id: "tr-rec-1".to_string(),
@@ -1281,17 +1780,70 @@ fn reconnect_modify_landed_and_partial_fill_without_cloid() {
         execution_type: Some("NEW".to_string()),
         timestamp: Some(1_797_057_501.5),
     };
-    let fill_evs = tracker.on_user_trade(&trade, 210).unwrap();
-    assert_eq!(fill_evs.len(), 1);
-    assert!(matches!(
-        &fill_evs[0].event,
+    // The old order can still be visible while a delayed modify is in flight.
+    let old = order_resp(
+        "vid-1",
+        &c1,
+        "ACK",
+        "BUY",
+        200.,
+        2.,
+        false,
+        None,
+        1_797_057_500.,
+    );
+    assert!(
+        recovery
+            .reconcile(&mut tracker, Some(vec![old]), Some(vec![]), vec![], 200)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    assert_eq!(tracker.open_orders()[0].1, None);
+    active[0].quantity_remaining = Some(1.5);
+    let events = recovery
+        .reconcile(
+            &mut tracker,
+            Some(active.clone()),
+            Some(vec![trade]),
+            vec![],
+            210,
+        )
+        .unwrap();
+    assert!(events.iter().any(|e| matches!(
+        &e.event, OrderEvent::Accepted { internal_order_id, venue_order_id, .. }
+            if internal_order_id.as_str() == "o1_mod" && venue_order_id.as_str() == "vid-2"
+    )));
+    assert!(matches!(&events.last().unwrap().event,
         OrderEvent::Filled { internal_order_id, .. } if internal_order_id.as_str() == "o1_mod"
     ));
     assert_eq!(tracker.position_lots(), 500);
+    assert_eq!(recovery.episode.step, Some(Step::Position));
+    recovery.episode.reply(Reply::Position(500)).unwrap();
+    assert!(recovery.drain(&mut tracker, 220).unwrap().is_empty());
 
-    // settle_after_reconnect keeps o1_mod resting cleanly.
-    let settle_evs = tracker.settle_after_reconnect(&active, 220);
-    assert!(settle_evs.is_empty());
+    tracker.prepare_cancel(&CancelOrderRequest {
+        timestamp: 230,
+        internal_order_id: InternalOrderId::from("o1_mod"),
+        venue_order_id: Some(VenueOrderId::from("vid-2")),
+        actor_id: ActorId::from("quoter"),
+        instrument: InstrumentId::from("QFEX.AAPLUSDP"),
+        side: Side::Buy,
+    }, 230).unwrap();
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    assert!(
+        recovery
+            .reconcile(&mut tracker, Some(active), Some(vec![]), vec![], 240)
+            .unwrap()
+            .is_empty()
+    );
+    recovery.episode.reply(Reply::Position(500)).unwrap();
+    let events = recovery.drain(&mut tracker, 240).unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0].event, OrderEvent::CancelRejected { internal_order_id, .. }
+        if internal_order_id.as_str() == "o1_mod"));
+    assert_eq!(recovery.episode.step, None);
 }
 
 #[test]
@@ -1318,31 +1870,41 @@ fn ioc_terminal_before_fill_partial_fill_status_sub_epsilon_pos_and_seeded_trade
         execution_type: Some("NEW".to_string()),
         timestamp: Some(1_797_057_490.0),
     };
-    assert!(tracker.on_user_trade(&pre_trade, 50).unwrap().is_empty());
+    assert!(
+        tracker
+            .on_fill(&(&pre_trade).into(), 50)
+            .unwrap()
+            .is_empty()
+    );
 
     // IOC order receives IOC_PARTIALLY_FILLED (terminal) BEFORE fill_response;
     // the subsequent fill must NOT emit Accepted on the already-terminal order.
-    let w1 = tracker
-        .prepare_submit(&submit_req("ioc1", Side::Buy, 200.0, 2.0, false), 100)
-        .unwrap();
-    let c1 = w1["params"]["client_order_id"].as_str().unwrap().to_string();
-    let exp_evs = tracker.on_order_response(
-        &order_resp(
-            "vid-ioc",
-            &c1,
-            "IOC_PARTIALLY_FILLED",
-            "BUY",
-            200.0,
-            2.0,
-            false,
-            None,
-            1_797_057_500.0,
-        ),
-        110,
+    // The request is an IOC as `OrderManager` builds a strategy's.
+    let ioc = SubmitOrderRequest {
+        order_type: OrderType::Ioc,
+        time_in_force: TimeInForce::Ioc,
+        ..submit_req("ioc1", Side::Buy, 200.0, 2.0, false)
+    };
+    let w1 = tracker.prepare_submit(&ioc, 100).unwrap();
+    assert_eq!(w1["params"]["order_time_in_force"], "IOC");
+    let c1 = w1["params"]["client_order_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut partial = order_resp(
+        "vid-ioc",
+        &c1,
+        "IOC_PARTIALLY_FILLED",
+        "BUY",
+        200.,
+        2.,
+        false,
+        None,
+        1_797_057_500.,
     );
-    assert!(exp_evs
-        .iter()
-        .any(|e| matches!(&e.event, OrderEvent::Expired { .. })));
+    partial.quantity_remaining = Some(1.5);
+    let accepted = tracker.on_order_response(&partial, 110).unwrap();
+    assert!(matches!(only_event(accepted), OrderEvent::Accepted { .. }));
     let fill_evs = tracker
         .on_fill(
             &QfexFillResponse {
@@ -1363,28 +1925,839 @@ fn ioc_terminal_before_fill_partial_fill_status_sub_epsilon_pos_and_seeded_trade
             120,
         )
         .unwrap();
-    assert!(!fill_evs
-        .iter()
-        .any(|e| matches!(&e.event, OrderEvent::Accepted { .. })));
-    assert!(fill_evs
-        .iter()
-        .any(|e| matches!(&e.event, OrderEvent::Filled { .. })));
+    assert_eq!(fill_evs.len(), 2);
+    assert!(matches!(
+        fill_evs[0].event,
+        OrderEvent::Filled {
+            left_book: false,
+            ..
+        }
+    ));
+    assert!(matches!(fill_evs[1].event, OrderEvent::Expired { .. }));
 
     // PARTIAL_FILL and PARTIALLY_FILLED order_responses on a resting order
     // must NOT fall into `_ =>` and falsely reject it.
     let w2 = tracker
         .prepare_submit(&submit_req("rest1", Side::Sell, 201.0, 2.0, true), 200)
         .unwrap();
-    let c2 = w2["params"]["client_order_id"].as_str().unwrap().to_string();
-    tracker.on_order_response(
-        &order_resp("vid-r", &c2, "ACK", "SELL", 201.0, 2.0, false, None, 1_797_057_501.0),
-        210,
-    );
+    let c2 = w2["params"]["client_order_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tracker
+        .on_order_response(
+            &order_resp(
+                "vid-r",
+                &c2,
+                "ACK",
+                "SELL",
+                201.0,
+                2.0,
+                false,
+                None,
+                1_797_057_501.0,
+            ),
+            210,
+        )
+        .unwrap();
     for status in ["PARTIAL_FILL", "PARTIALLY_FILLED"] {
-        let evs = tracker.on_order_response(
-            &order_resp("vid-r", &c2, status, "SELL", 201.0, 2.0, false, None, 1_797_057_501.1),
-            220,
+        let mut partial = order_resp(
+            "vid-r",
+            &c2,
+            status,
+            "SELL",
+            201.,
+            2.,
+            false,
+            None,
+            1_797_057_501.1,
         );
+        partial.quantity_remaining = Some(1.5);
+        let evs = tracker.on_order_response(&partial, 220).unwrap();
         assert!(evs.is_empty(), "{status} must not reject a resting order");
     }
+}
+
+#[test]
+fn absent_unanswered_submit_cannot_be_rejected_from_flat_position() {
+    let server = FakeServer::start(FakeState {
+        drop_after_next_add: true,
+        ..Default::default()
+    });
+    let limits = RecoveryLimits {
+        reconnect: Duration::from_secs(3),
+        settle: Duration::from_millis(350),
+        poll: Duration::from_millis(15),
+    };
+    let (mut venue, _) = connect_qfex_live_venue_with_limits(server.config(), limits).unwrap();
+    venue
+        .submit(submit_req("unknown", Side::Buy, 200.0, 1.25, true))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(venue.poll().is_empty(), "absence produced an order event");
+        if let Err(error) = venue.check_health() {
+            assert!(error.message().contains("deadline exceeded"), "{error}");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while !server
+        .state
+        .lock()
+        .unwrap()
+        .received_commands
+        .iter()
+        .any(|cmd| {
+            cmd["type"] == "cancel_order"
+                && cmd["params"]["cancel_order_id_type"] == "client_order_id"
+        })
+    {
+        assert!(Instant::now() < deadline, "missing cleanup cancel");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn recovery_order() -> (QfexOrderTracker, String) {
+    let rules = QfexMarketRules::from_definition(&aapl_def()).unwrap();
+    let mut tracker = QfexOrderTracker::new(rules, false, "test".into(), 0);
+    let wire = tracker
+        .prepare_submit(&submit_req("pending", Side::Buy, 200.0, 2.0, true), 1)
+        .unwrap();
+    let cid = wire["params"]["client_order_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (tracker, cid)
+}
+
+fn history_fill(side: &str) -> crate::qfex::orders::QfexUserTrade {
+    serde_json::from_value(json!({"trade_id":"T","order_id":"V","quantity":0.5,"side":side,"price":200.0,"symbol":"AAPL-USD","fee":0.02})).unwrap()
+}
+
+#[test]
+fn late_binding_validates_trade_side_before_publishing() {
+    for side in ["BUY", "SELL"] {
+        let (mut tracker, cid) = recovery_order();
+        let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let events = recovery
+            .reconcile(
+                &mut tracker,
+                Some(vec![]),
+                Some(vec![history_fill(side)]),
+                vec![],
+                2,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(recovery.episode.step, Some(Step::Read));
+        recovery.episode.lost().unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let mut active = order_resp(
+            "V",
+            &cid,
+            "PARTIAL_FILL",
+            "BUY",
+            200.,
+            2.,
+            false,
+            None,
+            1_797_057_500.,
+        );
+        active.quantity_remaining = Some(1.5);
+        let result = recovery.reconcile(&mut tracker, Some(vec![active]), Some(vec![]), vec![], 3);
+        if side == "SELL" {
+            let error = result.unwrap_err();
+            assert!(error.message().contains("trade side conflicts"), "{error}");
+            assert_eq!(tracker.position_lots(), 0);
+            assert!(tracker.by_venue_id.is_empty());
+            continue;
+        }
+        let events = result.unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+        assert!(matches!(
+            events[1].event,
+            OrderEvent::Filled {
+                fee_quote: 0.02,
+                ..
+            }
+        ));
+        assert_eq!(tracker.position_lots(), 500);
+        assert_eq!(recovery.episode.step, Some(Step::Position));
+    }
+}
+
+#[test]
+fn terminal_and_fill_replay_after_interrupted_query_is_exactly_once() {
+    let (mut tracker, cid) = recovery_order();
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let report = json!({"order_response":{"order_id":"V","client_order_id":cid,"side":"BUY","status":"CANCELLED","quantity":2.0,"quantity_remaining":1.5}});
+    let first = recovery
+        .reconcile(&mut tracker, None, None, vec![report.to_string()], 2)
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(matches!(first[0].event, OrderEvent::Accepted { .. }));
+    recovery.episode.lost().unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let events = recovery
+        .reconcile(
+            &mut tracker,
+            Some(vec![]),
+            Some(vec![history_fill("BUY"), history_fill("BUY")]),
+            vec![],
+            3,
+        )
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Filled { .. }));
+    assert!(matches!(events[1].event, OrderEvent::Expired { .. }));
+    assert_eq!(recovery.episode.step, Some(Step::Position));
+    recovery.episode.reply(Reply::Position(0)).unwrap();
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    let repeated = recovery
+        .reconcile(
+            &mut tracker,
+            Some(vec![]),
+            Some(vec![history_fill("BUY")]),
+            vec![report.to_string()],
+            4,
+        )
+        .unwrap();
+    assert!(repeated.is_empty());
+    recovery.episode.reply(Reply::Position(500)).unwrap();
+    assert!(recovery.drain(&mut tracker, 5).unwrap().is_empty());
+    assert!(recovery.episode.step.is_none());
+}
+
+#[test]
+fn closure_before_disconnect_still_requires_the_reported_trade() {
+    let (mut tracker, cid) = recovery_order();
+    tracker
+        .on_order_response(
+            &order_resp(
+                "V",
+                &cid,
+                "ACK",
+                "BUY",
+                200.,
+                2.,
+                false,
+                None,
+                1_797_057_500.,
+            ),
+            2,
+        )
+        .unwrap();
+    let mut cancelled = order_resp(
+        "V",
+        &cid,
+        "CANCELLED",
+        "BUY",
+        200.,
+        2.,
+        false,
+        None,
+        1_797_057_501.,
+    );
+    cancelled.quantity_remaining = Some(1.5);
+    assert!(tracker.on_order_response(&cancelled, 3).unwrap().is_empty());
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    assert!(
+        recovery
+            .reconcile(&mut tracker, Some(vec![]), Some(vec![]), vec![], 4)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    let events = recovery
+        .reconcile(
+            &mut tracker,
+            Some(vec![]),
+            Some(vec![history_fill("BUY")]),
+            vec![],
+            5,
+        )
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Filled { .. }));
+    assert!(matches!(events[1].event, OrderEvent::Expired { .. }));
+    assert_eq!(events[1].venue_ts, Some(1_797_057_501_000_000_000));
+    assert_eq!(recovery.episode.step, Some(Step::Position));
+}
+
+#[test]
+fn missing_final_size_before_disconnect_needs_terminal_evidence_only_once() {
+    let (mut tracker, cid) = recovery_order();
+    let mut row = order_resp(
+        "V",
+        &cid,
+        "ACK",
+        "BUY",
+        200.,
+        2.,
+        false,
+        None,
+        1_797_057_500.,
+    );
+    tracker.on_order_response(&row, 2).unwrap();
+    row.status = "CANCELLED".into();
+    row.quantity_remaining = None;
+    tracker.on_order_response(&row, 3).unwrap();
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    assert!(
+        recovery
+            .reconcile(&mut tracker, Some(vec![]), Some(vec![]), vec![], 4)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    let frame = json!({"order_response":{"order_id":"V","client_order_id":cid,
+        "status":"CANCELLED","quantity_remaining":2.0}});
+    assert!(
+        recovery
+            .reconcile(
+                &mut tracker,
+                Some(vec![]),
+                Some(vec![]),
+                vec![frame.to_string()],
+                5
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(recovery.episode.step, Some(Step::Position));
+    recovery.episode.reply(Reply::Position(0)).unwrap();
+    assert!(recovery.drain(&mut tracker, 6).unwrap().is_empty());
+    let next = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    assert!(!next.episode.manager.tracks_order(&"pending".into()));
+}
+
+#[test]
+fn generated_recovery_history() {
+    for schedule in crate::recovery::generated::schedules() {
+        let (mut tracker, cid) = recovery_order();
+        let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        schedule.replay("pending", 0.5, false, |page| {
+            page.interrupt(&mut recovery.episode);
+            let trades = page
+                .trades()
+                .map(|id| {
+                    let mut trade = history_fill("BUY");
+                    trade.trade_id = id.to_string();
+                    trade
+                })
+                .collect();
+            let frames = page
+                .cancellations()
+                .map(|_| {
+                    json!({"order_response":{
+                        "client_order_id":cid, "order_id":"V", "status":"CANCELLED",
+                        "quantity":2.0, "quantity_remaining":1.0
+                    }})
+                    .to_string()
+                })
+                .collect();
+            let events = recovery
+                .reconcile(&mut tracker, Some(vec![]), Some(trades), frames, 2)
+                .unwrap();
+            (
+                events.into_iter().map(|e| e.event).collect(),
+                recovery.episode.step == Some(Step::Position),
+            )
+        });
+        assert_eq!(tracker.position_lots(), 1000);
+        recovery.episode.reply(Reply::Position(1000)).unwrap();
+        assert!(recovery.drain(&mut tracker, 3).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn recovery_applies_reduce_only_before_translating_modify_rejection() {
+    for implicit in [false, true] {
+        let (mut tracker, cid) = recovery_order();
+        let parent = order_resp(
+            "V",
+            &cid,
+            "ACK",
+            "BUY",
+            200.,
+            2.,
+            false,
+            None,
+            1_797_057_500.,
+        );
+        tracker.on_order_response(&parent, 2).unwrap();
+        tracker
+            .prepare_replace(
+                &ReplaceOrderRequest {
+                    cancel: CancelOrderRequest {
+                        timestamp: 3,
+                        internal_order_id: "pending".into(),
+                        venue_order_id: Some("V".into()),
+                        actor_id: "quoter".into(),
+                        instrument: "QFEX.AAPLUSDP".into(),
+                        side: Side::Buy,
+                    },
+                    submit: submit_req("child", Side::Buy, 200.1, 2., true),
+                },
+                3,
+            )
+            .unwrap();
+        let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let mut conversion = json!({"order_response":{"order_id":"V","client_order_id":cid,
+            "status":"MODIFIED","order_origin":"SET_REDUCE_ONLY_ALL"}});
+        if !implicit {
+            conversion["order_response"]["reduce_only"] = json!(true);
+        }
+        let rejection = json!({"order_response":{"order_id":"V","client_order_id":cid,
+            "status":"CANNOT_MODIFY_NO_SUCH_ORDER"}});
+        let events = recovery
+            .reconcile(
+                &mut tracker,
+                Some(vec![parent]),
+                Some(vec![]),
+                vec![conversion.to_string(), rejection.to_string()],
+                4,
+            )
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(&e.event,
+            OrderEvent::CancelRejected { internal_order_id, .. } if internal_order_id.as_str() == "pending")));
+        assert!(events.iter().any(|e| matches!(&e.event,
+            OrderEvent::Rejected { internal_order_id, .. } if internal_order_id.as_str() == "child")));
+        assert_eq!(recovery.episode.step, Some(Step::Position));
+        assert_eq!(tracker.open_orders().len(), 1);
+    }
+}
+
+#[test]
+fn recovery_preserves_definitive_placement_rejections() {
+    for status in ["REJECTED_LESS_THAN_MIN_NOTIONAL", "CANCELLED"] {
+        for with_id in [true, false] {
+            let (mut tracker, cid) = recovery_order();
+            let mut row = json!({"order_response":{"client_order_id":cid,
+                "status":status,"quantity_remaining":2.0}});
+            if with_id {
+                row["order_response"]["order_id"] = json!("V");
+            }
+            let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+            recovery.episode.reply(Reply::Connected).unwrap();
+            let events = recovery
+                .reconcile(
+                    &mut tracker,
+                    Some(vec![]),
+                    Some(vec![]),
+                    vec![row.to_string()],
+                    2,
+                )
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            let OrderEvent::Rejected { reason, .. } = &events[0].event else {
+                panic!("{events:?}")
+            };
+            assert!(matches!(
+                (status, reason),
+                ("CANCELLED", RejectReason::PostOnlyWouldCross(_))
+                    | (
+                        "REJECTED_LESS_THAN_MIN_NOTIONAL",
+                        RejectReason::BelowMinimumValue(_)
+                    )
+            ));
+            assert_eq!(recovery.episode.step, Some(Step::Position));
+            assert!(tracker.open_orders().is_empty());
+        }
+    }
+}
+
+#[test]
+fn reconnect_releases_a_lost_cancel_only_after_confirming_the_modify_child() {
+    let (mut tracker, cid) = tracker_with_unanswered_modify();
+    tracker.prepare_cancel(&cancel_req("o2"), 130).unwrap();
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+
+    // Neither a visible parent nor a disconnect resolves the child's cancel.
+    let parent = buy_resp("vid-1", &cid, "ACK");
+    let events = recovery
+        .reconcile(&mut tracker, Some(vec![parent]), Some(vec![]), vec![], 140)
+        .unwrap();
+    assert!(events.is_empty());
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    recovery.episode.lost().unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+
+    let child = buy_resp("vid-2", &cid, "ACK");
+    let events = recovery
+        .reconcile(&mut tracker, Some(vec![child]), Some(vec![]), vec![], 150)
+        .unwrap();
+    assert!(matches!(&events[..], [_, accepted] if matches!(
+        &accepted.event, OrderEvent::Accepted { internal_order_id, .. }
+            if internal_order_id.as_str() == "o2"
+    )));
+    recovery.episode.reply(Reply::Position(0)).unwrap();
+    let event = only_event(recovery.drain(&mut tracker, 160).unwrap());
+    assert!(matches!(event, OrderEvent::CancelRejected {
+        internal_order_id, reason: RejectReason::NotSent(_), ..
+    } if internal_order_id.as_str() == "o2"));
+
+    let wire = tracker.prepare_cancel(&cancel_req("o2"), 170).unwrap();
+    assert_eq!(wire["params"]["order_id"], "vid-2");
+    assert_eq!(wire["params"]["cancel_order_id_type"], "order_id");
+}
+
+#[test]
+fn reconnect_settles_a_pending_child_cancel_in_either_exchange_order() {
+    for modify_first in [true, false] {
+        let (mut tracker, cid) = tracker_with_unanswered_modify();
+        tracker.prepare_cancel(&cancel_req("o2"), 130).unwrap();
+        let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let report = |vid: &str, status: &str| {
+            json!({"order_response":{"order_id":vid,"client_order_id":cid,
+                "status":status,"quantity_remaining":1.0}})
+            .to_string()
+        };
+        let frames = if modify_first {
+            vec![report("vid-2", "MODIFIED"), report("vid-2", "CANCELLED")]
+        } else {
+            vec![
+                report("vid-1", "CANCELLED"),
+                report("vid-1", "CANNOT_MODIFY_NO_SUCH_ORDER"),
+            ]
+        };
+        let events = recovery
+            .reconcile(&mut tracker, Some(vec![]), Some(vec![]), frames, 140)
+            .unwrap();
+        assert!(
+            matches!(&events[0].event, OrderEvent::CancelAccepted { internal_order_id, .. }
+            if internal_order_id.as_str() == "o1")
+        );
+        if modify_first {
+            assert_eq!(events.len(), 3);
+            assert!(
+                matches!(&events[1].event, OrderEvent::Accepted { internal_order_id, .. }
+                if internal_order_id.as_str() == "o2")
+            );
+            assert!(
+                matches!(&events[2].event, OrderEvent::CancelAccepted { internal_order_id, .. }
+                if internal_order_id.as_str() == "o2")
+            );
+        } else {
+            assert_eq!(events.len(), 2);
+            assert!(
+                matches!(&events[1].event, OrderEvent::Rejected { internal_order_id,
+                reason: RejectReason::ReplacedOrderGone, .. } if internal_order_id.as_str() == "o2")
+            );
+        }
+        recovery.episode.reply(Reply::Position(0)).unwrap();
+        assert!(recovery.drain(&mut tracker, 150).unwrap().is_empty());
+        assert!(!tracker.has_open_orders());
+    }
+}
+
+#[test]
+fn cancellation_by_exchange_id_uses_the_binding_in_the_same_read() {
+    for active_first in [true, false] {
+        let (mut tracker, cid) = recovery_order();
+        let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+        recovery.episode.reply(Reply::Connected).unwrap();
+        let mut frames = vec![json!({"order_response":{"order_id":"V","status":"CANCELLED","quantity_remaining":2.0}}).to_string()];
+        let active = if active_first {
+            vec![order_resp(
+                "V", &cid, "ACK", "BUY", 200., 2., false, None, 100.,
+            )]
+        } else {
+            frames.push(
+                json!({"order_response":{"order_id":"V","client_order_id":cid,"status":"ACK"}})
+                    .to_string(),
+            );
+            vec![]
+        };
+        let events = recovery
+            .reconcile(&mut tracker, Some(active), Some(vec![]), frames, 2)
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+        assert!(matches!(events[1].event, OrderEvent::Expired { .. }));
+        assert!(!tracker.has_open_orders());
+        if active_first {
+            assert_eq!(recovery.episode.step, Some(Step::Read));
+        }
+    }
+}
+
+#[test]
+fn trades_bound_together_publish_in_execution_order_across_reads() {
+    let (mut tracker, cid) = recovery_order();
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let mut later = history_fill("BUY");
+    later.trade_id = "A".into();
+    later.timestamp = Some(102.);
+    let mut earlier = history_fill("BUY");
+    earlier.trade_id = "Z".into();
+    earlier.timestamp = Some(101.);
+    earlier.quantity = 1.5;
+    assert!(
+        recovery
+            .reconcile(&mut tracker, Some(vec![]), Some(vec![later]), vec![], 2)
+            .unwrap()
+            .is_empty()
+    );
+    let frame = json!({"order_response":{"order_id":"V","client_order_id":cid,"status":"FILLED"}});
+    let events = recovery
+        .reconcile(
+            &mut tracker,
+            Some(vec![]),
+            Some(vec![earlier]),
+            vec![frame.to_string()],
+            3,
+        )
+        .unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(
+        matches!(&events[1].event, OrderEvent::Filled { fill_id, left_book:false, .. } if fill_id == "Z")
+    );
+    assert!(
+        matches!(&events[2].event, OrderEvent::Filled { fill_id, left_book:true, .. } if fill_id == "A")
+    );
+    assert_eq!(tracker.position_lots(), 2000);
+}
+
+#[test]
+fn invalid_live_trades_cannot_consume_a_trade_id_or_move_inventory() {
+    let (mut tracker, cid) = recovery_order();
+    let mut fill = QfexFillResponse::from(&history_fill("SELL"));
+    fill.client_order_id = Some(cid);
+    assert!(tracker.on_fill(&fill, 2).is_err());
+    fill.side = "BUY".into();
+    fill.quantity = 2.5;
+    assert!(tracker.on_fill(&fill, 3).is_err());
+    assert_eq!(tracker.position_lots(), 0);
+    assert!(tracker.by_venue_id.is_empty());
+    fill.quantity = 0.5;
+    let events = tracker.on_fill(&fill, 4).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+    assert!(matches!(
+        events[1].event,
+        OrderEvent::Filled {
+            left_book: false,
+            ..
+        }
+    ));
+    assert_eq!(tracker.position_lots(), 500);
+}
+
+#[test]
+fn final_trade_first_keeps_earlier_executions_outstanding_through_reconnect() {
+    let (mut tracker, cid) = recovery_order();
+    let mut fill = QfexFillResponse::from(&history_fill("BUY"));
+    fill.client_order_id = Some(cid);
+    fill.remaining_quantity = Some(0.);
+    let events = tracker.on_fill(&fill, 2).unwrap();
+    assert!(matches!(
+        events[1].event,
+        OrderEvent::Filled {
+            left_book: false,
+            ..
+        }
+    ));
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    assert!(
+        recovery
+            .reconcile(
+                &mut tracker,
+                Some(vec![]),
+                Some(vec![history_fill("BUY")]),
+                vec![],
+                3
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(recovery.episode.step, Some(Step::Read));
+    let mut earlier = history_fill("BUY");
+    earlier.trade_id = "earlier".into();
+    earlier.quantity = 1.5;
+    let events = recovery
+        .reconcile(&mut tracker, Some(vec![]), Some(vec![earlier]), vec![], 4)
+        .unwrap();
+    assert!(matches!(
+        only_event(events),
+        OrderEvent::Filled {
+            left_book: true,
+            ..
+        }
+    ));
+    assert_eq!(tracker.position_lots(), 2000);
+    assert_eq!(recovery.episode.step, Some(Step::Position));
+}
+
+#[test]
+fn conflicting_modify_keeps_the_pending_cancel_target() {
+    let (mut tracker, cid) = tracker_with_unanswered_modify();
+    let mut row = buy_resp("vid-2", &cid, "MODIFIED");
+    row.side = Some("SELL".into());
+    assert!(tracker.on_order_response(&row, 140).is_err());
+    assert_eq!(tracker.open_orders()[0].1, None);
+    assert!(!tracker.by_venue_id.contains_key("vid-2"));
+    row.side = Some("BUY".into());
+    assert_eq!(tracker.on_order_response(&row, 150).unwrap().len(), 2);
+}
+
+#[test]
+fn expiration_during_cancel_has_the_same_outcome_live_and_after_disconnect() {
+    for disconnected in [false, true] {
+        let (mut tracker, cid) = recovery_order();
+        let mut row = order_resp("V", &cid, "ACK", "BUY", 200., 2., false, None, 100.);
+        tracker.on_order_response(&row, 2).unwrap();
+        tracker.prepare_cancel(&cancel_req("pending"), 3).unwrap();
+        let events = if disconnected {
+            let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+            recovery.episode.reply(Reply::Connected).unwrap();
+            let frame = json!({"order_response":{"order_id":"V","status":"EXPIRED","quantity_remaining":2.0}});
+            recovery
+                .reconcile(
+                    &mut tracker,
+                    Some(vec![]),
+                    Some(vec![]),
+                    vec![frame.to_string()],
+                    4,
+                )
+                .unwrap()
+        } else {
+            row.status = "EXPIRED".into();
+            tracker.on_order_response(&row, 4).unwrap()
+        };
+        assert!(matches!(only_event(events), OrderEvent::Expired { .. }));
+        assert!(!tracker.has_open_orders());
+    }
+}
+
+#[test]
+fn a_filled_report_with_quantity_remaining_keeps_the_order_open() {
+    for cancelled in [true, false] {
+        let (mut tracker, cid) = recovery_order();
+        let mut row = order_resp("V", &cid, "ACK", "BUY", 200., 2., false, None, 100.);
+        tracker.on_order_response(&row, 2).unwrap();
+        row.status = "FILLED".into();
+        row.quantity_remaining = Some(1.5);
+        assert!(tracker.on_order_response(&row, 3).unwrap().is_empty());
+        let fill = QfexFillResponse::from(&history_fill("BUY"));
+        assert!(matches!(
+            only_event(tracker.on_fill(&fill, 4).unwrap()),
+            OrderEvent::Filled {
+                left_book: false,
+                ..
+            }
+        ));
+        assert!(tracker.has_open_orders());
+        if cancelled {
+            tracker.prepare_cancel(&cancel_req("pending"), 5).unwrap();
+        }
+        row.status = "CANCELLED".into();
+        let event = only_event(tracker.on_order_response(&row, 6).unwrap());
+        assert!(match event {
+            OrderEvent::CancelAccepted { .. } => cancelled,
+            OrderEvent::Expired { .. } => !cancelled,
+            _ => false,
+        });
+        assert!(!tracker.has_open_orders());
+    }
+}
+
+#[test]
+fn a_filled_report_states_what_traded_not_the_order_size() {
+    let (mut tracker, cid) = recovery_order();
+    let mut row = order_resp("V", &cid, "ACK", "BUY", 200., 2., false, None, 100.);
+    tracker.on_order_response(&row, 2).unwrap();
+    row.status = "FILLED".into();
+    for (trade, quantity, left) in [("T1", 0.5, 1.5), ("T2", 1.5, 0.)] {
+        (row.quantity, row.quantity_remaining) = (Some(quantity), Some(left));
+        assert!(tracker.on_order_response(&row, 3).unwrap().is_empty());
+        let mut fill = QfexFillResponse::from(&history_fill("BUY"));
+        (fill.trade_id, fill.quantity) = (trade.into(), quantity);
+        fill.remaining_quantity = Some(left);
+        let event = only_event(tracker.on_fill(&fill, 4).unwrap());
+        assert!(matches!(event, OrderEvent::Filled { left_book, .. } if left_book == (left == 0.)));
+    }
+    assert!(!tracker.has_open_orders());
+    assert_eq!(tracker.position_lots(), 2_000);
+
+    for (quantity, left) in [(2.5, Some(0.)), (0.5, None)] {
+        (row.quantity, row.quantity_remaining) = (Some(quantity), left);
+        assert!(tracker.on_order_response(&row, 5).is_err());
+    }
+}
+
+#[test]
+fn recovery_reads_a_filled_report_that_states_what_traded() {
+    let (mut tracker, cid) = recovery_order();
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let mut active = order_resp("V", &cid, "ACK", "BUY", 200., 2., false, None, 100.);
+    active.quantity_remaining = Some(1.5);
+    let frame = json!({"order_response":{"order_id":"V","client_order_id":cid,"status":"FILLED","quantity":0.5,"quantity_remaining":1.5}});
+    let events = recovery
+        .reconcile(
+            &mut tracker,
+            Some(vec![active]),
+            Some(vec![history_fill("BUY")]),
+            vec![frame.to_string()],
+            2,
+        )
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(tracker.has_open_orders());
+}
+
+#[test]
+fn a_filled_report_with_nothing_remaining_closes_the_order() {
+    for left in [0., 1e-17] {
+        let (mut tracker, cid) = recovery_order();
+        let mut row = order_resp("V", &cid, "FILLED", "BUY", 200., 2., false, None, 100.);
+        row.quantity_remaining = Some(left);
+        tracker.on_order_response(&row, 2).unwrap();
+        assert!(!tracker.has_open_orders());
+    }
+}
+
+#[test]
+fn a_filled_report_with_an_unreadable_remainder_is_an_error() {
+    let (mut tracker, cid) = recovery_order();
+    let mut row = order_resp("V", &cid, "FILLED", "BUY", 200., 2., false, None, 100.);
+    row.quantity_remaining = Some(0.500_000_000_1);
+    assert!(tracker.on_order_response(&row, 2).is_err());
+    assert!(tracker.has_open_orders());
+}
+
+#[test]
+fn recovery_keeps_an_order_whose_filled_report_was_partial() {
+    let (mut tracker, cid) = recovery_order();
+    let mut recovery = Recovery::start(&tracker, RecoveryLimits::default()).unwrap();
+    recovery.episode.reply(Reply::Connected).unwrap();
+    let mut active = order_resp("V", &cid, "FILLED", "BUY", 200., 2., false, None, 100.);
+    active.quantity_remaining = Some(1.5);
+    let frame = json!({"order_response":{"order_id":"V","client_order_id":cid,"status":"FILLED","quantity":2.0,"quantity_remaining":1.5}});
+    let events = recovery
+        .reconcile(
+            &mut tracker,
+            Some(vec![active]),
+            Some(vec![history_fill("BUY")]),
+            vec![frame.to_string()],
+            2,
+        )
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(recovery.episode.step, Some(Step::Position));
+    assert!(tracker.has_open_orders());
 }

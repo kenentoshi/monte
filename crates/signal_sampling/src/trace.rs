@@ -190,6 +190,7 @@ impl HistoricalSignalTraceRun {
         let mut market_data =
             MarketDataEngine::from_signal_configs(&config.signals, instruments.clone(), registry)?;
         market_data.apply_feed_settings(&config.feed_settings);
+        market_data.check_book_reach()?;
         let replay = HistoricalReplayRun::new(
             HistoricalMarketDataReader::new(market_data_root)?
                 .with_feed_sources(feed_sources_from_settings(&config.feed_settings)),
@@ -632,6 +633,7 @@ pub(crate) fn packet_instruments(packet: &MarketDataPacket) -> Vec<String> {
 fn trace_source_exchange(exchange: &SourceExchange) -> String {
     match exchange {
         SourceExchange::AftermathPerps => "AFPERPS".to_owned(),
+        SourceExchange::Aster => "ASTER".to_owned(),
         SourceExchange::Atlas => "ATLAS".to_owned(),
         SourceExchange::Based => "BASED".to_owned(),
         SourceExchange::Binance => "BINANCE".to_owned(),
@@ -640,14 +642,19 @@ fn trace_source_exchange(exchange: &SourceExchange) -> String {
         SourceExchange::Cdc => "CDC".to_owned(),
         SourceExchange::Coinbase => "COINBASE".to_owned(),
         SourceExchange::Extended => "EXTENDED".to_owned(),
+        SourceExchange::EdgeX => "EDGEX".to_owned(),
         SourceExchange::Gate => "GATE".to_owned(),
         SourceExchange::Hyperliquid => "HYPERLIQUID".to_owned(),
-        SourceExchange::Kraken => "KRAKEN".to_owned(),
+        SourceExchange::Kraken | SourceExchange::KrakenFutures => "KRAKEN".to_owned(),
         SourceExchange::Kucoin => "KUCOIN".to_owned(),
+        SourceExchange::Ondo => "ONDO".to_owned(),
+        SourceExchange::Bullet => "BULLET".to_owned(),
+        SourceExchange::Gum => "GUM".to_owned(),
         SourceExchange::Kuru => "KURU1".to_owned(),
         SourceExchange::Kuru2 => "KURU2".to_owned(),
         SourceExchange::Lighter => "LIGHTER".to_owned(),
         SourceExchange::Okx => "OKX".to_owned(),
+        SourceExchange::Phoenix => "PHOENIX".to_owned(),
         SourceExchange::Polymarket => "POLYMARKET".to_owned(),
         SourceExchange::Qfex => "QFEX".to_owned(),
         SourceExchange::Kalshi => "KALSHI".to_owned(),

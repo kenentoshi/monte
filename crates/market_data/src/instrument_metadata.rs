@@ -27,7 +27,8 @@ struct MetadataFile {
 /// alike. Binance spot and USD-M, and Bybit spot and linear, state quantities
 /// in the base asset; their resolvers refuse every other kind of market
 /// (Binance COIN-M and delivery contracts, Bybit inverse and dated futures),
-/// whose sizes are contracts. Coinbase and Kraken record only spot products
+/// whose sizes are contracts. Kraken Futures accepts unit-size linear contracts.
+/// Coinbase and Kraken Spot record only spot products
 /// (Kraken's resolver refuses a pair whose `lot` is not `unit`), Lighter's
 /// resolver refuses a market whose size `multiplier` is not 1, and so does
 /// ATLAS's, HelloTrade's
@@ -38,14 +39,17 @@ struct MetadataFile {
 /// `10^base_decimals`).
 const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::aftermath_perps::definition::VENUE,
+    monte_venues::aster::VENUE,
     monte_venues::atlas::VENUE,
     monte_venues::hyperliquid::VENUE,
     monte_venues::based::VENUE,
     monte_venues::binance::VENUE,
     monte_venues::bitget::VENUE,
+    monte_venues::bullet::VENUE,
     monte_venues::bybit::VENUE,
     monte_venues::cdc::VENUE,
     monte_venues::coinbase::VENUE,
+    monte_venues::edgex::VENUE,
     monte_venues::extended::VENUE,
     monte_venues::kalshi::VENUE,
     monte_venues::kraken::VENUE,
@@ -57,6 +61,7 @@ const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::polymarket::VENUE,
     monte_venues::pendle::definition::VENUE,
     monte_venues::pendle_lob::VENUE,
+    monte_venues::phoenix::VENUE,
     monte_venues::univ3::definition::VENUE,
     monte_venues::univ4::definition::VENUE,
     monte_venues::slipstream::definition::VENUE,
@@ -64,9 +69,9 @@ const BASE_UNIT_VENUES: &[&str] = &[
     // No sizes: each side replays at `pyth::NOMINAL_QUANTITY` base units.
     monte_venues::pyth::VENUE,
     monte_venues::qfex::VENUE,
-    monte_venues::travix::VENUE,
-    // Ondo Perps state sizes in the base (shares, ounces, coins).
     monte_venues::ondo::VENUE,
+    monte_venues::gum::VENUE,
+    monte_venues::travix::VENUE,
 ];
 
 /// Venues where an instrument can size in contracts, and which of their

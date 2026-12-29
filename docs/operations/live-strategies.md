@@ -26,11 +26,12 @@ Related docs:
   - [Smoke Test](#smoke-test)
   - [Records](#records)
 - [Live Simulation Mode](#live-simulation-mode)
+  - [Moving Older Sim Config Files](#moving-older-sim-config-files)
 - [Live Mode](#live-mode)
   - [Strategy Directory](#strategy-directory)
   - [Secrets](#secrets)
   - [Check Before Trading](#check-before-trading)
-- [Startup Safety & Multi-Venue](#startup-safety-multi-venue)
+- [Startup Safety & Multi-Venue](#startup-safety--multi-venue)
   - [Orders Resting At Startup](#orders-resting-at-startup)
   - [Position At Startup](#position-at-startup)
   - [One Wallet Per Strategy](#one-wallet-per-strategy)
@@ -40,7 +41,7 @@ Related docs:
   - [Per-Feed Overrides And Custom Feeds](#per-feed-overrides-and-custom-feeds)
   - [Venues](#venues)
   - [Busy Polling And CPU Pinning](#busy-polling-and-cpu-pinning)
-- [Outputs & Logging](#outputs-logging)
+- [Outputs & Logging](#outputs--logging)
   - [Output Files](#output-files)
   - [Strategy Log File](#strategy-log-file)
 
@@ -84,7 +85,7 @@ Key guarantees:
 | --- | --- | --- |
 | Shadow | `--shadow-live` | Never sent. A local client acknowledges them. |
 | Live simulation | `--live-sim` | Never sent. Executed locally against the live NATS order book by `MultiInstrumentOrderBookExchangeSimulator` with queue modeling (order-book price-time priority), latencies, and venue fees. |
-| Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain, over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bitget's, Bybit's, or QFEX's websocket, or over Based's, Coinbase's, Extended's, Kalshi's, Lighter's, Polymarket's, or Travix's REST API. |
+| Live | `--live` | Signed and sent to the venue `runtime.json` names: on chain (Phoenix Eternal as Solana transactions), over ATLAS's, HelloTrade's, Hyperliquid's, Kraken's, OKX's, Binance's, Bitget's, Bybit's, or QFEX's websocket, or over Based's, Coinbase's, EdgeX's, Extended's, Kalshi's, Lighter's, Polymarket's, or Travix's REST API. |
 
 - All three live-stream modes share the runtime config, signal graph, actor
   logic, post-trade action records, and `VenueEventLoop::process_live_packet`
@@ -92,8 +93,8 @@ Key guarantees:
 - All start in `Stopped` unless `--initial-strategy-mode normal` is passed.
 - There is no per-venue flag: `--live` reads each venue's `type` from
   `runtime.json` (`Kuru2`, `Crystal`, `AftermathPerps`, `HelloTrade`, `Hyperliquid`,
-  `Kraken`, `Lighter`, `Atlas`, `Based`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`,
-  `Coinbase`, `Polymarket`, `Qfex`, or `Travix`). Retired KURU1 (`Kuru1` / `Kuru`) configs are refused.
+  `Kraken`, `Lighter`, `Atlas`, `Based`, `EdgeX`, `Extended`, `Okx`, `Binance`, `Bitget`, `Bybit`,
+  `Coinbase`, `Phoenix`, `Polymarket`, `Ondo`, `Qfex`, or `Travix`). Retired KURU1 (`Kuru1` / `Kuru`) configs are refused.
 
 ## Shadow Mode
 
@@ -178,27 +179,35 @@ target/release/monte_bot \
   --initial-strategy-mode normal
 ```
 
-Pass a JSON file with `--sim-config`. Every simulated instrument requires
-submit and cancel latencies. Set them globally with
-`default_submit_latency_to_md_ms` and `default_cancel_latency_to_md_ms` or
-per instrument under `simulators`. Per-instrument values override each
-default independently. Use `0` explicitly for zero latency.
+Pass a JSON file with `--sim-config`. Every simulated instrument needs three
+latencies, in milliseconds: `alo_submit_latency_ms` for ALO (Add Liquidity Only,
+`post_only: true`) submits, `non_alo_submit_latency_ms` for every other submit,
+and `cancel_latency_ms`. Set each for all instruments with the `default_` prefix,
+or for one instrument under `simulators`, which overrides that default. Use `0`
+explicitly for zero latency.
+
+Include any venue [speed bump](../concepts/execution-and-simulator-semantics.md#latency-parameters),
+as Monte adds none. `--live-sim` matches on receive time, so each latency runs
+from sending the request to receiving the market data that shows its effect. A
+modify uses the longer of the replacement's submit latency and the cancel latency.
 
 Fill delta defaults to `0 ms`, backlog recovery is disabled by default, and
 maker/taker fees default to each venue's rates in `bps` from `monte_venues::fees`.
 
+In this example, Lighter's non-ALO submits take 200 ms: the 60 ms default plus
+the 140 ms speed bump on a Premium account.
+
 ```json
 {
-  "default_submit_latency_to_md_ms": 60,
-  "default_cancel_latency_to_md_ms": 60,
-  "default_modify_latency_to_md_ms": 60,
+  "default_alo_submit_latency_ms": 60,
+  "default_non_alo_submit_latency_ms": 60,
+  "default_cancel_latency_ms": 60,
   "default_fill_delta_vs_md_ms": 20,
   "max_feed_age_seconds": 2.0,
   "simulators": [
     {
       "instrument": "LIGHTER.ETHUSDCP",
-      "submit_latency_to_md_ms": 60,
-      "cancel_latency_to_md_ms": 60,
+      "non_alo_submit_latency_ms": 200,
       "fill_delta_vs_md_ms": 20
     }
   ],
@@ -226,11 +235,30 @@ maker/taker fees default to each venue's rates in `bps` from `monte_venues::fees
   deadlines (>= 100 ms) preempt pending feed packets so they do not starve
   under busy feeds (without triggering feed-silence checks while packets are
   waiting).
-- **Known limits:** simulated orders never impact the real order book, on-chain
-  KURU2 gas is not metered in live-sim, and venue order size rules are not
-  queried from venue APIs (pass `size_steps` / `min_order_notionals` — minimum
-  order value in quote currency, `price × quantity` — in `--sim-config` to
-  enforce them).
+- **Known limits:** simulated orders never impact the real order book, so an
+  Actor valued with the book it quotes, such as a `Midpoint` without
+  `exclude_own_orders`, can look stable here and then chase its own quote live;
+  on-chain KURU2 gas is not metered in live-sim, and venue order size rules are
+  not queried from venue APIs (pass `size_steps` / `min_order_notionals` —
+  minimum order value in quote currency, `price × quantity` — in `--sim-config`
+  to enforce them).
+
+### Moving Older Sim Config Files
+
+`--sim-config` files that use a shared submit latency or a `*_latency_to_md_ms`
+name are refused. The `default_` form of each setting changes the same way:
+
+| Old setting | New setting |
+| --- | --- |
+| `submit_latency_ms` or `submit_latency_to_md_ms` | Both `alo_submit_latency_ms` and `non_alo_submit_latency_ms` |
+| `cancel_latency_to_md_ms` | `cancel_latency_ms` |
+
+A shared submit latency used to add Lighter's 140 ms Premium speed bump to
+non-ALO submits. Now include it yourself: a shared 60 ms becomes 60 ms for ALO
+and 200 ms for non-ALO on Lighter instruments, and 60 ms for both elsewhere.
+
+A `level_queue_model` written as a string is also refused; see
+[the new form](../concepts/execution-and-simulator-semantics.md#moving-older-configs).
 
 ## Live Mode
 
@@ -269,7 +297,8 @@ are uniform across venues:
 
 | Variable | Venues | Required | When unset |
 | --- | --- | --- | --- |
-| `STRATEGY_PRIVATE_KEY` | Kuru2, Crystal, Univ3, Univ4, Aftermath Perps, HelloTrade, Hyperliquid, Lighter, ATLAS, Extended, Kraken, Coinbase, Travix, Polymarket | Yes, or each venue's `private_key_env` (Aftermath Perps accepts Ed25519 or ML-DSA-65 `suiprivkey1...` / Base64 / 32-byte hex, plus optional `pq_private_key_env` for Hybrid multisig) | |
+| `STRATEGY_PRIVATE_KEY` | Kuru2, Crystal, Univ3, Univ4, Aftermath Perps, HelloTrade, Hyperliquid, Lighter, ATLAS, EdgeX, Extended, Kraken, Coinbase, Travix, Polymarket, Phoenix | Yes, or each venue's `private_key_env` (Phoenix takes a base58 or JSON-byte-array Solana key, or `keypair_path`; Aftermath Perps accepts Ed25519 or ML-DSA-65 `suiprivkey1...` / Base64 / 32-byte hex, plus optional `pq_private_key_env` for Hybrid multisig) | |
+| `EDGEX_API_KEY`, `EDGEX_API_SECRET`, `EDGEX_PASSPHRASE` | [EdgeX](../venues/order-entry/edgex.md) | Yes, names configurable | Also requires the trading private key |
 | `EXTENDED_API_KEY` | Extended | Yes, or `api_key_env` | |
 | `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE` | Polymarket | Yes, or `api_*_env` | |
 | `KRAKEN_API_KEY` | Kraken | Yes, or `api_key_env` | |
@@ -279,11 +308,12 @@ are uniform across venues:
 | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` | Bitget | Yes, or `api_*_env` | |
 | `BASED_API_KEY`, `BASED_API_SECRET` | Based | Yes, or `api_*_env` | |
 | `BYBIT_API_KEY`, `BYBIT_API_SECRET` | Bybit | Yes, or `api_*_env` | |
+| `ONDO_API_KEY`, `ONDO_API_SECRET` | [Ondo Perps](../venues/order-entry/ondo.md) | Yes, or `api_*_env` | Keep both prefixes |
 | `QFEX_API_KEY`, `QFEX_API_SECRET` | QFEX | Yes, or `api_*_env` | |
 | `KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY_PEM` | Kalshi | Yes, or `*_env` | Ed25519 or RSA PEM private key |
 | `RPC_URL` (or `<CHAIN>_RPC_URL`) | Kuru2, Crystal, Univ3, Univ4 | Yes (`https://` required; `RPC_URL` on Monad, or `ETHEREUM_RPC_URL` / `HYPEREVM_RPC_URL` / `BASE_RPC_URL` / `ARBITRUM_RPC_URL` / `ELYSIUM_RPC_URL` for non-Monad Univ3/Univ4) | |
 | `RECONCILE_RPC_URL` | Kuru2 | Yes (`https://`, independent host from `RPC_URL`; optional with `--disable-kuru2-reconcile`) | |
-| `MAX_FEE_PER_GAS_WEI` | Kuru2, Crystal, Univ3, Univ4 | No | `eth_gasPrice`, capped at 500 gwei |
+| `MAX_FEE_PER_GAS_WEI` | Kuru2, Crystal, Univ3, Univ4 | No | `eth_gasPrice` plus 25%, capped at 500 gwei |
 | `MAX_PRIORITY_FEE_PER_GAS_WEI` | Kuru2, Crystal, Univ3, Univ4 | No | 2 gwei (capped at `max_fee_per_gas`) |
 
 - On-chain strategies need `STRATEGY_PRIVATE_KEY` and an `https://` RPC URL
@@ -291,22 +321,25 @@ are uniform across venues:
   chain-specific `<CHAIN>_RPC_URL` variable) (Kuru2 also requires an
   independent `https://` `RECONCILE_RPC_URL`);
   HelloTrade, Hyperliquid, Lighter, and ATLAS strategies need only the key (on
-  Lighter, the API key's private key; on ATLAS, the instruction key's); Extended needs `EXTENDED_API_KEY` and
+  Lighter, the API key's private key; on ATLAS, the instruction key's); Phoenix
+  needs the Solana wallet key and `venue.rpc_url`; Extended needs `EXTENDED_API_KEY` and
   `STRATEGY_PRIVATE_KEY` (the Stark private key); Kraken needs `KRAKEN_API_KEY` and
   `STRATEGY_PRIVATE_KEY` (the base64 API secret); Coinbase needs
   `COINBASE_API_KEY_NAME` and `STRATEGY_PRIVATE_KEY` (the CDP private key);
   Polymarket needs `STRATEGY_PRIVATE_KEY` (Polygon EVM key) and
   `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`;
-  OKX, Based, Binance, Bitget, Bybit, QFEX, and Kalshi use their own API credential variables
+  OKX, Based, Binance, Bitget, Bybit, Ondo Perps, QFEX, and Kalshi use their own API credential variables
   instead of `STRATEGY_PRIVATE_KEY`.
 - **Monad gas fees** (`gas_limit * min(max_fee, base_fee + priority_fee)`):
   - Neither gas variable set: `max_fee` follows `eth_gasPrice` (refreshed every
-    second), capped at a 500 gwei default ceiling, and `priority_fee` defaults
-    to 2 gwei (never above `max_fee`).
-  - `MAX_FEE_PER_GAS_WEI` alone: `max_fee` follows `eth_gasPrice` up to the
-    configured cap, with the 2 gwei default priority fee (never above `max_fee`).
+    second) plus 25%, so a base fee that rises before the transaction lands
+    stays under it. It is capped at a 500 gwei default ceiling, and
+    `priority_fee` defaults to 2 gwei (never above `max_fee`).
+  - `MAX_FEE_PER_GAS_WEI` alone: `max_fee` follows `eth_gasPrice` plus 25% up to
+    the configured cap, with the 2 gwei default priority fee (never above
+    `max_fee`).
   - `MAX_PRIORITY_FEE_PER_GAS_WEI` alone: `max_fee` follows `eth_gasPrice`
-    between the configured tip and the 500 gwei default ceiling (startup
+    plus 25%, between the configured tip and the 500 gwei default ceiling (startup
     rejects a tip above 500 gwei unless `MAX_FEE_PER_GAS_WEI` is also set).
   - Both set: fixed fees (startup rejects priority fee above max fee).
 - Optional venue-specific tuning variables are listed in
@@ -325,6 +358,9 @@ are uniform across venues:
 
    Rejects unknown config keys by name (so a misspelt limit like
    `max_short_postion` fails here instead of trading without a short limit).
+   Warns when an Actor is valued with a book the strategy quotes, our own orders
+   included: see `exclude_own_orders` in
+   [`Midpoint`](../signals/midpoint.md#behavior-and-validity).
 
 2. **Venue pre-check** (loads secrets, opens [output files](#output-files),
    takes the wallet lock, and runs venue startup checks including resting-order
@@ -387,7 +423,7 @@ Startup **refuses to start** when it detects:
 
 **Graceful shutdown** cancels every open order. Venues with cancel-all support
 (`cancel_all` in `crates/core/src/venue_capabilities.rs`, currently HelloTrade,
-Lighter, Extended, Binance, Based, Bybit, and Polymarket) send one cancel-all per instrument so even untracked orders are
+Lighter, EdgeX, Extended, Binance, Based, Bybit, and Polymarket) send one cancel-all per instrument so even untracked orders are
 cleared, while still reporting each order individually.
 
 On **KURU2 through Relay**, graceful shutdown also runs a post-cancel sweep: it
@@ -416,9 +452,9 @@ balances, and you must pre-fund base tokens to be able to sell — so
 flat (zero-position) baseline, and any balance above or below it is your long
 or short position:
 
-- **Perps** (Aftermath Perps, HelloTrade, Hyperliquid perps, Lighter, ATLAS, Based perps, Extended perps, OKX perps,
+- **Perps** (Aftermath Perps, HelloTrade, Hyperliquid perps, Kraken perps, Lighter, ATLAS, Based perps, EdgeX, Extended perps, OKX perps,
   Binance perps, Bitget, Bybit linear, Travix): account position in the instrument.
-- **Spot & outcomes** (KURU2, Crystal, Kraken, Extended spot, OKX spot, Binance spot, Based spot, Bybit
+- **Spot & outcomes** (KURU2, Crystal, Kraken spot, Extended spot, OKX spot, Binance spot, Based spot, Bybit
   spot, Coinbase, Polymarket, Hyperliquid HIP-4 outcomes): account base balance minus `target_base_quantity` in `runtime.json`
   (the base balance held when flat):
   - Fills move base balance by exact fill size, so restarts preserve inventory;
@@ -433,7 +469,7 @@ or short position:
   position.
 
 The read uses the same venue queries as wallet balances (HelloTrade
-`account_summary`, Hyperliquid `clearinghouseState` / `spotClearinghouseState`, Kraken `Balance`, Lighter
+`account_summary`, Hyperliquid `clearinghouseState` / `spotClearinghouseState`, Kraken `Balance`, Kraken Futures `positions`, Lighter
 `account`, ATLAS `getBalances` and `getPositions`, Extended `balance` / `positions` / `spot/balances`, OKX `balance` /
 `positions`, Binance and Based `/api/v3/account` or `/fapi/v2/account`, Bitget
 `account/assets` and `position/current-position`, Bybit
@@ -501,7 +537,7 @@ In this example, KURU2 uses Relay so both venues can sign with
   account nonce and cannot share a key with each other. KURU2 via Relay signs
   intents on separate intent nonces, so it may share a key with one direct
   on-chain venue (but not another Relay venue). Aftermath Perps, HelloTrade, Hyperliquid,
-  Kraken, Lighter, ATLAS, Extended, Coinbase, Travix, and Polymarket never share keys. Validation checks `private_key_env`
+  Kraken, Lighter, ATLAS, EdgeX, Extended, Coinbase, Travix, and Polymarket never share keys. Validation checks `private_key_env`
   names (default `STRATEGY_PRIVATE_KEY`), and startup checks resolved keys
   before locking. Put all keys in the strategy's single `secrets.env`.
 - **One account per Bitget venue:** before any venue is built, startup reads
@@ -555,10 +591,12 @@ for the full field reference and JSON recipes).
 - **Put policy overrides in `strategy.json` `feed_settings`** (`seeding_mode`,
   `trades_lead_the_book`, `caps_book_depth`, alongside `max_book_depth_bps`)
   when you want identical Engine feed semantics across offline
-  `signal_sampling`, `strategy_simulation`, and live `monte_bot` runs.
+  `signal_sampling`, `strategy_simulation`, and live `monte_bot` runs. Put
+  `max_feed_silence_seconds` there too, so a simulation pulls quotes when the
+  live run would.
 - **Put live-only overrides in `runtime.json` `feed_overrides`** for NATS
-  routing (`channel`, `subject`), live timing (`stale_age_seconds`,
-  `max_feed_silence_seconds`), or live-specific policy adjustments (for example,
+  routing (`channel`, `subject`), live timing (`stale_age_seconds`), or live-specific adjustments (for example,
+  a longer `max_feed_silence_seconds` during a venue incident, or
   switching one live deployment to an external custom channel such as `.bbo`).
 - **Field-by-field precedence:** in `--live`, `--shadow-live`, and `--live-sim`,
   `runtime.json` `feed_overrides.<instrument>` overrides `strategy.json`
@@ -614,12 +652,13 @@ when no other `--subject` pattern overlaps.
   more keep the standard `2` s recovery threshold; tighter limits (such as
   `1.0` s) recover under half the limit (`0.5` s) so the feed does not flap
   between stale and fresh.
-- **Explicit and derived silence timeout:** set
+- **Explicit and derived silence timeout:** set the strategy's
+  `feed_settings.<instrument>.max_feed_silence_seconds`, or for this live run only
   `feed_overrides.<instrument>.max_feed_silence_seconds` (or the
-  backwards-compatible top-level `max_feed_silence_seconds` map — never both for
+  deprecated top-level `max_feed_silence_seconds` map — never both for
   the same instrument) whenever you want to decouple arriving-data staleness
   from quiet-market silence tolerance; explicit silence limits always take
-  precedence. When neither sets an instrument that overrides
+  precedence. When none sets an instrument that overrides
   `stale_age_seconds`, the silent-feed timeout derives from `stale_age_seconds`:
   `stale_age_seconds` on off-chain feeds and `60 s + stale_age_seconds` on
   on-chain feeds (matching the 1-minute on-chain book snapshot cadence).
@@ -711,7 +750,8 @@ Shadow and live runs write one set of files per run into `--output-dir`
 ```text
 <output dir>/<session_id>-post_trade.jsonl    action and fill records
 <output dir>/<session_id>-actions.csv         actions, as CSV
-<output dir>/<session_id>-responses.csv       acks, rejects, and fills, as CSV
+<output dir>/<session_id>-responses.csv       acks, rejects, and every other response but fills, as CSV
+<output dir>/<session_id>-fills.csv           fills, as CSV
 <output dir>/<session_id>-strategy_log.jsonl  durable strategy log (below)
 ```
 
@@ -719,10 +759,29 @@ Shadow and live runs write one set of files per run into `--output-dir`
   (`<strategy name>-<UTC start>-<pid>`, e.g.
   `kuru2_monusdc-20261123T153012Z-4242`), so restarts never overwrite prior
   runs and files sort chronologically.
+- **Fills** have the same columns as responses. The file is created with its
+  header at startup, so one with only a header means nothing has filled. Runs
+  from older builds have no fills file: their fills are `fill` rows in the
+  responses file.
+- **Totalling fills:** subtract the `fill_reversed` rows in the responses file,
+  which are trades the venue cancelled after reporting them. See
+  [Reversed fills](../core-workflow/post-trade-analysis.md#reversed-fills).
 - Dry runs write nothing.
 - Even under `UMask=0077`, the process adds group-read bits on output files (and
   group-traverse on the output dir) so operators in the service group can
   inspect runs without `sudo`.
+
+The action CSV identifies the packet that drove each live or shadow action,
+including cancels caused by a sequence gap or stale envelope. To match an
+action to an archived envelope, join on `trigger_exchange`, `trigger_instrument`,
+`trigger_channel`, `trigger_publisher_session_id` and `trigger_publisher_sequence`.
+Each channel has its own counter. The optional `trigger_source_sequence` comes
+from the exchange envelope. The top-level `instrument` is the instrument traded.
+
+One packet can drive several orders. Missing values are empty in CSV. JSONL
+groups the same fields under `market_data_trigger` without the `trigger_`
+prefix. Older records and actions without a triggering packet, such as
+timer-driven feed silence cancels, omit that object.
 
 ### Strategy Log File
 

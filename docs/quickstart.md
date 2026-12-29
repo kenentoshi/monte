@@ -59,7 +59,7 @@ fitted_nnls                6.46     ...
 | `PnL ($)` | Net profit or loss in quote currency (USDC), counting both realized cash from fills and the marked value of any remaining inventory. |
 | `Fills` | Number of order executions during the 15-minute window. |
 | `Pass Vol` | Passive (maker) volume in **base units** (MON) filled by resting limit orders on the book. |
-| `Aggr Vol` | Aggressive (taker) volume in **base units** (MON) filled by crossing the spread (`0` here because `Quoter` only posts passive orders). |
+| `Aggr Vol` | Aggressive (taker) volume in **base units** (MON) filled by crossing the spread. Not `0` here even though `Quoter` only posts limit orders: it does not set `post_only`, so a quote that is already marketable when it reaches the book after the simulated order latency fills immediately as a taker. With `post_only=True` the venue rejects such orders instead. |
 | `End Pos` | Ending inventory in **base units** (MON). Positive = long, negative = short, `0` = flat. |
 | `Submits` / `Cancels` | Total order placements and cancellations sent to the simulated exchange. |
 
@@ -118,7 +118,7 @@ from monte.signals import Midpoint, PriceForSize
 
 target_midpoint = Midpoint("KURU2.MONUSDC")
 coinbase_mid = Midpoint("COINBASE.MONUSD")
-coinbase_depth = PriceForSize("COINBASE.MONUSD", target_qty=25_000)
+coinbase_depth = PriceForSize("COINBASE.MONUSD", target_qty=25_000, max_depth_bps=200)
 ```
 
 Learn more: [Signals](concepts/signals.md) and [Signal Library](signals/README.md).
@@ -223,7 +223,7 @@ fit together:
 | `crates/` | Rust | Performance-critical engine: `market_data` (recorders & normalizers), `signals` (reactive Signal DAG), `simulator` (queue-accurate exchange sim), `runtime` (`monte_bot`), `venues` (live order entry). |
 | `examples/` | Python / Jupyter | Runnable end-to-end scripts (`local_quickstart.py`, `build_strategy.ipynb`). |
 | `scripts/` | Python / Shell | CLI entry points for deployment (`scripts/deployment/`), market stats, backfills, and research. |
-| `apps/` | TypeScript / Rust | `apps/live-viewer` (real-time order-book & strategy UI) and `apps/docs` (this docs site). |
+| `apps/docs/` | TypeScript | VitePress documentation site. |
 | `docker/` | Docker | Local LiveViewer + multi-venue recorder stack (`docker-compose.yml`). |
 | `control-repo-example/` | JSON / CSV | Template for your private production config repo. |
 

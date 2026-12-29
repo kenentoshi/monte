@@ -246,6 +246,10 @@ impl Book {
         hasher.finalize()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bids.is_empty() && self.asks.is_empty()
+    }
+
     /// Every level, best first, as the archive records a snapshot.
     pub(crate) fn image(&self) -> (Vec<Level>, Vec<Level>) {
         let level = |(price, (qty, _)): (&u64, &(u64, String))| Level {

@@ -106,6 +106,9 @@ impl SignalRunner {
             config.max_book_depth_bps,
             &config.feed_settings,
         ));
+        market_data
+            .check_book_reach()
+            .map_err(|error| SignalRunnerError::Usage(error.to_string()))?;
         market_data.record_stale_order_removals();
 
         let clock_config = EventLoopClockConfig::from_signal_configs(&config.signals)?;
@@ -142,6 +145,16 @@ impl SignalRunner {
                 retry_backoff_ns: 0,
             });
         }
+
+        // `evaluate_outputs` looks up only the outputs' notifications.
+        let mut filter = Some(
+            market_data
+                .signal_graph
+                .notification_filter(outputs.iter().map(|output| &output.signal_id)),
+        );
+        market_data
+            .signal_graph
+            .swap_notification_filter(&mut filter);
 
         let expected_subjects = if feed_instruments.is_empty() {
             BTreeMap::new()

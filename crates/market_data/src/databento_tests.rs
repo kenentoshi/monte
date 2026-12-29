@@ -443,7 +443,7 @@ fn a_live_nasdaq_basic_market_publishes_only_nasdaqs_prints() {
     };
     let trade = |publisher_id: i32, price: f64| DatabentoEvent {
         ts_event_ns: 1,
-        ts_recv_ns: 1,
+        ts_recv_ns: 2,
         ts_in_delta: None,
         publisher_id,
         instrument_id: 7,
@@ -475,12 +475,15 @@ fn a_live_nasdaq_basic_market_publishes_only_nasdaqs_prints() {
     // after 87.53 is an uptick, a buy. Had the TRF print at 90.085 counted
     // in between, it would be a downtick, a sell.
     let side_of = |updates: &[LiveMarketDataUpdate]| match updates {
-        [LiveMarketDataUpdate::Trade { side, .. }] => Some(*side),
+        [LiveMarketDataUpdate::Update(update)] => {
+            assert_eq!(update.header.venue_timestamp_ns, Some(1));
+            update.as_trade_update().map(|trade| trade.side)
+        }
         _ => None,
     };
     assert_eq!(
         side_of(&runtime.live_updates_for_event(&trade(81, 87.53))),
-        Some(Side::Buy.into())
+        Some(Side::Buy)
     );
     assert!(
         runtime
@@ -489,10 +492,50 @@ fn a_live_nasdaq_basic_market_publishes_only_nasdaqs_prints() {
     );
     assert_eq!(
         side_of(&runtime.live_updates_for_event(&trade(81, 87.535))),
-        Some(Side::Buy.into())
+        Some(Side::Buy)
     );
     runtime.writer.close().unwrap();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_record_late_for_its_window_goes_in_the_next_segment() {
+    with_symbols(
+        "databento_late_record",
+        &[json!({"raw_symbol": "SPY"})],
+        &[("SEGMENT_SECONDS", Some("60"))],
+        |root| {
+            let minute = 60_000_000_000;
+            let boundary = (now_timestamp_ns().unwrap() / minute + 2) * minute;
+            let config = Config::from_env().unwrap();
+            let mut app = App::new(config, parse_event_schema().unwrap(), None).unwrap();
+            let trade = |ts_recv_ns| DatabentoEvent {
+                ts_event_ns: ts_recv_ns,
+                ts_recv_ns,
+                ts_in_delta: None,
+                publisher_id: 95,
+                instrument_id: 7,
+                raw_symbol: "SPY".to_owned(),
+                source_sequence: None,
+                payload: DatabentoPayload::Trade {
+                    side: None,
+                    price: 500.0,
+                    size: 10.0,
+                },
+            };
+
+            app.append("SPY", trade(boundary - 2_000_000)).unwrap();
+            app.close_expired_writers(boundary).unwrap();
+            app.append("SPY", trade(boundary - 1_000_000)).unwrap();
+            app.append("SPY", trade(boundary + 1_000_000)).unwrap();
+            app.flush_live().unwrap();
+            app.close_writers().unwrap();
+
+            let files = segment_files(&root.join("market_data/db/equsm/events/SPY"));
+            let rows: Vec<usize> = files.iter().map(|f| segment_rows(f)).collect();
+            assert_eq!(rows, vec![1, 2], "{files:?}");
+        },
+    );
 }
 
 /// Nasdaq TotalView-ITCH (`XNAS.ITCH`) at `mbp-10` depth records up to 10
@@ -562,6 +605,7 @@ fn a_nasdaq_itch_mbp10_backfill_records_and_replays_depth() {
             let files = segment_files(&market_data.join("xnas/dbmbp10/events/SPY"));
             assert_eq!(files.len(), 1, "{files:?}");
             let definition: MarketDefinition = segment_definition(&files[0]);
+            crate::replay::check_databento_events(&files[0]);
             assert_eq!(definition.instrument, "XNAS.DBMBP10.SPY");
             assert_eq!(definition.dataset, "XNAS.ITCH");
             assert_eq!(segment_rows(&files[0]), 2);
@@ -690,6 +734,13 @@ fn a_nasdaq_itch_mbo_backfill_writes_snapshots_and_replays_order_by_order() {
                 2,
                 "initial snapshot at write_start + 1-minute snapshot at +65s"
             );
+
+            for path in &event_files {
+                crate::replay::check_databento_events(path);
+            }
+            for path in &snapshot_files {
+                crate::replay::check_databento_snapshots(path);
+            }
 
             // Replay into a Feed and verify the book state matches every step.
             let packets = replay_recent(&market_data, "XNAS.DBMBO.SPY").unwrap();

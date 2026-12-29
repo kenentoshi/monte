@@ -18,8 +18,8 @@ from monte.signal_sampling import (
     SignalSamplingSpec,
     TradeSampler,
 )
-from monte.signals import BookField, TradeAttrImpulse
-from tests.signal_sampling_fixture import assert_matches_fixture
+from tests.signal_sampling_fixture import assert_matches_fixture, trades_lead
+from tests.venue_sampling import book_level_fields, trade_fields
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -35,12 +35,8 @@ CASES = [
 
 def sample_any_book_update(output_path: Path, instrument, init_ts, start_ts, end_ts) -> None:
     signals = [
-        BookField(instrument, 'bid', 'price', 0),
-        BookField(instrument, 'bid', 'quantity', 0),
-        BookField(instrument, 'ask', 'quantity', 0),
-        BookField(instrument, 'ask', 'price', 0),
-        TradeAttrImpulse(instrument, 'signed_quantity'),
-        TradeAttrImpulse(instrument, 'price'),
+        *book_level_fields(instrument),
+        *trade_fields(instrument),
     ]
     spec = SignalSamplingSpec(
         signals=signals, output_signals=signals,
@@ -50,6 +46,7 @@ def sample_any_book_update(output_path: Path, instrument, init_ts, start_ts, end
             TradeSampler(instrument, intra_packet=True),
         ],
         init_ts=init_ts, start_ts=start_ts, end_ts=end_ts,
+        feed_settings=trades_lead(instrument),
         output_path=str(output_path), output_format='csv',
     )
     SignalSampling.run(spec, env={'MARKET_DATA_ROOT': FIXTURES / 'market_data'})

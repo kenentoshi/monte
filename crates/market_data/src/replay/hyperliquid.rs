@@ -1,3 +1,5 @@
+mod direct;
+
 use super::continuation::ReplayContinuation;
 use super::segments::Segments;
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
@@ -90,7 +92,8 @@ impl HyperliquidHistoricalSource {
         }
         segments.retain(&paths);
         for path in &paths {
-            read_events(segments.rows(path)?, start_ns, end_ns, events);
+            let rows = segments.rows_with(path, direct::compile, direct::decode)?;
+            read_events(rows, start_ns, end_ns, events);
         }
         Ok(())
     }
@@ -124,6 +127,7 @@ pub(crate) struct HyperliquidRawEvent {
 }
 
 /// The archived payload union, read by branch index in declaration order.
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) enum HyperliquidRawEventKind {
     L2Book {
@@ -608,6 +612,17 @@ impl HyperliquidBookState {
             Side::Buy => &mut self.bids,
             Side::Sell => &mut self.asks,
         };
+        // A quantity or order-count change at the best price leaves
+        // both sorted sides in place.
+        if level.size > 0.0
+            && let Some(best) = levels.first_mut()
+            && best.price == level.price
+        {
+            let before = best.size;
+            best.size = level.size;
+            best.num_orders = level.num_orders;
+            return before;
+        }
         let before = levels
             .iter()
             .find(|existing| existing.price == level.price)
@@ -662,6 +677,7 @@ impl HyperliquidBookState {
 }
 
 /// An archived record, as far as replay reads it.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArchivedRecord {
@@ -879,30 +895,28 @@ mod tests {
         assert_eq!(sizes(&book.asks), vec![7.0, 3.0]);
     }
 
-    /// Re-sending the resting top level changes nothing and reports no change.
     #[test]
-    fn bbo_repeating_the_top_level_reports_no_change() {
-        let mut book = HyperliquidBookState::default();
-        book.bids = vec![level(101.0, 1.0), level(100.0, 2.0)];
+    fn bbo_at_the_best_bid_reports_only_size_changes() {
+        for (size, changed) in [(1.0, false), (4.0, true)] {
+            let mut book = HyperliquidBookState::default();
+            book.bids = vec![level(101.0, 1.0), level(100.0, 2.0)];
 
-        let changed = book.apply_bbo_level(Side::Buy, Some(level(101.0, 1.0)));
+            let result = book.apply_bbo_level(Side::Buy, Some(level(101.0, size)));
 
-        assert!(!changed);
-        assert_eq!(prices(&book.bids), vec![101.0, 100.0]);
-        assert_eq!(sizes(&book.bids), vec![1.0, 2.0]);
+            assert_eq!(result, changed, "size={size}");
+            assert_eq!(prices(&book.bids), vec![101.0, 100.0]);
+            assert_eq!(sizes(&book.bids), vec![size, 2.0]);
+        }
     }
 
-    /// Resizing the resting top level reports a change and keeps its place.
     #[test]
-    fn bbo_resizing_the_top_level_reports_a_change() {
+    fn bbo_count_only_change_keeps_the_price_and_size() {
         let mut book = HyperliquidBookState::default();
-        book.bids = vec![level(101.0, 1.0), level(100.0, 2.0)];
-
-        let changed = book.apply_bbo_level(Side::Buy, Some(level(101.0, 4.0)));
-
-        assert!(changed);
-        assert_eq!(prices(&book.bids), vec![101.0, 100.0]);
-        assert_eq!(sizes(&book.bids), vec![4.0, 2.0]);
+        book.asks = vec![level(101.0, 2.0), level(102.0, 3.0)];
+        let mut top = book.asks[0];
+        top.num_orders = 7;
+        assert!(!book.apply_bbo_level(Side::Sell, Some(top)));
+        assert_eq!(book.asks, vec![top, level(102.0, 3.0)]);
     }
 
     /// A level sent with no size leaves the book rather than resting at zero.
@@ -1527,6 +1541,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("trades.avro");
         fs::write(&path, bytes).unwrap();
+        crate::replay::avro_layout::check_rows(&path, direct::compile, direct::decode);
         let records: Vec<ArchivedRecord> = crate::avro_decode::read_all(&path).unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(records.len(), 6);

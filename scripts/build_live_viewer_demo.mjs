@@ -3,8 +3,7 @@
  * Build the static interactive LiveViewer demo in `demo/live-viewer/`.
  *
  * Assembles `demo/live-viewer/index.html` directly from the production Rust
- * LiveViewer UI sources (`crates/live_viewer/src/ui/*` and
- * `apps/live-viewer/market-filters.*`) plus an in-browser EventSource/fetch
+ * LiveViewer UI sources (`crates/live_viewer/src/ui/*`) plus an in-browser EventSource/fetch
  * replay & strategy simulator shim, and generates `demo/live-viewer/data.json`
  * with 15 seconds of real market data across 6 representative instruments and
  * initial configs for 6 strategies trading them.
@@ -22,7 +21,6 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const UI_DIR = path.join(REPO_ROOT, "crates/live_viewer/src/ui");
-const SHARED_DIR = path.join(REPO_ROOT, "apps/live-viewer");
 const OUT_DIR = path.join(REPO_ROOT, "demo/live-viewer");
 
 const INSTRUMENTS = [
@@ -1477,13 +1475,11 @@ const DEMO_SHIM_JS = `
 function buildHtml() {
   const fontsCss = fs.readFileSync(path.join(UI_DIR, "fonts.css"), "utf8");
   const viewerCss = fs.readFileSync(path.join(UI_DIR, "viewer.css"), "utf8");
-  const marketFiltersCss = fs.readFileSync(path.join(SHARED_DIR, "market-filters.css"), "utf8");
   // Keep .read-only-tag hidden so interactive strategy controls are enabled.
   const bodyHtml = fs
     .readFileSync(path.join(UI_DIR, "body.html"), "utf8")
     .replace("<body>\n", `<body>\n${DEMO_BANNER_HTML}`);
 
-  const marketFiltersJs = fs.readFileSync(path.join(SHARED_DIR, "market-filters.js"), "utf8");
   const strategyChartJs = fs.readFileSync(path.join(UI_DIR, "strategy_chart.js"), "utf8");
   const strategyFiltersJs = fs.readFileSync(path.join(UI_DIR, "strategy_filters.js"), "utf8");
   const ladderMotionJs = fs.readFileSync(path.join(UI_DIR, "ladder_motion.js"), "utf8");
@@ -1505,15 +1501,12 @@ try {
 <style>
 ${fontsCss}
 ${viewerCss}
-${marketFiltersCss}
 ${DEMO_BANNER_CSS}
 </style>
 </head>
 ${bodyHtml}
 <script>
 ${DEMO_SHIM_JS}
-
-${marketFiltersJs}
 
 ${strategyChartJs}
 

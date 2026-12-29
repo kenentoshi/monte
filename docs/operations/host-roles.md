@@ -319,7 +319,7 @@ The usual path. The host replays with whatever its `target/release` holds.
            colo="fal",
        )
    )
-   client.sample_signals(spec, output_path="target/samples/fit.csv")
+   client.sample_signals(spec, output_path="target/samples/fit.csv")  # a directory for npy output
    ```
 
    The client SSHes in as the host config's `ssh_user` (or SSH's default user

@@ -724,6 +724,89 @@ fn validation_registry_includes_custom_signal_types() {
 }
 
 #[test]
+fn silent_feed_updates_can_request_one_cleanup_per_packet() {
+    struct Probe {
+        id: SignalId,
+        instrument: InstrumentId,
+        pending: bool,
+        calls: usize,
+    }
+
+    impl Signal for Probe {
+        fn id(&self) -> &SignalId {
+            &self.id
+        }
+        fn dependencies(&self) -> &[SignalId] {
+            &[]
+        }
+        fn book_update_subscriptions(&self) -> &[InstrumentId] {
+            std::slice::from_ref(&self.instrument)
+        }
+        fn after_packet_subscribed(&self) -> bool {
+            true
+        }
+        fn after_packet_only_when_updated(&self) -> bool {
+            true
+        }
+        fn needs_after_packet_cleanup(&self) -> bool {
+            self.pending
+        }
+        fn on_book_update(&mut self, _: &SignalContext, event: &FeedBookUpdate) -> SignalUpdate {
+            self.pending = event.is_synthetic;
+            SignalUpdate::none()
+        }
+        fn on_after_packet(&mut self, _: &SignalContext) -> SignalUpdate {
+            self.pending = false;
+            self.calls += 1;
+            SignalUpdate {
+                value_dirty: true,
+                validity_changed: false,
+            }
+        }
+        fn value(&self) -> SignalValue {
+            SignalValue::Number(self.calls as f64)
+        }
+        fn is_valid(&self) -> bool {
+            true
+        }
+    }
+
+    let mut registry = SignalRegistry::with_builtins();
+    registry.register("Probe", |config| {
+        Ok(Box::new(Probe {
+            id: required_id(config)?,
+            instrument: InstrumentId::from("EX.A"),
+            pending: false,
+            calls: 0,
+        }))
+    });
+    let configs = [signal_config("Probe:a", "Probe", vec![])];
+    let mut graph = SignalGraph::from_configs(&configs, &registry).unwrap();
+    let mut feed = Feed::new("EX.A");
+    graph.apply_feed_subscriptions(&mut feed);
+    // A second graph must resolve the same subscriptions by ID.
+    let mut other = SignalGraph::from_configs(&configs, &registry).unwrap();
+    for graph in [&mut graph, &mut other] {
+        let ordinary = FeedBookUpdate::new(&feed, BookUpdate::new(1, Side::Buy, 99.0, 0.0, 1.0));
+        assert!(graph.on_book_update(&ordinary).is_empty());
+        assert!(graph.on_after_packet().is_empty());
+        for ts in [2, 3] {
+            assert!(
+                graph
+                    .on_book_update(&FeedBookUpdate::synthetic(&feed, ts))
+                    .is_empty()
+            );
+        }
+        assert_eq!(graph.on_after_packet().len(), 1);
+        assert!(graph.on_after_packet().is_empty());
+        assert_eq!(
+            graph.signal_value(&SignalId::from("Probe:a")),
+            Some(SignalValue::Number(1.0))
+        );
+    }
+}
+
+#[test]
 fn after_packet_only_when_updated_runs_when_dirtied_by_dependency_propagation() {
     struct DepResetImpulse {
         id: SignalId,
@@ -862,3 +945,307 @@ fn feed_subscriptions_from_another_graph_fall_back_safely_by_signal_id() {
     );
 }
 
+#[test]
+fn notification_filter_keeps_dependency_updates_and_restores_full_output() {
+    let mut graph = sample_runtime();
+    let fair = SignalId::from("LinearCombination:fair");
+    let mut filter = Some(graph.notification_filter(std::iter::once(&fair)));
+    graph.swap_notification_filter(&mut filter);
+    let first = apply_book(&mut graph, "EX.A", 10.0, 12.0);
+    assert!(first.iter().all(|note| note.id == fair));
+    let second = apply_book(&mut graph, "EX.B", 100.0, 104.0);
+    assert!(second.iter().all(|note| note.id == fair));
+    assert_notification(&second, "LinearCombination:fair", true, true);
+    assert_eq!(graph.signal_value(&fair), Some(SignalValue::Number(56.5)));
+
+    let invalid = apply_book_from_levels(&mut graph, "EX.A", vec![(10.0, 1.0)], vec![]);
+    assert_notification(&invalid, "LinearCombination:fair", false, true);
+    assert!(invalid.iter().all(|note| note.id == fair));
+
+    graph.swap_notification_filter(&mut filter);
+    let restored = apply_book(&mut graph, "EX.A", 12.0, 14.0);
+    assert_notification(&restored, "Midpoint:a", true, true);
+    assert_notification(&restored, "LinearCombination:fair", true, true);
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn profiling_counts_distinct_called_packets_across_multiple_callbacks_in_one_packet() {
+    struct DepResetProbe {
+        id: SignalId,
+        deps: Vec<SignalId>,
+        value: f64,
+    }
+
+    impl Signal for DepResetProbe {
+        fn id(&self) -> &SignalId {
+            &self.id
+        }
+        fn dependencies(&self) -> &[SignalId] {
+            &self.deps
+        }
+        fn after_packet_subscribed(&self) -> bool {
+            true
+        }
+        fn after_packet_only_when_updated(&self) -> bool {
+            true
+        }
+        fn on_signal_update(&mut self, ctx: &SignalContext) -> SignalUpdate {
+            if let Some(SignalValue::Number(v)) = ctx.snapshot(&self.deps[0]).map(|s| &s.value) {
+                self.value = *v;
+                return SignalUpdate {
+                    value_dirty: true,
+                    validity_changed: false,
+                };
+            }
+            SignalUpdate::none()
+        }
+        fn on_after_packet(&mut self, _ctx: &SignalContext) -> SignalUpdate {
+            self.value = 0.0;
+            SignalUpdate {
+                value_dirty: true,
+                validity_changed: false,
+            }
+        }
+        fn value(&self) -> SignalValue {
+            SignalValue::Number(self.value)
+        }
+        fn is_valid(&self) -> bool {
+            true
+        }
+    }
+
+    let mut registry = SignalRegistry::with_builtins();
+    registry.register("DepResetProbe", |config| {
+        Ok(Box::new(DepResetProbe {
+            id: required_id(config)?,
+            deps: required_signal_id_array_param(config, "signals")?,
+            value: 0.0,
+        }))
+    });
+
+    let configs = vec![
+        signal_config(
+            "mid",
+            "Midpoint",
+            vec![("instrument", Value::String("EX.A".to_owned()))],
+        ),
+        signal_config(
+            "dep_probe",
+            "DepResetProbe",
+            vec![("signals", serde_json::json!(["mid"]))],
+        ),
+    ];
+    let mut graph = SignalGraph::from_configs(&configs, &registry).unwrap();
+    graph.set_profiling_enabled(true);
+
+    // Packet 1: two book updates + on_after_packet should count as 1 distinct packet.
+    apply_book(&mut graph, "EX.A", 99.0, 101.0);
+    apply_book(&mut graph, "EX.A", 100.0, 102.0);
+    let _ = graph.on_after_packet();
+
+    let mid_id = SignalId::from("mid");
+    let dep_id = SignalId::from("dep_probe");
+    let mid_prof = &graph.profile().signals[&mid_id];
+    let dep_prof = &graph.profile().signals[&dep_id];
+    assert_eq!(mid_prof.feed_callbacks.count, 2);
+    assert_eq!(mid_prof.called_packets, 1);
+    assert_eq!(dep_prof.signal_updates.count, 2);
+    assert_eq!(dep_prof.after_packet_callbacks.count, 1);
+    assert_eq!(dep_prof.called_packets, 1);
+
+    // Empty packet (early-return on_after_packet) advances packet boundary without calling signals.
+    let _ = graph.on_after_packet();
+    assert_eq!(graph.profile().signals[&mid_id].called_packets, 1);
+    assert_eq!(graph.profile().signals[&dep_id].called_packets, 1);
+
+    // Packet 3: new book update + on_after_packet increments called_packets to 2.
+    apply_book(&mut graph, "EX.A", 101.0, 103.0);
+    let _ = graph.on_after_packet();
+    assert_eq!(graph.profile().signals[&mid_id].feed_callbacks.count, 3);
+    assert_eq!(graph.profile().signals[&mid_id].called_packets, 2);
+    assert_eq!(graph.profile().signals[&dep_id].called_packets, 2);
+}
+
+#[cfg(feature = "profiling")]
+struct TimeClockProbe {
+    id: SignalId,
+    interval_ns: u64,
+    ticks: f64,
+}
+
+#[cfg(feature = "profiling")]
+impl Signal for TimeClockProbe {
+    fn id(&self) -> &SignalId {
+        &self.id
+    }
+    fn dependencies(&self) -> &[SignalId] {
+        &[]
+    }
+    fn time_clock_interval_ns(&self) -> Option<u64> {
+        Some(self.interval_ns)
+    }
+    fn on_time_clock(&mut self, _ctx: &SignalContext) -> SignalUpdate {
+        self.ticks += 1.0;
+        SignalUpdate {
+            value_dirty: true,
+            validity_changed: false,
+        }
+    }
+    fn value(&self) -> SignalValue {
+        SignalValue::Number(self.ticks)
+    }
+    fn is_valid(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "profiling")]
+fn time_clock_probe_registry() -> SignalRegistry {
+    let mut registry = SignalRegistry::with_builtins();
+    registry.register("TimeClockProbe", |config| {
+        Ok(Box::new(TimeClockProbe {
+            id: required_id(config)?,
+            interval_ns: 1_000_000_000,
+            ticks: 0.0,
+        }))
+    });
+    registry
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn profiling_records_time_clock_callbacks_without_inflating_called_packets() {
+    let configs = vec![signal_config("clock_probe", "TimeClockProbe", vec![])];
+    let mut graph = SignalGraph::from_configs(&configs, &time_clock_probe_registry()).unwrap();
+    graph.set_profiling_enabled(true);
+
+    // Non-matching interval must not record a callback.
+    let _ = graph.on_time_clock(1_000_000_000, &[500_000_000]);
+    assert_eq!(graph.profile().time_clock_callbacks.count, 0);
+    assert!(!graph.profile().signals.contains_key(&SignalId::from("clock_probe")));
+
+    // Matching interval records time_clock_callbacks without incrementing called_packets.
+    let _ = graph.on_time_clock(2_000_000_000, &[1_000_000_000]);
+    let _ = graph.on_time_clock(3_000_000_000, &[1_000_000_000]);
+    let prof = &graph.profile().signals[&SignalId::from("clock_probe")];
+    assert_eq!(graph.profile().time_clock_callbacks.count, 2);
+    assert_eq!(prof.time_clock_callbacks.count, 2);
+    assert_eq!(prof.called_packets, 0);
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn profiling_counts_candles_but_not_clock_ticks_for_a_clock_dependent() {
+    const INTERVAL_NS: u64 = 1_000_000_000;
+    let configs = vec![
+        signal_config("clock_probe", "TimeClockProbe", vec![]),
+        signal_config(
+            "mid",
+            "Midpoint",
+            vec![("instrument", Value::String("EX.A".to_owned()))],
+        ),
+        signal_config(
+            "sum",
+            "LinearCombination",
+            vec![
+                ("signals", serde_json::json!(["clock_probe", "mid"])),
+                ("weights", serde_json::json!([1, 1])),
+            ],
+        ),
+    ];
+    let new_graph = || {
+        let mut graph =
+            SignalGraph::from_configs(&configs, &time_clock_probe_registry()).unwrap();
+        graph.set_profiling_enabled(true);
+        graph
+    };
+    let sum = SignalId::from("sum");
+
+    // Clock ticks update the dependent without counting as packets.
+    let mut graph = new_graph();
+    for tick in 1..=3 {
+        let _ = graph.on_time_clock(tick * INTERVAL_NS, &[INTERVAL_NS]);
+        let _ = graph.on_time_clock_cleanup();
+        let _ = graph.on_after_packet();
+    }
+    assert_eq!(graph.profile().signals[&sum].signal_updates.count, 3);
+    assert_eq!(graph.profile().signals[&sum].called_packets, 0);
+
+    // A packet after a tick counts again.
+    apply_book(&mut graph, "EX.A", 99.0, 101.0);
+    let _ = graph.on_after_packet();
+    assert_eq!(graph.profile().signals[&sum].called_packets, 1);
+
+    // A candle and its clock pulse are one packet.
+    let mut graph = new_graph();
+    let instrument = monte_core::InstrumentId::from("EX.A");
+    for bar in 0..3 {
+        let candle = monte_core::Candle {
+            start_ns: bar * INTERVAL_NS,
+            open: 100.0,
+            high: 100.0,
+            low: 100.0,
+            close: 100.0,
+            volume: 1.0,
+        };
+        let _ = graph.on_candle(&instrument, &candle);
+        let _ = graph.on_time_clock((bar + 1) * INTERVAL_NS, &[INTERVAL_NS]);
+        let _ = graph.on_after_candle();
+    }
+    assert_eq!(graph.profile().signals[&sum].signal_updates.count, 3);
+    assert_eq!(graph.profile().signals[&sum].called_packets, 3);
+}
+
+#[test]
+fn signals_declare_the_type_they_publish_and_pass_through_inputs_types() {
+    let string = |value: &str| Value::String(value.to_owned());
+    let attr = |id: &str, signal_type: &str, attr: &str| {
+        signal_config(
+            id,
+            signal_type,
+            vec![("instrument", string("EX.A")), ("attr", string(attr))],
+        )
+    };
+    let copy = |id: &str, input: &str| {
+        signal_config(id, "PreviousPacket", vec![("input_signal", string(input))])
+    };
+    let graph = SignalGraph::from_configs(
+        &[
+            signal_config("Constant:one", "Constant", vec![("value", Value::from(1.0))]),
+            signal_config("Now:n", "Now", vec![]),
+            attr("BlockchainAttr:block", "BlockchainAttr", "BlockNumber"),
+            attr("BlockchainAttr:hash", "BlockchainAttr", "TransactionHash"),
+            attr("AggressorTradeImpulse:count", "AggressorTradeImpulse", "count"),
+            attr("AggressorTradeImpulse:key", "AggressorTradeImpulse", "aggressor_key"),
+            copy("PreviousPacket:number", "Constant:one"),
+            copy("PreviousPacket:a", "Hold:hash"),
+            signal_config(
+                "Hold:hash",
+                "Hold",
+                vec![
+                    ("input_signal", string("BlockchainAttr:hash")),
+                    ("update_signal", string("Constant:one")),
+                ],
+            ),
+            copy("PreviousPacket:now", "Now:n"),
+        ],
+        &SignalRegistry::with_builtins(),
+    )
+    .unwrap();
+    for (id, expected) in [
+        ("Constant:one", ValueType::Number),
+        ("Now:n", ValueType::Integer),
+        ("BlockchainAttr:block", ValueType::Integer),
+        ("BlockchainAttr:hash", ValueType::Text),
+        ("AggressorTradeImpulse:count", ValueType::Number),
+        ("AggressorTradeImpulse:key", ValueType::Text),
+        ("PreviousPacket:number", ValueType::Number),
+        ("PreviousPacket:a", ValueType::Text),
+        ("Hold:hash", ValueType::Text),
+        ("PreviousPacket:now", ValueType::Integer),
+    ] {
+        let index = graph.signal_index(&SignalId::from(id)).unwrap();
+        assert_eq!(graph.signal_value_type_by_index(index), Some(expected), "{id}");
+    }
+}

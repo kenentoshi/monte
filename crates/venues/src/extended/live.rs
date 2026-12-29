@@ -6,17 +6,19 @@
 //! fills, fees, and cancellations arrive over Extended's private WebSocket
 //! (`GET /stream.extended.exchange/v1/account`).
 
-use super::orders::{OrderTracker, WsOrder, WsTrade};
+use super::account::{AccountUpdate, RecoveryUpdates, Snapshot};
+use super::orders::{OrderTracker, recovery::Recovery};
+use crate::recovery::{Reply, Step};
 use super::signing::{OrderSettlementInput, StarkSigner, parse_felt_hex, sign_order};
 use super::units::MarketUnits;
 use super::{MarketKind, USER_AGENT, instrument_id_for_market};
 use crate::live_session::{
-    SessionEnd, connect_request, disconnected, drain_commands_during_recovery, fatal,
-    reject_command_during_recovery, spawn_session_with,
+    Interrupt, SessionEnd, connect_request, disconnected, drain_commands_during_recovery, fatal,
+    retry_until_or_shutdown, spawn_session_with, wait_poll_commands,
 };
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
-    COMMAND_CAPACITY, Stamp, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue,
+    COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue,
     now_timestamp_ns,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -24,12 +26,10 @@ use monte_core::{InstrumentId, Side, TimeInForce};
 use monte_execution::{
     ExecutionError, OrderEvent, RejectReason, ReplaceOrderRequest, SubmitOrderRequest,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
-use tokio::time::{Instant, interval, sleep, timeout};
+use tokio::time::{Instant, interval, timeout};
 use tokio_tungstenite::tungstenite::{
     Message,
     client::IntoClientRequest,
@@ -162,6 +162,13 @@ async fn connect_account_ws(
 pub fn connect_extended_live_venue(
     config: ExtendedLiveConfig,
 ) -> Result<(WorkerVenue, ExtendedStartupInfo), ExecutionError> {
+    connect_with_reconnect_limit(config, RECONNECT_LIMIT)
+}
+
+pub(super) fn connect_with_reconnect_limit(
+    config: ExtendedLiveConfig,
+    reconnect_limit: Duration,
+) -> Result<(WorkerVenue, ExtendedStartupInfo), ExecutionError> {
     let (tx, rx) = mpsc::channel::<WorkerCommand>(COMMAND_CAPACITY);
     spawn_session_with(
         "Extended",
@@ -248,7 +255,7 @@ pub fn connect_extended_live_venue(
 
             // 6. Seed seen_trade_ids from prior account trades so reconnect recovery
             //    never mistakes historical trades for unknown live fills.
-            let mut tracker = OrderTracker::new(market_info.name);
+            let mut tracker = OrderTracker::new(market_info.name, units.size_step);
             let prior_trades = rt.block_on(rest.fetch_trades(&config.market_name))?;
             tracker.seed_seen_trades(&prior_trades);
 
@@ -262,8 +269,8 @@ pub fn connect_extended_live_venue(
             // 8. Connect private account WebSocket before accepting any orders.
             let ws = rt.block_on(connect_account_ws(config.ws_url(), &config.api_key))?;
 
-            // 9. Best-effort arm dead man's switch.
-            let _ = rt.block_on(rest.set_deadmanswitch(DMS_COUNTDOWN_SECS));
+            // 9. Require a working dead-man switch before accepting orders.
+            rt.block_on(rest.set_deadmanswitch(DMS_COUNTDOWN_SECS))?;
 
             let info = ExtendedStartupInfo {
                 units: units.clone(),
@@ -288,11 +295,12 @@ pub fn connect_extended_live_venue(
                 max_fee_rate,
                 starting_position,
                 tracker,
+                pending_submit: None,
                 next_nonce: initial_nonce(),
                 untimed: UntimedRequests::default(),
             };
 
-            Ok((info, run_worker(state, ws, rx, output)))
+            Ok((info, run_worker(state, ws, rx, output, reconnect_limit)))
         },
     )
 }
@@ -319,6 +327,7 @@ struct SessionState {
     max_fee_rate: String,
     starting_position: f64,
     tracker: OrderTracker,
+    pending_submit: Option<String>,
     next_nonce: u64,
     untimed: UntimedRequests,
 }
@@ -381,7 +390,11 @@ impl SessionState {
             }
             WorkerCommand::CancelAll(reqs) => {
                 let ids: Vec<_> = reqs.iter().map(|r| r.internal_order_id.clone()).collect();
-                self.tracker.mark_all_cancel_requested();
+                // A mass cancel can also close a parent whose replace just
+                // failed. Only the requested orders expect CancelAccepted.
+                for id in &ids {
+                    self.tracker.mark_cancel_requested(id);
+                }
                 let send_start = now_timestamp_ns();
                 let res = self
                     .rest
@@ -424,10 +437,23 @@ impl SessionState {
         output: &WorkerOutput,
     ) -> Option<SessionEnd> {
         let parent_id = req.cancel.internal_order_id.clone();
-        let (child_ext, parent_ext) = self.tracker.register_replace(&req);
+        let (child_ext, parent_ext) = match self.tracker.register_replace(&req) {
+            Ok(ids) => ids,
+            Err(reason) => {
+                self.untimed.not_sent(output, &req.submit.internal_order_id);
+                return self.emit_submit_reject(
+                    req.submit.internal_order_id,
+                    reason,
+                    Some(&parent_id),
+                    output,
+                );
+            }
+        };
         let Some(parent_ext) = parent_ext else {
             let child_id = req.submit.internal_order_id.clone();
-            self.tracker.mark_terminal(&child_id);
+            if let Err(err) = self.tracker.mark_rejected(&child_id) {
+                return Some(fatal(err));
+            }
             self.untimed.not_sent(output, &child_id);
             let ts = now_timestamp_ns();
             output.emit(OrderEvent::Rejected {
@@ -452,9 +478,11 @@ impl SessionState {
         reason: RejectReason,
         replace_parent: Option<&monte_core::InternalOrderId>,
         output: &WorkerOutput,
-    ) {
+    ) -> Option<SessionEnd> {
         let ts = now_timestamp_ns();
-        self.tracker.mark_terminal(&id);
+        if let Err(err) = self.tracker.mark_rejected(&id) {
+            return Some(fatal(err));
+        }
         if let Some(parent_id) = replace_parent
             && !matches!(reason, RejectReason::ReplacedOrderGone)
         {
@@ -472,6 +500,7 @@ impl SessionState {
             reason,
             transaction_hash: None,
         });
+        None
     }
 
     async fn handle_submit(
@@ -483,7 +512,13 @@ impl SessionState {
         let is_replace = replace_info.is_some();
         let (parent_id, cancel_ext_id, ext_id) = match replace_info {
             Some((pid, pext, cext)) => (Some(pid), Some(pext), cext),
-            None => (None, None, self.tracker.register_submit(&req)),
+            None => match self.tracker.register_submit(&req) {
+                Ok(id) => (None, None, id),
+                Err(reason) => {
+                    self.untimed.not_sent(output, &req.internal_order_id);
+                    return self.emit_submit_reject(req.internal_order_id, reason, None, output);
+                }
+            },
         };
         let id = req.internal_order_id.clone();
 
@@ -491,16 +526,14 @@ impl SessionState {
             Ok(p) => p,
             Err(reason) => {
                 self.untimed.not_sent(output, &id);
-                self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
-                return None;
+                return self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
             }
         };
         let qty_str = match self.units.format_qty(req.quantity, req.price) {
             Ok(q) => q,
             Err(reason) => {
                 self.untimed.not_sent(output, &id);
-                self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
-                return None;
+                return self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
             }
         };
 
@@ -535,13 +568,12 @@ impl SessionState {
             Ok(s) => s,
             Err(err) => {
                 self.untimed.not_sent(output, &id);
-                self.emit_submit_reject(
+                return self.emit_submit_reject(
                     id,
                     RejectReason::InvalidOrder(format!("Extended signing failed: {err}")),
                     parent_id.as_ref(),
                     output,
                 );
-                return None;
             }
         };
 
@@ -577,199 +609,267 @@ impl SessionState {
         let send_done = res.is_ok().then(now_timestamp_ns);
         self.untimed.sent(output, [&id], send_start, send_done);
 
-        match res {
+        let reason = match res {
+            Ok((status, text))
+                if status >= 500
+                    || (status != 429 && serde_json::from_str::<ApiEnvelope<Value>>(&text).is_err()) =>
+            {
+                format!("Extended submit HTTP {status}: outcome unknown")
+            }
             Ok((status, text)) => {
                 if let Some(reason) = parse_rest_reject(status, &text, is_replace, false) {
-                    self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
-                    return None;
+                    return self.emit_submit_reject(id, reason, parent_id.as_ref(), output);
                 }
                 if let Ok(env) = serde_json::from_str::<ApiEnvelope<PlaceOrderData>>(&text)
                     && let Some(data) = env.data
                 {
                     self.tracker.record_venue_id(&id, data.id);
+                    return None;
                 }
-                None
+                "Extended submit missing order ID".to_owned()
             }
-            Err(err) => {
-                // Ambiguous transport error: order may have reached Extended. Leave it
-                // non-terminal and reconcile via REST instead of falsely marking NotSent.
-                Some(disconnected(format!(
-                    "Extended order submit transport error (outcome unknown): {err}"
-                )))
-            }
-        }
+            Err(err) => format!("Extended order submit transport error (outcome unknown): {err}"),
+        };
+        self.pending_submit = Some(ext_id);
+        Some(disconnected(reason))
     }
 
     fn handle_ws_text(&mut self, text: &str, output: &WorkerOutput) -> Result<(), ExecutionError> {
-        let env: RawAccountWsEnvelope = serde_json::from_str(text).map_err(|err| {
-            ExecutionError::new(format!("malformed Extended account WS JSON: {err}: {text}"))
-        })?;
-        let now = now_timestamp_ns();
-        match env.msg_type.as_str() {
-            "ORDER" => {
-                let data: AccountWsData = serde_json::from_value(env.data).map_err(|err| {
-                    ExecutionError::new(format!(
-                        "malformed Extended account WS ORDER payload: {err}"
-                    ))
-                })?;
-                if let Some(orders) = data.orders {
-                    for o in &orders {
-                        let events = self.tracker.on_order_update(o, now)?;
-                        if !events.is_empty() {
-                            output.emit_all(events);
-                        }
-                    }
-                }
-            }
-            "TRADE" => {
-                let data: AccountWsData = serde_json::from_value(env.data).map_err(|err| {
-                    ExecutionError::new(format!(
-                        "malformed Extended account WS TRADE payload: {err}"
-                    ))
-                })?;
-                if let Some(trades) = data.trades {
-                    for t in &trades {
-                        let events = self.tracker.on_trade_update(t, now)?;
-                        if !events.is_empty() {
-                            output.emit_all(events);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(())
+        AccountUpdate::parse(text)?.apply(&mut self.tracker, output)
     }
 
-    async fn settle_after_reconnect(&mut self, output: &WorkerOutput) -> Result<(), ExecutionError> {
-        let now = now_timestamp_ns();
-        // 1. Fetch open orders and order history FIRST so by_venue_id is indexed
-        //    before replaying trades (in case a REST trade omits externalOrderId).
-        let open = self
-            .rest
-            .fetch_open_orders(Some(&self.config.market_name))
-            .await
-            .map_err(ExecutionError::new)?;
-        let history = self
-            .rest
-            .fetch_order_history(&self.config.market_name)
-            .await
-            .map_err(ExecutionError::new)?;
-        self.tracker.index_venue_ids(&open);
-        self.tracker.index_venue_ids(&history);
-
-        // 2. Replay any missed trades for our market (oldest first).
-        let mut trades = self
-            .rest
-            .fetch_trades(&self.config.market_name)
-            .await
-            .map_err(ExecutionError::new)?;
-        trades.sort_by_key(|t| t.id);
-        for t in &trades {
-            let events = self.tracker.on_trade_update(t, now)?;
-            if !events.is_empty() {
-                output.emit_all(events);
-            }
+    async fn recover(
+        &mut self,
+        original: crate::live_session::Socket,
+        rx: &mut mpsc::Receiver<WorkerCommand>,
+        output: &WorkerOutput,
+        reason: &str,
+        deadline: Instant,
+    ) -> Result<crate::live_session::Socket, Interrupt> {
+        let mut updates = RecoveryUpdates::default();
+        updates
+            .drain_original(original)
+            .map_err(Interrupt::Failed)?;
+        let rest = self.rest.clone();
+        // An uncertain placement can land after the original countdown.
+        let mut refresh = self
+            .pending_submit
+            .as_ref()
+            .map(|_| interval(DMS_REFRESH_INTERVAL));
+        if let Some(timer) = &mut refresh {
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         }
-
-        // 3. Apply open orders and order history to settle every tracked live order.
-        let open_ext_ids: HashSet<String> = open.iter().map(|o| o.external_id.clone()).collect();
-        for o in &open {
-            let events = self.tracker.on_order_update(o, now)?;
-            if !events.is_empty() {
-                output.emit_all(events);
+        let mut recovery = Recovery::start(
+            &self.tracker, self.starting_position + self.tracker.filled_net_qty, deadline,
+        ).map_err(Interrupt::Failed)?;
+        let mut socket = None;
+        while let Some(step) = recovery.episode.step {
+            if step == Step::Connect {
+                socket = with_switch_refresh(&rest, &mut refresh, None, async {
+                    retry_until_or_shutdown(
+                        deadline,
+                        "Extended account WS reconnect",
+                        rx,
+                        output,
+                        "Extended",
+                        || connect_account_ws(self.config.ws_url(), &self.config.api_key),
+                    )
+                    .await
+                    .ok_or(Interrupt::Shutdown)?
+                    .map_err(|err| Interrupt::Lost(format!("Extended reconnect after {reason}: {err}")))
+                }).await?;
+                recovery.reply(Reply::Connected, &mut self.tracker, output).map_err(Interrupt::Failed)?;
+                continue;
             }
-        }
-        for o in &history {
-            let events = self.tracker.on_order_update(o, now)?;
-            if !events.is_empty() {
-                output.emit_all(events);
-            }
-        }
 
-        // Settle every tracked live order against the live open-orders snapshot.
-        for id in self.tracker.live_order_ids() {
-            let still_open = self
-                .tracker
-                .external_id_for(&id)
-                .is_some_and(|ext| open_ext_ids.contains(ext));
-            let was_cancel_requested = self.tracker.is_cancel_requested(&id);
-            if still_open {
-                if was_cancel_requested {
-                    // The cancel/replace did not take effect before reconnect; return the order
-                    // to Resting so OrderManager does not stay stuck in PendingCancel.
-                    self.tracker.revert_cancel_requested(&id);
-                    output.emit(Stamp::Local(now).event(OrderEvent::CancelRejected {
-                        timestamp: now,
-                        internal_order_id: id,
-                        reason: RejectReason::VenueError(
-                            "order still open after reconnect".to_owned(),
-                        ),
-                        transaction_hash: None,
-                    }));
+            let ws = socket.as_mut().ok_or_else(|| Interrupt::Lost("missing recovery socket".into()))?;
+            match step {
+                Step::Connect => unreachable!(),
+                Step::Read => {
+                    let read = self.read_snapshot(rx, output, deadline);
+                    let Some(snapshot) = with_switch_refresh(
+                        &rest, &mut refresh, Some((&mut updates, ws)), read,
+                    ).await? else {
+                        recovery.episode.lost().map_err(Interrupt::Failed)?;
+                        continue;
+                    };
+                    recovery.reconcile(&mut self.tracker, snapshot, &mut updates, output)
+                        .map_err(Interrupt::Failed)?;
                 }
-            } else {
-                let was_accepted = self.tracker.is_accepted(&id);
-                self.tracker.mark_terminal(&id);
-                let event = if was_cancel_requested {
-                    OrderEvent::CancelAccepted {
-                        timestamp: now,
-                        internal_order_id: id,
-                        transaction_hash: None,
+                Step::Position => {
+                    // Spot has no position endpoint. Cross-check the session's
+                    // signed fills against the integer ledger instead.
+                    let position = if self.kind == MarketKind::Perp {
+                        let read = self.read_position(rx, output, deadline);
+                        let Some(position) = with_switch_refresh(
+                            &rest, &mut refresh, Some((&mut updates, ws)), read,
+                        ).await? else {
+                            recovery.episode.lost().map_err(Interrupt::Failed)?;
+                            continue;
+                        };
+                        position
+                    } else {
+                        self.starting_position + self.tracker.filled_net_qty
+                    };
+                    if !updates.is_empty() {
+                        recovery.episode.invalidate().map_err(Interrupt::Failed)?;
+                        continue;
                     }
-                } else if !was_accepted {
-                    OrderEvent::Rejected {
-                        timestamp: now,
-                        internal_order_id: id,
-                        reason: RejectReason::NotSent(
-                            "order absent after reconnect".to_owned(),
-                        ),
-                        transaction_hash: None,
+                    recovery.position(position, &mut self.tracker, output).map_err(Interrupt::Failed)?;
+                }
+                Step::Arm => {
+                    let arm = async {
+                        rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await
+                            .map_err(|err| Interrupt::Lost(format!("Extended re-arm failed: {err}")))
+                    };
+                    if updates.monitor(ws, arm).await?.is_none() {
+                        recovery.episode.lost().map_err(Interrupt::Failed)?;
+                        continue;
                     }
-                } else {
-                    OrderEvent::Expired {
-                        timestamp: now,
-                        internal_order_id: id,
-                        transaction_hash: None,
+                    if !updates.is_empty() {
+                        recovery.episode.invalidate().map_err(Interrupt::Failed)?;
+                        continue;
                     }
+                    recovery.reply(Reply::Armed, &mut self.tracker, output).map_err(Interrupt::Failed)?;
+                }
+                Step::Drain => {
+                    if drain_commands_during_recovery(rx, output, "Extended") {
+                        return Err(Interrupt::Shutdown);
+                    }
+                    recovery.reply(Reply::Drained, &mut self.tracker, output).map_err(Interrupt::Failed)?;
+                }
+            }
+            if recovery.episode.step == Some(Step::Read) {
+                let delay = wait_poll_commands(Duration::from_millis(250), rx, output, "Extended");
+                if updates.monitor(ws, delay).await?.is_none() {
+                    recovery.episode.lost().map_err(Interrupt::Failed)?;
+                }
+            }
+        }
+        self.pending_submit = None;
+        socket.ok_or_else(|| Interrupt::Lost("missing recovery socket".into()))
+    }
+
+    async fn read_snapshot(
+        &mut self,
+        rx: &mut mpsc::Receiver<WorkerCommand>,
+        output: &WorkerOutput,
+        deadline: Instant,
+    ) -> Result<Snapshot, Interrupt> {
+        let rest = &self.rest;
+        let market = self.config.market_name.as_str();
+        retry_until_or_shutdown(
+            deadline,
+            "Extended order and trade reads",
+            rx,
+            output,
+            "Extended",
+            async || {
+                // Validate each snapshot before another read can fail or retry.
+                let open = rest.fetch_open_orders(Some(market)).await?;
+                let open = match self.tracker.remember_open(open) {
+                    Ok(open) => open,
+                    Err(err) => return Ok(Err(err)),
                 };
-                output.emit(Stamp::Local(now).event(event));
-            }
-        }
+                let history = rest.fetch_order_history(market).await?;
+                if let Err(err) = self.tracker.remember_reports(history) {
+                    return Ok(Err(err));
+                }
+                Ok(Ok(Snapshot {
+                    open,
+                    trades: rest.fetch_trades(market).await?,
+                }))
+            },
+        )
+        .await
+        .ok_or(Interrupt::Shutdown)?
+        .map_err(Interrupt::Lost)?
+        .map_err(Interrupt::Failed)
+    }
 
-        // 4. Reconcile perpetual position against starting_position + filled_net_qty.
-        if self.kind == MarketKind::Perp {
-            let live_pos = self
-                .rest
-                .fetch_perp_position(&self.config.market_name)
-                .await
-                .map_err(ExecutionError::new)?;
-            let expected = self.starting_position + self.tracker.filled_net_qty;
-            if (live_pos - expected).abs() > self.units.size_step * 0.5 {
-                return Err(ExecutionError::new(format!(
-                    "Extended position mismatch on {}: venue reports {live_pos}, fills explain {expected}",
-                    self.config.market_name
-                )));
-            }
-        }
-        Ok(())
+    async fn read_position(
+        &self,
+        rx: &mut mpsc::Receiver<WorkerCommand>,
+        output: &WorkerOutput,
+        deadline: Instant,
+    ) -> Result<f64, Interrupt> {
+        retry_until_or_shutdown(
+            deadline,
+            "Extended position read",
+            rx,
+            output,
+            "Extended",
+            || self.rest.fetch_perp_position(&self.config.market_name),
+        )
+        .await
+        .ok_or(Interrupt::Shutdown)?
+        .map_err(Interrupt::Lost)
     }
 }
 
-#[derive(Deserialize)]
-struct RawAccountWsEnvelope {
-    #[serde(rename = "type", default)]
-    msg_type: String,
-    #[serde(default)]
-    data: Value,
+async fn refresh_switch(rest: &RestClient) -> Result<(), Interrupt> {
+    rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await.map_err(|err| {
+        Interrupt::Lost(format!("Extended recovery switch refresh failed: {err}"))
+    })
 }
 
-#[derive(Default, Deserialize)]
-struct AccountWsData {
-    #[serde(default)]
-    orders: Option<Vec<WsOrder>>,
-    #[serde(default)]
-    trades: Option<Vec<WsTrade>>,
+async fn with_switch_refresh<T>(
+    rest: &RestClient,
+    refresh: &mut Option<tokio::time::Interval>,
+    stream: Option<(&mut RecoveryUpdates, &mut crate::live_session::Socket)>,
+    operation: impl Future<Output = Result<T, Interrupt>>,
+) -> Result<Option<T>, Interrupt> {
+    // Monitor account events throughout the HTTP request. Fatal events can
+    // interrupt it, but ordinary socket loss must not consume a refresh tick
+    // without checking the result. Keep ownership outside the monitored read.
+    let mut in_flight = None;
+    let read = async {
+        let Some(timer) = refresh else {
+            return operation.await;
+        };
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut operation => return result,
+                _ = timer.tick() => {
+                    in_flight.insert(Box::pin(refresh_switch(rest))).await?;
+                    in_flight = None;
+                }
+            }
+        }
+    };
+    let Some((updates, socket)) = stream else {
+        return read.await.map(Some);
+    };
+    let result = updates.monitor(socket, read).await?;
+    if let Some(request) = in_flight {
+        request.await?;
+    }
+    Ok(result)
+}
+
+async fn before_recovery_deadline<T>(
+    deadline: Instant,
+    reason: &str,
+    recovery: impl Future<Output = Result<T, Interrupt>>,
+) -> Result<T, Interrupt> {
+    // timeout_at polls the inner future first when both become ready together.
+    match tokio::time::timeout_at(deadline, recovery).await {
+        Ok(Err(err)) => Err(err),
+        Ok(Ok(value)) if Instant::now() < deadline => Ok(value),
+        _ => Err(Interrupt::Lost(format!("Extended recovery timed out after {reason}"))),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_rearm_at_deadline_cannot_resume_trading() {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let result = before_recovery_deadline(deadline, "disconnect", async {
+        tokio::time::sleep_until(deadline).await;
+        Ok(())
+    }).await;
+    assert!(matches!(result, Err(Interrupt::Lost(_))));
 }
 
 async fn run_worker(
@@ -777,6 +877,7 @@ async fn run_worker(
     mut ws: crate::live_session::Socket,
     mut rx: mpsc::Receiver<WorkerCommand>,
     mut output: WorkerOutput,
+    reconnect_limit: Duration,
 ) {
     loop {
         let end = run_session(&mut state, &mut ws, &mut rx, &output).await;
@@ -792,87 +893,53 @@ async fn run_worker(
                 return;
             }
             SessionEnd::Disconnected(reason) => {
-                let deadline = Instant::now() + RECONNECT_LIMIT;
-                let mut backoff = Duration::from_millis(250);
-                enum ReconnectResult {
-                    Connected(crate::live_session::Socket),
-                    Shutdown,
-                    Failed(ExecutionError),
-                }
-                let reconnected = loop {
-                    if Instant::now() >= deadline {
-                        break ReconnectResult::Failed(ExecutionError::new(format!(
-                            "Extended account WS reconnect timed out after {reason}"
-                        )));
-                    }
-                    // Reject any commands arriving while disconnected; exit promptly on shutdown.
-                    if drain_commands_during_recovery(&mut rx, &output, "Extended") {
-                        break ReconnectResult::Shutdown;
-                    }
-                    match connect_account_ws(state.config.ws_url(), &state.config.api_key).await {
-                        Ok(new_ws) => break ReconnectResult::Connected(new_ws),
-                        Err(_) => {
-                            let sleep_fut = sleep(backoff);
-                            tokio::pin!(sleep_fut);
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    cmd = rx.recv() => match cmd {
-                                        Some(cmd) => {
-                                            reject_command_during_recovery(cmd, &output, "Extended");
-                                        }
-                                        None => {
-                                            break;
-                                        }
-                                    },
-                                    _ = &mut sleep_fut => break,
-                                }
+                // The retry helpers bound retry starts. Also bound in-flight
+                // reads, switch refreshes and the final re-arm.
+                let deadline = Instant::now() + reconnect_limit;
+                // Keep the nested socket and HTTP futures off the worker stack.
+                let recovery = Box::pin(state.recover(ws, &mut rx, &output, &reason, deadline));
+                let result = before_recovery_deadline(deadline, &reason, recovery).await;
+                ws = match result {
+                    Ok(socket) => socket,
+                    Err(failure) => {
+                        let error = match failure {
+                            Interrupt::Lost(err) => ExecutionError::new(err),
+                            Interrupt::Failed(err) => err,
+                            Interrupt::Shutdown => {
+                                shutdown_cleanup(&state).await;
+                                return;
                             }
-                            if rx.is_closed() {
-                                break ReconnectResult::Shutdown;
-                            }
-                            backoff = (backoff * 2).min(Duration::from_secs(5));
-                        }
-                    }
-                };
-                match reconnected {
-                    ReconnectResult::Shutdown => {
-                        shutdown_cleanup(&state).await;
-                        return;
-                    }
-                    ReconnectResult::Connected(new_ws) => {
-                        ws = new_ws;
-                        if let Err(err) = state.settle_after_reconnect(&output).await {
-                            let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
-                            output.stop(err);
-                            drain_after_fatal(&mut rx, &output).await;
-                            return;
-                        }
-                        let _ = state.rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await;
-                        // Refuse anything queued during reconnect, settlement, or
-                        // dead-man switch re-arm so stale orders never reach `run_session()`.
-                        if drain_commands_during_recovery(&mut rx, &output, "Extended") {
-                            shutdown_cleanup(&state).await;
-                            return;
-                        }
-                    }
-                    ReconnectResult::Failed(err) => {
+                        };
                         let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
-                        output.stop(err);
+                        output.stop(error);
                         drain_after_fatal(&mut rx, &output).await;
                         return;
                     }
-                }
+                };
             }
         }
     }
 }
 
 async fn shutdown_cleanup(state: &SessionState) {
-    if state.tracker.has_live_orders() {
-        let _ = state.rest.mass_cancel_market(&state.config.market_name).await;
+    if state.tracker.has_live_orders()
+        && let Err(err) = state.rest.mass_cancel_market(&state.config.market_name).await
+    {
+        eprintln!("Extended shutdown cancel failed, leaving switch armed: {err}");
+        return;
     }
-    let _ = state.rest.set_deadmanswitch(0).await;
+    if state.pending_submit.is_some() {
+        return;
+    }
+    // The switch covers the account. Only disarm on a confirmed empty account.
+    match state.rest.fetch_open_orders(None).await {
+        Ok(open) if open.is_empty() => {
+            if let Err(err) = state.rest.set_deadmanswitch(0).await {
+                eprintln!("Extended switch disarm failed: {err}");
+            }
+        }
+        _ => eprintln!("Extended open orders may remain, leaving switch armed"),
+    }
 }
 
 async fn run_session(
@@ -895,6 +962,13 @@ async fn run_session(
     loop {
         tokio::select! {
             biased;
+            // Refresh before draining more commands so a busy queue cannot
+            // let the venue-side countdown expire.
+            _ = dms_tick.tick() => {
+                if let Err(err) = state.rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await {
+                    return fatal(ExecutionError::new(format!("Extended switch refresh failed: {err}")));
+                }
+            }
             cmd = rx.recv() => {
                 match cmd {
                     Some(cmd) => {
@@ -941,9 +1015,6 @@ async fn run_session(
                 if let Err(err) = ws.send(Message::Ping(Vec::new().into())).await {
                     return disconnected(format!("Extended account WS ping failed: {err}"));
                 }
-            }
-            _ = dms_tick.tick() => {
-                let _ = state.rest.set_deadmanswitch(DMS_COUNTDOWN_SECS).await;
             }
         }
     }

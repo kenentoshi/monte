@@ -79,6 +79,9 @@ struct Position {
     last_update_id: i64,
     /// Whether a USD-M diff has bridged the snapshot yet.
     linked: bool,
+    /// Historical snapshots can be exact end-of-diff book images whose next
+    /// diff continues via `pu == last_update_id` rather than spanning it.
+    accepts_pu_bridge: bool,
 }
 
 enum Verdict {
@@ -109,6 +112,11 @@ impl DepthSequencing {
             Self::Usdm => {
                 if diff.final_update_id < last {
                     return Verdict::Suppress;
+                }
+                if position.accepts_pu_bridge && diff.previous_final_update_id == Some(last) {
+                    position.linked = true;
+                    position.last_update_id = diff.final_update_id;
+                    return Verdict::Accept;
                 }
                 if diff.first_update_id > last {
                     return Verdict::Recover;
@@ -156,9 +164,50 @@ impl<T> BookSync<T> {
         self.position.map(|position| position.last_update_id)
     }
 
+    /// The last diff waiting for a snapshot, before the bridge is known.
+    pub(crate) fn last_buffered_update_id(&self) -> Option<i64> {
+        self.buffer.back().map(|diff| diff.final_update_id)
+    }
+
+    /// A USD-M snapshot alone cannot establish continuity until a diff spans it.
+    pub(crate) fn linked(&self) -> bool {
+        self.position.is_some_and(|position| position.linked)
+    }
+
     /// Whether the book waits for a snapshot it has asked for.
     pub(crate) fn awaiting_snapshot(&self) -> bool {
         self.awaiting_snapshot
+    }
+
+    /// Read-only lookahead: whether applying a diff with these IDs would break
+    /// continuity against the current seeded position.
+    pub(crate) fn would_gap(
+        &self,
+        first_update_id: i64,
+        final_update_id: i64,
+        previous_final_update_id: Option<i64>,
+    ) -> bool {
+        let Some(position) = self.position else {
+            return false;
+        };
+        let last = position.last_update_id;
+        match self.sequencing {
+            DepthSequencing::Spot => {
+                final_update_id > last && first_update_id > last.saturating_add(1)
+            }
+            DepthSequencing::Usdm if position.linked => {
+                final_update_id != last && previous_final_update_id != Some(last)
+            }
+            DepthSequencing::Usdm => {
+                if final_update_id < last {
+                    return false;
+                }
+                if position.accepts_pu_bridge && previous_final_update_id == Some(last) {
+                    return false;
+                }
+                first_update_id > last
+            }
+        }
     }
 
     pub(crate) fn handle_diff(&mut self, diff: DepthDiff<T>) -> DiffOutcome<T> {
@@ -182,6 +231,19 @@ impl<T> BookSync<T> {
         }
     }
 
+    /// Seed directly from a historical snapshot at `last_update_id`. The next
+    /// diff may link either by `pu == last_update_id` (an exact end-of-diff
+    /// image) or by `U <= last_update_id <= u` (a REST snapshot).
+    pub(crate) fn seed_snapshot(&mut self, last_update_id: i64) {
+        self.position = Some(Position {
+            last_update_id,
+            linked: false,
+            accepts_pu_bridge: true,
+        });
+        self.buffer.clear();
+        self.awaiting_snapshot = false;
+    }
+
     /// Seed the book from a snapshot at `last_update_id`, returning the
     /// buffered diffs that follow it, in order, to apply after it. A snapshot
     /// that does not bridge the buffer leaves everything as it was, still
@@ -196,6 +258,7 @@ impl<T> BookSync<T> {
         let mut position = Position {
             last_update_id,
             linked: false,
+            accepts_pu_bridge: false,
         };
         let mut accepted = Vec::new();
         for (index, diff) in self.buffer.iter().enumerate() {

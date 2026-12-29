@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
@@ -12,7 +13,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from monte._config import serialize_feed_settings, validate_feed_settings
-from monte.market_data.venue_names import canonicalize_payload
+from monte.market_data.venue_names import canonical_instrument_id, canonicalize_payload
 from monte.signal_sampling._spec import (
     JsonObject,
     json_value as _json_value,
@@ -20,6 +21,7 @@ from monte.signal_sampling._spec import (
     sampler_id as _sampler_id,
 )
 from monte.signal_sampling.lookaheads import Lookahead
+from monte.signal_sampling.npy_output import NPY_FILENAMES, file_stamp, npy_output_stamp, publish_npy_output
 from monte.signal_sampling.samplers import Sampler
 from monte.signals import Signal
 from monte._cargo import (
@@ -34,12 +36,17 @@ from monte._hashing import canonical_json_digest, file_sha256
 
 SIGNAL_SAMPLING_ROOT_ENV = "SIGNAL_SAMPLING_ROOT"
 SAMPLE_TABLE_FILENAME = "samples.csv"
+NPY_OUTPUT_DIRNAME = "samples"
 SAMPLING_METADATA_FILENAME = "sampling_metadata.json"
-SAMPLING_METADATA_VERSION = 1
+SAMPLING_METADATA_VERSION = 3
 SAMPLING_SPEC_FILENAME = "spec.json"
 SAMPLING_ID_LENGTH = 15
 SAMPLING_PARAMETER_ENV_KEYS = {
     SIGNAL_SAMPLING_ROOT_ENV,
+    "DATA_DIR",
+    "INSTRUMENT_METADATA_PATH",
+    "MARKET_DATA_COLO",
+    "MARKET_DATA_FALLBACK_ROOT",
     "MARKET_DATA_ROOT",
 }
 SAMPLING_ID_ENV_KEYS = SAMPLING_PARAMETER_ENV_KEYS - {SIGNAL_SAMPLING_ROOT_ENV}
@@ -58,7 +65,7 @@ def _sampler_json(sampler: Any) -> Any:
     if isinstance(sampler, Sampler):
         return sampler.to_json()
 
-    value = _json_value(sampler, signal_refs=True)
+    value = canonicalize_payload(_json_value(sampler, signal_refs=True))
     if not isinstance(value, Mapping):
         return value
 
@@ -78,7 +85,7 @@ def _lookahead_json(lookahead: Any) -> Any:
     if isinstance(lookahead, Lookahead):
         return lookahead.to_json()
 
-    value = _json_value(lookahead, signal_refs=True)
+    value = canonicalize_payload(_json_value(lookahead, signal_refs=True))
     if not isinstance(value, Mapping):
         return value
 
@@ -228,7 +235,9 @@ class SignalSamplingSpec:
             instruments.update(_required_instruments(sampler, "sampler"))
         for lookahead in lookaheads:
             instruments.update(_required_instruments(lookahead, "lookahead"))
-        return [{"instrument": instrument} for instrument in sorted(instruments)]
+        # Custom inputs may still declare instruments under a venue's old name.
+        canonical = {canonical_instrument_id(instrument) for instrument in instruments}
+        return [{"instrument": instrument} for instrument in sorted(canonical)]
 
     @staticmethod
     def _signal_closure(values: Sequence[Any]) -> list[Signal]:
@@ -258,6 +267,23 @@ def _collect_signal_closure_from_value(value: Any, signals: dict[str, Signal]) -
             _collect_signal_closure_from_value(item, signals)
 
 
+class SignalSamplingResult(subprocess.CompletedProcess[str]):
+    """Sampling process result with one final output path per input spec, in order.
+
+    A path is a CSV file, or a directory for a spec with ``output_format="npy"``.
+    """
+
+    def __init__(
+        self,
+        args: list[str],
+        stdout: str,
+        stderr: str,
+        output_paths: tuple[Path, ...],
+    ) -> None:
+        super().__init__(args, 0, stdout, stderr)
+        self.output_paths = output_paths
+
+
 class SignalSampling:
     """Thin wrapper around the Rust signal sampling binary."""
 
@@ -267,79 +293,76 @@ class SignalSampling:
         *,
         binary_path: str | Path | Sequence[str | Path] | None = None,
         env: Mapping[str, str | Path] | None = None,
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> SignalSamplingResult:
+        return SignalSampling.run_many([spec], binary_path=binary_path, env=env)
+
+    @staticmethod
+    def run_many(
+        specs: Sequence[SignalSamplingSpec],
+        *,
+        binary_path: str | Path | Sequence[str | Path] | None = None,
+        env: Mapping[str, str | Path] | None = None,
+    ) -> SignalSamplingResult:
+        """Replay uncached specs together, with one distinct output per spec.
+
+        Rust checks that replay times, ordered feeds, feed settings and clock
+        schedules match across the specs it receives. The returned output_paths
+        includes cached results in the original spec order.
+        """
+        if not specs:
+            raise ValueError("run_many requires at least one sampling spec")
         sampling_env = _sampling_env(env)
         command, binary = _sampling_command_and_binary(binary_path, sampling_env)
-        spec_json = spec.to_json(indent=2)
-        sampling_id = _sampling_run_id(
-            spec_json=spec_json,
-            command=command,
-            env=sampling_env,
-            binary=binary,
-        )
-        output_path = _sampling_output_path(spec, sampling_env, sampling_id=sampling_id)
-        if output_path is None:
-            raise ValueError(
-                "SignalSamplingSpec.output_path or SIGNAL_SAMPLING_ROOT is required"
-            )
-
-        if spec._output_path is not None:
-            with TemporaryDirectory(prefix="monte-sampling-spec-") as tmpdir:
-                spec_path = Path(tmpdir) / SAMPLING_SPEC_FILENAME
-                spec_path.write_text(f"{spec_json}\n", encoding="utf-8")
-                return subprocess.run(
-                    [*command, "--spec", str(spec_path), "--output-path", str(output_path)],
-                    text=True,
-                    capture_output=True,
-                    check=True,
-                    cwd=_repo_root(),
-                    env=sampling_env,
+        with ExitStack() as stack:
+            tmpdir = stack.enter_context(TemporaryDirectory(prefix="monte-sampling-spec-"))
+            jobs = [
+                _prepare_sampling(
+                    spec, command, sampling_env, binary, Path(tmpdir) / f"{i}.json",
                 )
+                for i, spec in enumerate(specs)
+            ]
+            _check_destinations(jobs)
+            output_paths = tuple(job.output_path for job in jobs)
+            pending = []
+            reused = []
+            for job in jobs:
+                if job.reusable():
+                    job.save_spec()
+                    reused.append(f"reused sampling {job.output_path}\n")
+                else:
+                    pending.append(job)
 
-        sampling_dir = _sampling_directory(spec, sampling_env, sampling_id=sampling_id)
-        metadata_path = _sampling_metadata_path(spec, sampling_env, sampling_id=sampling_id)
-        log_cache_miss = _directory_has_files(sampling_dir)
-        spec_path = _write_sampling_spec(
-            spec,
-            spec_json,
-            sampling_env,
-            sampling_id=sampling_id,
-        )
-        metadata = _sampling_metadata(
-            spec_json=spec_json,
-            command=command,
-            env=sampling_env,
-            output_path=output_path,
-            binary=binary,
-            sampling_id=sampling_id,
-        )
-        args = [*command, "--spec", str(spec_path)]
-        if spec.name is None and spec._output_path is None:
-            args.extend(["--output-path", str(output_path)])
-        if _can_reuse_sampling(
-            output_path,
-            metadata_path,
-            metadata,
-            spec_path=spec_path,
-            log_cache_miss=log_cache_miss,
-        ):
-            return subprocess.CompletedProcess(
-                args=args,
-                returncode=0,
-                stdout=f"reused sampling {output_path}\n",
-                stderr="",
+            published_args = _sampling_args(command, pending or jobs)
+            if not pending:
+                return SignalSamplingResult(published_args, "".join(reused), "", output_paths)
+
+            # Even a single managed run needs a private output. Another writer
+            # can replace the public path without participating in the cache.
+            outputs = []
+            for job in pending:
+                output = job.output_path
+                if job.metadata is not None:
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    stage = stack.enter_context(TemporaryDirectory(dir=output.parent))
+                    output = Path(stage) / output.name
+                outputs.append(output)
+
+            for job in pending:
+                job.spec_path.write_text(f"{job.spec_json}\n", encoding="utf-8")
+            result = subprocess.run(
+                _sampling_args(command, pending, outputs),
+                text=True,
+                capture_output=True,
+                check=True,
+                cwd=_repo_root(),
+                env=sampling_env,
             )
-
-        result = subprocess.run(
-            args,
-            text=True,
-            capture_output=True,
-            check=True,
-            cwd=_repo_root(),
-            env=sampling_env,
-        )
-        _write_sampling_metadata(metadata_path, metadata)
-        return result
+            for job, output in zip(pending, outputs):
+                if job.metadata is not None:
+                    job.publish(output)
+            return SignalSamplingResult(
+                published_args, "".join(reused) + result.stdout, result.stderr, output_paths
+            )
 
     @staticmethod
     def run_json(
@@ -505,48 +528,144 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def _write_sampling_spec(
+@dataclass(frozen=True)
+class _SamplingJob:
+    spec_json: str
+    spec_path: Path
+    output_path: Path
+    named_output: bool
+    metadata: JsonObject | None
+
+    @property
+    def cached_spec_path(self) -> Path:
+        return self.output_path.parent / SAMPLING_SPEC_FILENAME
+
+    @property
+    def metadata_path(self) -> Path:
+        return self.output_path.parent / SAMPLING_METADATA_FILENAME
+
+    def destinations(self) -> tuple[Path, ...]:
+        paths = [self.output_path]
+        if json.loads(self.spec_json).get("output_format") == "npy":
+            paths.extend(self.output_path / name for name in NPY_FILENAMES)
+        if self.metadata is not None:
+            paths.extend((self.cached_spec_path, self.metadata_path))
+        return tuple(paths)
+
+    def save_spec(self) -> None:
+        self.cached_spec_path.parent.mkdir(parents=True, exist_ok=True)
+        self.cached_spec_path.write_text(f"{self.spec_json}\n", encoding="utf-8")
+
+    def publish(self, staged: Path) -> None:
+        assert self.metadata is not None
+        npy = self.metadata["output_format"] == "npy"
+        table = _table_stat(staged, npy=npy)
+        if table is None:
+            raise ValueError(f"incomplete staged sampling output: {staged}")
+
+        # Invalidate before replacing anything. Publish metadata last so a
+        # failure cannot leave a cache hit for the previous spec.
+        self.metadata_path.unlink(missing_ok=True)
+        if npy:
+            publish_npy_output(staged, self.output_path)
+        else:
+            staged.replace(self.output_path)
+        self.save_spec()
+        staged_metadata = staged.parent / SAMPLING_METADATA_FILENAME
+        _write_sampling_metadata(staged_metadata, {**self.metadata, "table": table})
+        staged_metadata.replace(self.metadata_path)
+
+    def reusable(self) -> bool:
+        return self.metadata is not None and _can_reuse_sampling(
+            self.output_path,
+            self.metadata_path,
+            self.metadata,
+            spec_path=self.cached_spec_path,
+            log_cache_miss=_directory_has_files(self.output_path.parent),
+        )
+
+
+def _check_destinations(jobs: Sequence[_SamplingJob]) -> None:
+    paths = [path for job in jobs for path in job.destinations()]
+    resolved = set()
+    for path in paths:
+        destination = path.resolve()
+        if destination in resolved:
+            raise ValueError(f"duplicate sampling destination {path}")
+        resolved.add(destination)
+
+    if len(jobs) < 2:
+        return
+    # Staging hides final paths from Rust. Probe names in a temporary directory
+    # per physical parent, including for cached jobs and their sidecar files.
+    with ExitStack() as stack:
+        probes: dict[tuple[int, int], Path] = {}
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            info = path.parent.stat()
+            key = (info.st_dev, info.st_ino)
+            if key not in probes:
+                probes[key] = Path(stack.enter_context(TemporaryDirectory(dir=path.parent)))
+            try:
+                (probes[key] / path.name).touch(exist_ok=False)
+            except FileExistsError as error:
+                raise ValueError(f"duplicate sampling destination {path}") from error
+
+
+def _sampling_args(
+    command: Sequence[str],
+    jobs: Sequence[_SamplingJob],
+    staged_outputs: Sequence[Path] | None = None,
+) -> list[str]:
+    args = list(command)
+    for i, job in enumerate(jobs):
+        spec = job.spec_path
+        output = job.output_path
+        if staged_outputs is not None:
+            output = staged_outputs[i]
+        elif job.metadata is not None:
+            spec = job.cached_spec_path
+        if i == 0:
+            args.extend(["--spec", str(spec)])
+            if not job.named_output or output != job.output_path:
+                args.extend(["--output-path", str(output)])
+        else:
+            args.extend(["--also-sample", str(spec), str(output)])
+    return args
+
+
+def _prepare_sampling(
     spec: SignalSamplingSpec,
-    spec_json: str,
+    command: Sequence[str],
     env: Mapping[str, str],
-    *,
-    sampling_id: str | None = None,
-) -> Path:
-    spec_path = _sampling_spec_path(spec, env, sampling_id=sampling_id)
-    spec_path.parent.mkdir(parents=True, exist_ok=True)
-    spec_path.write_text(f"{spec_json}\n", encoding="utf-8")
-    return spec_path
-
-
-def _sampling_spec_path(
-    spec: SignalSamplingSpec,
-    env: Mapping[str, str],
-    *,
-    sampling_id: str | None = None,
-) -> Path:
-    return _sampling_directory(spec, env, sampling_id=sampling_id) / SAMPLING_SPEC_FILENAME
-
-
-def _sampling_metadata_path(
-    spec: SignalSamplingSpec,
-    env: Mapping[str, str],
-    *,
-    sampling_id: str | None = None,
-) -> Path:
-    return _sampling_directory(spec, env, sampling_id=sampling_id) / SAMPLING_METADATA_FILENAME
-
-
-def _sampling_directory(
-    spec: SignalSamplingSpec,
-    env: Mapping[str, str],
-    *,
-    sampling_id: str | None = None,
-) -> Path:
+    binary: JsonObject,
+    temporary_spec: Path,
+) -> _SamplingJob:
+    spec_json = spec.to_json(indent=2)
+    sampling_id = _sampling_run_id(
+        spec_json=spec_json, command=command, env=env, binary=binary
+    )
     output_path = _sampling_output_path(spec, env, sampling_id=sampling_id)
-    if output_path is not None:
-        return output_path.parent
+    if output_path is None:
+        raise ValueError("SignalSamplingSpec.output_path or SIGNAL_SAMPLING_ROOT is required")
+    if spec._output_path is not None:
+        return _SamplingJob(spec_json, temporary_spec, output_path, False, None)
 
-    raise ValueError("SignalSamplingSpec.output_path or SIGNAL_SAMPLING_ROOT is required")
+    metadata = _sampling_metadata(
+        spec_json=spec_json,
+        command=command,
+        env=env,
+        output_path=output_path,
+        binary=binary,
+        sampling_id=sampling_id,
+    )
+    return _SamplingJob(
+        spec_json,
+        temporary_spec,
+        output_path,
+        spec.name is not None,
+        metadata,
+    )
 
 
 def _sampling_output_path(
@@ -575,12 +694,14 @@ def _sampling_output_path_value(
         return None
 
     sampling_root = env.get(SIGNAL_SAMPLING_ROOT_ENV)
-    if sampling_root is None:
+    if not sampling_root:
         raise ValueError(
             f"{SIGNAL_SAMPLING_ROOT_ENV} is required when "
             "SignalSamplingSpec.output_path is not specified"
         )
-    return str(Path(sampling_root) / folder_name / SAMPLE_TABLE_FILENAME)
+    # Rust's sampling_output_path names the same paths.
+    filename = NPY_OUTPUT_DIRNAME if spec.output_format == "npy" else SAMPLE_TABLE_FILENAME
+    return str(Path(sampling_root) / folder_name / filename)
 
 
 def _sampling_metadata(
@@ -598,6 +719,7 @@ def _sampling_metadata(
         "sampling_id": sampling_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "output_path": str(output_path),
+        "output_format": json.loads(spec_json).get("output_format"),
         "hashes": {
             "spec": canonical_json_digest(json.loads(spec_json)),
             "sampling_params": canonical_json_digest(sampling_params),
@@ -682,7 +804,8 @@ def _sampling_reuse_check(
     expected_metadata: JsonObject,
     spec_path: Path,
 ) -> tuple[bool, list[str]]:
-    if not output_path.exists() or output_path.stat().st_size == 0:
+    table = _table_stat(output_path, npy=expected_metadata["output_format"] == "npy")
+    if table is None:
         return False, [f"sampling output missing or empty: {output_path}"]
     if not metadata_path.exists():
         return False, [f"sampling metadata missing: {metadata_path}"]
@@ -699,6 +822,9 @@ def _sampling_reuse_check(
             "sampling metadata version changed: "
             f"{metadata.get('version')} -> {SAMPLING_METADATA_VERSION}"
         ]
+
+    if metadata.get("table") != table:
+        return False, [f"sampling output replaced by another run: {output_path}"]
 
     stored_hashes = metadata.get("hashes")
     expected_hashes = expected_metadata["hashes"]
@@ -845,6 +971,15 @@ def _directory_has_files(path: Path) -> bool:
     if not path.is_dir():
         return False
     return any(path.iterdir())
+
+
+def _table_stat(output_path: Path, *, npy: bool) -> JsonObject | None:
+    if npy:
+        return npy_output_stamp(output_path)
+    try:
+        return file_stamp(output_path)
+    except (OSError, ValueError):
+        return None
 
 
 def _write_sampling_metadata(metadata_path: Path, metadata: JsonObject) -> None:

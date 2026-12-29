@@ -2,10 +2,13 @@
 //! outcomes, updates, and trades may never arrive: the order state's side of
 //! recovery.
 
-use super::{CancelState, ClientIndex, LighterOrders, fatal};
+use super::{CancelState, ClientIndex, LighterOrders};
+#[cfg(test)]
 use crate::worker::VenueEvent;
 use monte_core::Timestamp;
-use monte_execution::{ExecutionError, OrderEvent, RejectReason};
+#[cfg(test)]
+use monte_execution::ExecutionError;
+use monte_execution::{OrderEvent, RejectReason};
 use serde_json::Value;
 
 impl LighterOrders {
@@ -18,20 +21,23 @@ impl LighterOrders {
     pub(crate) fn lose_connection(&mut self, now: Timestamp) -> Vec<OrderEvent> {
         self.in_flight.clear();
         self.executing.clear();
-        self.next_nonce = None;
-        for index in std::mem::take(&mut self.queued_cancels) {
-            if let Some(order) = self.orders.get_mut(&index) {
-                order.cancel = CancelState::Sent;
-            }
+        for key in &mut self.keys {
+            key.next_nonce = None;
         }
+        self.cover_queued_cancels();
         let mut events = Vec::new();
-        for index in std::mem::take(&mut self.queued_places) {
+        let queued: Vec<_> = self
+            .keys
+            .iter_mut()
+            .flat_map(|key| key.queued_places.drain(..))
+            .collect();
+        for index in queued {
             if self.orders.contains_key(&index) {
                 let order = self.remove(index);
                 events.push(OrderEvent::Rejected {
                     timestamp: now,
-                    internal_order_id: order.internal_order_id,
-                    reason: RejectReason::NotSent(
+                    internal_order_id: order.core.id,
+                    reason: RejectReason::Reconnecting(
                         "Lighter connection lost before the order was sent".to_owned(),
                     ),
                     transaction_hash: None,
@@ -45,8 +51,18 @@ impl LighterOrders {
     /// covers them. Orders the strategy did not ask to cancel still end as
     /// expired.
     pub(crate) fn cover_queued_cancels(&mut self) {
-        for index in std::mem::take(&mut self.queued_cancels) {
+        self.queued_cancel_all = false;
+        for index in self
+            .keys
+            .iter_mut()
+            .flat_map(|key| key.queued_cancels.drain(..))
+        {
             if let Some(order) = self.orders.get_mut(&index) {
+                order.cancel = CancelState::Sent;
+            }
+        }
+        for order in self.orders.values_mut() {
+            if order.in_cancel_all && order.cancel == CancelState::Queued {
                 order.cancel = CancelState::Sent;
             }
         }
@@ -65,23 +81,6 @@ impl LighterOrders {
         self.orders.values().map(|order| order.submitted_ms).min()
     }
 
-    /// Apply orders read from `accountActiveOrders` or
-    /// `accountInactiveOrders`: each accepts or ends its order as an update
-    /// would.
-    pub(crate) fn apply_orders(
-        &mut self,
-        orders: &[Value],
-        now: Timestamp,
-    ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        let mut events = Vec::new();
-        for order in orders {
-            if order["market_index"].as_i64() == Some(self.units.market_index) {
-                self.on_order(order, now, &mut events)?;
-            }
-        }
-        Ok(events)
-    }
-
     /// Seed `seen_trades` with trade IDs from before this session so reconnect
     /// recovery never mistakes a prior run's trade (within `TRADE_LOOKBACK_MS`
     /// of startup) for an unknown live fill.
@@ -90,12 +89,13 @@ impl LighterOrders {
             if trade["market_id"].as_i64() == Some(self.units.market_index)
                 && let Some(trade_id) = trade["trade_id"].as_i64()
             {
-                self.seen_trades.insert(trade_id);
+                self.seen_trades.entry(trade_id).or_insert(None);
             }
         }
     }
 
     /// Count trades from the trade history. Ones already counted are skipped.
+    #[cfg(test)]
     pub(crate) fn apply_trades(
         &mut self,
         trades: &[Value],
@@ -106,30 +106,6 @@ impl LighterOrders {
             self.apply_trade(trade, now, &mut events)?;
         }
         Ok(events)
-    }
-
-    /// The venue never showed this order after a lost connection: it never
-    /// arrived, so it is rejected. One the venue acknowledged did arrive, and
-    /// losing it is fatal.
-    pub(crate) fn lose(
-        &mut self,
-        index: ClientIndex,
-        now: Timestamp,
-    ) -> Result<OrderEvent, ExecutionError> {
-        let order = &self.orders[&index];
-        if order.accepted {
-            return Err(fatal(format!(
-                "Lighter order {} is still unsettled after the cancel-all",
-                order.internal_order_id
-            )));
-        }
-        let order = self.remove(index);
-        Ok(OrderEvent::Rejected {
-            timestamp: now,
-            internal_order_id: order.internal_order_id,
-            reason: RejectReason::NotSent("Lighter never received the order".to_owned()),
-            transaction_hash: None,
-        })
     }
 
     /// This market's signed position in an `account` reply, in size units.

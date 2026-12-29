@@ -3,10 +3,12 @@
   "instr_stats": {
     "BITGET.BTCUSDTP": {
       "aggr_volume": 0.0,
-      "ending_mark_price": 47560.75,
+      "book_cross_volume": 0.11580000000000008,
+      "ending_mark_price": 47560.77486990029,
       "ending_position": 0.004599999999999997,
       "max_position": 0.005599999999999997,
       "min_position": -0.004800000000000002,
+      "num_book_cross_fills": 182,
       "num_cancel_attempts": 839,
       "num_cancel_rejects": 0,
       "num_cancel_successes": 512,
@@ -18,5 +20,7 @@
       "volume": 0.17660000000000034
     }
   },
-  "pnl": -2.206668536000336
+  "max_drawdown": 2.2326857419411965,
+  "num_actions": 1767,
+  "pnl": -2.2065541344589974
 }

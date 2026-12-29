@@ -25,7 +25,8 @@ mod settle;
 
 use super::instrument::OrderUnits;
 use super::signing::{HelloTradeSigner, NonceClock, OrderFields};
-use crate::worker::VenueEvent;
+use crate::recovery::live::{ClosedOrder, Completion, Execution, LiveLedger, LiveOrder, Recent};
+use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
     ExecutionError, FeeBps, FillLiquidity, OrderEvent, RejectReason, SubmitOrderRequest,
@@ -54,8 +55,9 @@ const MAX_TRADER_ORDER_ID: u64 = (1 << 36) - 1;
 /// The venue's code for a cancel or replace whose order already left the book.
 const ORDER_NOT_FOUND: i64 = 4041;
 
-/// The venue's code for a request over its rate limit (`Rate limit exceeded`).
-const RATE_LIMITED: i64 = 4029;
+/// The venue's codes for a request over its per-second limit and over its
+/// five-minute limit on signed requests.
+const RATE_LIMITED: [i64; 2] = [4029, 4035];
 
 #[derive(Debug)]
 enum CancelState {
@@ -67,16 +69,25 @@ enum CancelState {
 
 #[derive(Debug)]
 struct Order {
-    internal_order_id: InternalOrderId,
-    side: Side,
+    live: LiveOrder,
     post_only: bool,
     /// The placement has had no reply yet.
     placing: bool,
-    accepted: bool,
     cancel: CancelState,
-    /// Filled so far, in quantity units, and its quote notional.
-    filled: u64,
+    matches: HashMap<u64, u64>,
     filled_notional: f64,
+}
+
+/// A fill already reported to the strategy, kept so that the venue cancelling
+/// its trade can be undone.
+struct ReportedFill {
+    internal_order_id: InternalOrderId,
+    side: Side,
+    lots: u64,
+    price: f64,
+    quantity: f64,
+    fee_quote: f64,
+    reversed: bool,
 }
 
 /// What a venue message implies: order events, and requests now due.
@@ -95,6 +106,12 @@ pub(crate) struct Placement {
     pub trader_order_id: u64,
 }
 
+/// A signed cancelAll and the cancels whose send it times.
+pub(crate) struct CancelAll {
+    pub message: String,
+    pub covered: Vec<InternalOrderId>,
+}
+
 /// What to do with a cancel request.
 #[derive(Debug, PartialEq)]
 pub(crate) enum CancelAction {
@@ -105,7 +122,16 @@ pub(crate) enum CancelAction {
     Refused(RejectReason),
 }
 
+struct FinalReport {
+    closed: ClosedOrder,
+    matches: HashMap<u64, u64>,
+    identified: u64,
+    side: Side,
+    venue: Option<String>,
+}
+
 pub(crate) struct HelloTradeOrders {
+    pub(super) ledger: LiveLedger,
     instrument: InstrumentId,
     units: OrderUnits,
     signer: HelloTradeSigner,
@@ -114,9 +140,9 @@ pub(crate) struct HelloTradeOrders {
     /// Orders still open, by trader order ID.
     orders: HashMap<u64, Order>,
     trader_order_ids: HashMap<InternalOrderId, u64>,
-    /// IDs from here up were issued by this process: an unknown one in that
-    /// range is an order that has already ended, not someone else's.
-    first_trader_order_id: u64,
+    closed: Recent<u64, FinalReport>,
+    /// By match ID. Fills settled from the order history have none.
+    fills: Recent<u64, ReportedFill>,
     next_trader_order_id: u64,
     /// The account's signed position, in quantity units: as read at startup,
     /// then moved by every fill reported.
@@ -137,10 +163,12 @@ impl HelloTradeOrders {
             units,
             signer,
             fees,
+            ledger: LiveLedger::default(),
             nonces: NonceClock::default(),
             orders: HashMap::new(),
             trader_order_ids: HashMap::new(),
-            first_trader_order_id: first,
+            closed: Recent::default(),
+            fills: Recent::default(),
             next_trader_order_id: first,
             position: 0,
         }
@@ -302,17 +330,25 @@ impl HelloTradeOrders {
         self.next_trader_order_id = trader_order_id + 1;
         self.trader_order_ids
             .insert(request.internal_order_id.clone(), trader_order_id);
+        // Register before handing the signed placement to the outbox.
+        // Only an entry still in that queue can be rejected as unsent.
+        let mut live = LiveOrder::new(
+            request.internal_order_id.clone(),
+            request.side,
+            quantity,
+            time_in_force == "IOC",
+            Completion::FullExecution,
+        );
+        self.ledger.sent(&mut live);
         self.orders.insert(
             trader_order_id,
             Order {
-                internal_order_id: request.internal_order_id.clone(),
-                side: request.side,
+                live,
                 post_only: request.post_only,
                 placing: true,
-                accepted: false,
                 cancel: CancelState::None,
-                filled: 0,
-                filled_notional: 0.0,
+                matches: HashMap::new(),
+                filled_notional: 0.,
             },
         );
         Ok(Placement {
@@ -430,8 +466,8 @@ impl HelloTradeOrders {
 
     /// Apply one message from the trading websocket. An error is fatal: the
     /// venue did something this state cannot account for, such as filling an
-    /// order this strategy did not place or busting a fill. Tests build
-    /// messages as `Value`s; this sends them through the live parser.
+    /// order this strategy did not place. Tests build messages as `Value`s;
+    /// this sends them through the live parser.
     #[cfg(test)]
     pub(crate) fn on_message(
         &mut self,
@@ -462,9 +498,7 @@ impl HelloTradeOrders {
                     .get_mut(&trader_order_id)
                     .expect("order is open");
                 order.cancel = CancelState::Sent;
-                reaction
-                    .send
-                    .push((order.internal_order_id.clone(), cancel));
+                reaction.send.push((order.live.id().clone(), cancel));
             }
             Err(reason) => {
                 let order = self
@@ -472,11 +506,12 @@ impl HelloTradeOrders {
                     .get_mut(&trader_order_id)
                     .expect("order is open");
                 order.cancel = CancelState::None;
+                order.live.cancel_refused();
                 reaction
                     .events
                     .push(VenueEvent::local(OrderEvent::CancelRejected {
                         timestamp: now,
-                        internal_order_id: order.internal_order_id.clone(),
+                        internal_order_id: order.live.id().clone(),
                         reason: RejectReason::InvalidOrder(reason),
                         transaction_hash: None,
                     }));
@@ -498,7 +533,7 @@ impl HelloTradeOrders {
             // fails without naming its order.
             return Err(fatal(reason));
         };
-        let reason = if code == RATE_LIMITED {
+        let reason = if RATE_LIMITED.contains(&code) {
             RejectReason::RateLimited(reason)
         } else {
             // Insufficient margin, or any other refusal the venue reports by
@@ -511,25 +546,21 @@ impl HelloTradeOrders {
             return Ok(());
         };
         if order.placing {
-            let order = self.remove(trader_order_id);
-            reaction
-                .events
-                .push(VenueEvent::local(OrderEvent::Rejected {
-                    timestamp: now,
-                    internal_order_id: order.internal_order_id,
-                    reason,
-                    transaction_hash: None,
-                }));
+            order
+                .live
+                .reject(reason, Stamp::Local(now), &mut reaction.events)?;
+            self.remove(trader_order_id);
         } else if matches!(order.cancel, CancelState::Sent) {
             order.cancel = CancelState::None;
             // A cancel that raced a fill finds nothing; the fill's report
             // ends the order.
             if code != ORDER_NOT_FOUND {
+                order.live.cancel_refused();
                 reaction
                     .events
                     .push(VenueEvent::local(OrderEvent::CancelRejected {
                         timestamp: now,
-                        internal_order_id: order.internal_order_id.clone(),
+                        internal_order_id: order.live.id().clone(),
                         reason,
                         transaction_hash: None,
                     }));
@@ -549,12 +580,7 @@ impl HelloTradeOrders {
         match kind {
             "Add" | "Modified" | "Suspended" | "OrderStatus" | "Executed" | "Cancelled" => {}
             "TradeCancel" if ours => {
-                return Err(fatal(format!(
-                    "HelloTrade busted a fill (match {}); the position no longer matches the venue",
-                    report
-                        .match_id
-                        .map_or_else(|| "null".to_owned(), |id| id.to_string())
-                )));
+                return self.reverse_fill(report, now, reaction);
             }
             "Liquidation" | "ManualLiquidation" => {
                 return Err(fatal(format!(
@@ -567,113 +593,199 @@ impl HelloTradeOrders {
         if !ours {
             return Ok(());
         }
-        let trader_order_id = report.trader_order_id;
-        let Some(trader_order_id) = trader_order_id.filter(|id| self.orders.contains_key(id))
+        let at = report
+            .event_timestamp
+            .filter(|&ts| ts > 0)
+            .map_or(Stamp::Local(now), Stamp::Venue);
+        let Some(trader_order_id) = report
+            .trader_order_id
+            .filter(|id| self.orders.contains_key(id))
         else {
-            let issued_here = trader_order_id.is_some_and(|id| {
-                (self.first_trader_order_id..self.next_trader_order_id).contains(&id)
-            });
-            if kind == "Executed" && !issued_here {
-                return Err(fatal(format!(
-                    "HelloTrade filled an order this strategy did not place: {}",
-                    report.raw
-                )));
+            let Some(final_report) = report
+                .trader_order_id
+                .and_then(|id| self.closed.get_mut(&id))
+            else {
+                if kind == "Executed" {
+                    return Err(fatal(format!(
+                        "HelloTrade filled an order this strategy did not place or no longer tracks: {}",
+                        report.raw
+                    )));
+                }
+                return Ok(());
+            };
+            if let (Some(id), Some(venue)) = (report.order_id, &final_report.venue)
+                && id.to_string() != *venue
+            {
+                return Err(fatal("HelloTrade closed order ID changed".into()));
+            }
+            if kind == "Executed" {
+                let (id, lots) = match_steps(&self.units, report)?;
+                let fill = execution(self.fees, report, id, lots, at)?;
+                if fill.side != final_report.side {
+                    return Err(fatal("HelloTrade late execution changed side".into()));
+                }
+                if !duplicate(&final_report.matches, id, lots)? {
+                    let total = final_report
+                        .identified
+                        .checked_add(lots)
+                        .ok_or_else(|| fatal("HelloTrade fill overflow".into()))?;
+                    final_report.closed.check_executed(total)?;
+                    final_report.matches.insert(id, lots);
+                    final_report.identified = total;
+                }
+            } else if kind != "Cancelled" {
+                final_report.closed.check(true, 0, at)?;
             }
             return Ok(());
         };
-        // The venue's time, in nanoseconds; a report without it is stamped
-        // on our clock and carries no venue time.
-        let (timestamp, at) = match report.event_timestamp.filter(|&ts| ts > 0) {
-            Some(timestamp) => (timestamp, VenueEvent::venue as fn(OrderEvent) -> VenueEvent),
-            None => (now, VenueEvent::local as fn(OrderEvent) -> VenueEvent),
-        };
-        let venue_order_id = report.order_id;
         let order = self
             .orders
             .get_mut(&trader_order_id)
             .expect("order is open");
-        if kind == "Cancelled" && !order.accepted && report.cancel_reason == Some("PostOnly") {
-            let order = self.remove(trader_order_id);
-            reaction.events.push(at(OrderEvent::Rejected {
-                timestamp,
-                internal_order_id: order.internal_order_id,
-                reason: RejectReason::PostOnlyWouldCross(
-                    "post-only order would have crossed".to_owned(),
-                ),
-                transaction_hash: None,
-            }));
-            return Ok(());
-        }
-        if !order.accepted {
-            let Some(venue_order_id) = venue_order_id else {
-                return Err(fatal(format!(
-                    "HelloTrade report without orderId: {}",
-                    report.raw
-                )));
-            };
-            order.accepted = true;
-            reaction.events.push(at(OrderEvent::Accepted {
-                timestamp,
-                internal_order_id: order.internal_order_id.clone(),
-                venue_order_id: venue_order_id.to_string().into(),
-                transaction_hash: None,
-            }));
-        }
-        match kind {
-            "Executed" => {
-                let fill = fill_event(self.fees, order, report, timestamp)?;
-                let OrderEvent::Filled {
-                    side,
-                    price,
-                    quantity,
-                    ..
-                } = &fill
-                else {
-                    unreachable!("fill_event makes fills");
-                };
-                let lots = report
-                    .last_filled_quantity
-                    .ok_or_else(|| {
-                        fatal(format!("HelloTrade fill without quantity: {}", report.raw))
-                    })
-                    .and_then(|text| self.units.reported_quantity(text).map_err(fatal))?;
-                order.filled += lots;
-                order.filled_notional += price * quantity;
-                self.position += signed(*side, lots);
-                reaction.events.push(at(fill));
-                if decimal_opt(
-                    report.remaining_open_quantity,
-                    "remainingOpenQuantity",
-                    report.raw,
-                )? <= 0.0
-                {
-                    self.remove(trader_order_id);
+        if kind == "Cancelled" && !order.live.accepted() && report.cancel_reason == Some("PostOnly")
+        {
+            order.live.reject(
+                RejectReason::PostOnlyWouldCross("post-only order would have crossed".to_owned()),
+                at,
+                &mut reaction.events,
+            )?;
+        } else {
+            if let Some(id) = report.order_id {
+                order.live.bind(&id.to_string())?;
+            }
+            let client = order
+                .live
+                .venue()
+                .ok_or_else(|| fatal(format!("HelloTrade report without orderId: {}", report.raw)))?
+                .to_owned();
+            match kind {
+                "Executed" => {
+                    let (match_id, lots) = match_steps(&self.units, report)?;
+                    if duplicate(&order.matches, match_id, lots)? {
+                        return Ok(());
+                    }
+                    let fill = execution(self.fees, report, match_id, lots, at)?;
+                    let notional = fill.price * fill.quantity;
+                    let remaining = self
+                        .units
+                        .reported_quantity(report.remaining_open_quantity.ok_or_else(|| {
+                            fatal("HelloTrade fill missing remainingOpenQuantity".into())
+                        })?)
+                        .map_err(fatal)?;
+                    // Remaining size describes the venue's progress, including
+                    // earlier matches that may still be in flight.
+                    let total = order
+                        .live
+                        .quantity()
+                        .checked_sub(remaining)
+                        .filter(|&n| n >= lots)
+                        .ok_or_else(|| {
+                            fatal("HelloTrade inconsistent remaining quantity".into())
+                        })?;
+                    order.live.report(
+                        &client,
+                        total,
+                        (remaining == 0).then_some(at),
+                        None,
+                        &mut reaction.events,
+                    )?;
+                    let reported = ReportedFill {
+                        internal_order_id: order.live.id().clone(),
+                        side: fill.side,
+                        lots,
+                        price: fill.price,
+                        quantity: fill.quantity,
+                        fee_quote: fill.fee_quote,
+                        reversed: false,
+                    };
+                    order.live.execute(&client, fill, &mut reaction.events)?;
+                    self.fills.remember(match_id, reported);
+                    order.matches.insert(match_id, lots);
+                    order.filled_notional += notional;
+                    self.position += signed(order.live.side(), lots);
                 }
+                "Cancelled" => order.live.report(
+                    &client,
+                    order.live.executed().max(order.live.reported()),
+                    Some(at),
+                    Some(at),
+                    &mut reaction.events,
+                )?,
+                _ => order.live.accept(&client, at, &mut reaction.events),
             }
-            "Cancelled" => {
-                let requested = !matches!(order.cancel, CancelState::None);
-                let order = self.remove(trader_order_id);
-                // Anything we did not ask for, such as self-trade prevention
-                // or a reduce-only resize, left the book on the venue's own.
-                reaction.events.push(at(if requested {
-                    OrderEvent::CancelAccepted {
-                        timestamp,
-                        internal_order_id: order.internal_order_id,
-                        transaction_hash: None,
-                    }
-                } else {
-                    OrderEvent::Expired {
-                        timestamp,
-                        internal_order_id: order.internal_order_id,
-                        transaction_hash: None,
-                    }
-                }));
-            }
-            _ => {}
+        }
+        if order.live.complete() {
+            self.remove(trader_order_id);
         }
         if self.orders.contains_key(&trader_order_id) {
             self.placement_done(trader_order_id, now, reaction);
         }
+        Ok(())
+    }
+
+    /// The venue cancelled a trade it had reported, because the trade failed
+    /// to settle on chain: take the fill back, as an opposite fill would. The
+    /// order book does not change, so the order rests on with the quantity it
+    /// had left, and still counts the trade as filled.
+    ///
+    /// A trade this state has no fill for, or a report that does not fit the
+    /// fill, is fatal: the position can no longer be known.
+    fn reverse_fill(
+        &mut self,
+        report: &ReportView<'_>,
+        now: Timestamp,
+        reaction: &mut Reaction,
+    ) -> Result<(), ExecutionError> {
+        let Some((match_id, fill)) = report
+            .match_id
+            .and_then(|id| Some((id, self.fills.get_mut(&id)?)))
+        else {
+            return Err(fatal(format!(
+                "HelloTrade cancelled a trade this strategy has no fill for: {}",
+                report.raw
+            )));
+        };
+        if fill.reversed {
+            return Ok(());
+        }
+        let text = report.raw.to_string();
+        let cancelled: CancelledTrade<'_> = serde_json::from_str(&text)
+            .map_err(|error| fatal(format!("HelloTrade trade cancel ({error}): {text}")))?;
+        let side = match fill.side {
+            Side::Buy => "Buy",
+            Side::Sell => "Sell",
+        };
+        let lots = cancelled
+            .quantity
+            .map(|quantity| self.units.reported_quantity(&quantity))
+            .transpose()
+            .map_err(fatal)?;
+        // The venue's docs do not say whether `quantity` is the trade's or,
+        // as on a fill's report, the whole order's. Either covers the fill.
+        if report.side.is_some_and(|reported| reported != side)
+            || lots.is_some_and(|lots| lots < fill.lots)
+        {
+            return Err(fatal(format!(
+                "HelloTrade cancelled a trade that does not match its fill ({side} {} at {}): {text}",
+                fill.quantity, fill.price
+            )));
+        }
+        eprintln!("HelloTrade cancelled a trade; taking its fill back: {text}");
+        fill.reversed = true;
+        let at = report
+            .event_timestamp
+            .filter(|&ts| ts > 0)
+            .map_or(Stamp::Local(now), Stamp::Venue);
+        reaction.events.push(at.event(OrderEvent::FillReversed {
+            timestamp: at.timestamp(),
+            internal_order_id: fill.internal_order_id.clone(),
+            fill_id: match_id.to_string(),
+            side: fill.side,
+            price: fill.price,
+            quantity: fill.quantity,
+            fee_quote: fill.fee_quote,
+        }));
+        self.position -= signed(fill.side, fill.lots);
         Ok(())
     }
 
@@ -705,13 +817,47 @@ impl HelloTradeOrders {
         Ok(id)
     }
 
-    fn remove(&mut self, trader_order_id: u64) -> Order {
+    fn remove(&mut self, trader_order_id: u64) {
         let order = self
             .orders
             .remove(&trader_order_id)
             .expect("removed orders are open");
-        self.trader_order_ids.remove(&order.internal_order_id);
-        order
+        self.ledger.retire(&order.live);
+        self.trader_order_ids.remove(order.live.id());
+        self.closed.remember(
+            trader_order_id,
+            FinalReport {
+                closed: order.live.closure(),
+                side: order.live.side(),
+                venue: order.live.venue().map(str::to_owned),
+                identified: order.matches.values().sum(),
+                matches: order.matches,
+            },
+        );
+    }
+}
+
+fn match_steps(units: &OrderUnits, report: &ReportView<'_>) -> Result<(u64, u64), ExecutionError> {
+    let id = report
+        .match_id
+        .ok_or_else(|| fatal(format!("HelloTrade fill without matchId: {}", report.raw)))?;
+    let lots =
+        units
+            .reported_quantity(report.last_filled_quantity.ok_or_else(|| {
+                fatal(format!("HelloTrade fill without quantity: {}", report.raw))
+            })?)
+            .map_err(fatal)?;
+    if lots == 0 {
+        return Err(fatal("HelloTrade zero quantity execution".into()));
+    }
+    Ok((id, lots))
+}
+
+fn duplicate(matches: &HashMap<u64, u64>, id: u64, lots: u64) -> Result<bool, ExecutionError> {
+    match matches.get(&id) {
+        Some(&old) if old != lots => Err(fatal("HelloTrade match changed quantity".into())),
+        Some(_) => Ok(true),
+        None => Ok(false),
     }
 }
 
@@ -760,6 +906,14 @@ struct WsIncoming<'a> {
     maker_taker: Option<std::borrow::Cow<'a, str>>,
 }
 
+/// What a `TradeCancel` says of the trade, read apart from [`WsIncoming`] as
+/// it is rare.
+#[derive(serde::Deserialize)]
+struct CancelledTrade<'a> {
+    #[serde(default, borrow)]
+    quantity: Option<std::borrow::Cow<'a, str>>,
+}
+
 struct ReportView<'a> {
     message_type: &'a str,
     instrument: Option<&'a str>,
@@ -777,12 +931,13 @@ struct ReportView<'a> {
     raw: &'a dyn std::fmt::Display,
 }
 
-fn fill_event(
+fn execution(
     fees: FeeBps,
-    order: &Order,
     report: &ReportView<'_>,
-    timestamp: Timestamp,
-) -> Result<OrderEvent, ExecutionError> {
+    match_id: u64,
+    steps: u64,
+    at: Stamp,
+) -> Result<Execution, ExecutionError> {
     let side = match report.side {
         Some("Buy") => Side::Buy,
         Some("Sell") => Side::Sell,
@@ -792,18 +947,6 @@ fn fill_event(
                 report.raw
             )));
         }
-    };
-    if side != order.side {
-        return Err(fatal(format!(
-            "HelloTrade fill side does not match order {}: {}",
-            order.internal_order_id, report.raw
-        )));
-    }
-    let Some(match_id) = report.match_id else {
-        return Err(fatal(format!(
-            "HelloTrade fill without matchId: {}",
-            report.raw
-        )));
     };
     let price = decimal_opt(report.last_filled_price, "lastFilledPrice", report.raw)?;
     let quantity = decimal_opt(
@@ -816,17 +959,15 @@ fn fill_event(
         Some("Taker") => FillLiquidity::Aggressive,
         _ => FillLiquidity::Unknown,
     };
-    Ok(OrderEvent::Filled {
-        timestamp,
-        internal_order_id: order.internal_order_id.clone(),
-        fill_id: match_id.to_string(),
-        liquidity,
+    Ok(Execution {
+        id: match_id.to_string(),
+        steps,
         side,
         price,
         quantity,
+        liquidity,
         fee_quote: fees.fee_quote(liquidity, price * quantity),
-        transaction_hash: None,
-        left_book: false,
+        at,
     })
 }
 

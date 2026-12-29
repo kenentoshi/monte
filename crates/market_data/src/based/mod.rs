@@ -18,6 +18,7 @@ use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
+use crate::recorder_output;
 use crate::recorder_common::{
     ShutdownSignal, WsStr, normalize_symbol, now_timestamp_ns, optional_long_value, optional_value,
     parse_decimal_f64, periodic_images_enabled, timestamp_ms_to_ns,
@@ -68,7 +69,8 @@ mod diff_book;
 mod recorder_tests;
 
 use config::{BookStream, Config, MarketConfig, market_streams};
-use diff_book::{DiffBook, SnapshotFetcher, SnapshotResult};
+use crate::binance::depth_snapshot::{SnapshotFetcher, SnapshotResult};
+use diff_book::DiffBook;
 
 pub async fn run_from_env() -> Result<()> {
     dotenv().ok();
@@ -179,7 +181,8 @@ impl CategoryApp {
                 fetcher: SnapshotFetcher::new(
                     http.clone(),
                     config.rest_url(category).to_string(),
-                    category,
+                    VENUE,
+                    category == Category::Perp,
                     config.snapshot_limit,
                     snapshot_sender,
                 ),
@@ -373,27 +376,15 @@ impl CategoryApp {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
@@ -554,7 +545,12 @@ impl MarketRuntime {
     }
 
     fn publish(&mut self, event: &BasedEvent) -> i64 {
-        let updates = event.payload.live_updates(ArchivedTradeSide::Aggressor);
+        let updates = event.payload.live_updates_for(
+            ArchivedTradeSide::Aggressor,
+            self.live.instrument_id(),
+            event.received_timestamp_ns,
+            crate::replay::venue_time(event.timestamp_ns, event.received_timestamp_ns),
+        );
         self.live.add(
             event.timestamp_ns,
             event.received_timestamp_ns,

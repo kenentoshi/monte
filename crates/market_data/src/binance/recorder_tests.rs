@@ -4,9 +4,10 @@
 use super::*;
 use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::test_env::{
-    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, one_segment_books, pinging_socket,
-    reconnecting_socket, replay_recent, run_until_done, scripted_socket, segment_definition,
-    segment_files, serve_json, silent_socket, whole_books, with_recorder_env,
+    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, frames, reconnect_books, pinging_socket,
+    reconnecting_socket, replay_recent, replayed_best_bid, run_until_done,
+    scripted_socket, segment_definition, segment_files, serve_json, silent_socket, whole_books,
+    with_recorder_env, write_recorded_instruments,
 };
 use std::sync::atomic::Ordering;
 
@@ -118,15 +119,11 @@ fn a_close_frame_on_one_category_ends_the_recorder() {
         &[("spot", "BTCUSDT"), ("perp", "BTCUSDT")],
         (&spot.url, &usdm.url),
         None,
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("closed");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Binance spot websocket closed by the venue"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Binance spot websocket closed by the venue",
+        ),
     );
 }
 
@@ -204,6 +201,50 @@ fn a_newly_listed_market_records_and_replays() {
     );
 }
 
+/// Adding a market to the file subscribes it on the open connection. Binance
+/// answers the request before the market's first message.
+#[test]
+fn a_hot_added_market_records_on_the_open_connection() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let depth = json!({
+        "stream": "dogeusdt@depth20@100ms",
+        "data": {
+            "e": "depthUpdate", "E": now_ms, "T": now_ms, "s": "DOGEUSDT",
+            "U": 10, "u": 11, "pu": 9,
+            "b": [["0.2", "5"]], "a": [["0.2001", "6"]]
+        }
+    });
+    let messages = vec![json!({"result": null, "id": 1}), depth];
+    let usdm = runtime.block_on(scripted_socket(1, messages));
+    with_binance_vars(
+        &runtime,
+        "binance_hot_add",
+        &[("perp", "BTCUSDT")],
+        ("ws://unused", &usdm.url),
+        Some("perp"),
+        None,
+        &[("MARKET_DATA_CONFIG_REFRESH_SECONDS", Some("1"))],
+        |root| {
+            let (dir, connections) = (root.to_path_buf(), usdm.connections.clone());
+            runtime.spawn(async move {
+                while connections.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let both = entries(&[("perp", "BTCUSDT"), ("perp", "DOGEUSDT")]);
+                write_recorded_instruments(&dir, &both);
+            });
+            crate::test_env::assert_recorder_stops(
+                &runtime,
+                run_from_env,
+                "Binance usdm websocket closed by the venue",
+            );
+            let events = root.join("market_data/binance/usdm/events");
+            assert_eq!(segment_files(&events.join("DOGEUSDT")).len(), 1);
+        },
+    );
+}
+
 #[test]
 fn unlisted_repeated_and_other_category_entries_are_refused() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -263,17 +304,16 @@ fn reloading_config_does_not_reclaim_the_archive() {
         ("ws://unused", "ws://unused"),
         None,
         |_| {
-            let config = runtime.block_on(Config::from_env()).expect("startup");
+            let (config, _) = crate::test_env::startup_and_reload(
+                || runtime.block_on(Config::from_env()),
+                |config| &config.data_dir,
+            );
             let names: Vec<&str> = config
                 .markets
                 .iter()
                 .map(|market| market.instrument_symbol.as_str())
                 .collect();
             assert_eq!(names, ["BTCUSDT", "BTCUSDTP"]);
-            crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-            runtime
-                .block_on(Config::from_env())
-                .expect("a config reload while this process holds the archive");
         },
     );
 }
@@ -323,20 +363,7 @@ fn partial_depth_older_than_lookback_is_not_dropped() {
             run_until_done(&runtime, run_from_env).expect_err("closed");
             let files = segment_files(&root.join("market_data/binance/usdm/events/DOGEUSDT"));
             assert_eq!(files.len(), 1, "{files:?}");
-            let reader = apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
-            let event_types: Vec<String> = reader
-                .map(|row| match row.unwrap() {
-                    apache_avro::types::Value::Record(fields) => fields
-                        .into_iter()
-                        .find(|(name, _)| name == "eventType")
-                        .and_then(|(_, value)| match value {
-                            apache_avro::types::Value::Enum(_, label) => Some(label),
-                            _ => None,
-                        })
-                        .expect("eventType enum"),
-                    other => panic!("expected record, got {other:?}"),
-                })
-                .collect();
+            let event_types = crate::test_env::segment_event_types(&files[0]);
             assert_eq!(
                 event_types,
                 vec!["Snapshot".to_string()],
@@ -358,15 +385,11 @@ fn a_silent_connection_ends_the_recorder() {
         &[("perp", "BTCUSDT")],
         ("ws://unused", &usdm.url),
         Some("perp"),
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("silent");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Binance usdm websocket silent for"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Binance usdm websocket silent for",
+        ),
     );
 }
 
@@ -396,7 +419,7 @@ fn record_from(
     ended.unwrap()
 }
 
-/// A closed, then a dropped connection are recovered into the one open segment, each loss
+/// A closed, then a dropped connection are recovered without splitting a window, each loss
 /// unseeding the book: the new diffs, even one continuing the old book, wait for a new REST
 /// snapshot. Then the recorder gives up on a venue that is down. Pings, acknowledgements and
 /// trade frames with no trades do not make a USD-M or Spot SBE connection healthy.
@@ -444,7 +467,7 @@ fn lost_connections_reconnect_in_process() {
     let sockets = ("perp", ("ws://unused", usdm.url.as_str()));
     let result = record_from(&runtime, sockets, &vars, |root| {
         assert_eq!(fetches.load(Ordering::SeqCst), 2, "a snapshot each");
-        let rows = one_segment_books(&root.join("market_data/binance/usdm/events/BTCUSDT"));
+        let rows = reconnect_books(&root.join("market_data/binance/usdm/events/BTCUSDT"));
         let first = ["Snapshot [100.0, 99.0]", "L2Update []", "Snapshot []"];
         let second = ["Snapshot [150.0]", "L2Update []", "Snapshot []"];
         assert_eq!(rows, [first, second].concat());
@@ -502,15 +525,11 @@ fn a_connection_that_only_pings_ends_the_recorder() {
         &[("perp", "BTCUSDT")],
         ("ws://unused", &usdm.url),
         Some("perp"),
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("no data");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Binance usdm websocket sent no data for"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Binance usdm websocket sent no data for",
+        ),
     );
 }
 
@@ -821,6 +840,113 @@ fn usdm_book_ticker_and_fast_depth_arbitrate_and_survive_fast_gap() {
     );
 }
 
+/// The fast and canonical streams split updates at different ids, so a fast
+/// frame often starts before the canonical diff it follows. Only a frame that
+/// starts after the last update held is a gap.
+#[test]
+fn a_fast_depth_frame_overlapping_the_canonical_diff_is_applied() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_binance_vars(
+        &runtime,
+        "binance_fast_depth_overlap",
+        &[("perp", "BTCUSDT")],
+        ("ws://unused", "ws://unused"),
+        Some("perp"),
+        None,
+        &[("BINANCE_BOOK_STREAM", Some("diff"))],
+        |root| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            let schema = Box::leak(Box::new(
+                Schema::parse_str(include_str!("../../schemas/binance_market_event.avsc")).unwrap(),
+            ));
+            let mut app = CategoryApp::from_config(config, schema)
+                .unwrap()
+                .pop()
+                .unwrap();
+            // The first diff asks for a REST snapshot on this runtime.
+            let _runtime = runtime.enter();
+            let send = |app: &mut CategoryApp, stream: &str, ids: [i64; 3], size: &str| {
+                let received = now_timestamp_ns().unwrap();
+                let ms = received / 1_000_000;
+                let [first, last, previous] = ids;
+                let message = json!({"stream": format!("btcusdt@{stream}"), "data": {
+                    "e": "depthUpdate", "E": ms, "T": ms, "s": "BTCUSDT",
+                    "U": first, "u": last, "pu": previous, "b": [["100.5", size]], "a": []
+                }});
+                app.handle_text(&message.to_string(), received).unwrap();
+            };
+            send(&mut app, "depth@100ms", [100, 105, 99], "1");
+            app.handle_depth_snapshot(SnapshotResult {
+                symbol: "BTCUSDT".to_string(),
+                snapshot: Ok(depth_snapshot::DepthSnapshot {
+                    last_update_id: 100,
+                    event_time_ms: None,
+                    transaction_time_ms: None,
+                    bids: vec![Level { price: 100.0, size: 5.0 }],
+                    asks: vec![Level { price: 101.0, size: 6.0 }],
+                }),
+            })
+            .unwrap();
+            // Overlaps 103 to 105, then one that continues it.
+            send(&mut app, "depth@0ms", [103, 108, 102], "2");
+            send(&mut app, "depth@0ms", [109, 110, 108], "3");
+            // 111 is missing, so this and the frame after it are dropped.
+            send(&mut app, "depth@0ms", [112, 113, 111], "9");
+            send(&mut app, "depth@0ms", [114, 115, 113], "9");
+            app.close_writers().unwrap();
+            let best_bid = replayed_best_bid(&root.join("market_data"), "BINANCE.BTCUSDTP");
+            assert_eq!(best_bid, (100.5, 3.0));
+        },
+    );
+}
+
+/// `@bookTicker` often shows a fill before its trade arrives, so the trade must
+/// not come off the book again.
+#[test]
+fn a_trade_the_book_ticker_already_showed_leaves_the_book_alone() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_binance(
+        &runtime,
+        "binance_ticker_before_trade",
+        &[("perp", "BTCUSDT")],
+        ("ws://unused", "ws://unused"),
+        Some("perp"),
+        |root| {
+            let config = runtime.block_on(Config::from_env()).unwrap();
+            let schema = Box::leak(Box::new(
+                Schema::parse_str(include_str!("../../schemas/binance_market_event.avsc")).unwrap(),
+            ));
+            let mut app = CategoryApp::from_config(config, schema)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let received = now_timestamp_ns().unwrap();
+            let ms = received / 1_000_000;
+            for (delay_ms, stream, data) in [
+                (0, "depth20@100ms", json!({
+                    "e": "depthUpdate", "E": ms, "T": ms, "s": "BTCUSDT", "U": 10, "u": 11,
+                    "pu": 9, "b": [["100", "5"], ["99", "4"]], "a": [["101", "6"]]
+                })),
+                (10, "bookTicker", json!({
+                    "e": "bookTicker", "u": 12, "E": ms + 5, "T": ms + 5, "s": "BTCUSDT",
+                    "b": "100", "B": "3", "a": "101", "A": "6"
+                })),
+                (11, "trade", json!({
+                    "e": "trade", "E": ms + 5, "T": ms + 5, "s": "BTCUSDT", "t": 42,
+                    "p": "100", "q": "2", "m": true, "X": "MARKET"
+                })),
+            ] {
+                let message = json!({"stream": format!("btcusdt@{stream}"), "data": data});
+                app.handle_text(&message.to_string(), received + delay_ms * 1_000_000)
+                    .unwrap();
+            }
+            app.close_writers().unwrap();
+            let best_bid = replayed_best_bid(&root.join("market_data"), "BINANCE.BTCUSDTP");
+            assert_eq!(best_bid, (100.0, 3.0));
+        },
+    );
+}
+
 #[test]
 fn spot_sbe_binary_streams_authenticate_record_and_replay() {
     use std::sync::{Arc, Mutex};
@@ -1025,8 +1151,15 @@ fn live_and_replay_match_for_usdm_depth_and_trade_in_one_packet() {
                 "data": {"e":"trade","E":ms+1,"T":ms+1,"s":"BTCUSDT",
                          "t":42,"p":"101","q":"2","m":false,"X":"MARKET"}
             });
+            // The same buy order also filled an RPI order.
+            let rpi = json!({
+                "stream": "btcusdt@trade",
+                "data": {"e":"trade","E":ms+1,"T":ms+1,"s":"BTCUSDT",
+                         "t":43,"p":"100.5","q":"3","m":false,"X":"RPI"}
+            });
             app.handle_text(&depth.to_string(), received).unwrap();
             app.handle_text(&trade.to_string(), received).unwrap();
+            app.handle_text(&rpi.to_string(), received).unwrap();
             app.flush_live().unwrap();
             app.close_writers().unwrap();
 
@@ -1040,8 +1173,14 @@ fn live_and_replay_match_for_usdm_depth_and_trade_in_one_packet() {
                 .unwrap();
             assert_eq!(packets.len(), 1);
             let updates = packets[0].updates();
-            assert_eq!(updates.len(), 2);
+            assert_eq!(updates.len(), 3);
             assert!(updates[0].as_book_snapshot().is_some());
+            let monte_engine::MarketDataUpdatePayload::PublicTrade(rpi) = &updates[2].payload
+            else {
+                panic!("expected the RPI trade last");
+            };
+            assert!(rpi.is_rpi_trade() && !rpi.is_book_trade(), "{rpi:?}");
+            assert_eq!(rpi.trade_update().side, Side::Buy);
             let monte_engine::MarketDataUpdatePayload::PublicTrade(
                 monte_feed::PublicTradeUpdate::Binance(trade),
             ) = &updates[1].payload
@@ -1054,6 +1193,8 @@ fn live_and_replay_match_for_usdm_depth_and_trade_in_one_packet() {
                 updates[1].header.venue_timestamp_ns,
                 Some((ms + 1) as u64 * 1_000_000)
             );
+            // The equivalence check below holds live to the same updates.
+            crate::test_env::assert_one_aggressor_order(&instrument, &packets, 2);
             let signals = crate::test_env::parity_signals(instrument.as_str());
             crate::test_env::assert_live_replay_equivalence(instrument, live, packets, &signals);
         },

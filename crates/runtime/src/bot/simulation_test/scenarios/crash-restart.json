@@ -1,6 +1,6 @@
 {
   "description": "The process is killed twice, the second time with an order resting and a short position. Each restart runs production startup, which cancels what the dead process left resting and reads the account's position, then loads Stopped until an operator resumes it 3 s later.",
-  "seed": 5,
+  "seed": 2,
   "run": {
     "start_ns": 1800000000000000000,
     "duration_ms": 60000,

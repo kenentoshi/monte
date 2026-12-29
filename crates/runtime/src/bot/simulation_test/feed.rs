@@ -11,40 +11,63 @@
 use super::market::{MarketEvent, MarketEventKind};
 use super::plan::Plan;
 use super::rng::Rng;
+use super::safety::{ControlAnswer, SafetyMonitor};
+use super::stream::RecorderStream;
 use super::*;
 use monte_core::clock::SimulatedClock;
-use monte_engine::{BookSnapshot, MarketDataUpdate};
-use monte_feed::{FeedBookLevel, TradeUpdate};
 use monte_market_data::live_publish::{
-    LiveEnvelopeMeta, encode_envelope_payload, live_updates_from_market_data_updates,
+    LiveEnvelopeMeta, LiveMarketDataUpdate, LiveSide, encode_envelope_payload,
 };
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 
 /// The unwind payload of a simulated kill.
 pub(in super::super) struct Crashed;
 
+/// Synthetic book-level faults scheduled by [`SimFeed`], used by
+/// `BookTruthOracle` to tell deliberate wire-level divergence (crossed books,
+/// dropped/garbled stateful book updates) from real book-application bugs.
+#[derive(Clone, Default)]
+pub(super) struct BookFaults {
+    /// `(instrument, event_at_ns)` where a delivered book had bids/asks swapped.
+    pub(super) crossed: BTreeSet<(InstrumentId, u64)>,
+    /// Dropped or garbled state changes keyed by (timestamp, is_trade).
+    /// A maker fill can follow a book at the same timestamp.
+    pub(super) lost_stateful: BTreeMap<InstrumentId, Vec<(u64, bool)>>,
+    /// Instruments whose encoder is stateful (level-delta or order-by-order).
+    pub(super) stateful: BTreeSet<InstrumentId>,
+}
+
 pub(super) struct SimFeed {
     /// Each message with when it reaches the loop, in delivery order.
     messages: Vec<(u64, NatsMessage)>,
     cursor: usize,
     disconnect_ns: Option<u64>,
+    end_ns: u64,
     clock: Rc<SimulatedClock>,
+    safety: Rc<RefCell<SafetyMonitor>>,
     /// When the current process dies, if it does.
     pub(super) crash_ns: Option<u64>,
     pub(super) operator: Operator,
     /// The faults that happened, for the run record.
     pub(super) log: Vec<String>,
+    pub(super) book_faults: BookFaults,
 }
 
 impl SimFeed {
-    pub(super) fn new(plan: &Plan, market: &[MarketEvent], clock: Rc<SimulatedClock>) -> Self {
+    pub(super) fn new(
+        plan: &Plan,
+        market: &[MarketEvent],
+        clock: Rc<SimulatedClock>,
+        safety: Rc<RefCell<SafetyMonitor>>,
+    ) -> Self {
         let disconnect_ns = plan
             .feed
             .disconnect_at_ms
             .map(|at_ms| plan.run.start_ns + at_ms * 1_000_000);
-        let (mut messages, mut log) = schedule(plan, market);
+        let (mut messages, mut log, book_faults) = schedule(plan, market);
         if let Some(at_ns) = disconnect_ns {
             // Faults on messages the disconnect keeps from the bot never happen.
             log.retain(|line| super::world::stamp_ns(line) < at_ns);
@@ -58,10 +81,13 @@ impl SimFeed {
             messages,
             cursor: 0,
             disconnect_ns,
+            end_ns: plan.run.start_ns + plan.run.duration_ms * 1_000_000,
             clock,
+            safety: Rc::clone(&safety),
             crash_ns: None,
-            operator: Operator::new(plan),
+            operator: Operator::new(plan, safety),
             log,
+            book_faults,
         }
     }
 
@@ -102,6 +128,14 @@ impl SimFeed {
 }
 
 impl LiveFeed for SimFeed {
+    // Even a perfectly quiet book must leave time for crashes, controls and
+    // timers. Drain messages delayed past the market horizon as before.
+    fn simulation_complete(&self) -> bool {
+        self.disconnect_ns.is_none()
+            && self.next_at().is_none()
+            && self.clock.now_ns() >= self.end_ns
+    }
+
     fn has_pending_data(&mut self) -> anyhow::Result<bool> {
         let now = self.clock.now_ns();
         self.crash_by(now);
@@ -121,14 +155,21 @@ impl LiveFeed for SimFeed {
         if self.disconnected(now) {
             anyhow::bail!("simulated NATS disconnect");
         }
-        let deadline = now + timeout.as_nanos() as u64;
+        let mut deadline = now + timeout.as_nanos() as u64;
+        if self.next_at().is_none() && self.disconnect_ns.is_none() {
+            deadline = deadline.min(self.end_ns);
+        }
         let next = self.next_at().filter(|at_ns| *at_ns <= deadline);
         self.crash_by(next.unwrap_or(deadline));
         if let Some(at_ns) = next {
             self.clock.advance_to(at_ns);
             self.operator.hand_over(at_ns);
             self.cursor += 1;
-            return Ok(LiveRead::Message(self.messages[self.cursor - 1].1.clone()));
+            let message = self.messages[self.cursor - 1].1.clone();
+            self.safety
+                .borrow_mut()
+                .on_message_delivered(at_ns, &message);
+            return Ok(LiveRead::Message(message));
         }
         if let Some(at_ns) = self.disconnect_ns.filter(|at_ns| *at_ns <= deadline) {
             self.clock.advance_to(at_ns);
@@ -140,136 +181,274 @@ impl LiveFeed for SimFeed {
     }
 }
 
+/// Fault draws for one outgoing envelope.
+struct DeliveryDraw {
+    lost: bool,
+    garbled: bool,
+    delay_ns: u64,
+}
+
+impl DeliveryDraw {
+    fn from_rng(rng: &mut Rng, faults: &super::plan::FeedPlan) -> Self {
+        Self {
+            lost: rng.bool(faults.drop_rate),
+            garbled: rng.bool(faults.garble_rate),
+            delay_ns: rng.int(faults.delay_ms.0, faults.delay_ms.1) * 1_000_000,
+        }
+    }
+}
+
+/// Per-instrument recorder and NATS delivery state during scheduling.
+struct InstrumentFeed {
+    instrument: String,
+    subject: String,
+    rng: Rng,
+    stream: RecorderStream,
+    session: u64,
+    next_sequence: u64,
+    last_at: u64,
+}
+
+struct ScheduledOut<'a> {
+    plan: &'a Plan,
+    log: Vec<String>,
+    messages: Vec<(u64, NatsMessage)>,
+    book_faults: BookFaults,
+}
+
+impl InstrumentFeed {
+    fn new(seed: u64, instrument: &str) -> Self {
+        Self {
+            instrument: instrument.to_owned(),
+            subject: market_data_subject_for_instrument(&InstrumentId::from(instrument), "default"),
+            rng: Rng::new(seed, &format!("feed:{instrument}")),
+            stream: RecorderStream::for_instrument(instrument),
+            session: 0,
+            next_sequence: 0,
+            last_at: 0,
+        }
+    }
+
+    /// Number, apply delivery faults to, and queue one envelope for this instrument.
+    fn publish(
+        &mut self,
+        updates: &[LiveMarketDataUpdate],
+        snapshot_label: Option<&str>,
+        event_at_ns: u64,
+        draw: DeliveryDraw,
+        out: &mut ScheduledOut<'_>,
+    ) {
+        let instrument = self.instrument.as_str();
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        if draw.lost {
+            out.log.push(format!(
+                "{event_at_ns} feed drop {instrument} sequence={sequence}"
+            ));
+            return;
+        }
+        if let Some(label) = snapshot_label {
+            out.log.push(format!(
+                "{event_at_ns} feed snapshot {instrument} sequence={sequence} ({label})"
+            ));
+        }
+
+        let ms = |at_ms: u64| out.plan.run.start_ns + at_ms * 1_000_000;
+        let mut at_ns = event_at_ns + draw.delay_ns;
+        for lag in out
+            .plan
+            .feed
+            .lags
+            .iter()
+            .filter(|lag| lag.instrument == instrument)
+        {
+            if (ms(lag.at_ms)..ms(lag.at_ms + lag.duration_ms)).contains(&event_at_ns) {
+                at_ns = at_ns.max(event_at_ns + lag.lag_ms * 1_000_000);
+            }
+        }
+        // An instrument's messages arrive in order, so a late one holds back
+        // those behind it.
+        at_ns = at_ns.max(self.last_at);
+        self.last_at = at_ns;
+
+        let payload = if draw.garbled {
+            out.log.push(format!(
+                "{event_at_ns} feed garble {instrument} sequence={sequence}"
+            ));
+            b"garbled".to_vec()
+        } else {
+            encode_updates(instrument, updates, event_at_ns, self.session, sequence)
+        };
+        out.messages.push((
+            at_ns,
+            NatsMessage {
+                subscription_id: 1,
+                subject: self.subject.clone(),
+                reply: None,
+                payload,
+            },
+        ));
+    }
+}
+
 /// Each market event as the envelope a recorder would publish for it, with
 /// the plan's faults applied, in delivery order; and a log of the faults.
-fn schedule(plan: &Plan, market: &[MarketEvent]) -> (Vec<(u64, NatsMessage)>, Vec<String>) {
+fn schedule(
+    plan: &Plan,
+    market: &[MarketEvent],
+) -> (Vec<(u64, NatsMessage)>, Vec<String>, BookFaults) {
     let faults = &plan.feed;
     let ms = |at_ms: u64| plan.run.start_ns + at_ms * 1_000_000;
-    let mut rngs: BTreeMap<&str, Rng> = BTreeMap::new();
-    // Per instrument: session, next sequence, last delivery.
-    let mut numbering: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
-    let mut log = Vec::new();
-    let mut messages = Vec::new();
+    let mut feeds: BTreeMap<String, InstrumentFeed> = BTreeMap::new();
+    let mut out = ScheduledOut {
+        plan,
+        log: Vec::new(),
+        messages: Vec::new(),
+        book_faults: BookFaults::default(),
+    };
     for event in market {
-        let instrument = event.instrument;
-        let rng = rngs
-            .entry(instrument)
-            .or_insert_with(|| Rng::new(plan.seed, &format!("feed:{instrument}")));
-        // Every draw happens for every message, so a rate changes which
-        // messages fail and nothing else.
-        let lost = rng.bool(faults.drop_rate);
-        let garbled = rng.bool(faults.garble_rate);
-        let crossed = rng.bool(faults.cross_rate);
-        let delay_ns = rng.int(faults.delay_ms.0, faults.delay_ms.1) * 1_000_000;
+        let instrument = event.instrument.as_str();
+        let feed = feeds
+            .entry(event.instrument.clone())
+            .or_insert_with(|| InstrumentFeed::new(plan.seed, instrument));
 
         let session = faults
             .recorder_restarts
             .iter()
             .filter(|restart| restart.instrument == instrument && ms(restart.at_ms) <= event.at_ns)
             .count() as u64;
-        let (current, next, last_at) = numbering.entry(instrument).or_insert((0, 0, 0));
-        if *current != session {
-            log.push(format!(
+        if feed.session != session {
+            out.log.push(format!(
                 "{} feed recorder restart {instrument} session={session}",
                 event.at_ns
             ));
-            (*current, *next) = (session, 0);
-        }
-        let sequence = *next;
-        *next += 1;
-        let fault = |name: &str| {
-            format!(
-                "{} feed {name} {instrument} sequence={sequence}",
-                event.at_ns
-            )
-        };
-        if lost {
-            log.push(fault("drop"));
-            continue;
+            feed.session = session;
+            feed.next_sequence = 0;
+            feed.stream.reset();
         }
 
-        let mut at_ns = event.at_ns + delay_ns;
-        for lag in faults
-            .lags
-            .iter()
-            .filter(|lag| lag.instrument == instrument)
-        {
-            if (ms(lag.at_ms)..ms(lag.at_ms + lag.duration_ms)).contains(&event.at_ns) {
-                at_ns = at_ns.max(event.at_ns + lag.lag_ms * 1_000_000);
+        // Every draw happens for every event, so a rate changes which messages
+        // fail and nothing else.
+        let draw = DeliveryDraw::from_rng(&mut feed.rng, faults);
+        let crossed = feed.rng.bool(faults.cross_rate);
+
+        let (primary_updates, primary_snapshot_label, minute_snapshot) = match &event.kind {
+            MarketEventKind::Book(book) => {
+                let mut book = book.clone();
+                if !draw.lost
+                    && !draw.garbled
+                    && crossed
+                    && !book.bids.is_empty()
+                    && !book.asks.is_empty()
+                {
+                    std::mem::swap(&mut book.bids, &mut book.asks);
+                    out.log.push(format!(
+                        "{} feed cross {instrument} sequence={}",
+                        event.at_ns, feed.next_sequence
+                    ));
+                }
+                let encoded = feed.stream.encode_book(instrument, &book, event.at_ns);
+                if feed.stream.is_stateful() {
+                    let inst = InstrumentId::from(instrument);
+                    if (draw.lost || draw.garbled) && !encoded.updates.is_empty() {
+                        out.book_faults
+                            .lost_stateful
+                            .entry(inst.clone())
+                            .or_default()
+                            .push((event.at_ns, false));
+                    }
+                    out.book_faults.stateful.insert(inst);
+                }
+                if !draw.lost
+                    && !draw.garbled
+                    && crossed
+                    && !book.bids.is_empty()
+                    && !book.asks.is_empty()
+                {
+                    out.book_faults
+                        .crossed
+                        .insert((InstrumentId::from(instrument), event.at_ns));
+                }
+                let label = encoded.is_initial_snapshot.then_some(if session == 0 {
+                    "initial"
+                } else {
+                    "restart"
+                });
+                (encoded.updates, label, encoded.minute_snapshot)
             }
-        }
-        // An instrument's messages arrive in order, so a late one holds back
-        // those behind it.
-        at_ns = at_ns.max(*last_at);
-        *last_at = at_ns;
+            MarketEventKind::Trade {
+                side,
+                price,
+                quantity,
+                ..
+            } => {
+                let update = if let Some(fill) =
+                    feed.stream
+                        .maker_fill(instrument, event.at_ns, *side, *price, *quantity)
+                {
+                    if draw.lost || draw.garbled {
+                        out.book_faults
+                            .lost_stateful
+                            .entry(InstrumentId::from(instrument))
+                            .or_default()
+                            .push((event.at_ns, true));
+                    }
+                    LiveMarketDataUpdate::Update(Box::new(fill))
+                } else {
+                    feed.stream.note_trade(*side, *price);
+                    LiveMarketDataUpdate::Trade {
+                        side: LiveSide::from(*side),
+                        price: *price,
+                        quantity: *quantity,
+                        trade_id: None,
+                        exch_ts_ms: None,
+                    }
+                };
+                (vec![update], None, None)
+            }
+        };
 
-        let mut kind = event.kind.clone();
-        if let MarketEventKind::Book(book) = &mut kind
-            && crossed
-            && !book.bids.is_empty()
-            && !book.asks.is_empty()
-        {
-            std::mem::swap(&mut book.bids, &mut book.asks);
-            log.push(fault("cross"));
+        if !primary_updates.is_empty() {
+            feed.publish(
+                &primary_updates,
+                primary_snapshot_label,
+                event.at_ns,
+                draw,
+                &mut out,
+            );
         }
-        let payload = if garbled {
-            log.push(fault("garble"));
-            b"garbled".to_vec()
-        } else {
-            envelope(instrument, &kind, event.at_ns, session, sequence)
-        };
-        let message = NatsMessage {
-            subscription_id: 1,
-            subject: market_data_subject_for_instrument(&InstrumentId::from(instrument), "default"),
-            reply: None,
-            payload,
-        };
-        messages.push((at_ns, message));
+
+        if let Some(snapshot_updates) = minute_snapshot {
+            let snap_draw = DeliveryDraw::from_rng(&mut feed.rng, faults);
+            feed.publish(
+                &snapshot_updates,
+                Some("minute"),
+                event.at_ns,
+                snap_draw,
+                &mut out,
+            );
+        }
     }
     // Stable: messages due together keep the market's order. Then each
     // arrives at its own nanosecond, so whether an order came before or
     // after a message is never a tie.
-    messages.sort_by_key(|(at_ns, _)| *at_ns);
+    out.messages.sort_by_key(|(at_ns, _)| *at_ns);
     let mut last = 0;
-    for (at_ns, _) in &mut messages {
+    for (at_ns, _) in &mut out.messages {
         *at_ns = (*at_ns).max(last + 1);
         last = *at_ns;
     }
-    (messages, log)
+    (out.messages, out.log, out.book_faults)
 }
 
-/// One market event as the live packet a recorder publishes.
-fn envelope(
+/// Encode `updates` as the live envelope a recorder publishes.
+fn encode_updates(
     instrument: &str,
-    kind: &MarketEventKind,
+    updates: &[LiveMarketDataUpdate],
     at_ns: u64,
     session: u64,
     sequence: u64,
 ) -> Vec<u8> {
-    let update = match kind {
-        MarketEventKind::Book(book) => {
-            let levels = |levels: &[(f64, f64)]| {
-                levels
-                    .iter()
-                    .map(|(price, quantity)| FeedBookLevel::aggregate(*price, *quantity))
-                    .collect::<Vec<_>>()
-            };
-            MarketDataUpdate::book_snapshot(BookSnapshot::new(
-                at_ns,
-                instrument,
-                levels(&book.bids),
-                levels(&book.asks),
-            ))
-        }
-        MarketEventKind::Trade {
-            side,
-            price,
-            quantity,
-        } => MarketDataUpdate::trade_update(
-            instrument,
-            TradeUpdate::new(at_ns, *side, *price, *quantity),
-        ),
-    };
     let (exchange, symbol) = instrument
         .split_once('.')
         .expect("instrument ids name their exchange");
@@ -281,12 +460,7 @@ fn envelope(
         at_ns as i64,
         at_ns as i64,
     );
-    encode_envelope_payload(
-        &meta,
-        &live_updates_from_market_data_updates(vec![update]),
-        at_ns,
-    )
-    .expect("an envelope serializes")
+    encode_envelope_payload(&meta, updates, at_ns).expect("an envelope serializes")
 }
 
 /// The listener's wait for an answer, as `CONTROL_RESPONSE_TIMEOUT`.
@@ -303,12 +477,13 @@ pub(super) struct Operator {
         serde_json::Value,
         Receiver<strategy_control::StrategyControlResponse>,
     )>,
+    safety: Rc<RefCell<SafetyMonitor>>,
     /// Each command and its answer, for the run record.
     pub(super) log: Vec<String>,
 }
 
 impl Operator {
-    fn new(plan: &Plan) -> Self {
+    fn new(plan: &Plan, safety: Rc<RefCell<SafetyMonitor>>) -> Self {
         Self {
             sender: None,
             waiting: plan
@@ -320,6 +495,7 @@ impl Operator {
                 })
                 .collect(),
             in_flight: None,
+            safety,
             log: Vec::new(),
         }
     }
@@ -330,11 +506,22 @@ impl Operator {
         let Some((handed_ns, command, response_rx)) = &self.in_flight else {
             return;
         };
-        let answer = match response_rx.try_recv() {
-            Ok(response) => format!("accepted={} {}", response.accepted, response.message),
+        let (outcome, answer) = match response_rx.try_recv() {
+            Ok(response) => (
+                if response.accepted {
+                    ControlAnswer::Accepted
+                } else {
+                    ControlAnswer::Refused
+                },
+                format!("accepted={} {}", response.accepted, response.message),
+            ),
             Err(TryRecvError::Empty) if now < handed_ns + RESPONSE_TIMEOUT_NS => return,
-            Err(_) => "timed out".to_owned(),
+            // The strategy may still apply the command: it stays queued.
+            Err(_) => (ControlAnswer::None, "timed out".to_owned()),
         };
+        self.safety
+            .borrow_mut()
+            .on_control_answered(command, outcome);
         self.log.push(format!(
             "{handed_ns} control {command} answered at {now}: {answer}"
         ));
@@ -370,6 +557,7 @@ impl Operator {
                     .push(format!("{now} control {command} refused: queue full"));
                 continue;
             }
+            self.safety.borrow_mut().on_control_handed_over(&command);
             self.in_flight = Some((now, command, response_rx));
         }
     }

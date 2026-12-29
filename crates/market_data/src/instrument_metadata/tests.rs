@@ -38,11 +38,14 @@ fn venues_resolving_base_unit_markets_need_no_entry() {
     .unwrap();
     for instrument in [
         "HYPERLIQUID.XYZ.TSLAUSDCP",
+        "ASTER.BTCUSDTP",
+        "GUM.BTCUSDCP",
         "BASED.BTCUSDTP",
         "BASED.BTCUSDT",
         "BINANCE.DOGEUSDTP",
         "BITGET.BTCUSDT",
         "BITGET.BTCUSDTP",
+        "BULLET.BTCUSDCP",
         "BYBIT.DOGEUSDT",
         "COINBASE.AAVEUSD",
         "KRAKEN.DOGEUSD",
@@ -192,6 +195,8 @@ fn the_checked_in_catalog_lists_only_what_needs_an_entry() {
         ("OKX.MONUSDTP", 10.0),
         ("OKX.SOLUSDTP", 1.0),
         ("OKX.MONUSDT", 1.0),
+        ("ASTER.BTCUSDTP", 1.0),
+        ("GUM.BTCUSDCP", 1.0),
         ("BINANCE.XAUTUSDTP", 1.0),
         ("KURU1.MONUSDC", 1.0),
     ] {

@@ -20,8 +20,8 @@
 use super::gas_spent::GasSpent;
 use super::transport::SendWaker;
 use crate::worker::{
-    COMMAND_CAPACITY, CommandQueue, QueueError, VenueEvent, WorkerCommand, WorkerOutput,
-    WorkerVenue, now_timestamp_ns,
+    COMMAND_CAPACITY, CommandQueue, QueueError, SweepResult, VenueEvent, WorkerCommand,
+    WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
 use monte_core::InternalOrderId;
 use monte_execution::{ExecutionError, ExecutionVenue, TimedActionLifecycle};
@@ -117,17 +117,27 @@ where
         }
     }));
     venue.read_off_thread()?;
+    let (sweep, requests) = mpsc::channel::<mpsc::Sender<SweepResult>>();
     WorkerVenue::spawn(name, thread_name, Inbox(inputs), move |output| {
-        Worker {
+        let mut worker = Worker {
             name,
             venue,
             settings,
             output,
             poll_failures: 0,
+            fatal_sweep: None,
+        };
+        worker.run(input_rx);
+        if let Ok(reply) = requests.try_recv() {
+            // A fatal during the last poll may already have consumed the
+            // venue's one-shot sweep. Return its outcome, including errors.
+            let result = worker
+                .fatal_sweep
+                .unwrap_or_else(|| worker.venue.sweep_after_fatal());
+            let _ = reply.send(result);
         }
-        .run(input_rx)
     })
-    .map(|worker| worker.with_gas_spent(gas_spent))
+    .map(|worker| worker.with_gas_spent(gas_spent).with_shutdown_sweep(sweep))
 }
 
 enum Input {
@@ -156,10 +166,11 @@ struct Worker<V> {
     settings: LiveSettings,
     output: WorkerOutput,
     poll_failures: u32,
+    fatal_sweep: Option<SweepResult>,
 }
 
 impl<V: PolledVenue> Worker<V> {
-    fn run(mut self, inputs: Receiver<Input>) {
+    fn run(&mut self, inputs: Receiver<Input>) {
         let mut next_poll = Instant::now();
         loop {
             let wait = next_poll.saturating_duration_since(Instant::now());
@@ -186,7 +197,8 @@ impl<V: PolledVenue> Worker<V> {
     /// would cancel them.
     fn stop(&mut self, fatal: ExecutionError) {
         self.output.stop(fatal);
-        match self.venue.sweep_after_fatal() {
+        let result = self.venue.sweep_after_fatal();
+        match &result {
             Ok(None) => {}
             Ok(Some(cancels)) => eprintln!(
                 "{} swept its resting orders after its fatal error ({cancels} cancels)",
@@ -198,6 +210,7 @@ impl<V: PolledVenue> Worker<V> {
                 self.name
             ),
         }
+        self.fatal_sweep = Some(result);
     }
 
     fn report_timings(&mut self) {
@@ -384,7 +397,7 @@ mod tests {
         }
         fn sweep_after_fatal(&mut self) -> Result<Option<usize>, ExecutionError> {
             self.sweeps.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(1))
+            Err(ExecutionError::new("resting-order sweep failed"))
         }
     }
 
@@ -484,6 +497,11 @@ mod tests {
             assert!(Instant::now() < deadline, "fatal sweep did not run");
             thread::sleep(Duration::from_millis(5));
         }
+        // Shutdown can request a sweep after the worker has already gone
+        // fatal. Its original failure must surface without a second attempt.
+        let error = worker.sweep_after_shutdown().unwrap_err();
+        assert_eq!(error.message(), "resting-order sweep failed");
+        assert_eq!(sweeps.load(Ordering::SeqCst), 1);
         drop(worker);
         server.join().unwrap();
     }

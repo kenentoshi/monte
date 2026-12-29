@@ -136,13 +136,15 @@ impl DecimalStep {
         format!("{sign}{}", self.format_unsigned(count.unsigned_abs()))
     }
 
-    /// Validate and quantize a positive `f64` onto this grid, returning
-    /// `(steps, formatted_str)`.
-    pub(crate) fn quantize_positive(
-        &self,
-        value: f64,
-        label: &str,
-    ) -> Result<(u64, String), String> {
+    /// Exact numerator and number of decimal places for a validated step count.
+    pub(crate) fn raw_units(&self, count: u64) -> Result<(u128, u32), String> {
+        self.scaled.checked_mul(u128::from(count))
+            .map(|raw| (raw, self.decimals))
+            .ok_or_else(|| "decimal overflow".into())
+    }
+
+    /// Count whole steps without formatting a temporary decimal string.
+    pub(crate) fn positive_steps(&self, value: f64, label: &str) -> Result<u64, String> {
         if !value.is_finite() || value <= 0.0 {
             return Err(format!("{label} must be finite and positive"));
         }
@@ -155,7 +157,18 @@ impl DecimalStep {
         }
         let steps = u64::try_from(raw / self.scaled)
             .map_err(|_| format!("{label} {value} is too large"))?;
-        Ok((steps, decimal_text(raw, self.decimals)))
+        Ok(steps)
+    }
+
+    /// Validate and quantize a positive `f64` onto this grid, returning
+    /// `(steps, formatted_str)`.
+    pub(crate) fn quantize_positive(
+        &self,
+        value: f64,
+        label: &str,
+    ) -> Result<(u64, String), String> {
+        let steps = self.positive_steps(value, label)?;
+        Ok((steps, self.format_units(steps)))
     }
 
     /// Format a positive `f64` on this grid, refusing anything off-grid or

@@ -96,13 +96,17 @@ fn refusal(request: &SubmitOrderRequest) -> Option<RejectReason> {
 impl ExecutionVenue for OrderBookExchangeSimulator {
     fn submit(&mut self, request: SubmitOrderRequest) -> Result<(), ExecutionError> {
         ensure_instrument(&self.instrument, &request.instrument)?;
+        request.validate_post_only()?;
         if let Some(reason) = refusal(&request) {
-            self.events.push_back(OrderEvent::Rejected {
-                timestamp: request.timestamp,
-                internal_order_id: request.internal_order_id,
-                reason,
-                transaction_hash: None,
-            });
+            self.emit(
+                OrderEvent::Rejected {
+                    timestamp: request.timestamp,
+                    internal_order_id: request.internal_order_id,
+                    reason,
+                    transaction_hash: None,
+                },
+                Some(request.post_only),
+            );
             return Ok(());
         }
         match (request.order_type, request.time_in_force) {
@@ -142,11 +146,12 @@ impl ExecutionVenue for OrderBookExchangeSimulator {
             ));
         }
         if let Some(reason) = refusal(&request.submit) {
-            self.events.extend(request.replacement().rejected(
-                request.submit.timestamp,
-                reason,
-                None,
-            ));
+            let [parent, child] =
+                request
+                    .replacement()
+                    .rejected(request.submit.timestamp, reason, None);
+            self.emit(parent, None);
+            self.emit(child, Some(request.submit.post_only));
             return Ok(());
         }
         self.replace_generic(

@@ -1,5 +1,5 @@
-"""Keep needrestart from restarting monte services after package upgrades;
-see docs/operations/deployment.md#automatic-restarts."""
+"""Keep needrestart from restarting monte services or NATS after package
+upgrades; see docs/operations/deployment.md#automatic-restarts."""
 
 from __future__ import annotations
 
@@ -18,14 +18,20 @@ NEEDRESTART_DROPIN = (
     "# restart what a rebuild replaced yourself instead.\n"
     "$nrconf{override_rc}->{qr(^monte-)} = 0;\n"
 )
+# nats-server links libc, so a libc6 upgrade would restart it too.
+NEEDRESTART_NATS_DROPIN = (
+    "# Restarting NATS shuts down every live strategy.\n"
+    "$nrconf{override_rc}->{qr(^nats-server)} = 0;\n"
+)
 
 
-def needrestart_exclusion_command(become: str) -> str:
+def needrestart_exclusion_command(become: str, *, nats: bool) -> str:
     # Written on every run, since the file is ours alone, and only where
     # needrestart is installed.
     conf_dir = shlex.quote(NEEDRESTART_CONF_DIR)
     dropin = shlex.quote(NEEDRESTART_DROPIN_PATH)
+    text = shlex.quote(NEEDRESTART_DROPIN + (NEEDRESTART_NATS_DROPIN if nats else ""))
     return (
         f"if [ -d {conf_dir} ]; then "
-        f"printf %s {shlex.quote(NEEDRESTART_DROPIN)} | {become}tee {dropin} >/dev/null; fi"
+        f"printf %s {text} | {become}tee {dropin} >/dev/null; fi"
     )

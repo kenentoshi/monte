@@ -47,6 +47,18 @@ fn test_schema() -> &'static Schema {
     ))
 }
 
+fn test_config(root: &std::path::Path, market: MarketConfig) -> Config {
+    Config {
+        data_dir: root.join("polymarket"),
+        ws_url: "ws://127.0.0.1:1".to_string(),
+        run_seconds: None,
+        segment_duration: crate::test_env::ONE_SEGMENT,
+        initial_lookback: Duration::from_secs(5),
+        avro_codec: AvroCodecChoice::Null,
+        markets: vec![market],
+    }
+}
+
 fn test_app(config: Config) -> App {
     App::from_config_with_publisher(config, test_schema(), BestEffortNatsPublisher::disabled())
         .expect("app")
@@ -232,15 +244,7 @@ fn bbo_mismatch_unseeds_resubscribes_and_three_mismatches_bail() {
     let dir = temp_test_dir("mismatches");
     let market = test_market(YES_TOKEN, "fed-jan-2027", "Yes");
     let instrument = market.instrument.clone();
-    let config = Config {
-        data_dir: dir.join("polymarket"),
-        ws_url: "ws://127.0.0.1:1".to_string(),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![market],
-    };
+    let config = test_config(&dir, market);
     let mut app = test_app(config);
     let now_ms = unix_ms();
     let recv_ns = now_ms * 1_000_000;
@@ -322,6 +326,7 @@ fn bbo_mismatch_unseeds_resubscribes_and_three_mismatches_bail() {
 
 #[tokio::test]
 async fn records_from_fake_websocket_and_replays_from_segment_header() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("e2e");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -364,13 +369,8 @@ async fn records_from_fake_websocket_and_replays_from_segment_header() {
     let market = test_market(YES_TOKEN, "fed-jan-2027", "Yes");
     let instrument = market.instrument.clone();
     let config = Config {
-        data_dir: dir.join("polymarket"),
         ws_url: format!("ws://{addr}"),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![market],
+        ..test_config(&dir, market)
     };
     let app = test_app(config);
     let err = app
@@ -492,15 +492,7 @@ fn coalesces_same_timestamp_atomic_sweep_without_locking_or_resubscribing() {
     let dir = temp_test_dir("coalesce");
     let market = test_market(YES_TOKEN, "btc-updown-5m", "Up");
     let instrument = market.instrument.clone();
-    let config = Config {
-        data_dir: dir.join("polymarket"),
-        ws_url: "ws://127.0.0.1:1".to_string(),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![market],
-    };
+    let config = test_config(&dir, market);
     let mut app = test_app(config);
     let now_ms = unix_ms();
     let recv_ns = now_ms * 1_000_000;
@@ -558,6 +550,7 @@ fn coalesces_same_timestamp_atomic_sweep_without_locking_or_resubscribing() {
 
 #[tokio::test]
 async fn close_frame_exits_with_error() {
+    let _env = crate::test_env::recorder_env();
     let dir = temp_test_dir("close_frame");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -570,13 +563,9 @@ async fn close_frame_exits_with_error() {
     });
 
     let config = Config {
-        data_dir: dir.join("polymarket"),
         ws_url: format!("ws://{addr}"),
         run_seconds: Some(Duration::from_secs(5)),
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![test_market(YES_TOKEN, "fed-jan-2027", "Yes")],
+        ..test_config(&dir, test_market(YES_TOKEN, "fed-jan-2027", "Yes"))
     };
     let app = test_app(config);
     let err = app.run().await.unwrap_err();
@@ -591,15 +580,7 @@ async fn close_frame_exits_with_error() {
 #[test]
 fn snapshot_supersedes_pending_batch_cancels_resubscribe_and_caps_pending_len() {
     let dir = temp_test_dir("pending_edge_cases");
-    let config = Config {
-        data_dir: dir.join("polymarket"),
-        ws_url: "ws://127.0.0.1:1".to_string(),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![test_market(YES_TOKEN, "btc-updown-5m", "Up")],
-    };
+    let config = test_config(&dir, test_market(YES_TOKEN, "btc-updown-5m", "Up"));
     let mut app = test_app(config);
     let now_ms = unix_ms();
     let recv_ns = now_ms * 1_000_000;
@@ -668,15 +649,7 @@ fn tick_size_is_archived_and_updated_by_tick_size_change_and_book_snapshot() {
     use apache_avro::{Reader, types::Value};
 
     let dir = temp_test_dir("tick_size");
-    let config = Config {
-        data_dir: dir.join("polymarket"),
-        ws_url: "ws://127.0.0.1:1".to_string(),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![test_market(YES_TOKEN, "btc-updown-5m", "Up")],
-    };
+    let config = test_config(&dir, test_market(YES_TOKEN, "btc-updown-5m", "Up"));
     let mut app = test_app(config);
     let now_ms = unix_ms();
     let recv_ns = now_ms * 1_000_000;
@@ -765,13 +738,8 @@ fn write_due_images_stamps_live_envelope_with_last_book_receive_time_and_rotates
         &[("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))],
         |root| {
             let config = Config {
-                data_dir: root.join("polymarket"),
-                ws_url: "ws://127.0.0.1:1".to_string(),
-                run_seconds: None,
                 segment_duration: Some(Duration::from_secs(60)),
-                initial_lookback: Duration::from_secs(5),
-                avro_codec: AvroCodecChoice::Null,
-                markets: vec![market.clone()],
+                ..test_config(root, market.clone())
             };
             let mut app = App::from_config(config, test_schema()).expect("app");
             let recv_ns = now_timestamp_ns().expect("now");
@@ -788,31 +756,7 @@ fn write_due_images_stamps_live_envelope_with_last_book_receive_time_and_rotates
             app.flush_live().expect("flush image");
             app.close_writers().expect("close");
 
-            let collect_envelopes = || {
-                payloads
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|payload| {
-                        crate::live_consume::parse_market_data_envelope(payload)
-                            .ok()
-                            .flatten()
-                    })
-                    .filter(|env| env.meta.instrument.as_str() == instrument)
-                    .collect::<Vec<_>>()
-            };
-
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            let mut envelopes = collect_envelopes();
-            while envelopes.len() < 2 && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-                envelopes = collect_envelopes();
-            }
-            assert_eq!(
-                envelopes.len(),
-                2,
-                "expected initial snapshot + minute image"
-            );
+            let envelopes = crate::test_env::captured_envelopes(&payloads, &instrument, 2);
             assert_eq!(
                 envelopes[1].meta.received_ts_ns,
                 Some(recv_ns as u64),
@@ -860,15 +804,7 @@ fn write_due_images_stamps_live_envelope_with_last_book_receive_time_and_rotates
 #[tokio::test]
 async fn refresh_config_hot_adds_new_token() {
     let dir = temp_test_dir("refresh");
-    let config = Config {
-        data_dir: dir.join("polymarket"),
-        ws_url: "ws://127.0.0.1:1".to_string(),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![test_market(YES_TOKEN, "fed-jan-2027", "Yes")],
-    };
+    let config = test_config(&dir, test_market(YES_TOKEN, "fed-jan-2027", "Yes"));
     let mut app = test_app(config.clone());
     let mut new_config = config;
     new_config
@@ -1081,15 +1017,7 @@ fn live_updates_match_replayed_recording_for_snapshots_level_updates_and_trades(
         &[],
         &[("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))],
         |root| {
-            let config = Config {
-                data_dir: root.join("polymarket"),
-                ws_url: "ws://127.0.0.1:1".to_string(),
-                run_seconds: None,
-                segment_duration: Some(Duration::from_secs(900)),
-                initial_lookback: Duration::from_secs(5),
-                avro_codec: AvroCodecChoice::Null,
-                markets: vec![market.clone()],
-            };
+            let config = test_config(root, market.clone());
             let mut app = App::from_config(config, test_schema()).expect("app");
             let base_ns = now_timestamp_ns().expect("now");
             let base_ms = base_ns / 1_000_000 - 5;
@@ -1166,15 +1094,7 @@ fn locked_or_crossed_book_is_not_treated_as_reconciled() {
     let dir = temp_test_dir("locked_crossed_bbo");
     let market = test_market(YES_TOKEN, "locked-crossed", "Yes");
     let instrument = market.instrument.clone();
-    let config = Config {
-        data_dir: dir.join("polymarket"),
-        ws_url: "ws://127.0.0.1:1".to_string(),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![market],
-    };
+    let config = test_config(&dir, market);
     let mut app = test_app(config);
     let recv_ns = now_timestamp_ns().expect("now");
     let base_ms = recv_ns / 1_000_000 - 10;
@@ -1251,13 +1171,8 @@ fn mid_window_replay_seeds_from_prior_minute_image() {
     let market = test_market(YES_TOKEN, "mid-window-seed", "Yes");
     let instrument = market.instrument.clone();
     let config = Config {
-        data_dir: dir.join("polymarket"),
-        ws_url: "ws://127.0.0.1:1".to_string(),
-        run_seconds: None,
         segment_duration: Some(Duration::from_secs(60)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![market],
+        ..test_config(&dir, market)
     };
     let mut app = test_app(config);
     let recv_ns = now_timestamp_ns().expect("now");
@@ -1316,15 +1231,7 @@ fn live_and_replay_parity_for_same_timestamp_l2_updates_and_unseed_marker() {
         &[],
         &[("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))],
         |root| {
-            let config = Config {
-                data_dir: root.join("polymarket"),
-                ws_url: "ws://127.0.0.1:1".to_string(),
-                run_seconds: None,
-                segment_duration: Some(Duration::from_secs(900)),
-                initial_lookback: Duration::from_secs(5),
-                avro_codec: AvroCodecChoice::Null,
-                markets: vec![market.clone()],
-            };
+            let config = test_config(root, market.clone());
             let mut app = App::from_config(config, test_schema()).expect("app");
             let base_ns = now_timestamp_ns().expect("now");
             let base_ms = base_ns / 1_000_000 - 10;
@@ -1393,15 +1300,7 @@ async fn resubscribe_lost_books_sends_unsubscribe_then_subscribe_frames() {
     use futures_util::sink;
 
     let dir = temp_test_dir("resubscribe_frames");
-    let config = Config {
-        data_dir: dir.join("polymarket"),
-        ws_url: "ws://127.0.0.1:1".to_string(),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![test_market(YES_TOKEN, "resub-frames", "Yes")],
-    };
+    let config = test_config(&dir, test_market(YES_TOKEN, "resub-frames", "Yes"));
     let mut app = test_app(config);
     app.resubscribe.push(YES_TOKEN.to_string());
 
@@ -1444,15 +1343,7 @@ fn initial_lookback_drops_stale_trades_and_keeps_recent_trades() {
     let dir = temp_test_dir("initial_lookback_trades");
     let market = test_market(YES_TOKEN, "lookback-trades", "Yes");
     let instrument = market.instrument.clone();
-    let config = Config {
-        data_dir: dir.join("polymarket"),
-        ws_url: "ws://127.0.0.1:1".to_string(),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![market],
-    };
+    let config = test_config(&dir, market);
     let mut app = test_app(config);
     let recv_ns = now_timestamp_ns().expect("now");
     let stale_ms = (recv_ns - 10_000_000_000) / 1_000_000;
@@ -1492,15 +1383,7 @@ fn initial_lookback_drops_stale_trades_and_keeps_recent_trades() {
 async fn nex_epoch_and_seq_tracking_handles_duplicates_stale_books_gaps_and_restarts() {
     let dir = temp_test_dir("nex_epoch_seq");
     let market = test_market(YES_TOKEN, "nex-seq-test", "Yes");
-    let config = Config {
-        data_dir: dir.join("polymarket"),
-        ws_url: "ws://127.0.0.1:1".to_string(),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
-        initial_lookback: Duration::from_secs(5),
-        avro_codec: AvroCodecChoice::Null,
-        markets: vec![market],
-    };
+    let config = test_config(&dir, market);
     let mut app = test_app(config);
     let now_ms = unix_ms();
     let recv_ns = now_ms * 1_000_000;

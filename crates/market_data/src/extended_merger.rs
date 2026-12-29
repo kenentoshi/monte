@@ -1,27 +1,9 @@
 //! Pure, deterministic 100 ms full-book + 10 ms BBO merger for Extended.
 
+use crate::bbo_overlay::{PriceKey, reconcile_side};
 use crate::level_events::{Level, LevelChange};
 use monte_core::Side;
 use std::collections::{BTreeMap, HashMap, HashSet};
-
-/// Total-order wrapper for finite `f64` prices used as `BTreeMap` keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct PriceKey(u64);
-
-impl PriceKey {
-    fn from_f64(price: f64) -> Option<Self> {
-        if !price.is_finite() || price <= 0.0 {
-            return None;
-        }
-        // Normalize -0.0 to +0.0 (already excluded by <= 0.0) and use IEEE-754
-        // bit order, which is strictly monotonic for positive finite f64s.
-        Some(Self(price.to_bits()))
-    }
-
-    fn to_f64(self) -> f64 {
-        f64::from_bits(self.0)
-    }
-}
 
 /// Outcome of feeding one full-book or BBO message into [`ExtendedBookMerger`].
 #[derive(Clone, Debug, PartialEq)]
@@ -215,50 +197,22 @@ impl ExtendedBookMerger {
         let full_is_fresh = self.last_bbo_ts_ms.is_none_or(|bbo_ts| ts_ms >= bbo_ts);
 
         if full_is_fresh {
-            // Reconcile every key touched by this delta OR by any intervening BBO update.
-            let mut bid_keys: HashSet<PriceKey> =
-                std::mem::take(&mut self.dirty_bids).into_keys().collect();
-            bid_keys.extend(touched_bids);
-            let mut bid_keys: Vec<PriceKey> = bid_keys.into_iter().collect();
-            bid_keys.sort_unstable_by(|a, b| b.cmp(a));
-            for key in bid_keys {
-                let target = self.full_bids.get(&key).copied().unwrap_or(0.0);
-                let current = self.merged_bids.get(&key).copied().unwrap_or(0.0);
-                if target != current {
-                    if target > 0.0 {
-                        self.merged_bids.insert(key, target);
-                    } else {
-                        self.merged_bids.remove(&key);
-                    }
-                    changes.push(LevelChange {
-                        side: Side::Buy,
-                        price: key.to_f64(),
-                        size: target,
-                    });
-                }
-            }
-
-            let mut ask_keys: HashSet<PriceKey> =
-                std::mem::take(&mut self.dirty_asks).into_keys().collect();
-            ask_keys.extend(touched_asks);
-            let mut ask_keys: Vec<PriceKey> = ask_keys.into_iter().collect();
-            ask_keys.sort_unstable();
-            for key in ask_keys {
-                let target = self.full_asks.get(&key).copied().unwrap_or(0.0);
-                let current = self.merged_asks.get(&key).copied().unwrap_or(0.0);
-                if target != current {
-                    if target > 0.0 {
-                        self.merged_asks.insert(key, target);
-                    } else {
-                        self.merged_asks.remove(&key);
-                    }
-                    changes.push(LevelChange {
-                        side: Side::Sell,
-                        price: key.to_f64(),
-                        size: target,
-                    });
-                }
-            }
+            reconcile_side(
+                Side::Buy,
+                &self.full_bids,
+                &mut self.merged_bids,
+                &mut self.dirty_bids,
+                touched_bids,
+                &mut changes,
+            );
+            reconcile_side(
+                Side::Sell,
+                &self.full_asks,
+                &mut self.merged_asks,
+                &mut self.dirty_asks,
+                touched_asks,
+                &mut changes,
+            );
         } else {
             // A newer 10 ms BBO already updated top-of-book. Reconcile deeper levels
             // strictly behind the current BBO (including stale dirty keys whose dirty_ts <= ts_ms)

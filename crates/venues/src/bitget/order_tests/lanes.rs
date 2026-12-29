@@ -381,7 +381,7 @@ fn trade_through(
             exchange.sent = Default::default();
             exchange.answers = Default::default();
             exchange.pushes.clear();
-            h.orders.clear_on_disconnect(h.now());
+            h.orders.clear_on_disconnect(h.now()).unwrap();
         }
         if recovers || !h.due().is_empty() {
             if exchange.is_filled_in_part {
@@ -391,7 +391,12 @@ fn trade_through(
             h.read(row, recovers).unwrap();
         }
     }
-    h.run("ended");
+    if placements > 0 && !exchange.is_placed {
+        // Written and lost on its way: nothing Bitget says can settle it.
+        assert!(h.orders.has_unconfirmed_placement() && !h.orders.ledger.settled());
+    } else {
+        h.run("ended");
+    }
     let events = h.events.iter().map(|(_, event)| event.clone());
     let mut events: Vec<String> = events.collect();
     // A placement's answer and its first push may come in either order.
@@ -405,7 +410,7 @@ proptest! {
     /// answers, and pushes come through, an order that reached Bitget comes to
     /// what it would have come to undisturbed: placed once, ended once, its
     /// cancel never taken for a fill, and the position the same. One that never
-    /// did is refused as not sent.
+    /// did stays undecided, for recovery to end on.
     #[test]
     fn troubled_connections_change_nothing_an_order_comes_to(
         tif in prop_oneof![Just("gtc"), Just("post_only")],
@@ -420,8 +425,7 @@ proptest! {
         if is_unsent {
             // Cancelled before it was written.
             prop_assert_eq!(events, &["cancelled"]);
-        } else if events.iter().any(|event| event == "rejected NotSent") {
-            prop_assert_eq!(events, &["rejected NotSent"]);
+        } else if events.is_empty() {
             prop_assert!(steps.iter().any(|(step, _)| *step == 4));
             prop_assert_eq!((*position, *placements), (0, 1));
         } else {

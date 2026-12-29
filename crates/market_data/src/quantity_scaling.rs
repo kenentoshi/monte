@@ -12,11 +12,7 @@ pub(crate) fn scale_packet(packet: MarketDataPacket, multiplier: f64) -> MarketD
     if multiplier == 1.0 {
         return packet;
     }
-    let mut updates = packet.into_updates();
-    for update in &mut updates {
-        scale_update(update, multiplier);
-    }
-    MarketDataPacket::new(updates)
+    packet.map_updates(|update| scale_update(update, multiplier))
 }
 
 fn scale_book(update: &mut BookUpdate, multiplier: f64) {
@@ -110,11 +106,14 @@ pub(crate) fn scale_update(update: &mut MarketDataUpdate, multiplier: f64) {
         MarketDataUpdatePayload::Scalar(_) => {}
         MarketDataUpdatePayload::PublicTrade(
             trade @ (PublicTradeUpdate::TradeUpdate(_)
+            | PublicTradeUpdate::KalshiBlock(_)
+            | PublicTradeUpdate::Rpi(_)
             | PublicTradeUpdate::Binance(_)
             | PublicTradeUpdate::Bybit(_)
             | PublicTradeUpdate::Okx(_)
             | PublicTradeUpdate::Coinbase(_)
             | PublicTradeUpdate::Hyperliquid(_)
+            | PublicTradeUpdate::Gum(_)
             | PublicTradeUpdate::Lighter(_)),
         ) => {
             trade.trade_update_mut().size *= multiplier;

@@ -1,0 +1,48 @@
+{
+  "actors": [
+    {
+      "id": "Quoter:univ3",
+      "type": "Quoter",
+      "valuation": "Midpoint:univ3",
+      "instrument": "UNIV3.143.MONUSDC_3000",
+      "quantity": 100.0,
+      "iterations_widen": 5,
+      "iterations_max": 5,
+      "baseline_edge_bps": 1.0,
+      "prop_skew_entry": 0,
+      "prop_skew_exit": 0,
+      "prop_maintain": 0.5,
+      "price_change_mode": "modify",
+      "post_only": true
+    },
+    {
+      "id": "Aggressor:univ3",
+      "type": "Aggressor",
+      "valuation": "Midpoint:univ3",
+      "instrument": "UNIV3.143.MONUSDC_3000",
+      "quantity": 100.0,
+      "iterations_max": 5,
+      "baseline_edge_bps": 10.0,
+      "prop_skew_entry": 0,
+      "prop_skew_exit": 10.0
+    }
+  ],
+  "signals": [
+    {
+      "id": "Midpoint:univ3",
+      "type": "Midpoint",
+      "instrument": "UNIV3.143.MONUSDC_3000"
+    }
+  ],
+  "feeds": [
+    {
+      "instrument": "UNIV3.143.MONUSDC_3000"
+    }
+  ],
+  "pnl_monitor_params": {
+    "drawdown_reduce": 50,
+    "drawdown_shutdown": 100,
+    "pnl_mark_resume_delay_seconds": 0
+  },
+  "max_short_position": 500.0
+}

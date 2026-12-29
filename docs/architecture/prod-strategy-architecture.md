@@ -405,7 +405,7 @@ Execution limits, and sends that cannot be made at all, are fatal; see
 | `ReducePositionPaused` | Entered from `ReducePosition` when the PnL mark is invalid. Cancels only. |
 | `NormalOutsideTradingHours` | Entered from `Normal` or `NormalPaused` outside the strategy's trading hours. Cancels only. |
 | `ReducePositionOutsideTradingHours` | Entered from `ReducePosition` or `ReducePositionPaused` outside the strategy's trading hours. Cancels only. |
-| `Stopped` | Cancels only, until an operator changes the mode. |
+| `Stopped` | Cancels only. An operator can change the underlying mode but cannot clear an external hold. |
 
 - In the cancel-only modes, Quoters cancel their resting orders.
 - Drawdown compares current PnL to the high-water mark: `drawdown_reduce`
@@ -430,6 +430,8 @@ reject/resubmit loop:
 | 6 for one actor and instrument, not counting expected rejects | 10 s | The strategy moves to `Stopped`. |
 | A run of one kind on one actor's side, with no submit on that side accepted since: 3 local check, 25 unexpected, or 10 unknown outcome | — | The strategy moves to `Stopped`. |
 
+- A submit refused locally during recovery (`reconnecting`) counts toward
+  both cooldowns and neither stop threshold.
 - The end of a side block runs a cycle that evaluates every Actor (trigger
   `submit_reject_cooldown`), so a quiet book does not leave the side
   unquoted.
@@ -466,14 +468,17 @@ safety condition:
   missed and the position is wrong: graceful shutdown (`fill_unconfirmed`).
 - Not counted: a cancel refused by the venue's rate limit (`rate_limited`);
   see [Rate Limits](#rate-limits).
+- Not counted: a cancel refused while the venue recovers its connection
+  (`reconnecting`). It is sent again every 250 ms, and the venue's submits
+  stay muted until the order ends.
 - LiveViewer's **CxlRej** column counts applied cancel rejects, batch
   rollbacks excepted; **Rej** counts rejected orders.
 
 ### Rate Limits
 
 A venue that refuses a request over its rate limit (`rate_limited`:
-HelloTrade's code 4029, Lighter's 429, or Hyperliquid's address budget and
-congestion limit) is backed off. The limit is a budget for the
+HelloTrade's codes 4029 and 4035, Lighter's 429, or Hyperliquid's address
+budget and congestion limit) is backed off. The limit is a budget for the
 whole account, so a refusal mutes the venue: both sides and every Actor on
 it, not just the order's side. Submits and cancels back off separately, so
 cancels can still go out while submits wait:
@@ -540,12 +545,45 @@ down gracefully.
   ([Orders Resting At Startup](../operations/live-strategies.md#orders-resting-at-startup)).
   Kuru never gained this, and is retired.
 
+### Independent trading holds
+
+Applications embedding Monte can register a separate key for each reason to
+suspend trading. Register once, then use the key on the same runner:
+
+```rust
+let feed = runner.engine.strategy.register_hold("feed");
+let breaker = runner.engine.strategy.register_hold("breaker");
+runner.hold(feed, t1)?;
+runner.hold(breaker, t2)?;
+runner.lift(feed, t3)?;     // The breaker still prevents trading.
+runner.lift(breaker, t4)?;  // Re-evaluate with current risk and feed checks.
+```
+
+`hold` and `lift` read the runner's own market data. Runners using shared
+market data should call `hold_with_context` and `lift_with_context` with
+the current fair values, books and feeds from the same shared snapshot.
+This lets the final release evaluate the strategy immediately, even when
+the runner's own books have never been seeded.
+
+Keys are independent even when names match. Holding or lifting the same key
+twice is idempotent. The first hold runs a cancellation cycle immediately;
+fills and acknowledgements still reach Actors, but their intents are ignored.
+If sending fails, the hold stays active and subsequent cycles retry eligible
+cancels. The first hold and last release return a cycle; other changes return
+`None`.
+
+Use `StrategyRuntime::effective_mode()` for trading permissions. It reports
+`Stopped` during a hold, as do live status and replay records. Live status
+also lists `active_holds` while held. Native risk checks keep updating
+`state.mode` independently. Holds are local to the runtime; reapply any
+outstanding restrictions before starting a new session.
+
 ## Post-Trade Records
 
 - Post-trade output is runtime data, not strategy definition. The strategy
-  process writes `<session>-post_trade.jsonl`, `<session>-actions.csv`, and
-  `<session>-responses.csv` under `--output-dir` (default
-  `/data/post_trade/<name>`); `runtime.json` sets only the writer's
+  process writes `<session>-post_trade.jsonl`, `<session>-actions.csv`,
+  `<session>-responses.csv`, and `<session>-fills.csv` under `--output-dir`
+  (default `/data/post_trade/<name>`); `runtime.json` sets only the writer's
   `async_queue_capacity`.
 - The writer is off-thread, so a slow or broken disk shows up in counters
   instead of stalling the strategy loop. The main status line includes

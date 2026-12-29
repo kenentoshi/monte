@@ -1,23 +1,56 @@
+use super::feed_silence::ReplayFeedSilence;
+use super::idle_cases::IdleCases;
 use super::lookahead::LookaheadReplayHandler;
 use super::output::SimulationPostTradeSink;
 #[cfg(feature = "profiling")]
 use super::profile::{SimulationHandlerProfile, profile_start, record_profile_counter};
 use super::records::{SimulationStateRecord, record_latest_metrics_and_state};
+use super::settlement::{Schedule, Settlement, next_deadline, settle, trigger};
+use crate::markouts::FillMarkouts;
+use anyhow::{Result, anyhow};
 use monte_core::{BookEvent, InstrumentId, SignalId, Timestamp};
 use monte_engine::{ClockTick, EventLoopHandler, MarketDataEngine, MarketDataPacket};
 use monte_execution::{ExecutionVenue, OrderEvent, OrderRequest};
 use monte_post_trade::ActionTriggerType;
-use monte_signals::SignalSnapshot;
+use monte_signals::{SignalNotification, SignalSnapshot};
 use monte_simulator::{MultiInstrumentOrderBookExchangeSimulator, SimulatorTimeline};
 use monte_strategy::{
-    StrategyEngineCycle, StrategyEngineOrderEventCycle, StrategyMetrics, StrategyRunner,
+    ReplayTrigger, SharedFeeds, StrategyEngineCycle, StrategyEngineOrderEventCycle,
+    StrategyMetrics, StrategyRunner, TradedBookPrices, ValuationBatch,
 };
-use anyhow::{Result, anyhow};
 use std::collections::{BTreeMap, BTreeSet};
 
+type SimulationRunner =
+    StrategyRunner<MultiInstrumentOrderBookExchangeSimulator, SimulationPostTradeSink>;
+
+fn update_last_marks(
+    last: &mut Option<BTreeMap<InstrumentId, f64>>,
+    valuations: &BTreeMap<InstrumentId, f64>,
+) {
+    if let Some(previous) = last
+        && previous.len() == 1
+        && valuations.len() == 1
+        && let Some(mut entry) = previous.first_entry()
+        && let Some((instrument, value)) = valuations.first_key_value()
+        && entry.key() == instrument
+    {
+        *entry.get_mut() = *value;
+        return;
+    }
+    match last {
+        Some(last) if last.keys().eq(valuations.keys()) => {
+            for (last, value) in last.values_mut().zip(valuations.values()) {
+                *last = *value;
+            }
+        }
+        last => *last = Some(valuations.clone()),
+    }
+}
+
 pub(crate) struct SimulationReplayHandler {
-    pub(crate) runner:
-        StrategyRunner<MultiInstrumentOrderBookExchangeSimulator, SimulationPostTradeSink>,
+    pub(crate) runner: SimulationRunner,
+    pub(crate) settlements: Schedule,
+    pub(crate) markouts: Option<FillMarkouts>,
     pub(crate) start_ns: Timestamp,
     pub(crate) submitted_orders: usize,
     pub(crate) cancel_requests: usize,
@@ -25,17 +58,21 @@ pub(crate) struct SimulationReplayHandler {
     pub(crate) filled_orders: usize,
     pub(crate) packets_in_window: usize,
     pub(crate) last_metrics: Option<StrategyMetrics>,
+    pub(crate) max_drawdown: Option<f64>,
     pub(crate) last_pnl_marks: Option<BTreeMap<InstrumentId, f64>>,
     pub(crate) state_records: Vec<SimulationStateRecord>,
+    pub(crate) feed_silence: ReplayFeedSilence,
+    last_wakeup_ns: Timestamp,
     #[cfg(feature = "profiling")]
     pub(crate) profile: SimulationHandlerProfile,
 }
 
 impl SimulationReplayHandler {
     pub(crate) fn new(
-        runner: StrategyRunner<MultiInstrumentOrderBookExchangeSimulator, SimulationPostTradeSink>,
+        mut runner: SimulationRunner,
         start_ns: Timestamp,
         profile_enabled: bool,
+        markouts: Option<FillMarkouts>,
     ) -> Self {
         #[cfg(not(feature = "profiling"))]
         let _ = profile_enabled;
@@ -43,8 +80,11 @@ impl SimulationReplayHandler {
         let mut profile = SimulationHandlerProfile::default();
         #[cfg(feature = "profiling")]
         profile.set_enabled(profile_enabled);
+        crate::configure_signal_graph(&mut runner.engine);
         Self {
             runner,
+            settlements: Schedule::new(),
+            markouts,
             start_ns,
             submitted_orders: 0,
             cancel_requests: 0,
@@ -52,10 +92,31 @@ impl SimulationReplayHandler {
             filled_orders: 0,
             packets_in_window: 0,
             last_metrics: None,
+            max_drawdown: None,
             last_pnl_marks: None,
             state_records: Vec::new(),
+            feed_silence: ReplayFeedSilence::new(BTreeMap::new(), BTreeSet::new(), start_ns),
+            last_wakeup_ns: 0,
             #[cfg(feature = "profiling")]
             profile,
+        }
+    }
+
+    fn mark_markouts_before(&mut self, timestamp: Timestamp) {
+        if let Some(markouts) = &mut self.markouts {
+            markouts.mark_before(timestamp, &self.runner.engine.market_data);
+        }
+    }
+
+    fn mark_markouts_overdue(&mut self, timestamp: Timestamp) {
+        if let Some(markouts) = &mut self.markouts {
+            markouts.mark_overdue_after_update(timestamp, &self.runner.engine.market_data);
+        }
+    }
+
+    pub(crate) fn finish_markouts(&mut self, end_ns: Timestamp) {
+        if let Some(markouts) = &mut self.markouts {
+            markouts.finish_at(end_ns, &self.runner.engine.market_data);
         }
     }
 
@@ -65,8 +126,9 @@ impl SimulationReplayHandler {
         record_latest_metrics_and_state(
             timestamp,
             cycle.metrics,
-            &self.runner.engine.strategy.state,
+            &self.runner.engine.strategy,
             &mut self.last_metrics,
+            &mut self.max_drawdown,
             &mut self.state_records,
         );
         self.record_latest_pnl_mark_signals(cycle.pnl_mark_values.as_ref());
@@ -142,11 +204,23 @@ impl SimulationReplayHandler {
             .or(cycle.applied_order_event.as_ref())
             .map(OrderEvent::timestamp)
             .unwrap_or(fallback_timestamp);
+        if let Some(markouts) = &mut self.markouts
+            && let Some(OrderEvent::Filled { timestamp, .. }) = &cycle.applied_order_event
+        {
+            markouts.mark_before(*timestamp, &self.runner.engine.market_data);
+            markouts.record_cycle_with_marks(
+                cycle,
+                &self.runner.engine,
+                &self.runner.engine.market_data,
+                *timestamp,
+            );
+        }
         record_latest_metrics_and_state(
             event_timestamp,
             cycle.metrics,
-            &self.runner.engine.strategy.state,
+            &self.runner.engine.strategy,
             &mut self.last_metrics,
+            &mut self.max_drawdown,
             &mut self.state_records,
         );
         self.record_latest_pnl_marks_from_engine();
@@ -155,19 +229,67 @@ impl SimulationReplayHandler {
         Ok(())
     }
 
-    /// The cycle for a PnL-mark resume or trading hours boundary that came
-    /// due, unless an order event polled since already ran the mark that
-    /// resumed the strategy.
-    fn run_deadline_cycle(&mut self, timestamp: Timestamp) -> Result<()> {
-        if !deadline_due(self.runner.engine.next_deadline_ns(), timestamp) {
+    /// The next settlement, strategy deadline, simulated order event or feed
+    /// silence limit, whichever is first.
+    fn next_wakeup_ns(&self) -> Option<Timestamp> {
+        let venue_work = next_venue_work_ns(&self.runner, self.last_wakeup_ns);
+        let deadline = next_deadline(&self.settlements, self.runner.engine.next_deadline_ns());
+        deadline
+            .into_iter()
+            .chain(venue_work)
+            .chain(self.feed_silence.next_check_ns())
+            .min()
+    }
+
+    /// Hold the strategy and cancel its orders if a feed has gone silent, as
+    /// the live loop does before its other timed events.
+    fn hold_silent_feeds(&mut self, timestamp: Timestamp) -> Result<()> {
+        let held = self
+            .feed_silence
+            .hold_silent(&mut self.runner.engine.market_data, timestamp);
+        // Nothing can be resting before the strategy starts.
+        if held.is_empty() || timestamp < self.start_ns {
             return Ok(());
         }
-        let trigger = self.runner.engine.deadline_trigger_at(timestamp);
+        let cycle = self
+            .runner
+            .cancel_all_for_invalid_feed(timestamp, ActionTriggerType::StaleFeed)
+            .map_err(|error| anyhow!("failed to cancel for a silent feed: {error:?}"))?;
+        self.record_strategy_cycle(timestamp, &cycle);
+        Ok(())
+    }
+
+    /// Settlements and any coincident engine deadlines share one cycle.
+    fn run_deadline_cycle(&mut self, timestamp: Timestamp) -> Result<()> {
+        self.last_wakeup_ns = timestamp;
+        self.mark_markouts_before(timestamp);
+        // Nothing runs for a release before the strategy starts.
+        let released = !self
+            .feed_silence
+            .release_on_snapshot(&mut self.runner.engine.market_data, timestamp)
+            .is_empty()
+            && timestamp >= self.start_ns;
+        self.hold_silent_feeds(timestamp)?;
+        let engine = &mut self.runner.engine;
+        let trigger = if let Some(rows) = self.settlements.remove(&timestamp) {
+            let marks = engine
+                .market_data
+                .signal_snapshots_for(engine.pnl_mark_signals.values());
+            settle(engine, &self.runner.venue, &rows, &marks)?;
+            trigger(&rows)
+        } else if released {
+            ActionTriggerType::FeedHoldReleased
+        } else if deadline_due(engine.next_deadline_ns(), timestamp) {
+            engine.deadline_trigger_at(timestamp)
+        } else {
+            return Ok(());
+        };
         let cycle = self
             .runner
             .on_deadline(timestamp, trigger)
             .map_err(|error| anyhow!("failed to process deadline: {error:?}"))?;
         self.record_strategy_cycle(timestamp, &cycle);
+        self.mark_markouts_overdue(timestamp);
         Ok(())
     }
 
@@ -178,14 +300,7 @@ impl SimulationReplayHandler {
         let Some(valuations) = valuations else {
             return;
         };
-        match &mut self.last_pnl_marks {
-            Some(last) if last.keys().eq(valuations.keys()) => {
-                for (last, value) in last.values_mut().zip(valuations.values()) {
-                    *last = *value;
-                }
-            }
-            last => *last = Some(valuations.clone()),
-        }
+        update_last_marks(&mut self.last_pnl_marks, valuations);
     }
 
     fn record_latest_pnl_marks_from_engine(&mut self) {
@@ -201,6 +316,7 @@ impl SimulationReplayHandler {
     fn run_strategy_time_clock(&mut self, tick: &ClockTick) -> Result<()> {
         #[cfg(feature = "profiling")]
         let strategy_start = profile_start(self.profile.enabled());
+        self.mark_markouts_before(tick.timestamp_ns);
         let cycle = self
             .runner
             .on_time_clock_with_start_time(
@@ -212,6 +328,7 @@ impl SimulationReplayHandler {
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.strategy_time_clock, strategy_start);
         self.record_strategy_cycle(tick.timestamp_ns, &cycle);
+        self.mark_markouts_overdue(tick.timestamp_ns);
         Ok(())
     }
 
@@ -224,6 +341,9 @@ impl SimulationReplayHandler {
     ) -> Result<()> {
         #[cfg(feature = "profiling")]
         let strategy_start = profile_start(self.profile.enabled());
+        self.mark_markouts_before(timestamp);
+        self.feed_silence
+            .heard(&mut self.runner.engine.market_data, &packet);
         let cycle = self
             .runner
             .on_market_data_packet_with_start_time(packet, self.start_ns)
@@ -231,6 +351,7 @@ impl SimulationReplayHandler {
         #[cfg(feature = "profiling")]
         record_profile_counter(&mut self.profile.strategy_market_data, strategy_start);
         self.record_strategy_cycle(timestamp, &cycle);
+        self.mark_markouts_overdue(timestamp);
         Ok(())
     }
 }
@@ -310,8 +431,11 @@ impl LookaheadReplayHandler for SimulationReplayHandler {
         Ok(())
     }
 
-    fn next_deadline_ns(&self) -> Option<Timestamp> {
-        self.runner.engine.next_deadline_ns()
+    fn next_wakeup_ns(&self, private_ns: &[Option<Timestamp>]) -> Option<Timestamp> {
+        SimulationReplayHandler::next_wakeup_ns(self)
+            .into_iter()
+            .chain(private_ns.iter().flatten().copied())
+            .min()
     }
 
     fn on_public_deadline(&mut self, timestamp: Timestamp) -> Result<()> {
@@ -323,7 +447,7 @@ impl EventLoopHandler for SimulationReplayHandler {
     type Error = anyhow::Error;
 
     fn next_deadline_ns(&self) -> Option<Timestamp> {
-        self.runner.engine.next_deadline_ns()
+        SimulationReplayHandler::next_wakeup_ns(self)
     }
 
     fn on_deadline(&mut self, timestamp: Timestamp) -> Result<()> {
@@ -390,49 +514,106 @@ impl EventLoopHandler for SimulationReplayHandler {
 
 pub(crate) struct SimulationStrategyCase {
     pub(crate) name: String,
-    pub(crate) runner:
-        StrategyRunner<MultiInstrumentOrderBookExchangeSimulator, SimulationPostTradeSink>,
+    pub(crate) runner: SimulationRunner,
+    pub(crate) markouts: Option<FillMarkouts>,
     pub(crate) submitted_orders: usize,
     pub(crate) cancel_requests: usize,
     pub(crate) cancelled_orders: usize,
     pub(crate) filled_orders: usize,
     pub(crate) last_metrics: Option<StrategyMetrics>,
+    pub(crate) max_drawdown: Option<f64>,
     pub(crate) last_pnl_marks: Option<BTreeMap<InstrumentId, f64>>,
     pub(crate) state_records: Vec<SimulationStateRecord>,
+    /// First peer deadline whose notifications this case has yet to see.
+    pending_since: Option<Timestamp>,
+    skip_peer_deadline: bool,
+    /// The last wakeup this case ran at, which its peers' wakeups don't move.
+    last_wakeup_ns: Timestamp,
 }
 
 impl SimulationStrategyCase {
     pub(crate) fn new(
         name: String,
-        runner: StrategyRunner<MultiInstrumentOrderBookExchangeSimulator, SimulationPostTradeSink>,
+        runner: SimulationRunner,
+        markouts: Option<FillMarkouts>,
     ) -> Self {
         Self {
             name,
             runner,
+            markouts,
             submitted_orders: 0,
             cancel_requests: 0,
             cancelled_orders: 0,
             filled_orders: 0,
             last_metrics: None,
+            max_drawdown: None,
             last_pnl_marks: None,
             state_records: Vec::new(),
+            pending_since: None,
+            skip_peer_deadline: false,
+            last_wakeup_ns: 0,
         }
+    }
+
+    /// The signals this case would read alone: `current`, unless a peer's
+    /// deadline has moved the shared clock since the case last ran.
+    fn seen<'a>(
+        &self,
+        deferred: &'a BTreeMap<Timestamp, DeferredNotifications>,
+        current: &'a BTreeMap<SignalId, SignalSnapshot>,
+    ) -> &'a BTreeMap<SignalId, SignalSnapshot> {
+        self.pending_since
+            .map_or(current, |start| &deferred[&start].fair_values)
+    }
+
+    pub(crate) fn reads_feed(&self, instrument: &InstrumentId) -> bool {
+        self.runner
+            .engine
+            .market_data
+            .feeds
+            .contains_key(instrument)
+    }
+
+    fn with_pending_notifications<'a, 'b>(
+        &mut self,
+        notifications: &'a [SignalNotification],
+        pending: &'a BTreeMap<Timestamp, DeferredNotifications>,
+        feeds: SharedFeeds<'b>,
+    ) -> (&'a [SignalNotification], SharedFeeds<'b>) {
+        let Some(start) = self.pending_since.take() else {
+            return (notifications, feeds);
+        };
+        let all = &pending[&start].notifications;
+        (
+            all,
+            feeds.with_actor_notifications(&self.runner.engine.strategy, all),
+        )
     }
 
     fn record_strategy_cycle(
         &mut self,
         timestamp: Timestamp,
-        cycle: &StrategyEngineCycle,
+        cycle: &mut StrategyEngineCycle,
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        shared_marks: Option<&BTreeMap<InstrumentId, f64>>,
     ) {
         record_latest_metrics_and_state(
             timestamp,
             cycle.metrics,
-            &self.runner.engine.strategy.state,
+            &self.runner.engine.strategy,
             &mut self.last_metrics,
+            &mut self.max_drawdown,
             &mut self.state_records,
         );
-        self.record_latest_pnl_marks_from(fair_values);
+        // The engine has already resolved the marks, including any signal tail.
+        // Warmup cycles can be empty even with valid snapshots.
+        if let Some(marks) = cycle.pnl_mark_values.take() {
+            self.last_pnl_marks = Some(marks);
+        } else if let Some(marks) = shared_marks {
+            update_last_marks(&mut self.last_pnl_marks, marks);
+        } else {
+            self.record_latest_pnl_marks_from(fair_values);
+        }
         count_order_requests(
             &cycle.order_requests,
             &mut self.submitted_orders,
@@ -468,14 +649,6 @@ impl SimulationStrategyCase {
                     self.name
                 )
             })
-    }
-
-    fn poll_venue_events(&mut self) -> Vec<OrderEvent> {
-        self.runner.venue.poll()
-    }
-
-    fn poll_venue_events_until(&mut self, timestamp: Timestamp) -> Vec<OrderEvent> {
-        self.runner.venue.poll_until(timestamp)
     }
 
     fn process_order_events_with_context(
@@ -524,11 +697,18 @@ impl SimulationStrategyCase {
             .or(cycle.applied_order_event.as_ref())
             .map(OrderEvent::timestamp)
             .unwrap_or(fallback_timestamp);
+        if let Some(markouts) = &mut self.markouts
+            && let Some(OrderEvent::Filled { timestamp, .. }) = &cycle.applied_order_event
+        {
+            markouts.mark_before(*timestamp, fair_values);
+            markouts.record_cycle_with_marks(cycle, &self.runner.engine, fair_values, *timestamp);
+        }
         record_latest_metrics_and_state(
             event_timestamp,
             cycle.metrics,
-            &self.runner.engine.strategy.state,
+            &self.runner.engine.strategy,
             &mut self.last_metrics,
+            &mut self.max_drawdown,
             &mut self.state_records,
         );
         self.record_latest_pnl_marks_from(fair_values);
@@ -542,9 +722,88 @@ impl SimulationStrategyCase {
     }
 }
 
-pub(crate) struct MultiSimulationReplayHandler {
-    pub(crate) market_data: MarketDataEngine,
-    pub(crate) cases: Vec<SimulationStrategyCase>,
+fn idle_cycle(case: &SimulationStrategyCase) -> StrategyEngineCycle {
+    StrategyEngineCycle {
+        metrics: case.last_metrics,
+        signal_notifications: Vec::new(),
+        end_of_packet_signal_notifications: Vec::new(),
+        pnl_mark_values: None,
+        order_intents: Vec::new(),
+        order_requests: Default::default(),
+        action_records: Vec::new(),
+    }
+}
+
+/// Cases that first deferred the same deadline share the starting values
+/// and all intervening notifications until their next evaluation.
+struct DeferredNotifications {
+    before: ValuationBatch,
+    /// The signals before that deadline, which these cases still read: alone,
+    /// their clock would not have moved.
+    fair_values: BTreeMap<SignalId, SignalSnapshot>,
+    notifications: Vec<SignalNotification>,
+    waiting: usize,
+}
+
+impl DeferredNotifications {
+    fn finish(&mut self, data: &MarketDataEngine, current: &[SignalNotification]) {
+        self.notifications.extend_from_slice(current);
+        self.notifications = self
+            .before
+            .actor_notifications(data, std::mem::take(&mut self.notifications))
+            .into_owned();
+    }
+}
+
+/// What every case of a batch shares, whichever events it takes.
+pub(super) struct SharedReplay {
+    pub(super) market_data: MarketDataEngine,
+    pub(super) start_ns: Timestamp,
+    #[cfg(feature = "profiling")]
+    pub(super) profile: SimulationHandlerProfile,
+}
+
+impl SharedReplay {
+    /// Run the end-of-packet signals of one event scope alone. A shared signal
+    /// never waits for the end of the packet, so the other groups' signals are
+    /// the same whether their turn has come or not.
+    fn end_packet_for(&mut self, scope: usize) -> Vec<SignalNotification> {
+        let graph = &mut self.market_data.signal_graph;
+        graph.activate_event_scopes(|other| other == scope);
+        self.market_data.on_before_end_of_packet()
+    }
+}
+
+/// What a wakeup at `timestamp` did to the feeds and positions of every case.
+pub(super) struct DeadlineWakeup {
+    pub(super) timestamp: Timestamp,
+    pub(super) settled: Option<Vec<(InstrumentId, Settlement)>>,
+    /// Feeds a snapshot has just released from a silence hold.
+    pub(super) released: Vec<InstrumentId>,
+}
+
+impl DeadlineWakeup {
+    fn releases(&self, case: &SimulationStrategyCase) -> bool {
+        self.released.iter().any(|instrument| case.reads_feed(instrument))
+    }
+}
+
+/// The cases a wakeup runs, and the signals the others keep reading.
+#[derive(Default)]
+struct DueCases {
+    due: Vec<bool>,
+    before: Option<BTreeMap<SignalId, SignalSnapshot>>,
+}
+
+/// The cases of a batch that take the same events: the packets of the same
+/// feeds and the ticks of the same `TimeClock`s. They run together on each of
+/// those events and on no others. Every step below is for an event the group
+/// takes; `MultiSimulationReplayHandler` applies the event itself, once for
+/// all groups that take it.
+pub(super) struct CaseGroup {
+    /// Its event scope in the shared signal graph.
+    scope: usize,
+    pub(super) cases: Vec<SimulationStrategyCase>,
     /// Every signal any case reads, deduped once. Cases in a sweep mostly
     /// share ids, and `snapshots()` runs on every packet and venue poll.
     fair_value_signal_ids: Vec<SignalId>,
@@ -552,165 +811,475 @@ pub(crate) struct MultiSimulationReplayHandler {
     /// reason: `books()` runs just as often, and a reference feed's book is
     /// never looked up.
     actor_instruments: Vec<InstrumentId>,
-    pub(crate) start_ns: Timestamp,
-    pub(crate) packets_in_window: usize,
-    #[cfg(feature = "profiling")]
-    pub(crate) profile: SimulationHandlerProfile,
+    // Case configuration stays fixed for the lifetime of a replay.
+    share_pnl_marks: bool,
+    valuation_batch: ValuationBatch,
+    deferred: BTreeMap<Timestamp, DeferredNotifications>,
+    traded_prices: TradedBookPrices,
+    warmup_started: bool,
+    pending_warmup_marks: Option<BTreeMap<InstrumentId, f64>>,
+    // Only replays with one common cutoff can cache this. None disables skipping,
+    // zero forces a scan, and MAX means idle until a packet or request arrives.
+    next_venue_work: Option<Timestamp>,
+    next_case_deadline: Option<Timestamp>,
+    idle: IdleCases,
+    shared_mark_index: Option<usize>,
+    last_wakeup_ns: Timestamp,
+    has_markouts: bool,
+    pub(super) packets_in_window: usize,
+    due_cases: DueCases,
+    /// The current event only updated warmup marks.
+    skipped_warmup: bool,
 }
 
-impl MultiSimulationReplayHandler {
-    pub(crate) fn new(
-        market_data: MarketDataEngine,
+impl CaseGroup {
+    /// Every signal any case reads.
+    pub(super) fn fair_value_signal_ids(&self) -> impl Iterator<Item = &SignalId> {
+        self.fair_value_signal_ids.iter()
+    }
+
+    pub(super) fn new(
+        market_data: &MarketDataEngine,
+        scope: usize,
         cases: Vec<SimulationStrategyCase>,
-        start_ns: Timestamp,
-        profile_enabled: bool,
+        shares_cutoff: bool,
     ) -> Self {
-        #[cfg(not(feature = "profiling"))]
-        let _ = profile_enabled;
-        #[cfg(feature = "profiling")]
-        let mut profile = SimulationHandlerProfile::default();
-        #[cfg(feature = "profiling")]
-        profile.set_enabled(profile_enabled);
-        let fair_value_signal_ids = cases
+        let fair_value_signal_ids: Vec<SignalId> = cases
             .iter()
             .flat_map(|case| case.runner.engine.fair_value_signal_ids())
             .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let actor_instruments = cases
+        let actor_instruments: Vec<_> = cases
             .iter()
             .flat_map(|case| case.runner.engine.actor_instruments())
             .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        Self {
+        let share_pnl_marks = cases.len() > 1
+            && cases.iter().skip(1).all(|case| {
+                case.runner.engine.pnl_mark_signals == cases[0].runner.engine.pnl_mark_signals
+            });
+        // Graph order and case configuration are fixed throughout replay.
+        let shared_mark_index = cases
+            .first()
+            .filter(|case| share_pnl_marks && case.runner.engine.pnl_mark_signals.len() == 1)
+            .and_then(|case| case.runner.engine.pnl_mark_signals.values().next())
+            .and_then(|id| market_data.signal_index(id));
+        let traded_prices = TradedBookPrices::new(market_data, actor_instruments.iter());
+        let valuation_batch = ValuationBatch::for_actors(
             market_data,
+            cases.iter().flat_map(|case| case.runner.engine.strategy.actors()),
+        );
+        let has_markouts = cases.iter().any(|case| case.markouts.is_some());
+        Self {
+            scope,
+            next_case_deadline: Self::earliest_deadline(&cases),
+            idle: IdleCases::new(market_data, &cases),
+            shared_mark_index,
             cases,
+            share_pnl_marks,
+            valuation_batch,
+            deferred: BTreeMap::new(),
+            traded_prices,
+            warmup_started: false,
+            pending_warmup_marks: None,
+            next_venue_work: shares_cutoff.then_some(0),
+            last_wakeup_ns: 0,
+            has_markouts,
             fair_value_signal_ids,
             actor_instruments,
-            start_ns,
             packets_in_window: 0,
-            #[cfg(feature = "profiling")]
-            profile,
+            due_cases: DueCases::default(),
+            skipped_warmup: false,
         }
     }
 
+    fn mark_markouts_before(&mut self, shared: &SharedReplay, timestamp: Timestamp) {
+        if !self.has_markouts {
+            return;
+        }
+        for case in &mut self.cases {
+            if let Some(markouts) = &mut case.markouts {
+                match case.pending_since {
+                    Some(start) => {
+                        markouts.mark_before(timestamp, &self.deferred[&start].fair_values);
+                    }
+                    None => markouts.mark_before(timestamp, &shared.market_data),
+                }
+            }
+        }
+    }
+
+    fn mark_markouts_overdue(&mut self, shared: &SharedReplay, timestamp: Timestamp) {
+        if !self.has_markouts {
+            return;
+        }
+        for case in &mut self.cases {
+            // Alone, a waiting case would not have run at this time.
+            if case.pending_since.is_none()
+                && let Some(markouts) = &mut case.markouts
+            {
+                markouts.mark_overdue_after_update(timestamp, &shared.market_data);
+            }
+        }
+    }
+
+    pub(super) fn finish_markouts(&mut self, shared: &SharedReplay, end_ns: Timestamp) {
+        if !self.has_markouts {
+            return;
+        }
+        let current = self.fair_value_snapshots(shared);
+        for case in &mut self.cases {
+            let fair_values = case.seen(&self.deferred, &current);
+            if let Some(markouts) = &mut case.markouts {
+                markouts.finish_at(end_ns, fair_values);
+            }
+        }
+    }
+
+    /// Market packets and strategy orders can bring the next deadline forward.
+    fn invalidate_venue_work(&mut self) {
+        self.next_venue_work = self.next_venue_work.map(|_| 0);
+    }
+
     /// Snapshots of the signals any case reads, not the whole graph.
-    pub(crate) fn fair_value_snapshots(&self) -> BTreeMap<SignalId, SignalSnapshot> {
-        self.market_data
+    pub(super) fn fair_value_snapshots(
+        &self,
+        shared: &SharedReplay,
+    ) -> BTreeMap<SignalId, SignalSnapshot> {
+        shared
+            .market_data
             .signal_snapshots_for(&self.fair_value_signal_ids)
     }
 
-    fn snapshots(&mut self) -> BTreeMap<SignalId, SignalSnapshot> {
+    fn snapshots(&self, shared: &mut SharedReplay) -> BTreeMap<SignalId, SignalSnapshot> {
         #[cfg(feature = "profiling")]
-        let start = profile_start(self.profile.enabled());
-        let snapshots = self.fair_value_snapshots();
+        let start = profile_start(shared.profile.enabled());
+        let snapshots = self.fair_value_snapshots(shared);
         #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.shared_signal_snapshots, start);
+        record_profile_counter(&mut shared.profile.shared_signal_snapshots, start);
         snapshots
     }
 
     /// The books of the instruments any case's Actors quote, which is every
     /// instrument a case looks a book up by. Crossed feeds are checked on the
     /// shared feeds, so a reference feed needs no book here.
-    fn books(&mut self) -> BTreeMap<InstrumentId, BookEvent> {
+    fn books(&self, shared: &mut SharedReplay) -> BTreeMap<InstrumentId, BookEvent> {
         #[cfg(feature = "profiling")]
-        let start = profile_start(self.profile.enabled());
-        let books = self
+        let start = profile_start(shared.profile.enabled());
+        let books = shared
             .market_data
             .aggregate_books_for(self.actor_instruments.iter());
         #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.shared_books, start);
+        record_profile_counter(&mut shared.profile.shared_books, start);
         books
     }
 
     fn poll_cases_with(
         &mut self,
+        shared: &mut SharedReplay,
         context: &str,
         fallback_timestamp: Timestamp,
-        mut poll_case: impl FnMut(&mut SimulationStrategyCase) -> Vec<OrderEvent>,
+        until: Option<Timestamp>,
     ) -> Result<()> {
-        let mut events_by_case = Vec::with_capacity(self.cases.len());
-        let mut has_events = false;
-        for case in &mut self.cases {
-            #[cfg(feature = "profiling")]
-            let poll_start = profile_start(self.profile.enabled());
-            let events = poll_case(case);
-            #[cfg(feature = "profiling")]
-            record_profile_counter(&mut self.profile.venue_poll, poll_start);
-            has_events |= !events.is_empty();
-            events_by_case.push(events);
-        }
-        if !has_events {
-            return Ok(());
-        }
-
-        let fair_values = self.snapshots();
-        let books = self.books();
-        for (case, events) in self.cases.iter_mut().zip(events_by_case) {
-            if events.is_empty() {
+        // Collect before processing so orders produced by one cycle cannot
+        // enter this poll. The usual empty batch needs no allocation.
+        let mut events_by_case = Vec::new();
+        for (index, case) in self.cases.iter_mut().enumerate() {
+            if case.skip_peer_deadline {
                 continue;
             }
+            let venue = &mut case.runner.venue;
+            if !venue.has_pollable_events(until) {
+                continue;
+            }
+            #[cfg(feature = "profiling")]
+            let poll_start = profile_start(shared.profile.enabled());
+            let events = match until {
+                Some(timestamp) => venue.poll_until(timestamp),
+                None => venue.poll(),
+            };
+            #[cfg(feature = "profiling")]
+            record_profile_counter(&mut shared.profile.venue_poll, poll_start);
+            debug_assert!(!events.is_empty());
+            events_by_case.push((index, events));
+        }
+        if events_by_case.is_empty() {
+            return Ok(());
+        }
+        self.flush_warmup_marks();
+
+        let fair_values = self.snapshots(shared);
+        let books = self.books(shared);
+        for (index, events) in events_by_case {
+            self.idle.disturb(index);
+            let case = &mut self.cases[index];
+            let fair_values = case.seen(&self.deferred, &fair_values);
             let cycles =
-                case.process_order_events_with_context(context, events, &fair_values, &books)?;
+                case.process_order_events_with_context(context, events, fair_values, &books)?;
             for cycle in &cycles {
                 #[cfg(feature = "profiling")]
-                let record_start = profile_start(self.profile.enabled());
+                let record_start = profile_start(shared.profile.enabled());
                 #[cfg(feature = "profiling")]
                 {
-                    self.profile.order_event_cycles += 1;
+                    shared.profile.order_event_cycles += 1;
                 }
-                case.record_order_event_cycle(cycle, fallback_timestamp, &fair_values, &books)?;
+                case.record_order_event_cycle(cycle, fallback_timestamp, fair_values, &books)?;
                 #[cfg(feature = "profiling")]
-                record_profile_counter(&mut self.profile.record_order_event_cycle, record_start);
+                record_profile_counter(&mut shared.profile.record_order_event_cycle, record_start);
             }
         }
+        // Order events can start or clear backoff and submit-reject cooldowns.
+        self.next_case_deadline = Self::earliest_deadline(&self.cases);
         Ok(())
     }
 
-    fn poll_all_venues(&mut self, context: &str, fallback_timestamp: Timestamp) -> Result<()> {
-        self.poll_cases_with(context, fallback_timestamp, |case| case.poll_venue_events())
+    pub(super) fn poll_all_venues(
+        &mut self,
+        shared: &mut SharedReplay,
+        context: &str,
+        fallback_timestamp: Timestamp,
+    ) -> Result<()> {
+        self.poll_cases_with(shared, context, fallback_timestamp, None)
     }
 
     /// The earliest deadline of any case.
-    fn next_case_deadline_ns(&self) -> Option<Timestamp> {
-        self.cases
+    fn earliest_deadline(cases: &[SimulationStrategyCase]) -> Option<Timestamp> {
+        cases
             .iter()
             .filter_map(|case| case.runner.engine.next_deadline_ns())
             .min()
     }
 
-    /// A cycle for each case whose PnL-mark resume or trading hours boundary
-    /// came due by `timestamp`, against the shared engine advanced to it. The
-    /// other cases run nothing, as each would alone.
-    fn run_deadline_cycles(&mut self, timestamp: Timestamp) -> Result<()> {
+    fn refresh_venue_work(&mut self) {
+        if let Some(next) = &mut self.next_venue_work {
+            *next = self
+                .cases
+                .iter()
+                .filter_map(|case| case.runner.venue.next_work_timestamp())
+                .min()
+                .unwrap_or(Timestamp::MAX);
+        }
+    }
+
+    pub(super) fn run_venues_until(
+        &mut self,
+        shared: &mut SharedReplay,
+        context: &str,
+        timestamp: Timestamp,
+    ) -> Result<()> {
+        if self.next_venue_work == Some(0) {
+            self.refresh_venue_work();
+        }
+        if self.next_venue_work.is_some_and(|next| timestamp < next) {
+            return Ok(());
+        }
+        #[cfg(feature = "profiling")]
+        let advance_start = profile_start(shared.profile.enabled());
+        for case in &mut self.cases {
+            if case.skip_peer_deadline {
+                continue;
+            }
+            case.runner.venue.advance_to(timestamp);
+        }
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut shared.profile.venue_advance, advance_start);
+        self.poll_all_venues(shared, context, timestamp)?;
+        // Refresh after polling because an order event can trigger another request.
+        self.refresh_venue_work();
+        Ok(())
+    }
+
+    /// The earliest settlement, deadline or order event across cases.
+    pub(super) fn next_wakeup_ns(&self, settlements: &Schedule) -> Option<Timestamp> {
+        let venue_work = match self.next_venue_work {
+            Some(next) if next > self.last_wakeup_ns => Some(next),
+            _ => self
+                .cases
+                .iter()
+                .filter_map(|case| next_venue_work_ns(&case.runner, case.last_wakeup_ns))
+                .min(),
+        };
+        next_deadline(settlements, self.next_case_deadline)
+            .into_iter()
+            .chain(venue_work)
+            .min()
+    }
+
+    pub(super) fn reads_any(&self, instruments: &[InstrumentId]) -> bool {
+        instruments
+            .iter()
+            .any(|instrument| self.cases.iter().any(|case| case.reads_feed(instrument)))
+    }
+
+    /// An idle case would skip the cycle that sees a feed's validity change.
+    pub(super) fn end_quiet(&mut self) {
+        self.idle.disturb_all();
+    }
+
+    /// Hold each case that reads a feed in `held`, which has gone silent, and
+    /// cancel its orders, just as it would be held alone.
+    pub(super) fn hold_silent_feeds(
+        &mut self,
+        shared: &mut SharedReplay,
+        timestamp: Timestamp,
+        held: &[InstrumentId],
+    ) -> Result<()> {
+        if !self.reads_any(held) {
+            return Ok(());
+        }
+        self.end_quiet();
+        // Nothing can be resting before the strategy starts.
+        if timestamp < shared.start_ns {
+            return Ok(());
+        }
+        self.flush_warmup_marks();
+        self.invalidate_venue_work();
+        let fair_values = self.snapshots(shared);
+        let books = self.books(shared);
+        for case in &mut self.cases {
+            if !held.iter().any(|instrument| case.reads_feed(instrument)) {
+                continue;
+            }
+            let fair_values = case.seen(&self.deferred, &fair_values);
+            let mut cycle = case
+                .runner
+                .cancel_all_for_invalid_feed_with_context(
+                    timestamp,
+                    ActionTriggerType::StaleFeed,
+                    fair_values,
+                    &books,
+                )
+                .map_err(|error| {
+                    anyhow!(
+                        "failed to cancel for a silent feed for strategy case {}: {error:?}",
+                        case.name
+                    )
+                })?;
+            case.record_strategy_cycle(timestamp, &mut cycle, fair_values, None);
+        }
+        self.next_case_deadline = Self::earliest_deadline(&self.cases);
+        Ok(())
+    }
+
+    /// Note a wakeup at `timestamp`, before anything it changes.
+    pub(super) fn begin_deadline(&mut self, shared: &SharedReplay, timestamp: Timestamp) {
+        self.last_wakeup_ns = timestamp;
+        for case in &mut self.cases {
+            if !case.skip_peer_deadline {
+                case.last_wakeup_ns = timestamp;
+            }
+        }
+        self.mark_markouts_before(shared, timestamp);
+    }
+
+    /// Settle all cases against the same marks, from before the cycle. Returns
+    /// whether any case is due at this wakeup; if so `run_deadline` runs those
+    /// just as each would run alone, once the shared clock has moved.
+    pub(super) fn prepare_deadline(
+        &mut self,
+        shared: &mut SharedReplay,
+        wakeup: &DeadlineWakeup,
+    ) -> Result<bool> {
+        let timestamp = wakeup.timestamp;
         let due = self
             .cases
             .iter()
-            .map(|case| deadline_due(case.runner.engine.next_deadline_ns(), timestamp))
+            .map(|case| {
+                wakeup.settled.is_some()
+                    || wakeup.releases(case)
+                    || deadline_due(case.runner.engine.next_deadline_ns(), timestamp)
+            })
             .collect::<Vec<_>>();
         if !due.contains(&true) {
-            return Ok(());
+            return Ok(false);
         }
-        let signal_notifications = self.market_data.set_now_ns(timestamp);
-        let fair_values = self.snapshots();
-        let books = self.books();
+        self.idle.disturb_all();
+        self.flush_warmup_marks();
+        self.invalidate_venue_work();
+        if let Some(rows) = &wakeup.settled {
+            let marks = self.fair_value_snapshots(shared);
+            for case in &mut self.cases {
+                let marks = case.seen(&self.deferred, &marks);
+                settle(&mut case.runner.engine, &case.runner.venue, rows, marks)?;
+            }
+        }
+        self.valuation_batch.capture(&shared.market_data);
+        let before = due.contains(&false).then(|| self.fair_value_snapshots(shared));
+        self.due_cases = DueCases { due, before };
+        Ok(true)
+    }
+
+    pub(super) fn run_deadline(
+        &mut self,
+        shared: &mut SharedReplay,
+        wakeup: &DeadlineWakeup,
+        signal_notifications: &[SignalNotification],
+    ) -> Result<()> {
+        let timestamp = wakeup.timestamp;
+        let DueCases { due, before } = std::mem::take(&mut self.due_cases);
+        let fair_values = self.snapshots(shared);
+        let books = self.books(shared);
+        for batch in self.deferred.values_mut() {
+            batch.notifications.extend_from_slice(signal_notifications);
+        }
+        // Cases due together can have different starting values. Resolve
+        // each distinct history once, keeping raw updates for later cases.
+        let mut resolved = BTreeMap::new();
+        let current = self
+            .valuation_batch
+            .actor_notifications(&shared.market_data, signal_notifications);
         for (case, due) in self.cases.iter_mut().zip(due) {
             if !due {
+                if case.pending_since.is_none() && !signal_notifications.is_empty() {
+                    let batch =
+                        self.deferred
+                            .entry(timestamp)
+                            .or_insert_with(|| DeferredNotifications {
+                                before: self.valuation_batch.clone(),
+                                fair_values: before.clone().unwrap_or_default(),
+                                notifications: signal_notifications.to_vec(),
+                                waiting: 0,
+                            });
+                    batch.waiting += 1;
+                    case.pending_since = Some(timestamp);
+                }
                 continue;
             }
-            let trigger = case.runner.engine.deadline_trigger_at(timestamp);
-            let cycle = case
+            let notifications = if let Some(start) = case.pending_since.take() {
+                let batch = self.deferred.get_mut(&start).expect("deferred deadline");
+                batch.waiting -= 1;
+                resolved
+                    .entry(start)
+                    .or_insert_with(|| {
+                        batch
+                            .before
+                            .actor_notifications(&shared.market_data, batch.notifications.clone())
+                            .into_owned()
+                    })
+                    .as_slice()
+            } else {
+                current.as_ref()
+            };
+            let trigger = if let Some(rows) = &wakeup.settled {
+                trigger(rows)
+            } else if wakeup.releases(case) {
+                ActionTriggerType::FeedHoldReleased
+            } else {
+                case.runner.engine.deadline_trigger_at(timestamp)
+            };
+            let mut cycle = case
                 .runner
                 .on_shared_deadline_cycle(
                     timestamp,
                     trigger,
-                    &signal_notifications,
+                    notifications,
                     &fair_values,
                     &books,
-                    &self.market_data,
+                    &shared.market_data,
                 )
                 .map_err(|error| {
                     anyhow!(
@@ -718,55 +1287,108 @@ impl MultiSimulationReplayHandler {
                         case.name
                     )
                 })?;
-            case.record_strategy_cycle(timestamp, &cycle, &fair_values);
+            case.record_strategy_cycle(timestamp, &mut cycle, &fair_values, None);
         }
+        self.deferred.retain(|_, batch| batch.waiting > 0);
+        self.next_case_deadline = Self::earliest_deadline(&self.cases);
+        self.mark_markouts_overdue(shared, timestamp);
         Ok(())
     }
 
+    /// Record the cycles of the cases that ran. The others' records would not
+    /// change.
     fn record_strategy_cycles(
         &mut self,
+        shared: &mut SharedReplay,
         timestamp: Timestamp,
-        cycles: &[StrategyEngineCycle],
+        cycles: &mut [Option<StrategyEngineCycle>],
         fair_values: &BTreeMap<SignalId, SignalSnapshot>,
+        shared_marks: Option<&BTreeMap<InstrumentId, f64>>,
     ) {
-        for (case, cycle) in self.cases.iter_mut().zip(cycles.iter()) {
+        #[cfg(not(feature = "profiling"))]
+        let _ = shared;
+        // A packet or clock tick may move an existing deadline (including
+        // a boundary at this exact tick). With none pending, only trading
+        // hours and a paused strategy's mark recovery can create one here.
+        let mut refresh = self.next_case_deadline.is_some();
+        let mark = shared_marks
+            .filter(|marks| marks.len() == 1)
+            .and_then(|marks| marks.values().next())
+            .map(|price| price.to_bits());
+        for (index, (case, cycle)) in self.cases.iter_mut().zip(cycles).enumerate() {
+            let Some(cycle) = cycle else {
+                continue;
+            };
+            let engine = &case.runner.engine;
+            let settled = mark.is_some()
+                && cycle.metrics.is_some()
+                && cycle.order_requests.is_empty()
+                && engine.stable_after_batch_cycle()
+                && engine.next_deadline_ns().is_none();
+            self.idle.record(index, case, settled);
+            let state = &case.runner.engine.strategy.state;
+            refresh |= state.mode.is_paused() || state.trading_hours.is_some();
             #[cfg(feature = "profiling")]
-            let record_start = profile_start(self.profile.enabled());
-            case.record_strategy_cycle(timestamp, cycle, fair_values);
+            let record_start = profile_start(shared.profile.enabled());
+            if !cycle.order_requests.is_empty() {
+                self.next_venue_work = self.next_venue_work.map(|_| 0);
+            }
+            case.record_strategy_cycle(timestamp, cycle, fair_values, shared_marks);
             #[cfg(feature = "profiling")]
-            record_profile_counter(&mut self.profile.record_strategy_cycle, record_start);
+            record_profile_counter(&mut shared.profile.record_strategy_cycle, record_start);
         }
+        if refresh {
+            self.next_case_deadline = Self::earliest_deadline(&self.cases);
+        }
+        self.idle.set_mark(mark);
     }
 
     fn finish_strategy_cycles(
         &mut self,
+        shared: &mut SharedReplay,
         timestamp: Timestamp,
-        trigger: ActionTriggerType,
-        tail_context: &str,
-        mut cycles: Vec<StrategyEngineCycle>,
+        packet_trigger: Option<&ReplayTrigger>,
+        mut cycles: Vec<Option<StrategyEngineCycle>>,
+        shared_marks: Option<&BTreeMap<InstrumentId, f64>>,
         fair_values: BTreeMap<SignalId, SignalSnapshot>,
     ) -> Result<()> {
-        let tail_notifications = self.market_data.on_before_end_of_packet();
-        if tail_notifications.is_empty() {
+        self.valuation_batch.capture(&shared.market_data);
+        let tail_notifications = shared.end_packet_for(self.scope);
+        let tail_notifications = self
+            .valuation_batch
+            .actor_notifications(&shared.market_data, tail_notifications);
+        if !tail_notifications.iter().any(|n| n.update.has_changes()) {
             #[cfg(feature = "profiling")]
             {
-                self.profile.empty_signal_tails += 1;
+                shared.profile.empty_signal_tails += 1;
             }
-            self.record_strategy_cycles(timestamp, &cycles, &fair_values);
+            // Every case sat out this event, so nothing changed.
+            if !cycles.is_empty() {
+                self.record_strategy_cycles(shared, timestamp, &mut cycles, &fair_values, shared_marks);
+            }
         } else {
-            let tail_fair_values = self.snapshots();
-            let tail_books = self.books();
+            // Late signals still run for every case. An idle case's main cycle
+            // would have produced only the same metrics and no actions.
+            cycles.resize_with(self.cases.len(), || None);
+            let (trigger, tail_context) = match packet_trigger {
+                Some(_) => (ActionTriggerType::EndOfPacket, "packet tail"),
+                None => (ActionTriggerType::TimeClock, "time clock tail"),
+            };
+            let tail_fair_values = self.snapshots(shared);
+            let tail_books = self.books(shared);
             for (case, cycle) in self.cases.iter_mut().zip(cycles.iter_mut()) {
+                let cycle = cycle.get_or_insert_with(|| idle_cycle(case));
                 case.runner
                     .on_shared_signal_tail(
                         timestamp,
-                        self.start_ns,
+                        shared.start_ns,
                         cycle,
                         &tail_notifications,
                         trigger,
                         &tail_fair_values,
                         &tail_books,
-                        &self.market_data,
+                        &shared.market_data,
+                        packet_trigger,
                     )
                     .map_err(|error| {
                         anyhow!(
@@ -775,255 +1397,391 @@ impl MultiSimulationReplayHandler {
                         )
                     })?;
             }
-            self.record_strategy_cycles(timestamp, &cycles, &tail_fair_values);
+            // A tail can change or invalidate the mark. Never reuse the pre-tail value.
+            self.record_strategy_cycles(shared, timestamp, &mut cycles, &tail_fair_values, None);
         }
+        self.valuation_batch.capture_edges(&shared.market_data);
         Ok(())
     }
 }
 
-impl MultiSimulationReplayHandler {
-    /// Runs the strategy step of a time-clock tick, shared by lookahead and
-    /// event-loop replay; callers wrap it with their venue steps.
-    fn run_strategy_time_clock(&mut self, tick: &ClockTick) -> Result<()> {
-        #[cfg(feature = "profiling")]
-        let strategy_start = profile_start(self.profile.enabled());
-        let signal_notifications = self
-            .market_data
-            .on_time_clock(tick.timestamp_ns, &tick.time_clock_intervals_ns);
-        let fair_values = self.snapshots();
-        let books = self.books();
-        let mut cycles = Vec::with_capacity(self.cases.len());
-        for case in &mut self.cases {
-            let cycle = case
-                .runner
-                .on_shared_time_clock_cycle(
-                    tick.timestamp_ns,
-                    self.start_ns,
-                    &signal_notifications,
-                    &fair_values,
-                    &books,
-                    &self.market_data,
-                )
-                .map_err(|error| {
-                    anyhow!(
-                        "failed to process time clock for strategy case {}: {error:?}",
-                        case.name
-                    )
-                })?;
-            cycles.push(cycle);
-        }
-
-        self.finish_strategy_cycles(
-            tick.timestamp_ns,
-            ActionTriggerType::TimeClock,
-            "time clock tail",
-            cycles,
-            fair_values,
-        )?;
-
-        self.market_data.on_time_clock_cleanup();
-        self.market_data.on_after_packet();
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.strategy_time_clock, strategy_start);
-        Ok(())
-    }
-
-    /// Runs the strategy step of a market-data packet, shared by lookahead
-    /// and event-loop replay; callers wrap it with their venue steps.
-    fn run_strategy_market_data(
-        &mut self,
-        packet: MarketDataPacket,
-        timestamp: Timestamp,
-    ) -> Result<()> {
-        #[cfg(feature = "profiling")]
-        let strategy_start = profile_start(self.profile.enabled());
-        let signal_notifications = self.market_data.on_packet_signal_notifications(packet);
-        let fair_values = self.snapshots();
-        let books = self.books();
-        let mut cycles = Vec::with_capacity(self.cases.len());
-        for case in &mut self.cases {
-            let cycle = case
-                .runner
-                .on_shared_market_data_cycle(
-                    timestamp,
-                    self.start_ns,
-                    &signal_notifications,
-                    &fair_values,
-                    &books,
-                    &self.market_data,
-                )
-                .map_err(|error| {
-                    anyhow!(
-                        "failed to process strategy packet for strategy case {}: {error:?}",
-                        case.name
-                    )
-                })?;
-            cycles.push(cycle);
-        }
-
-        self.finish_strategy_cycles(
-            timestamp,
-            ActionTriggerType::EndOfPacket,
-            "packet tail",
-            cycles,
-            fair_values,
-        )?;
-
-        self.market_data.on_after_packet();
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.strategy_market_data, strategy_start);
-        Ok(())
-    }
-}
-
-impl LookaheadReplayHandler for MultiSimulationReplayHandler {
-    fn next_deadline_ns(&self) -> Option<Timestamp> {
-        self.next_case_deadline_ns()
-    }
-
-    fn on_public_deadline(&mut self, timestamp: Timestamp) -> Result<()> {
-        self.run_deadline_cycles(timestamp)
-    }
-
-    fn on_simulator_market_data_packet(
-        &mut self,
-        timeline: SimulatorTimeline,
-        packet: &MarketDataPacket,
-    ) {
-        #[cfg(feature = "profiling")]
-        let venue_start = profile_start(self.profile.enabled());
-        for case in &mut self.cases {
-            case.runner
-                .venue
-                .on_market_data_packet_for_timeline(timeline, packet);
-        }
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.venue_on_market_data, venue_start);
-    }
-
-    fn advance_simulator_to(&mut self, timeline: SimulatorTimeline, timestamp: Timestamp) {
-        #[cfg(feature = "profiling")]
-        let advance_start = profile_start(self.profile.enabled());
-        for case in &mut self.cases {
-            case.runner.venue.advance_timeline_to(timeline, timestamp);
-        }
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.venue_advance, advance_start);
-    }
-
-    fn poll_simulator_until(&mut self, context: &str, timestamp: Timestamp) -> Result<()> {
-        self.poll_cases_with(context, timestamp, |case| {
-            case.poll_venue_events_until(timestamp)
+impl CaseGroup {
+    /// Whether the shared mark is still the one the settled cases have.
+    fn unchanged_mark(&self, marks: Option<&BTreeMap<InstrumentId, f64>>) -> bool {
+        self.idle.mark().is_some_and(|bits| {
+            marks
+                .and_then(|m| m.values().next())
+                .is_some_and(|v| v.to_bits() == bits)
         })
     }
 
-    fn on_public_clock_tick(&mut self, tick: ClockTick) -> Result<()> {
-        if !tick.has_time_clock() {
-            return Ok(());
-        }
-
-        #[cfg(feature = "profiling")]
-        let tick_start = profile_start(self.profile.enabled());
-        self.run_strategy_time_clock(&tick)?;
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.time_clock_ticks, tick_start);
-        Ok(())
+    /// Whether the shared mark and feeds would let a settled case sit out.
+    /// Reads the mark's Signal directly, before any map is built.
+    fn unchanged_inputs(&self, shared: &SharedReplay) -> bool {
+        let Some(bits) = self.idle.mark() else {
+            return false;
+        };
+        let mark = self
+            .shared_mark_index
+            .and_then(|index| shared.market_data.signal_snapshot_by_index(index))
+            .filter(|snapshot| snapshot.is_valid)
+            .and_then(|snapshot| snapshot.value.as_f64());
+        mark.map(f64::to_bits) == Some(bits)
+            && SharedFeeds::for_batch(&shared.market_data).all_valid()
     }
 
-    fn on_public_market_data_packet(&mut self, packet: MarketDataPacket) -> Result<()> {
-        #[cfg(feature = "profiling")]
-        let packet_start = profile_start(self.profile.enabled());
-        let timestamp = packet.timestamp();
-        if timestamp >= self.start_ns {
-            self.packets_in_window += 1;
+    fn shared_marks(
+        &self,
+        snapshots: &BTreeMap<SignalId, SignalSnapshot>,
+    ) -> Option<BTreeMap<InstrumentId, f64>> {
+        if !self.share_pnl_marks {
+            return None;
+        }
+        self.cases[0].runner.engine.pnl_mark_values_from(snapshots)
+    }
+
+    // Before start, engine cycles and signal tails produce no requests or metrics.
+    // Run the first cycle normally to record any initial non-Normal modes. Later
+    // mode changes are recorded by the deadline and order event paths themselves.
+    fn finish_shared_warmup(&mut self, shared: &mut SharedReplay, timestamp: Timestamp) -> bool {
+        if !self.share_pnl_marks {
+            return false;
+        }
+        if timestamp >= shared.start_ns {
+            self.flush_warmup_marks();
+            return false;
+        }
+        if !self.warmup_started {
+            self.warmup_started = true;
+            return false;
         }
 
-        self.run_strategy_market_data(packet, timestamp)?;
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.market_data_packets, packet_start);
-        Ok(())
+        let mut snapshots = self.snapshots(shared);
+        if !shared.end_packet_for(self.scope).is_empty() {
+            snapshots = self.snapshots(shared);
+        } else {
+            #[cfg(feature = "profiling")]
+            {
+                shared.profile.empty_signal_tails += 1;
+            }
+        }
+        // Invalid marks leave the last valid values intact.
+        if let Some(marks) = self.shared_marks(&snapshots) {
+            self.pending_warmup_marks = Some(marks);
+        }
+        true
+    }
+
+    // Publish before any case can record newer marks independently.
+    fn flush_warmup_marks(&mut self) {
+        if let Some(marks) = self.pending_warmup_marks.take() {
+            for case in &mut self.cases {
+                update_last_marks(&mut case.last_pnl_marks, &marks);
+            }
+        }
+    }
+
+    /// Finish a packet or clock tick, once the shared engine has cleaned up
+    /// after it.
+    pub(super) fn finish_event(&mut self, shared: &SharedReplay, timestamp: Timestamp) {
+        if std::mem::take(&mut self.skipped_warmup) {
+            return;
+        }
+        for (id, usability_changed) in self
+            .valuation_batch
+            .changed_order_references(&shared.market_data)
+        {
+            // An idle case would skip the next decision before it can consume
+            // its instrument wakeups.
+            for (index, case) in self.cases.iter_mut().enumerate() {
+                if case
+                    .runner
+                    .engine
+                    .strategy
+                    .wake_order_reference(id, usability_changed)
+                {
+                    self.idle.disturb(index);
+                }
+            }
+        }
+        for id in self.valuation_batch.changed_edges(&shared.market_data) {
+            for (index, case) in self.cases.iter_mut().enumerate() {
+                if case.runner.engine.strategy.wake_edge(id) {
+                    self.idle.disturb(index);
+                }
+            }
+        }
+        self.mark_markouts_overdue(shared, timestamp);
+    }
+
+    /// Note the state a packet or clock tick is about to change.
+    pub(super) fn begin_event(&mut self, shared: &SharedReplay, timestamp: Timestamp) {
+        self.mark_markouts_before(shared, timestamp);
+        self.valuation_batch.capture(&shared.market_data);
+    }
+
+    /// Runs the strategies on a time-clock tick the shared engine has applied.
+    pub(super) fn run_time_clock(
+        &mut self,
+        shared: &mut SharedReplay,
+        tick: &ClockTick,
+        signal_notifications: &[SignalNotification],
+    ) -> Result<()> {
+        if self.finish_shared_warmup(shared, tick.timestamp_ns) {
+            self.skipped_warmup = true;
+            return Ok(());
+        }
+        self.run_cycles(shared, tick.timestamp_ns, None, signal_notifications, false)
+    }
+
+    /// Runs the strategies on a packet the shared engine has applied.
+    pub(super) fn run_market_data(
+        &mut self,
+        shared: &mut SharedReplay,
+        timestamp: Timestamp,
+        packet_trigger: &ReplayTrigger,
+        signal_notifications: &[SignalNotification],
+    ) -> Result<()> {
+        self.packets_in_window += usize::from(timestamp >= shared.start_ns);
+        // An active clock can establish a quiet mark before the next
+        // packet. Compare that packet with the last book seen in warmup.
+        let mut prices_changed = false;
+        self.traded_prices
+            .update(&shared.market_data, |_| prices_changed = true);
+        if self.finish_shared_warmup(shared, timestamp) {
+            self.skipped_warmup = true;
+            return Ok(());
+        }
+        self.run_cycles(
+            shared,
+            timestamp,
+            Some(packet_trigger),
+            signal_notifications,
+            prices_changed,
+        )
+    }
+
+    /// Runs every case that a packet, or without a `packet_trigger` a clock
+    /// tick, could make act or mark its PnL again.
+    fn run_cycles(
+        &mut self,
+        shared: &mut SharedReplay,
+        timestamp: Timestamp,
+        packet_trigger: Option<&ReplayTrigger>,
+        signal_notifications: &[SignalNotification],
+        prices_changed: bool,
+    ) -> Result<()> {
+        let signal_notifications = self
+            .valuation_batch
+            .actor_notifications(&shared.market_data, signal_notifications);
+        self.idle.note_changes(&self.cases, &signal_notifications);
+        let unchanged = !prices_changed && self.unchanged_inputs(shared);
+        if self
+            .idle
+            .find_idle(&shared.market_data, timestamp, unchanged)
+        {
+            return self.finish_strategy_cycles(
+                shared,
+                timestamp,
+                packet_trigger,
+                Vec::new(),
+                None,
+                BTreeMap::new(),
+            );
+        }
+        let fair_values = self.snapshots(shared);
+        let books = self.books(shared);
+        let marks = self.shared_marks(&fair_values);
+        let reuse_metrics = self.unchanged_mark(marks.as_ref());
+        let mut shared_feeds = SharedFeeds::for_batch(&shared.market_data);
+        if let Some(marks) = &marks {
+            shared_feeds = shared_feeds.with_pnl_marks(marks);
+        }
+        for batch in self.deferred.values_mut() {
+            batch.finish(&shared.market_data, &signal_notifications);
+        }
+        let mut cycles = Vec::with_capacity(self.cases.len());
+        for (index, case) in self.cases.iter_mut().enumerate() {
+            if self.idle.is_idle(index) {
+                cycles.push(None);
+                continue;
+            }
+            let feeds = shared_feeds.with_valuation_changed(self.idle.signals_changed(index));
+            let (notifications, feeds) =
+                case.with_pending_notifications(&signal_notifications, &self.deferred, feeds);
+            let feeds = if reuse_metrics && self.idle.is_settled(index) {
+                feeds.with_cached_metrics(case.last_metrics.as_ref())
+            } else {
+                feeds
+            };
+            let runner = &mut case.runner;
+            let cycle = match packet_trigger {
+                Some(trigger) => runner
+                    .on_shared_market_data_cycle(
+                        timestamp,
+                        shared.start_ns,
+                        notifications,
+                        &fair_values,
+                        &books,
+                        feeds,
+                        trigger,
+                    )
+                    .map_err(|error| ("strategy packet", error)),
+                None => runner
+                    .on_shared_time_clock_cycle(
+                        timestamp,
+                        shared.start_ns,
+                        notifications,
+                        &fair_values,
+                        &books,
+                        feeds,
+                    )
+                    .map_err(|error| ("time clock", error)),
+            };
+            cycles.push(Some(cycle.map_err(|(event, error)| {
+                anyhow!(
+                    "failed to process {event} for strategy case {}: {error:?}",
+                    case.name
+                )
+            })?));
+        }
+        self.deferred.clear();
+        self.finish_strategy_cycles(
+            shared,
+            timestamp,
+            packet_trigger,
+            cycles,
+            marks.as_ref(),
+            fair_values,
+        )
     }
 }
 
-impl EventLoopHandler for MultiSimulationReplayHandler {
-    type Error = anyhow::Error;
-
-    fn next_deadline_ns(&self) -> Option<Timestamp> {
-        self.next_case_deadline_ns()
+impl CaseGroup {
+    pub(super) fn set_case_deadline(
+        &mut self,
+        deadline: Option<Timestamp>,
+        silence: &ReplayFeedSilence,
+    ) {
+        // Decide once for both polls. A peer waking up must not retry this
+        // case's zero-latency responses deferred at an earlier timestamp.
+        for case in &mut self.cases {
+            case.skip_peer_deadline = deadline.is_some_and(|timestamp| {
+                !deadline_due(case.runner.engine.next_deadline_ns(), timestamp)
+                    && !deadline_due(
+                        next_venue_work_ns(&case.runner, case.last_wakeup_ns),
+                        timestamp,
+                    )
+                    && !silence.is_due(timestamp, |instrument| case.reads_feed(instrument))
+            });
+        }
     }
 
-    fn on_deadline(&mut self, timestamp: Timestamp) -> Result<()> {
-        for case in &mut self.cases {
-            case.runner.venue.advance_to(timestamp);
+    /// Hand the simulators a packet: every one of them, or those on `timeline`.
+    pub(super) fn replay_to_venues(
+        &mut self,
+        shared: &mut SharedReplay,
+        timeline: Option<SimulatorTimeline>,
+        packet: &MarketDataPacket,
+    ) {
+        #[cfg(not(feature = "profiling"))]
+        let _ = shared;
+        #[cfg(feature = "profiling")]
+        let venue_start = profile_start(shared.profile.enabled());
+        self.invalidate_venue_work();
+        if let Some(timeline) = timeline {
+            // A private packet wakes the cases that would replay it alone.
+            for case in &mut self.cases {
+                if case.skip_peer_deadline && case.runner.venue.follows_packet(timeline, packet) {
+                    case.skip_peer_deadline = false;
+                }
+            }
         }
-        self.poll_all_venues("before deadline", timestamp)?;
-        self.run_deadline_cycles(timestamp)?;
-        for case in &mut self.cases {
-            case.runner.venue.advance_to(timestamp);
-        }
-        self.poll_all_venues("after deadline", timestamp)
+        MultiInstrumentOrderBookExchangeSimulator::replay_batch(
+            &mut self.cases,
+            |case| &mut case.runner.venue,
+            timeline,
+            packet,
+        );
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut shared.profile.venue_on_market_data, venue_start);
     }
 
-    fn on_clock_tick(&mut self, tick: ClockTick) -> Result<()> {
-        if !tick.has_time_clock() {
+    pub(super) fn advance_simulator_to(
+        &mut self,
+        shared: &mut SharedReplay,
+        timeline: SimulatorTimeline,
+        timestamp: Timestamp,
+    ) {
+        #[cfg(not(feature = "profiling"))]
+        let _ = shared;
+        if self.next_venue_work.is_some_and(|next| timestamp < next) {
+            return;
+        }
+        #[cfg(feature = "profiling")]
+        let advance_start = profile_start(shared.profile.enabled());
+        for case in &mut self.cases {
+            if case.skip_peer_deadline {
+                continue;
+            }
+            case.runner.venue.advance_timeline_to(timeline, timestamp);
+        }
+        #[cfg(feature = "profiling")]
+        record_profile_counter(&mut shared.profile.venue_advance, advance_start);
+    }
+
+    pub(super) fn poll_simulator_until(
+        &mut self,
+        shared: &mut SharedReplay,
+        context: &str,
+        timestamp: Timestamp,
+    ) -> Result<()> {
+        if self.next_venue_work.is_some_and(|next| timestamp < next) {
             return Ok(());
         }
-
-        #[cfg(feature = "profiling")]
-        let tick_start = profile_start(self.profile.enabled());
-        #[cfg(feature = "profiling")]
-        let advance_start = profile_start(self.profile.enabled());
-        for case in &mut self.cases {
-            case.runner.venue.advance_to(tick.timestamp_ns);
-        }
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.venue_advance, advance_start);
-        self.poll_all_venues("before time clock", tick.timestamp_ns)?;
-
-        self.run_strategy_time_clock(&tick)?;
-        #[cfg(feature = "profiling")]
-        let advance_start = profile_start(self.profile.enabled());
-        for case in &mut self.cases {
-            case.runner.venue.advance_to(tick.timestamp_ns);
-        }
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.venue_advance, advance_start);
-        self.poll_all_venues("after time clock", tick.timestamp_ns)?;
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.time_clock_ticks, tick_start);
+        self.poll_cases_with(shared, context, timestamp, Some(timestamp))?;
+        self.refresh_venue_work();
         Ok(())
     }
 
-    fn on_market_data_packet(&mut self, packet: MarketDataPacket) -> Result<()> {
-        #[cfg(feature = "profiling")]
-        let packet_start = profile_start(self.profile.enabled());
-        let timestamp = packet.timestamp();
-        if timestamp >= self.start_ns {
-            self.packets_in_window += 1;
-        }
-
-        #[cfg(feature = "profiling")]
-        let venue_start = profile_start(self.profile.enabled());
+    /// Match through the end of a run whose simulators take each packet as the
+    /// strategies do.
+    pub(super) fn finish_venues(
+        &mut self,
+        shared: &mut SharedReplay,
+        end_ns: Timestamp,
+    ) -> Result<()> {
+        let final_fair_values = self.fair_value_snapshots(shared);
+        let final_books = shared.market_data.aggregate_books();
         for case in &mut self.cases {
-            case.runner.venue.on_market_data_packet(&packet);
+            case.runner.venue.advance_to(end_ns);
         }
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.venue_on_market_data, venue_start);
-        self.poll_all_venues("before packet", timestamp)?;
-
-        self.run_strategy_market_data(packet, timestamp)?;
-        #[cfg(feature = "profiling")]
-        let advance_start = profile_start(self.profile.enabled());
         for case in &mut self.cases {
-            case.runner.venue.advance_to(timestamp);
+            let fair_values = case.seen(&self.deferred, &final_fair_values);
+            case.poll_venue_and_record_with_context("at end", end_ns, fair_values, &final_books)?;
         }
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.venue_advance, advance_start);
-        self.poll_all_venues("after packet", timestamp)?;
-        #[cfg(feature = "profiling")]
-        record_profile_counter(&mut self.profile.market_data_packets, packet_start);
         Ok(())
     }
+
+    /// Each case with the signals it would last have read alone.
+    pub(super) fn cases_with_final_signals<'a>(
+        &'a mut self,
+        final_fair_values: &'a BTreeMap<SignalId, SignalSnapshot>,
+    ) -> impl Iterator<Item = (&'a mut SimulationStrategyCase, &'a BTreeMap<SignalId, SignalSnapshot>)>
+    {
+        let deferred = &self.deferred;
+        self.cases.iter_mut().map(move |case| {
+            let seen = case.seen(deferred, final_fair_values);
+            (case, seen)
+        })
+    }
+}
+
+/// When the simulator next has a request or order event to run. One wakeup per
+/// timestamp: zero-latency requests that keep answering each other would
+/// otherwise loop.
+fn next_venue_work_ns(runner: &SimulationRunner, last_wakeup_ns: Timestamp) -> Option<Timestamp> {
+    runner.venue.next_work_after(last_wakeup_ns)
 }
 
 /// Whether a strategy's deadline has come due by `timestamp`.

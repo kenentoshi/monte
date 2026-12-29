@@ -13,9 +13,11 @@ pub(crate) mod chain;
 pub(crate) mod events;
 pub(crate) mod math;
 pub(crate) mod replay;
+pub mod rates;
 pub(crate) mod run;
 pub(crate) mod store;
 pub(crate) mod venue;
+pub mod yields;
 
 #[cfg(test)]
 mod venue_tests;
@@ -41,6 +43,7 @@ pub(crate) struct PendleMarket {
     pub router_address: String,
     pub yt_address: String,
     pub pt_decimals: u8,
+    pub sy_decimals: u8,
     pub expiry: u64,
 }
 
@@ -67,6 +70,7 @@ impl PendleMarket {
             router_address: definition.router_address.to_ascii_lowercase(),
             yt_address: definition.yt_address.to_ascii_lowercase(),
             pt_decimals: definition.pt_decimals,
+            sy_decimals: definition.sy_decimals,
             expiry: definition.expiry,
         })
     }
@@ -76,6 +80,7 @@ impl PendleMarket {
             instrument: self.instrument.clone(),
             token_kind: self.token_kind,
             pt_decimals: self.pt_decimals,
+            sy_decimals: self.sy_decimals,
         }
     }
 }

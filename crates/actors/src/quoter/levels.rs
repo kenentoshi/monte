@@ -18,7 +18,7 @@
 
 use monte_core::Side;
 
-use super::{QuoterPriceChangeMode, active_replacement_status, improves_quote, nearly_equal};
+use super::{QuoterPriceChangeMode, active_replacement_status, improves_quote, same_grid_value};
 use crate::helpers::{edge_bps, grid_index_to_price, order_quantity, snap_to_grid_index};
 use crate::{
     Actor, ActorContext, ActorOrderEvent, ActorOrderEventKind, ActorOrderStatus, OrderIntent,
@@ -37,10 +37,10 @@ impl Quoter {
         ctx: &ActorContext,
         side: Side,
         raw_price: f64,
-        submit_edge_bps: f64,
+        band: (f64, f64),
         intents: &mut Vec<OrderIntent>,
     ) {
-        let levels = self.desired_levels(ctx, side, raw_price, submit_edge_bps);
+        let levels = self.desired_levels(ctx, side, raw_price, band);
         let live: Vec<&RestingOrder> = side_orders(ctx, side)
             .filter(|order| active_replacement_status(order.status))
             .collect();
@@ -52,7 +52,7 @@ impl Quoter {
         for (level_index, level) in levels.iter().enumerate() {
             let matching = live.iter().enumerate().position(|(index, order)| {
                 !kept[index]
-                    && nearly_equal(order.price, level.price)
+                    && same_grid_value(order.price, level.price)
                     && order.remaining_quantity <= level.quantity + 1e-9
             });
             match matching {
@@ -174,7 +174,7 @@ impl Quoter {
         ctx: &ActorContext,
         side: Side,
         raw_price: f64,
-        submit_edge_bps: f64,
+        band: (f64, f64),
     ) -> Vec<Level> {
         let base_quantity = order_quantity(
             side,
@@ -193,7 +193,7 @@ impl Quoter {
             Side::Sell => (snap_to_grid_index(raw_price, spacing, f64::ceil), 1.0),
         };
         let inner_index = self
-            .maintained_inner_index(ctx, side, spacing, submit_index, submit_edge_bps)
+            .maintained_inner_index(ctx, side, spacing, submit_index, band)
             .unwrap_or(submit_index);
 
         if ctx.mode == StrategyMode::ReducePosition {
@@ -203,7 +203,7 @@ impl Quoter {
             let mut levels = Vec::with_capacity(self.num_levels);
             for level in 0..self.num_levels {
                 let price = grid_index_to_price(inner_index + outward * level as f64, spacing);
-                if !(price > 0.0) {
+                if !self.can_rest_at(price) {
                     break;
                 }
                 let remaining = (total_reducible - placed).max(0.0);
@@ -223,7 +223,7 @@ impl Quoter {
         (0..self.num_levels)
             .map_while(|level| {
                 let price = grid_index_to_price(inner_index + outward * level as f64, spacing);
-                (price > 0.0).then_some(Level {
+                self.can_rest_at(price).then_some(Level {
                     price,
                     quantity: base_quantity,
                 })
@@ -242,7 +242,7 @@ impl Quoter {
         side: Side,
         spacing: f64,
         submit_index: f64,
-        submit_edge_bps: f64,
+        band: (f64, f64),
     ) -> Option<f64> {
         let fair_value = ctx.side_fair_value_number(side)?;
         let inner = side_orders(ctx, side)
@@ -252,13 +252,12 @@ impl Quoter {
                 Side::Sell => right.price.total_cmp(&left.price),
             })?;
         let index = (inner.price / spacing).round();
-        if !nearly_equal(grid_index_to_price(index, spacing), inner.price) {
+        if !same_grid_value(grid_index_to_price(index, spacing), inner.price) {
             return None;
         }
 
         let resting_edge_bps = edge_bps(side, inner.price, fair_value);
-        let (cancel_outward_edge_bps, cancel_inward_edge_bps) =
-            self.maintain_band_bps(submit_edge_bps);
+        let (cancel_outward_edge_bps, cancel_inward_edge_bps) = band;
         if resting_edge_bps < cancel_outward_edge_bps
             || (resting_edge_bps > cancel_inward_edge_bps
                 && improves_quote(side, inner.price, grid_index_to_price(submit_index, spacing)))

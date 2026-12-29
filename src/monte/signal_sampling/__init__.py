@@ -1,6 +1,11 @@
 """Sampling specs, samplers, lookaheads, and historical signal-sampling workflows."""
 
-from .sampling import SignalSampling, SignalSamplingSpec, sampling_book_fields_from_market_data_to_csv
+from .sampling import (
+    SignalSampling,
+    SignalSamplingResult,
+    SignalSamplingSpec,
+    sampling_book_fields_from_market_data_to_csv,
+)
 from .lookaheads import (
     BBOPriceChangeLookahead,
     BBOQuantityChangeLookahead,
@@ -10,6 +15,7 @@ from .lookaheads import (
     TradeCountLookahead,
     VolumeLookahead,
 )
+from .npy_output import NpySamples, load_npy_samples
 from .samplers import (
     BookSampler,
     ClockSampler,
@@ -24,12 +30,14 @@ __all__ = [
     "BBOQuantityChangeLookahead",
     "BookSampler",
     "SignalSampling",
+    "SignalSamplingResult",
     "ClockSampler",
     "SignalSamplingSpec",
     "EOPSignalSampler",
     "EndSampler",
     "ImpulseSampler",
     "Lookahead",
+    "NpySamples",
     "Sampler",
     "SignalLookahead",
     "SignalViewerServer",
@@ -38,6 +46,7 @@ __all__ = [
     "TradeSampler",
     "VolumeLookahead",
     "build_signal_viewer",
+    "load_npy_samples",
     "sampling_book_fields_from_market_data_to_csv",
 ]
 

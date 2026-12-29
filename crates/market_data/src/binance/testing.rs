@@ -94,7 +94,7 @@ impl TestRecorder {
             .append_event(event(Some(update_id), at, diff(bids, asks)))
     }
 
-    /// A diff of `@depth@0ms`.
+    /// A diff of `@depth@0ms`, which overlaps whatever depth the book holds.
     pub fn fast_depth(
         &mut self,
         update_id: i64,
@@ -102,7 +102,8 @@ impl TestRecorder {
         bids: TestLevels<'_>,
         asks: TestLevels<'_>,
     ) -> Result<()> {
-        let event = event(Some(update_id), at, diff(bids, asks));
+        let mut event = event(Some(update_id), at, diff(bids, asks));
+        event.previous_final_update_id = Some(0);
         self.market.append_fast_l2_event(update_id, event)
     }
 

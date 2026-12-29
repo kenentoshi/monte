@@ -319,7 +319,6 @@ impl World {
                 sorted(orders.inflight.iter().map(|entry| format!("{entry:?}"))),
                 sorted(orders.by_cloid.iter().map(|entry| format!("{entry:?}"))),
                 sorted(orders.by_oid.iter().map(|entry| format!("{entry:?}"))),
-                &orders.cum_filled_by_cloid,
                 &orders.seen_trades,
             )
         )

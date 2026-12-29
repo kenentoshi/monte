@@ -14,7 +14,7 @@
 //! `lot_decimals` are the websocket v2 `price_precision` and
 //! `qty_precision`, the precisions Kraken computes its book checksum at.
 
-mod live;
+pub(crate) mod live;
 #[cfg(test)]
 mod order_entry_tests;
 mod orders;
@@ -23,7 +23,7 @@ mod signing;
 mod units;
 
 pub use live::{KrakenLiveConfig, connect_kraken_live_venue};
-pub use rest::read_balances_blocking;
+pub use rest::{account_fingerprint, read_balances_blocking};
 pub use crate::signing::api_key_fingerprint;
 pub use signing::KrakenCredentials;
 
@@ -71,6 +71,8 @@ pub struct MarketDefinition {
     /// definitions before schema 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_protection_millis: Option<u64>,
 }
 
 impl MarketDefinition {
@@ -150,6 +152,7 @@ pub fn resolve(
                 qty_precision: asset_pair.lot_decimals,
                 min_base_amount: asset_pair.ordermin.clone(),
                 min_quote_amount: asset_pair.costmin.clone(),
+                maker_protection_millis: None,
                 tick_size: asset_pair.tick_size.clone(),
             })
         })
@@ -303,6 +306,7 @@ mod tests {
                 min_base_amount: None,
                 min_quote_amount: None,
                 tick_size: Some("0.1".to_owned()),
+                maker_protection_millis: None,
             }
         );
     }

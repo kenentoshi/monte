@@ -1,8 +1,8 @@
 //! Lighter order entry for one perp, on a worker thread.
 //!
 //! Startup checks that the configured instrument and tick fit the market's
-//! definition, that the venue holds this API key's public key, reads the
-//! key's transaction nonce, cancels the orders the account already rests on
+//! definition, verifies each public key and the maker-only assignment for a
+//! split pair, reads each transaction nonce, cancels the orders the account already rests on
 //! the market (see [`crate::resting_at_startup`]), reads the account's
 //! position, and reads recent trades to seed `seen_trades`. It then opens the
 //! websocket and subscribes to the account's orders on the market
@@ -12,7 +12,7 @@
 //! From then on, the worker signs the strategy's requests into batches (see
 //! [`super::orders`]) and sends them over the WebSocket (`jsonapi/sendtx`,
 //! `jsonapi/sendtxbatch`), pipelining up to [`super::orders::MAX_IN_FLIGHT_TXS`]
-//! transactions in flight without waiting for earlier replies, so nonces reach
+//! transactions per key in flight without waiting for earlier replies, so nonces reach
 //! the venue in order without queueing behind HTTP round trips. Nothing else
 //! paces requests: one over the account's rate limit comes back as a
 //! rejection like any other.
@@ -24,9 +24,8 @@
 //! nonce order, so a post-only order sent after a cancel waits for it.
 //!
 //! Auth tokens for the private channels last 7 hours, so every 6 hours the
-//! worker opens a second, freshly subscribed connection and drops the first:
-//! messages on both meanwhile are applied once (trades by ID, updates
-//! idempotently).
+//! worker renews the subscribed primary connection. The taker connection
+//! has no subscriptions or expiring token.
 //!
 //! A lost or silent connection, or a batch whose reply never came, is
 //! recovered (see [`recovery`]). Anything the order state cannot account for
@@ -37,15 +36,15 @@
 mod recovery;
 mod rest;
 
-use super::orders::{CancelAction, LighterOrders, SendReply, SendReplyView};
-use super::signing::LighterSigner;
+use super::orders::{CancelAction, LighterOrders, OutgoingBatch, SendReply, SendReplyView};
+use super::signing::{LighterSigner, refill::Refill};
 use super::tx::{TxContext, auth_token};
 use super::units::MarketUnits;
 use super::{MarketDefinition, MarketKind};
 pub(crate) use crate::live_session::RecoveryLimits;
 use crate::live_session::{
-    SessionEnd, Socket, connect, disconnected, next_json, read_frame, send_json, send_text,
-    spawn_session, within,
+    RecoveryShutdown, SessionEnd, Socket, connect, disconnected, next_json, read_frame,
+    recovery_channel, send_json, send_text, spawn_session, within,
 };
 use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_at_startup};
 use crate::worker::{
@@ -63,7 +62,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 
 const VENUE: &str = "Lighter";
 
@@ -73,7 +72,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 /// The venue closes a connection it has heard nothing on for 2 minutes; ping
 /// well inside that. Websocket pings do not count against message limits.
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 20_000 });
 /// No frame at all for this long, pongs included, means the connection is
 /// dead.
 const SILENCE_LIMIT: Duration = Duration::from_secs(60);
@@ -84,11 +83,25 @@ const SEND_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_LIFETIME_S: i64 = 7 * 60 * 60;
 /// How often the connection is replaced, to renew its subscriptions' auth.
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(6 * 60 * 60);
+/// Total time to verify overlap, drain updates and close the old socket.
+const RENEWAL_DRAIN_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// A read's auth token is renewed once this old.
 const AUTH_REUSE: Duration = Duration::from_secs(60 * 60);
 /// How long shutdown waits for in-flight WS send replies and a final flush of
 /// queued cancels before falling back to `cancel_everything`.
 const SHUTDOWN_SEND_GRACE: Duration = Duration::from_secs(5);
+
+/// How the primary key is used and which restrictions startup must verify.
+#[derive(Clone)]
+pub enum LighterKeyMode {
+    /// Legacy single-key configurations skip the restrictions endpoint.
+    Legacy,
+    Generic,
+    SplitMakerTaker {
+        taker_index: u8,
+        taker_secret: String,
+    },
+}
 
 /// Everything the venue needs to trade one Lighter perp.
 #[derive(Clone)]
@@ -103,10 +116,11 @@ pub struct LighterLiveConfig {
     pub websocket_url: String,
     /// 304 on mainnet, 300 on testnet.
     pub chain_id: u32,
-    /// The API key's private key, 40 bytes of hex.
+    /// The API key's private key in hex: 32 bytes for ECDSA, 40 for Schnorr.
     pub api_private_key_hex: String,
     pub account_index: i64,
     pub api_key_index: u8,
+    pub key_mode: LighterKeyMode,
 }
 
 /// Check the account, open the session, and start the venue. Sends no order.
@@ -123,14 +137,15 @@ pub(crate) fn spawn_live_venue_with(
     signer: LighterSigner,
     limits: RecoveryLimits,
 ) -> Result<WorkerVenue, ExecutionError> {
-    let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
+    let (commands, command_rx, shutdown) = recovery_channel(COMMAND_CAPACITY);
     spawn_session(
         VENUE,
         "lighter-oe",
         commands,
         STARTUP_TIMEOUT,
         move |runtime, output| {
-            start(runtime, config, signer, limits, command_rx, output).map(Session::run)
+            start(runtime, config, signer, limits, command_rx, output)
+                .map(|session| session.run(shutdown))
         },
     )
 }
@@ -200,6 +215,46 @@ fn start(
         config.api_key_index
     );
     let mut auth = AuthCache::default();
+    // Verify explicit roles before cancelling any resting orders.
+    let taker_rest = runtime.block_on(async {
+        match &config.key_mode {
+            LighterKeyMode::Legacy => Ok(None),
+            LighterKeyMode::Generic => {
+                let indexes = rest.maker_only_indexes(&auth.fresh(&mut orders)?).await?;
+                if indexes.contains(&config.api_key_index) {
+                    return Err(format!(
+                        "Lighter generic key {} is maker-only",
+                        config.api_key_index
+                    ));
+                }
+                Ok(None)
+            }
+            LighterKeyMode::SplitMakerTaker {
+                taker_index,
+                taker_secret,
+            } => {
+                let taker = Rest::new(&config.rest_url, config.account_index, *taker_index)?;
+                let signer = LighterSigner::new(taker_secret)?;
+                if *taker_index == config.api_key_index
+                    || signer.public_key_hex() == public_key
+                    || taker.api_key_public().await? != signer.public_key_hex()
+                {
+                    return Err(
+                        "Lighter taker key must be distinct and match the account".to_owned()
+                    );
+                }
+                let indexes = rest.maker_only_indexes(&auth.fresh(&mut orders)?).await?;
+                if !indexes.contains(&config.api_key_index) || indexes.contains(taker_index) {
+                    return Err(format!(
+                        "Lighter requires maker-only key {} and unrestricted key {taker_index}",
+                        config.api_key_index
+                    ));
+                }
+                orders.add_taker(signer, *taker_index, taker.next_nonce().await?);
+                Ok(Some(taker))
+            }
+        }
+    })?;
     cancel_resting_at_startup(
         &mut RestingLighterOrders {
             runtime,
@@ -232,16 +287,28 @@ fn start(
             &rest,
             orders.units().market_index,
             &token,
+            |_| {},
         )
         .await
     })?;
-    while orders.signer().precompute_one()? {}
+    let taker = if let Some(rest) = taker_rest {
+        Some(TakerConnection {
+            socket: runtime.block_on(connect(&config.websocket_url))?,
+            rest,
+            last_frame: Instant::now(),
+        })
+    } else {
+        None
+    };
+    while orders.precompute_one()? {}
     Ok(Session {
+        refill: Refill::new()?,
         websocket_url: config.websocket_url,
         rest,
         limits,
         orders,
         socket,
+        taker,
         commands,
         output,
         auth,
@@ -276,7 +343,103 @@ impl AuthCache {
     }
 }
 
+/// Only the primary socket subscribes to account-wide updates. The second
+/// socket carries taker requests and their send replies, never another book.
+struct TakerConnection {
+    socket: Socket,
+    rest: Rest,
+    last_frame: Instant,
+}
+type Frame = Option<Result<Message, tokio_tungstenite::tungstenite::Error>>;
+
+// Split sessions poll one outstanding write per socket. A select branch
+// can be dropped after start_send, so persist the flush phase and original
+// deadline across polls. Never resubmit a partially written frame.
+struct PendingWrite {
+    message: Option<Message>,
+    batch: Option<OutgoingBatch>,
+    started: u64,
+    deadline: Instant,
+}
+
+impl PendingWrite {
+    fn new(message: Message, batch: Option<OutgoingBatch>) -> Self {
+        Self {
+            message: Some(message),
+            batch,
+            started: now_timestamp_ns(),
+            deadline: Instant::now() + SEND_REPLY_TIMEOUT,
+        }
+    }
+
+    async fn finish<S>(&mut self, socket: &mut S) -> Result<(), String>
+    where
+        S: futures_util::Sink<Message> + Unpin,
+        S::Error: std::fmt::Display,
+    {
+        tokio::time::timeout_at(self.deadline, async {
+            if self.message.is_some() {
+                std::future::poll_fn(|cx| socket.poll_ready_unpin(cx)).await?;
+                socket.start_send_unpin(self.message.take().unwrap())?;
+            }
+            socket.flush().await
+        })
+        .await
+        .map_err(|_| "Lighter socket write timed out".to_owned())?
+        .map_err(|error| format!("Lighter socket write failed: {error}"))
+    }
+}
+
+#[derive(Default)]
+struct Transport {
+    writes: [Option<PendingWrite>; 2],
+    sent_at: VecDeque<(String, Instant)>,
+}
+
+enum IoEvent {
+    Read(Frame),
+    Written(Result<(), String>),
+}
+
+async fn next_io(
+    primary: &mut Socket,
+    taker: &mut Option<TakerConnection>,
+    transport: &mut Transport,
+) -> (usize, IoEvent) {
+    if let Some(taker) = taker {
+        next_split_io(primary, &mut taker.socket, transport).await
+    } else {
+        (0, IoEvent::Read(primary.next().await))
+    }
+}
+
+async fn next_split_io<S>(
+    primary: &mut tokio_tungstenite::WebSocketStream<S>,
+    taker: &mut tokio_tungstenite::WebSocketStream<S>,
+    transport: &mut Transport,
+) -> (usize, IoEvent)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    async fn poll_socket<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        socket: &mut tokio_tungstenite::WebSocketStream<S>,
+        write: &mut Option<PendingWrite>,
+    ) -> IoEvent {
+        match write {
+            Some(write) => IoEvent::Written(write.finish(socket).await),
+            None => IoEvent::Read(socket.next().await),
+        }
+    }
+    let [maker_write, taker_write] = &mut transport.writes;
+    tokio::select! {
+        event = poll_socket(primary, maker_write) => (0, event),
+        event = poll_socket(taker, taker_write) => (1, event),
+    }
+}
+
 struct Session {
+    refill: Refill,
+    taker: Option<TakerConnection>,
     websocket_url: String,
     rest: Rest,
     limits: RecoveryLimits,
@@ -294,11 +457,16 @@ struct Session {
 }
 
 impl Session {
-    async fn run(mut self) {
+    async fn run(mut self, mut shutdown: RecoveryShutdown) {
+        let mut interrupted = false;
         let mut end = self.trade().await;
         while let SessionEnd::Disconnected(reason) = end {
-            end = match self.recover(reason).await {
+            end = match shutdown.during(Box::pin(self.recover(reason))).await {
                 Ok(()) => self.trade().await,
+                Err(SessionEnd::Shutdown) => {
+                    interrupted = true;
+                    SessionEnd::Shutdown
+                }
                 Err(end) => end,
             };
         }
@@ -307,15 +475,17 @@ impl Session {
             SessionEnd::Shutdown => {
                 // Graceful shutdown cancels each order; this catches any left.
                 if self.orders.has_open_orders() {
-                    self.cancel_everything().await;
+                    self.cancel_everything(interrupted).await;
                 }
-                let _ = self.socket.close(None).await;
+                if !interrupted {
+                    let _ = self.socket.close(None).await;
+                }
             }
             SessionEnd::Fatal { error, .. } => {
                 eprintln!("Lighter venue stopping: {error}");
                 self.output.stop(error);
                 self.untimed.drain(&self.output);
-                self.cancel_everything().await;
+                self.cancel_everything(false).await;
                 // Requests already queued are dropped; the venue refuses more.
                 crate::live_session::drain_commands_after_fatal(&mut self.commands, &self.output)
                     .await;
@@ -325,16 +495,39 @@ impl Session {
 
     async fn trade(&mut self) -> SessionEnd {
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
-        let mut sent_at: VecDeque<(String, Instant)> = VecDeque::new();
+        // A nonce read can take an HTTP round trip. Keep processing the
+        // other key and account updates while it is outstanding.
+        let mut refreshes = futures_util::stream::FuturesUnordered::new();
+        let mut refreshing = [false; 2];
+        let mut transport = Transport::default();
         loop {
-            if let Err(end) = self.flush(&mut sent_at).await {
+            if let Err(end) = self.flush(&mut transport).await {
                 return end;
             }
+            for (key, rest) in std::iter::once(&self.rest)
+                .chain(self.taker.iter().map(|t| &t.rest))
+                .enumerate()
+            {
+                if !refreshing[key] && self.orders.refresh_needed(key) {
+                    refreshing[key] = true;
+                    let rest = rest.clone();
+                    refreshes.push(async move { (key, rest.next_nonce().await) });
+                }
+            }
             let orders = &self.orders;
-            self.untimed
-                .settle(&self.output, |internal_order_id| orders.is_queued(internal_order_id));
-            let next_deadline = sent_at.front().map(|(_, at)| *at + SEND_REPLY_TIMEOUT);
-            let needs_precompute = self.orders.signer().needs_precompute();
+            self.untimed.settle(&self.output, |internal_order_id| {
+                orders.is_queued(internal_order_id)
+                    || transport.writes.iter().flatten().any(|w| {
+                        w.batch
+                            .as_ref()
+                            .is_some_and(|b| b.requests.contains(internal_order_id))
+                    })
+            });
+            let next_deadline = transport
+                .sent_at
+                .front()
+                .map(|(_, at)| *at + SEND_REPLY_TIMEOUT);
+            let needs_precompute = !self.refill.busy() && self.orders.needs_precompute();
             tokio::select! {
                 biased;
                 command = self.commands.recv() => match command {
@@ -347,12 +540,19 @@ impl Session {
                         }
                     }
                     None => {
-                        self.drain_on_shutdown(&mut sent_at).await;
+                        self.drain_on_shutdown(&mut transport).await;
                         return SessionEnd::Shutdown;
                     }
                 },
-                frame = self.socket.next() => {
-                    if let Err(end) = self.on_frame(frame, &mut sent_at).await {
+                Some((key, result)) = refreshes.next(), if !refreshes.is_empty() => {
+                    refreshing[key] = false;
+                    match result {
+                        Ok(nonce) => self.orders.reset_nonce(key, nonce),
+                        Err(error) => return disconnected(format!("Lighter nonce read failed: {error}")),
+                    }
+                }
+                frame = next_io(&mut self.socket, &mut self.taker, &mut transport) => {
+                    if let Err(end) = self.on_frame(frame, &mut transport).await {
                         return end;
                     }
                 }
@@ -371,7 +571,14 @@ impl Session {
                             SILENCE_LIMIT.as_secs()
                         ));
                     }
-                    if let Err(error) = self.socket.send(Message::Ping(Vec::new().into())).await {
+                    if let Some(taker) = &self.taker {
+                        if taker.last_frame.elapsed() > SILENCE_LIMIT {
+                            return disconnected("Lighter taker socket timed out".to_owned());
+                        }
+                        for write in &mut transport.writes {
+                            write.get_or_insert_with(|| PendingWrite::new(Message::Ping(Vec::new().into()), None));
+                        }
+                    } else if let Err(error) = self.socket.send(Message::Ping(Vec::new().into())).await {
                         return disconnected(format!("Lighter ping failed: {error}"));
                     }
                     if self.opened.elapsed() >= CONNECTION_LIFETIME
@@ -381,8 +588,15 @@ impl Session {
                         return end;
                     }
                 }
+                result = self.refill.next() => match result {
+                    Ok((key, item)) => self.orders.finish_refill(key, item),
+                    Err(error) => return SessionEnd::Fatal {
+                        error: ExecutionError::new(error),
+                        connected: true,
+                    },
+                },
                 _ = tokio::task::yield_now(), if needs_precompute => {
-                    if let Err(error) = self.orders.signer().precompute_one() {
+                    if let Err(error) = self.orders.start_refill(&mut self.refill) {
                         return SessionEnd::Fatal {
                             error: ExecutionError::new(error),
                             connected: true,
@@ -397,18 +611,23 @@ impl Session {
     /// (bounded by `SHUTDOWN_SEND_GRACE`) for in-flight send replies before
     /// returning to `run()`, so an in-flight placement cannot race
     /// `cancel_everything`'s nonce and queued shutdown cancels are not dropped.
-    async fn drain_on_shutdown(&mut self, sent_at: &mut VecDeque<(String, Instant)>) {
-        if let Err(error) = self.flush(sent_at).await {
+    async fn drain_on_shutdown(&mut self, transport: &mut Transport) {
+        if let Err(error) = self.flush(transport).await {
             eprintln!("Lighter shutdown flush failed: {error:?}");
         }
         let deadline = Instant::now() + SHUTDOWN_SEND_GRACE;
-        while self.orders.has_in_flight() {
-            match tokio::time::timeout_at(deadline, self.socket.next()).await {
+        while self.orders.has_in_flight() || transport.writes.iter().any(Option::is_some) {
+            match tokio::time::timeout_at(
+                deadline,
+                next_io(&mut self.socket, &mut self.taker, transport),
+            )
+            .await
+            {
                 Ok(frame) => {
-                    if self.on_frame(frame, sent_at).await.is_err() {
+                    if self.on_frame(frame, transport).await.is_err() {
                         break;
                     }
-                    if let Err(error) = self.flush(sent_at).await {
+                    if let Err(error) = self.flush(transport).await {
                         eprintln!("Lighter shutdown flush failed: {error:?}");
                     }
                 }
@@ -460,11 +679,39 @@ impl Session {
 
     async fn on_frame(
         &mut self,
-        frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
-        sent_at: &mut VecDeque<(String, Instant)>,
+        (key, event): (usize, IoEvent),
+        transport: &mut Transport,
     ) -> Result<(), SessionEnd> {
-        self.last_frame = Instant::now();
-        let Some(text) = read_frame(&mut self.socket, frame, VENUE)
+        let frame = match event {
+            IoEvent::Written(result) => {
+                let write = transport.writes[key].take().expect("pending write");
+                if let Some(batch) = write.batch {
+                    self.untimed.sent(
+                        &self.output,
+                        &batch.requests,
+                        write.started,
+                        result.is_ok().then(now_timestamp_ns),
+                    );
+                    transport.sent_at.push_back((batch.id, Instant::now()));
+                }
+                return result.map_err(disconnected);
+            }
+            IoEvent::Read(frame) => frame,
+        };
+        let split = self.taker.is_some();
+        let socket = if key == 0 {
+            self.last_frame = Instant::now();
+            &mut self.socket
+        } else {
+            let taker = self.taker.as_mut().expect("frame from taker socket");
+            taker.last_frame = Instant::now();
+            &mut taker.socket
+        };
+        if split && let Some(Ok(Message::Ping(payload))) = &frame {
+            transport.writes[key] = Some(PendingWrite::new(Message::Pong(payload.clone()), None));
+            return Ok(());
+        }
+        let Some(text) = read_frame(socket, frame, VENUE)
             .await
             .map_err(disconnected)?
         else {
@@ -482,8 +729,12 @@ impl Session {
         if let Some(id) = message.id.as_deref()
             && self.orders.has_in_flight_id(id)
         {
-            if let Some(pos) = sent_at.iter().position(|(sent_id, _)| sent_id == id) {
-                sent_at.remove(pos);
+            if let Some(pos) = transport
+                .sent_at
+                .iter()
+                .position(|(sent_id, _)| sent_id == id)
+            {
+                transport.sent_at.remove(pos);
             }
             let reply = ws_send_reply_view(&message, &text);
             let events = self
@@ -496,6 +747,10 @@ impl Session {
             self.output.emit_all(events);
             return Ok(());
         }
+        self.on_account_frame(&message, &text)
+    }
+
+    fn on_account_frame(&mut self, message: &WsFrame<'_>, text: &str) -> Result<(), SessionEnd> {
         if let Some(error) = message.error.filter(|raw| raw.get() != "null") {
             return Err(SessionEnd::Fatal {
                 error: ExecutionError::new(format!("Lighter websocket error: {error}")),
@@ -529,39 +784,35 @@ impl Session {
     /// Sign and send queued batches over WebSocket (`jsonapi/sendtx` /
     /// `jsonapi/sendtxbatch`), pipelining up to `MAX_IN_FLIGHT_TXS` without
     /// waiting for earlier replies.
-    async fn flush(&mut self, sent_at: &mut VecDeque<(String, Instant)>) -> Result<(), SessionEnd> {
-        if self.orders.needs_nonce() {
-            if !self.orders.has_queued_requests() || self.orders.has_in_flight() {
-                return Ok(());
+    async fn flush(&mut self, transport: &mut Transport) -> Result<(), SessionEnd> {
+        for key in 0..=usize::from(self.taker.is_some()) {
+            if transport.writes[key].is_some() {
+                continue;
             }
-            match self.rest.next_nonce().await {
-                Ok(nonce) => self.orders.set_next_nonce(nonce),
-                Err(error) => {
-                    return Err(disconnected(format!("Lighter nonce read failed: {error}")));
+            while let Some(batch) =
+                self.orders
+                    .take_for_flush(&mut self.refill, key, now_timestamp_ns())
+                    .map_err(|error| SessionEnd::Fatal {
+                        error: ExecutionError::new(error),
+                        connected: true,
+                    })?
+            {
+                let text = batch.ws_message();
+                if self.taker.is_some() {
+                    transport.writes[key] =
+                        Some(PendingWrite::new(Message::Text(text.into()), Some(batch)));
+                    break;
                 }
+                let started = now_timestamp_ns();
+                let sent = send_text(&mut self.socket, text).await;
+                let done = sent.is_ok().then(now_timestamp_ns);
+                self.untimed
+                    .sent(&self.output, &batch.requests, started, done);
+                if let Err(error) = sent {
+                    return Err(disconnected(format!("Lighter send failed: {error}")));
+                }
+                transport.sent_at.push_back((batch.id, Instant::now()));
             }
-        }
-        while self.orders.can_send() {
-            let batch = self
-                .orders
-                .take_batch(now_timestamp_ns())
-                .map_err(|error| SessionEnd::Fatal {
-                    error: ExecutionError::new(error),
-                    connected: true,
-                })?;
-            let Some(batch) = batch else {
-                break;
-            };
-            let text = batch.ws_message();
-            let started = now_timestamp_ns();
-            let sent = send_text(&mut self.socket, text).await;
-            let done = sent.is_ok().then(now_timestamp_ns);
-            self.untimed
-                .sent(&self.output, &batch.requests, started, done);
-            if let Err(error) = sent {
-                return Err(disconnected(format!("Lighter send failed: {error}")));
-            }
-            sent_at.push_back((batch.id, Instant::now()));
         }
         Ok(())
     }
@@ -577,41 +828,143 @@ impl Session {
                 connected: true,
             })?;
         let market = self.orders.units().market_index;
-        match open_session(&self.websocket_url, &self.rest, market, &token).await {
+        // Only the primary has expiring subscriptions. The unauthenticated
+        // taker socket stays connected across primary token renewals.
+        match open_session(&self.websocket_url, &self.rest, market, &token, |_| {}).await {
             Ok(socket) => {
                 let old = std::mem::replace(&mut self.socket, socket);
-                drop(old);
                 self.opened = Instant::now();
                 self.last_frame = Instant::now();
-                Ok(())
+                self.drain_replaced(old).await
             }
             // Recovery reconnects, and settles anything missed meanwhile.
             Err(error) => Err(disconnected(format!("Lighter renewal failed: {error}"))),
         }
     }
 
-    /// Cancel everything on the market before the venue stops: read the
-    /// nonce again, as the last batch's outcome may be unknown, and send one
-    /// market-wide cancel-all.
-    async fn cancel_everything(&mut self) {
-        let result = async {
-            let nonce = self.rest.next_nonce().await?;
-            self.orders.set_next_nonce(nonce);
-            let batch = self.orders.cancel_all_batch(now_timestamp_ns())?;
-            match self.rest.send(&batch).await? {
-                SendReply::Accepted(_) => Ok(()),
-                SendReply::Refused { code, message } => Err(format!(
-                    "Lighter refused the cancel-all ({code:?}): {message}"
-                )),
-            }
+    /// Close a replaced connection and apply the updates sent on it while the
+    /// new one was opening. One sent on both is applied once.
+    async fn drain_replaced(&mut self, mut old: Socket) -> Result<(), SessionEnd> {
+        // The replacement handshake consumes snapshots without applying them.
+        // If the drain is incomplete, reconcile against trade history.
+        let deadline = Instant::now() + RENEWAL_DRAIN_LIMIT;
+        let timed_out = || disconnected("Lighter renewal drain timed out".to_owned());
+        // A peer Close could have been queued before the replacement subscribed.
+        // Only a Pong for this probe proves the old socket was still live then.
+        // Heartbeat Pings have empty payloads.
+        let probe = now_timestamp_ns().to_be_bytes();
+        let mut overlap_confirmed = false;
+        tokio::time::timeout_at(deadline, old.send(Message::Ping(probe.to_vec().into())))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(|error| disconnected(format!("Lighter renewal ping failed: {error}")))?;
+        // A ready stream can keep winning over timeout_at even past the deadline.
+        while Instant::now() < deadline {
+            let text = match tokio::time::timeout_at(deadline, old.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => text,
+                Ok(Some(Ok(Message::Pong(payload))))
+                    if !overlap_confirmed && payload[..] == probe =>
+                {
+                    overlap_confirmed = true;
+                    tokio::time::timeout_at(deadline, old.send(Message::Close(None)))
+                        .await
+                        .map_err(|_| timed_out())?
+                        .map_err(|error| {
+                            disconnected(format!("Lighter replaced socket close failed: {error}"))
+                        })?;
+                    continue;
+                }
+                Ok(Some(Ok(Message::Close(frame)))) => {
+                    if !overlap_confirmed {
+                        return Err(disconnected(
+                            "Lighter replaced socket closed before renewal pong".to_owned(),
+                        ));
+                    }
+                    if let Some(frame) = frame
+                        && frame.code != CloseCode::Normal
+                    {
+                        return Err(disconnected(format!(
+                            "Lighter replaced socket closed: {frame}"
+                        )));
+                    }
+                    return Ok(());
+                }
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(error))) => {
+                    return Err(disconnected(format!(
+                        "Lighter renewal drain failed: {error}"
+                    )));
+                }
+                Ok(None) => {
+                    return Err(disconnected(
+                        "Lighter replaced socket ended without close".to_owned(),
+                    ));
+                }
+                Err(_) => break,
+            };
+            let message = serde_json::from_str(&text)
+                .map_err(|error| disconnected(format!("Lighter invalid renewal frame: {error}")))?;
+            self.on_account_frame(&message, &text)?;
         }
-        .await;
-        if let Err(error) = result {
-            eprintln!(
-                "Lighter could not cancel resting orders ({error}); check the account by hand"
-            );
-        }
+        Err(timed_out())
     }
+
+    /// A maker sweep can overtake a non-post-only GTC. When such an order
+    /// is outstanding, also sequence a sweep behind it on the taker key.
+    /// A stalled nonce read or send on either key must leave the other free.
+    async fn cancel_everything(&mut self, interrupted: bool) {
+        let taker = self.taker.as_ref().filter(|_| self.orders.has_taker_gtc());
+        let orders = tokio::sync::Mutex::new(&mut self.orders);
+        let keys = std::iter::once(&self.rest).chain(taker.map(|t| &t.rest));
+        let sweeps = keys.enumerate().map(|(key, rest)| {
+            let sweep = sweep_key(&orders, key, rest);
+            async move {
+                let result = if interrupted {
+                    within(SHUTDOWN_SEND_GRACE, "Lighter shutdown sweep", sweep).await
+                } else {
+                    sweep.await
+                };
+                if let Err(error) = result {
+                    eprintln!(
+                        "Lighter could not cancel resting orders on key {key} ({error}); check the account by hand"
+                    );
+                }
+            }
+        });
+        futures_util::future::join_all(sweeps).await;
+    }
+}
+
+/// Re-read the nonce even when shutdown interrupted a previous send.
+/// The signing state is shared, but no lock spans a network wait.
+async fn sweep_key(
+    orders: &tokio::sync::Mutex<&mut LighterOrders>,
+    key: usize,
+    rest: &Rest,
+) -> Result<(), String> {
+    let nonce = rest.next_nonce().await?;
+    let batch = {
+        let mut orders = orders.lock().await;
+        orders.reset_nonce(key, nonce);
+        orders.cancel_all_batch(key, now_timestamp_ns())?
+    };
+    let reply = match rest.send(&batch).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            orders.lock().await.abandon_sweep(&batch.id);
+            return Err(error);
+        }
+    };
+    let refused = matches!(reply, SendReply::Refused { .. });
+    let mut orders = orders.lock().await;
+    orders.sweep_reply(&batch, &reply);
+    orders
+        .on_send_reply_for(&batch.id, reply.clone(), now_timestamp_ns())
+        .map_err(|error| error.to_string())?;
+    if refused {
+        return Err(format!("Lighter refused the cancel-all: {reply:?}"));
+    }
+    Ok(())
 }
 
 /// An error frame's error: `{"error": {...}}` or `{"type": "error", ...}`.
@@ -710,6 +1063,7 @@ async fn open_session(
     rest: &Rest,
     market_index: i64,
     auth: &str,
+    mut observe: impl FnMut(Value),
 ) -> Result<Socket, String> {
     let mut socket = connect(url).await?;
     let account = rest.account_index;
@@ -736,6 +1090,7 @@ async fn open_session(
                 .or_else(|| kind.strip_prefix("update/"))
             {
                 pending.retain(|pending| *pending != channel);
+                observe(message);
             }
         }
         Ok(())
@@ -817,5 +1172,78 @@ impl RestingAtStartup for RestingLighterOrders<'_> {
                 Ok(())
             })
             .map_err(ExecutionError::new)
+    }
+}
+
+/// A session past its connection's lifetime, which starts once `begin` ends.
+#[cfg(test)]
+pub(super) fn spawn_for_renewal(
+    config: LighterLiveConfig,
+    begin: tokio::sync::oneshot::Receiver<()>,
+) -> Result<WorkerVenue, ExecutionError> {
+    let (commands, rx, shutdown) = recovery_channel(COMMAND_CAPACITY);
+    spawn_session(
+        VENUE,
+        "lighter-renew",
+        commands,
+        STARTUP_TIMEOUT,
+        move |runtime, output| {
+            let signer = LighterSigner::new(&config.api_private_key_hex)?;
+            let mut session = start(
+                runtime,
+                config,
+                signer,
+                RecoveryLimits::default(),
+                rx,
+                output,
+            )?;
+            session.opened -= CONNECTION_LIFETIME;
+            Ok(async move {
+                let _ = begin.await;
+                session.run(shutdown).await;
+            })
+        },
+    )
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+    #[tokio::test]
+    async fn lighter_blocked_taker_write_does_not_stall_maker_cancel() {
+        let (a, b) = tokio::io::duplex(256);
+        let mut maker = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut peer = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let (a, _blocked) = tokio::io::duplex(1);
+        let mut taker = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut io = Transport::default();
+        io.writes[1] = Some(PendingWrite::new(Message::text("take"), None));
+        // Interrupt a partially written frame, just as a new command would.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                next_split_io(&mut maker, &mut taker, &mut io)
+            )
+            .await
+            .is_err()
+        );
+        assert!(io.writes[1].as_ref().unwrap().message.is_none());
+        io.writes[0] = Some(PendingWrite::new(Message::text("cancel"), None));
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            next_split_io(&mut maker, &mut taker, &mut io),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, (0, IoEvent::Written(Ok(())))));
+        assert_eq!(peer.next().await.unwrap().unwrap(), Message::text("cancel"));
+        io.writes[0] = None;
+        io.writes[1].as_mut().unwrap().deadline = Instant::now();
+        assert!(matches!(
+            next_split_io(&mut maker, &mut taker, &mut io).await,
+            (1, IoEvent::Written(Err(_)))
+        ));
     }
 }

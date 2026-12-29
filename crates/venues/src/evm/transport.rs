@@ -170,8 +170,9 @@ impl LogTopics {
 /// A transaction this transport sent that polling has not returned yet.
 struct Pending {
     submitted: Instant,
-    /// The newest block seen when it was signed. It lands in a later block,
-    /// so polling may load up to this one without missing it.
+    /// Upper bound on blocks polling may load while this send is unsettled:
+    /// `anchor.max(head.saturating_sub(1)).min(head)` so an unanchored head
+    /// block is held while pipelined sends still let earlier blocks drain.
     after_block: u64,
     nonce: u64,
     max_fee_per_gas: u128,
@@ -561,9 +562,53 @@ impl RpcTransport {
                     self.venue
                 )));
             }
-            by_block.entry(block).or_default().push(receipt.clone());
+            // Venue reconciliation and stale receipt handling both use the
+            // exact hash returned by send, regardless of RPC hex casing.
+            let mut receipt = receipt.clone();
+            receipt["transactionHash"] = Value::String(hash.clone());
+            by_block.entry(block).or_default().push(receipt);
         }
         Ok((by_block, limit))
+    }
+
+    // A stale receipt may be returned again on every refetch. Check the
+    // original deadline here too, since pending_receipts sees it as Executed.
+    fn retry_receipt(&mut self, key: &str) -> Result<()> {
+        let pending = self
+            .pending
+            .get_mut(key)
+            .expect("known pending transaction");
+        pending.state = SendState::Unconfirmed;
+        if pending.submitted.elapsed() > self.config.pending_timeout {
+            return Err(error(format!(
+                "{} pending transaction timed out waiting for canonical receipt",
+                self.venue
+            )));
+        }
+        Ok(())
+    }
+
+    /// Hold a block containing our transaction until its full receipt agrees.
+    fn awaiting_receipt(&mut self, tx: &str, block_hash: &str) -> Result<bool> {
+        // Locally signed hashes are lowercase. Avoid allocating for the
+        // normal RPC spelling while scanning every transaction in a block.
+        let normalized;
+        let key = if tx.bytes().any(|b| b.is_ascii_uppercase()) {
+            normalized = tx.to_ascii_lowercase();
+            normalized.as_str()
+        } else {
+            tx
+        };
+        let Some(pending) = self.pending.get(key) else {
+            return Ok(false);
+        };
+        if let SendState::Executed(receipt) = &pending.state {
+            if string(receipt, "blockHash")?.eq_ignore_ascii_case(block_hash) {
+                return Ok(false);
+            }
+            self.retry_receipt(key)?;
+        }
+        Ok(true)
     }
 
     /// One poll, all of whose reads go through [`Self::read`].
@@ -596,7 +641,7 @@ impl RpcTransport {
         // receipt's logs or bloom matched empty `eth_getLogs` and
         // `eth_getBlockReceipts` was unavailable/incomplete).
         let mut incomplete_block = None;
-        for block in self.next_block..=stop {
+        'blocks: for block in self.next_block..=stop {
             let header = self.read(
                 "eth_getBlockByNumber",
                 json!([format!("0x{block:x}"), false]),
@@ -613,21 +658,31 @@ impl RpcTransport {
                 return Err(error(format!("{venue} block parent mismatch")));
             }
             let receipts = pending_by_block.remove(&block).unwrap_or_default();
-            let stale: Vec<String> = receipts
-                .iter()
-                .filter(|receipt| receipt["blockHash"].as_str() != Some(hash))
-                .filter_map(|receipt| receipt["transactionHash"].as_str().map(str::to_owned))
-                .collect();
-            if !stale.is_empty() {
-                // The node that ran the send saw another block at this height.
-                // Ask for those receipts again rather than trust either.
-                for hash in stale {
-                    if let Some(pending) = self.pending.get_mut(&hash) {
-                        pending.state = SendState::Unconfirmed;
+            // A send node may have seen a different block at this height.
+            for receipt in &receipts {
+                if !string(receipt, "blockHash")?.eq_ignore_ascii_case(hash) {
+                    self.retry_receipt(string(receipt, "transactionHash")?)?;
+                    retry = true;
+                }
+            }
+            if retry {
+                break;
+            }
+            // Reverts and calls outside the log filter can only be seen in
+            // the transaction list returned by eth_getBlockByNumber(false).
+            if !self.pending.is_empty() {
+                let hashes = header["transactions"]
+                    .as_array()
+                    .ok_or_else(|| error(format!("{venue} missing block transactions")))?;
+                for tx in hashes {
+                    let tx = tx
+                        .as_str()
+                        .ok_or_else(|| error(format!("{venue} invalid transaction hash")))?;
+                    if self.awaiting_receipt(tx, hash)? {
+                        retry = true;
+                        break 'blocks;
                     }
                 }
-                retry = true;
-                break;
             }
             let timestamp = parse_hex_u64(string(&header, "timestamp")?)?
                 .checked_mul(1_000_000_000)
@@ -689,6 +744,10 @@ impl RpcTransport {
                 }
                 let position = parse_hex_u64(string(log, "transactionIndex")?)?;
                 let tx = string(log, "transactionHash")?.to_owned();
+                if self.awaiting_receipt(&tx, hash)? {
+                    retry = true;
+                    break 'blocks;
+                }
                 let entry = transactions
                     .entry(position)
                     .or_insert_with(|| ChainReceipt {
@@ -755,11 +814,16 @@ impl RpcTransport {
         // Do not advance any cursor or drop pending hashes until the full poll
         // succeeds. This permits retries without losing earlier blocks.
         for receipt in &output {
-            if let Some(Pending {
-                gas_limit,
-                state: SendState::Executed(receipt),
-                ..
-            }) = self.pending.remove(&receipt.transaction_hash)
+            let key = &receipt.transaction_hash;
+            if self
+                .pending
+                .get(key)
+                .is_some_and(|p| matches!(p.state, SendState::Executed(_)))
+                && let Some(Pending {
+                    gas_limit,
+                    state: SendState::Executed(receipt),
+                    ..
+                }) = self.pending.remove(key)
             {
                 self.gas_spent.charge_for_chain(
                     self.chain_id,
@@ -843,11 +907,20 @@ impl ChainTransport for RpcTransport {
             self.fault = Some(fault.clone());
             return Err(fault);
         }
+        // Hold the unanchored head block (anchor when head == anchor + 1, or
+        // head - 1 once head moves further ahead) so an unanchored head reorg
+        // cannot overtake an in-flight send without starving earlier blocks
+        // under overlapping sends.
+        let anchored = self
+            .anchor
+            .as_ref()
+            .map_or(self.next_block.saturating_sub(1), |(block, _)| *block);
+        let after_block = anchored.max(self.head.saturating_sub(1)).min(self.head);
         self.pending.insert(
             hash.clone(),
             Pending {
                 submitted: Instant::now(),
-                after_block: self.head,
+                after_block,
                 nonce,
                 max_fee_per_gas,
                 max_priority_fee_per_gas,

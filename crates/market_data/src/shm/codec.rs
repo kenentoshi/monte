@@ -15,6 +15,7 @@ use super::layout::{RingMeta, put_text};
 use crate::instrument_metadata::InstrumentMetadataCatalog;
 use crate::live_consume::{EnvelopeMeta, ParsedEnvelope};
 use crate::live_publish::{LiveBookRow, LiveMarketDataUpdate, LiveSide};
+use crate::trade_order::TradeText;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{
@@ -48,6 +49,8 @@ const TAG_ROW_BOUNDARY: u8 = 6;
 const TAG_BINANCE_TRADE: u8 = 7;
 const TAG_RECORDER_SNAPSHOT: u8 = 8;
 const TAG_BYBIT_TRADE: u8 = 9;
+const TAG_TIMED_TRADE: u8 = 10;
+const TAG_RPI_TRADE: u8 = 11;
 /// Any whole update the typed tags cannot give back exactly, as the JSON it
 /// would have over NATS.
 pub(super) const TAG_UPDATE_JSON: u8 = 255;
@@ -319,6 +322,20 @@ fn put_update(
                 out.extend_from_slice(&exch_ts_ms.to_le_bytes());
             }
         }
+        LiveMarketDataUpdate::TimedTrade {
+            side,
+            price,
+            quantity,
+            trade_id,
+            trade_ts_ns,
+        } => {
+            out.push(TAG_TIMED_TRADE);
+            out.push(sell(side));
+            put_finite(out, "a trade's price", *price)?;
+            put_finite(out, "a trade's quantity", *quantity)?;
+            put_text(out, "a trade ID", trade_id)?;
+            out.extend_from_slice(&trade_ts_ns.to_le_bytes());
+        }
         LiveMarketDataUpdate::Scalar { key, value } => {
             let value = value.filter(|value| value.is_finite());
             out.push(TAG_SCALAR);
@@ -352,6 +369,9 @@ fn put_whole(
                 let said = tristate(trade.block_trade) << FIRST_TRISTATE_SHIFT
                     | tristate(trade.rpi) << SECOND_TRISTATE_SHIFT;
                 Some((TAG_BYBIT_TRADE, said, &trade.trade_update))
+            }
+            MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::Rpi(trade)) => {
+                Some((TAG_RPI_TRADE, 0, trade))
             }
             MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snapshot)) => {
                 if let Some(has_counts) = plain_snapshot(header, snapshot) {
@@ -477,6 +497,7 @@ fn put_recorder_snapshot(
 /// What every envelope of a ring shares, worked out once when a reader opens
 /// the ring.
 pub(super) struct RingIdentity {
+    pub source: SourceExchange,
     pub instrument: InstrumentId,
     /// Every envelope's, less its sequence and times.
     meta: EnvelopeMeta,
@@ -505,6 +526,7 @@ impl RingIdentity {
                 instrument: instrument.clone(),
                 channel: meta.channel.clone(),
                 market_type: meta.market_type.clone(),
+                source_sequence: None,
                 publisher_sequence: None,
                 publisher_session_id: Some(meta.publisher_session_id.clone()),
                 event_ts_ns: None,
@@ -515,6 +537,7 @@ impl RingIdentity {
             quantity_multiplier,
             seq_gated: source.trades_lead_the_book_by_sequence(),
             is_onchain: source.is_onchain(),
+            source,
             instrument,
         }
     }
@@ -570,6 +593,9 @@ fn decode_with(
         rows,
         run: Vec::new(),
         updates: Vec::new(),
+        lighter_start: 0,
+        raw_batch: None,
+        last_raw_ts_ns: None,
     };
     for index in 0..update_count as usize {
         let [tag, flags] = input.array()?;
@@ -577,13 +603,16 @@ fn decode_with(
         builder.take(index, tag, flags, &mut input)?;
     }
     builder.flush_run(update_count as usize);
+    builder.end_message();
     ensure!(input.0.is_empty(), "a market data frame has trailing bytes");
 
+    let ordered_ts_ns = builder.last_raw_ts_ns;
     let meta = EnvelopeMeta {
+        source_sequence: builder.source_sequence,
         publisher_sequence: Some(publisher_sequence),
-        event_ts_ns: Some(event_ts_ns),
+        event_ts_ns: ordered_ts_ns.or(Some(event_ts_ns)),
         received_ts_ns: Some(received_ts_ns),
-        normalized_ts_ns: Some(normalized_ts_ns),
+        normalized_ts_ns: ordered_ts_ns.or(Some(normalized_ts_ns)),
         published_ts_ns: Some(published_ts_ns),
         ..identity.meta.clone()
     };
@@ -621,6 +650,22 @@ struct Builder<'a> {
     rows: ContentRows,
     run: Vec<BookUpdate>,
     updates: Vec<MarketDataUpdate>,
+    /// Where the updates of the Lighter message being read start.
+    lighter_start: usize,
+    raw_batch: Option<RawBatch>,
+    /// The time of the last trade of the last raw batch, if the envelope's
+    /// time is to be read from it.
+    last_raw_ts_ns: Option<u64>,
+}
+
+/// A marked message whose trades are still in the venue's own order.
+struct RawBatch {
+    /// Where the updates of its trades start.
+    start: usize,
+    /// What each trade is ordered by.
+    keys: Vec<(i64, Option<TradeText>)>,
+    /// Something other than a trade came after them.
+    ended: bool,
 }
 
 impl Builder<'_> {
@@ -630,8 +675,12 @@ impl Builder<'_> {
         let (timestamp_ns, instrument) = (self.timestamp_ns, &identity.instrument);
         let has = |flag: u8| flags & flag != 0;
         let side = if has(SELL) { Side::Sell } else { Side::Buy };
+        let mut raw_key = None;
         let mut update = match tag {
             TAG_BOOK_DELTA => {
+                if let Some(batch) = &mut self.raw_batch {
+                    batch.ended = true;
+                }
                 let (price, qty_after) = (input.f64()?, input.f64()?);
                 let qty_before = input.f64_if(has(DELTA_HAS_QTY_BEFORE))?.unwrap_or(0.0);
                 let mut update = BookUpdate::new(timestamp_ns, side, price, qty_before, qty_after);
@@ -648,6 +697,20 @@ impl Builder<'_> {
             // Ends a run of deltas and is nothing itself.
             TAG_STATUS | TAG_ROW_BOUNDARY => {
                 self.flush_run(index);
+                if identity.source == SourceExchange::Lighter {
+                    self.end_message();
+                } else if tag == TAG_ROW_BOUNDARY
+                    && crate::trade_order::uses_raw_batches(&identity.source)
+                {
+                    self.end_message();
+                    self.raw_batch = Some(RawBatch {
+                        start: self.updates.len(),
+                        keys: Vec::new(),
+                        ended: false,
+                    });
+                } else if let Some(batch) = &mut self.raw_batch {
+                    batch.ended = true;
+                }
                 return Ok(());
             }
             TAG_BOOK_SNAPSHOT => {
@@ -677,13 +740,40 @@ impl Builder<'_> {
                 self.stamp(&mut update.header, core_sequence);
                 update
             }
+            TAG_TIMED_TRADE => {
+                let (price, quantity) = (input.f64()?, input.f64()?);
+                let id = input.text()?;
+                let trade_id = id.parse().ok();
+                let core_sequence = if identity.seq_gated {
+                    crate::atlas::parse_trade_core_seq(id)
+                } else {
+                    None
+                };
+                let id = TradeText::from_str_inline(id);
+                let trade_ts_ns = input.i64()?;
+                raw_key = Some((trade_ts_ns, Some(id)));
+                // A time equal to the receive time stands in for one the venue
+                // did not send.
+                let venue_ts_ns = u64::try_from(trade_ts_ns)
+                    .ok()
+                    .filter(|ts| *ts != timestamp_ns);
+                let trade = TradeUpdate::new(timestamp_ns, side, price, quantity)
+                    .with_venue_time(venue_ts_ns)
+                    .with_trade_id(trade_id);
+                let mut update = MarketDataUpdate::trade_update(instrument.clone(), trade);
+                update.header.venue_timestamp_ns = venue_ts_ns;
+                self.stamp(&mut update.header, core_sequence);
+                update
+            }
             TAG_SCALAR => {
                 let key = input.text()?.to_owned();
                 let value = input.f64_if(has(SCALAR_HAS_VALUE))?;
                 let scalar = ScalarUpdate::new(timestamp_ns, instrument.clone(), key, value);
                 MarketDataUpdate::scalar_update(scalar)
             }
-            TAG_BINANCE_TRADE | TAG_BYBIT_TRADE => input.typed_trade(tag, flags, side, identity)?,
+            TAG_BINANCE_TRADE | TAG_BYBIT_TRADE | TAG_RPI_TRADE => {
+                input.typed_trade(tag, flags, side, identity)?
+            }
             TAG_RECORDER_SNAPSHOT => input.recorder_snapshot(flags, identity)?,
             TAG_UPDATE_JSON => {
                 let len = input.u32()? as usize;
@@ -692,6 +782,21 @@ impl Builder<'_> {
             other => bail!("unknown update tag {other}"),
         };
         self.flush_run(index);
+        if let Some(batch) = &mut self.raw_batch {
+            let is_whole = matches!(
+                tag,
+                TAG_UPDATE_JSON | TAG_BINANCE_TRADE | TAG_BYBIT_TRADE | TAG_RPI_TRADE
+            );
+            if is_whole && update.as_trade_update().is_some() {
+                let header = &update.header;
+                let ts = header.venue_timestamp_ns.unwrap_or(header.timestamp_ns);
+                raw_key = Some((ts as i64, None));
+            }
+            match raw_key {
+                Some(key) if !batch.ended => batch.keys.push(key),
+                _ => batch.ended = true,
+            }
+        }
         if identity.is_onchain {
             // An on-chain recorder stamps whole updates with block time.
             update.set_timestamp(timestamp_ns);
@@ -707,6 +812,32 @@ impl Builder<'_> {
             header.source_sequence = sequence.or(self.source_sequence);
             header.venue_timestamp_ns = self.venue_ts_ns;
         }
+    }
+
+    /// Puts the trades of the message that ends here in the order they
+    /// happened, as `live_consume` does.
+    fn end_message(&mut self) {
+        let source = &self.identity.source;
+        if *source == SourceExchange::Lighter {
+            crate::live_consume::order_lighter_trades(&mut self.updates[self.lighter_start..]);
+            self.lighter_start = self.updates.len();
+        }
+        let Some(RawBatch { start, keys, ended }) = self.raw_batch.take() else {
+            return;
+        };
+        let end = start + keys.len();
+        let mut trades: Vec<_> = keys
+            .into_iter()
+            .zip(self.updates.drain(start..end))
+            .collect();
+        crate::trade_order::order_batch(source, &mut trades, |((ts, id), _)| (*ts, id.as_ref()));
+        // As `live_consume` reads the envelope's time from these trades.
+        self.last_raw_ts_ns = trades
+            .last()
+            .filter(|_| *source == SourceExchange::Cdc && !ended)
+            .and_then(|((ts, _), _)| u64::try_from(*ts).ok());
+        let trades = trades.into_iter().map(|(_, update)| update);
+        self.updates.splice(start..start, trades);
     }
 
     /// Ends the run of deltas before the update at `end`.
@@ -892,17 +1023,17 @@ impl Input<'_> {
         header.venue_timestamp_ns = self.u64_if(flags & HAS_HEADER_VENUE_TS != 0)?;
         let trade_update = TradeUpdate::new(timestamp_ns, side, price, size)
             .with_venue_time(self.u64_if(flags & TYPED_TRADE_HAS_VENUE_TS != 0)?);
-        let trade = if tag == TAG_BINANCE_TRADE {
-            PublicTradeUpdate::Binance(BinanceTradeUpdate {
+        let trade = match tag {
+            TAG_BINANCE_TRADE => PublicTradeUpdate::Binance(BinanceTradeUpdate {
                 trade_update,
                 buyer_is_maker: said(FIRST_TRISTATE_SHIFT)?,
-            })
-        } else {
-            PublicTradeUpdate::Bybit(BybitTradeUpdate {
+            }),
+            TAG_RPI_TRADE => PublicTradeUpdate::Rpi(trade_update),
+            _ => PublicTradeUpdate::Bybit(BybitTradeUpdate {
                 trade_update,
                 block_trade: said(FIRST_TRISTATE_SHIFT)?,
                 rpi: said(SECOND_TRISTATE_SHIFT)?,
-            })
+            }),
         };
         Ok(MarketDataUpdate::new(
             header,

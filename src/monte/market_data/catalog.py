@@ -207,35 +207,40 @@ MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "slipstream": (frozenset({"incremental", "snapshot"}), 2, 4),
     "pendle": (frozenset({"incremental", "snapshot"}), 2, 4),
     "coinbase": (frozenset({"events"}), 1, 3),
-    "cdc": (frozenset({"events"}), 1, 3),
+    "cdc": (frozenset({"events", "funding"}), 1, 3),
     "kraken": (frozenset({"events"}), 1, 3),
-    "hellotrade": (frozenset({"events"}), 1, 3),
-    "hyperliquid": (frozenset({"events"}), 1, 3),
+    "hellotrade": (frozenset({"events", "funding"}), 1, 3),
+    "hyperliquid": (frozenset({"events", "funding"}), 1, 3),
     "pendlelob": (frozenset({"events"}), 1, 3),
+    "phoenix": (frozenset({"events"}), 1, 3),
     "polymarket": (frozenset({"events"}), 1, 3),
-    "qfex": (frozenset({"events"}), 1, 3),
-    "ondo": (frozenset({"events"}), 1, 3),
-    "travix": (frozenset({"events"}), 1, 3),
+    "qfex": (frozenset({"events", "funding"}), 1, 3),
+    "aster": (frozenset({"events"}), 1, 3),
+    "travix": (frozenset({"events", "funding"}), 1, 3),
     "upbit": (frozenset({"events"}), 1, 3),
     "pyth": (frozenset({"events"}), 1, 3),
     "arcx": (frozenset({"events", "snapshots"}), 2, 4),
     "bats": (frozenset({"events", "snapshots"}), 2, 4),
-    "based": (frozenset({"events"}), 2, 4),
-    "binance": (frozenset({"events"}), 2, 4),
-    "bitget": (frozenset({"events"}), 2, 4),
+    "based": (frozenset({"events", "funding"}), 2, 4),
+    "binance": (frozenset({"events", "funding"}), 2, 4),
+    "bitget": (frozenset({"events", "funding"}), 2, 4),
     "db": (frozenset({"events", "snapshots"}), 2, 4),
     "edgx": (frozenset({"events", "snapshots"}), 2, 4),
     "iexg": (frozenset({"events", "snapshots"}), 2, 4),
     "xnas": (frozenset({"events", "snapshots"}), 2, 4),
     "xnys": (frozenset({"events", "snapshots"}), 2, 4),
-    "bybit": (frozenset({"events"}), 2, 4),
-    "gate": (frozenset({"events"}), 2, 4),
-    "kucoin": (frozenset({"events"}), 2, 4),
-    "okx": (frozenset({"events"}), 2, 4),
-    "extended": (frozenset({"events"}), 2, 4),
-    "lighter": (frozenset({"events"}), 2, 4),
-    "atlas": (frozenset({"events"}), 2, 4),
-    "kalshi": (frozenset({"events"}), 2, 4),
+    "bybit": (frozenset({"events", "funding"}), 2, 4),
+    "gate": (frozenset({"events", "funding"}), 2, 4),
+    "bullet": (frozenset({"events"}), 2, 4),
+    "kucoin": (frozenset({"events", "funding"}), 2, 4),
+    "ondo": (frozenset({"events"}), 2, 4),
+    "gum": (frozenset({"events"}), 2, 4),
+    "okx": (frozenset({"events", "funding"}), 2, 4),
+    "edgex": (frozenset({"events"}), 2, 4),
+    "extended": (frozenset({"events", "funding"}), 2, 4),
+    "lighter": (frozenset({"events", "funding"}), 2, 4),
+    "atlas": (frozenset({"events", "funding"}), 2, 4),
+    "kalshi": (frozenset({"events", "funding"}), 2, 4),
     "tardis": (frozenset({"events"}), 2, 4),
 }
 
@@ -292,6 +297,10 @@ def classify_partition(
         # Legacy Monad CLMM archives stored at `<venue>/<stream>/<pool>/...`.
         stream = prefix[1]
         matched_depth = 3
+    elif exchange == "ondo" and len(prefix) >= 3 and prefix[1] in streams:
+        # `ondo_recorder` archives every market at `ondo/events/<symbol>/...`.
+        stream = prefix[1]
+        matched_depth = 3
     else:
         return None
     if exchange == "tardis":
@@ -340,21 +349,25 @@ def _classify_external_partition(
             f"external market directory {'/'.join(prefix)} names {instrument}, "
             f"not a {exchange_dir.upper()} instrument"
         )
-    catalog_channel = (
-        f"external_{channel}"
-        if exchange_dir.lower() in MARKET_DIR_LAYOUTS
-        and (channel == DEFAULT_CHANNEL or channel.startswith("external_"))
-        else channel
-    )
     return (
         PartitionKey(
             exchange=found_venue.upper(),
             instrument=symbol,
-            channel=catalog_channel,
+            channel=external_catalog_channel(exchange_dir, channel),
             date="",
         ),
         "events",
     )
+
+
+def external_catalog_channel(exchange_dir: str, channel: str) -> str:
+    """The catalog channel for `external/<exchange_dir>/<instrument>/<channel>`,
+    distinct from a built-in venue's native `default`."""
+    if exchange_dir.lower() in MARKET_DIR_LAYOUTS and (
+        channel == DEFAULT_CHANNEL or channel.startswith("external_")
+    ):
+        return f"external_{channel}"
+    return channel
 
 
 def _sidecar_instrument(segment_path: Path | None) -> str | None:

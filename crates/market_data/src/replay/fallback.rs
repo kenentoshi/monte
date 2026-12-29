@@ -180,16 +180,10 @@ pub fn shift_packet_timestamps(packet: MarketDataPacket, shift_ns: i64) -> Marke
     if shift_ns == 0 {
         return packet;
     }
-    let updates = packet
-        .into_updates()
-        .into_iter()
-        .map(|mut update| {
-            let shifted = (update.timestamp() as i128 + shift_ns as i128).max(0) as Timestamp;
-            update.set_timestamp(shifted);
-            update
-        })
-        .collect();
-    MarketDataPacket::new(updates)
+    packet.map_updates(|update| {
+        let shifted = (update.timestamp() as i128 + shift_ns as i128).max(0) as Timestamp;
+        update.set_timestamp(shifted);
+    })
 }
 
 /// Fold pre-boundary seed packets (`timestamp < boundary_ns`) from an incoming
@@ -308,10 +302,10 @@ pub fn record_span(spans: &mut Vec<ReplaySourceSpan>, next: ReplaySourceSpan) {
     spans.push(next);
 }
 
-/// Format a nanosecond UTC timestamp as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) for
-/// human-readable backfill instructions.
+/// Format a nanosecond UTC timestamp as ISO-8601 (`YYYY-MM-DDTHH:MM:SS[.fff]Z`)
+/// for human-readable backfill instructions.
 pub fn format_utc_iso(ts_ns: i64) -> String {
-    DateTime::from_timestamp_nanos(ts_ns).to_rfc3339_opts(SecondsFormat::Secs, true)
+    DateTime::from_timestamp_nanos(ts_ns).to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 /// Build an actionable archive-only error message telling the operator how to
@@ -407,6 +401,63 @@ fn merged_intervals(
     merged
 }
 
+/// The merged parts of `[start_ns, end_ns)` replayed from primary segments; the
+/// rest is a gap for the fallback archive. Empty without a primary recording.
+fn primary_intervals(
+    primary_root: &Path,
+    instrument: &InstrumentId,
+    start_i64: i64,
+    end_i64: i64,
+    require_end_coverage: bool,
+) -> Result<Vec<(i64, i64)>> {
+    let Some(primary_dir) = find_primary_market_dir(primary_root, instrument)? else {
+        return Ok(Vec::new());
+    };
+    // Look past the window, or a rotation gap at its edge has no segment on
+    // the other side to bridge to. A required end must itself be recorded.
+    let from = (start_i64 - PRIMARY_ROTATION_TOLERANCE_NS).max(0);
+    let to = end_i64.saturating_add(if require_end_coverage {
+        1
+    } else {
+        PRIMARY_ROTATION_TOLERANCE_NS
+    });
+    let mut merged: Vec<(i64, i64)> =
+        merged_intervals(&discover_avro_files(&primary_dir, from, to)?, from, to)
+            .into_iter()
+            .map(|(start, end)| (start.max(start_i64), end.min(end_i64)))
+            .filter(|(start, end)| start < end)
+            .collect();
+    // Absorb tiny leading/trailing edge jitter (< MIN_EDGE_FALLBACK_GAP_NS)
+    // into primary so a 50ms boundary offset doesn't create a spurious splice.
+    // Skip trailing absorption when require_end_coverage is true so Tardis can
+    // still cover a short uncovered tail.
+    if let Some(first) = merged.first_mut()
+        && first.0 - start_i64 < MIN_EDGE_FALLBACK_GAP_NS
+    {
+        first.0 = start_i64;
+    }
+    if !require_end_coverage
+        && let Some(last) = merged.last_mut()
+        && end_i64 - last.1 < MIN_EDGE_FALLBACK_GAP_NS
+    {
+        last.1 = end_i64;
+    }
+    Ok(merged)
+}
+
+/// Whether a replay that must cover its end, as a simulation does, fills any of
+/// `[start_ns, end_ns)` from the fallback archive.
+pub(crate) fn has_fallback_span(
+    primary_root: &Path,
+    instrument: &InstrumentId,
+    start_ns: Timestamp,
+    end_ns: Timestamp,
+) -> Result<bool> {
+    let start = i64::try_from(start_ns).context("start_ts exceeds i64")?;
+    let end = i64::try_from(end_ns).context("end_ts exceeds i64")?;
+    Ok(primary_intervals(primary_root, instrument, start, end, true)? != [(start, end)])
+}
+
 /// Plan contiguous `(Primary | TardisFallback)` spans covering `[start_ns, end_ns)`
 /// in target-colo time.
 ///
@@ -434,12 +485,13 @@ pub(crate) fn plan_replay_spans(
         .map(str::to_owned);
     let primary_colo_owned = primary_colo.map(str::to_owned);
 
-    let mut merged = if let Some(primary_dir) = find_primary_market_dir(primary_root, instrument)? {
-        let files = discover_avro_files(&primary_dir, start_i64, end_i64)?;
-        merged_intervals(&files, start_i64, end_i64)
-    } else {
-        Vec::new()
-    };
+    let merged = primary_intervals(
+        primary_root,
+        instrument,
+        start_i64,
+        end_i64,
+        require_end_coverage,
+    )?;
 
     if merged.is_empty() {
         let tardis_dir = verify_tardis_coverage(
@@ -461,22 +513,6 @@ pub(crate) fn plan_replay_spans(
             }],
             Some(tardis_dir),
         ));
-    }
-
-    // Absorb tiny leading/trailing edge jitter (< MIN_EDGE_FALLBACK_GAP_NS)
-    // into primary so a 50ms boundary offset doesn't create a spurious splice.
-    // Skip trailing absorption when require_end_coverage is true so Tardis can
-    // still cover a short uncovered tail.
-    if let Some(first) = merged.first_mut()
-        && first.0 - start_i64 < MIN_EDGE_FALLBACK_GAP_NS
-    {
-        first.0 = start_i64;
-    }
-    if !require_end_coverage
-        && let Some(last) = merged.last_mut()
-        && end_i64 - last.1 < MIN_EDGE_FALLBACK_GAP_NS
-    {
-        last.1 = end_i64;
     }
 
     let mut spans = Vec::new();

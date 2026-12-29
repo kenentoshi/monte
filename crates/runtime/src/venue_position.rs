@@ -14,8 +14,8 @@
 //!   base balance by exactly its size, so a restart resumes the last run's
 //!   inventory, while quote deposits and price moves leave it alone.
 //!
-//! The read is the wallet telemetry's, so the strategy starts from the same
-//! balances the dashboard shows.
+//! Phoenix uses the order tracker's post-sweep stream snapshot. Other venues
+//! use the wallet telemetry read.
 
 use crate::wallet_telemetry::balance_reader;
 use monte_config::VenueConfig;
@@ -27,12 +27,22 @@ use std::collections::BTreeMap;
 pub fn venue_starting_positions(
     config: &VenueConfig,
 ) -> Result<BTreeMap<InstrumentId, f64>, String> {
+    let instrument = config
+        .instrument()
+        .ok_or("the venue names no instrument")?
+        .clone();
     let read = match config {
+        VenueConfig::Phoenix(venue) => {
+            let position = crate::phoenix::take_starting_position(venue)?;
+            return Ok(BTreeMap::from([(instrument, position)]));
+        }
         VenueConfig::AftermathPerps(_)
+        | VenueConfig::EdgeX(_)
         | VenueConfig::Atlas(_)
         | VenueConfig::Bitget(_)
         | VenueConfig::HelloTrade(_)
         | VenueConfig::Lighter(_)
+        | VenueConfig::Ondo(_)
         | VenueConfig::Qfex(_)
         | VenueConfig::Travix(_) => AccountRead::Position,
         VenueConfig::Hyperliquid(venue) if !venue.is_outcome() => AccountRead::Position,
@@ -45,6 +55,7 @@ pub fn venue_starting_positions(
         {
             AccountRead::Position
         }
+        VenueConfig::Kraken(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Okx(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Based(venue) if venue.is_perp() => AccountRead::Position,
         VenueConfig::Binance(venue) if venue.is_perp() => AccountRead::Position,
@@ -74,10 +85,6 @@ pub fn venue_starting_positions(
             )?)
         }
     };
-    let instrument = config
-        .instrument()
-        .ok_or("the venue names no instrument")?
-        .clone();
     let address = account_address(config)?;
     let balances = balance_reader(config, address)?
         .read()
@@ -95,6 +102,10 @@ pub fn venue_starting_positions(
 pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     if let VenueConfig::AftermathPerps(venue) = config {
         return crate::aftermath_perps::aftermath_perps_account(venue);
+    }
+    if let VenueConfig::EdgeX(v) = config {
+        let account = crate::edgex::account(v)?;
+        return Ok(format!("edgex-{}", account.account_id));
     }
     if let VenueConfig::Extended(venue) = config {
         return crate::extended::extended_account_label(venue);
@@ -133,6 +144,12 @@ pub(crate) fn account_address(config: &VenueConfig) -> Result<String, String> {
     if let VenueConfig::Coinbase(venue) = config {
         strategy_key::from_env_named(config.private_key_env())?;
         return crate::coinbase::coinbase_api_key_name(venue);
+    }
+    if let VenueConfig::Ondo(v) = config {
+        return Ok(v.account_id.clone());
+    }
+    if matches!(config, VenueConfig::Phoenix(_)) {
+        return crate::phoenix::phoenix_authority(config);
     }
     if let VenueConfig::Qfex(venue) = config {
         return crate::qfex::qfex_account_label(venue);
@@ -226,6 +243,22 @@ mod tests {
     }
 
     #[test]
+    fn phoenix_starts_from_the_tracker_even_when_rest_lags() {
+        let venue = serde_json::from_str(r#"{"instrument":"PHOENIX.SOLUSDCP"}"#).unwrap();
+        let lagging = AccountRead::Position.position(&perp("0")).unwrap();
+        crate::phoenix::record_starting_position(&venue, -2.5);
+        let config = VenueConfig::Phoenix(venue);
+        let positions = venue_starting_positions(&config).unwrap();
+        let position = positions[config.instrument().unwrap()];
+        assert_eq!(position, -2.5);
+        assert_ne!(position, lagging);
+        assert!(
+            venue_starting_positions(&config).is_err(),
+            "cannot reuse an old startup"
+        );
+    }
+
+    #[test]
     fn a_perpetual_starts_from_the_signed_position() {
         let read = AccountRead::Position;
         assert_eq!(read.position(&perp("-0.00339206")).unwrap(), -0.00339206);
@@ -264,6 +297,14 @@ mod tests {
             }}"#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn keyless_edgex_has_no_wallet_monitor() {
+        let venue = VenueConfig::EdgeX(serde_json::from_str(
+            r#"{"instrument":"EDGEX.BTCUSDCP","account_id":42,"contract_id":30000001,"tick_size":0.1,"api_key_env":"MONTE_MISSING_EDGEX_TEST_KEY"}"#,
+        ).unwrap());
+        assert!(account_address(&venue).is_err());
     }
 
     #[test]
@@ -319,6 +360,7 @@ mod tests {
             target_base_quantity: None,
             network: None,
             account_address: None,
+            vault_address: None,
             shutdown_grace_secs: None,
             max_order_quantity: None,
             max_order_quote_notional: None,

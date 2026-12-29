@@ -73,18 +73,19 @@ fn requires_engine_lease(config: &VenueConfig) -> bool {
 
 /// Connect `config`'s venue and start it, with how long graceful shutdown
 /// should wait for its cancels and the size rules the strategy sizes
-/// reducing orders by (none yet for Crystal). A Binance venue behind its live
-/// gate is refused: it needs a lease, which only
-/// [`build_worker_live_venue_with`] takes.
+/// reducing orders by. A Binance venue behind its live gate is refused: it
+/// needs a lease, which only [`build_worker_live_venue_with`] takes.
 pub fn build_worker_live_venue(
     config: &VenueConfig,
+    remaining: &[VenueConfig],
 ) -> Result<(WorkerLiveExecutionVenue, Duration, OrderSizeRules), RuntimeBuildError> {
-    build_worker_live_venue_with(config, &LiveVenueHandles::default())
+    build_worker_live_venue_with(config, remaining, &LiveVenueHandles::default())
 }
 
 /// [`build_worker_live_venue`], with the `handles` its worker shares.
 pub fn build_worker_live_venue_with(
     config: &VenueConfig,
+    remaining: &[VenueConfig],
     handles: &LiveVenueHandles,
 ) -> Result<(WorkerLiveExecutionVenue, Duration, OrderSizeRules), RuntimeBuildError> {
     match config {
@@ -96,11 +97,10 @@ pub fn build_worker_live_venue_with(
                 order_rules,
             ))
         }
-        VenueConfig::Crystal(venue) => Ok((
-            crystal::build_crystal_live_venue(config)?,
-            crystal::crystal_shutdown_grace(venue),
-            OrderSizeRules::default(),
-        )),
+        VenueConfig::Crystal(venue) => {
+            let (live, order_rules) = crystal::build_crystal_live_venue(config)?;
+            Ok((live, crystal::crystal_shutdown_grace(venue), order_rules))
+        }
         VenueConfig::Univ3(venue) => Ok((
             univ3::build_univ3_live_venue(config)?,
             univ3::univ3_shutdown_grace(venue),
@@ -131,6 +131,7 @@ pub fn build_worker_live_venue_with(
             let (live, order_rules) = kraken::build_kraken_live_venue(config)?;
             Ok((live, kraken::kraken_shutdown_grace(venue), order_rules))
         }
+        VenueConfig::EdgeX(venue) => crate::edgex::build(config, venue),
         VenueConfig::Extended(venue) => {
             let (live, order_rules) = crate::extended::build_extended_live_venue(config)?;
             Ok((live, crate::extended::extended_shutdown_grace(venue), order_rules))
@@ -166,6 +167,31 @@ pub fn build_worker_live_venue_with(
         VenueConfig::Coinbase(venue) => {
             let (live, order_rules) = coinbase::build_coinbase_live_venue(config)?;
             Ok((live, coinbase::coinbase_shutdown_grace(venue), order_rules))
+        }
+        VenueConfig::Ondo(v) => {
+            let (instrument, tick_size) = crate::instrument_and_tick_size(config)?;
+            let err = RuntimeBuildError::Venue;
+            let account = crate::wallet_telemetry::ondo_account(v).map_err(err)?;
+            crate::wallet_lock::claim_account(&format!("ondo-key-{}", account.fingerprint()))?;
+            crate::wallet_lock::claim_account(&format!("ondo-account-{}", v.account_id))?;
+            let (live, def) = monte_venues::ondo::connect(account, instrument, tick_size)
+                .map_err(|e| err(e.to_string()))?;
+            let rules = crate::order_rules::step_order_rules(
+                "quantity_step",
+                &def.quantity_step,
+                &Some(def.min_quantity),
+                &None,
+            )
+            .map_err(err)?;
+            Ok((
+                guard(live, v.max_order_quantity, v.max_order_quote_notional),
+                Duration::from_secs(15),
+                rules,
+            ))
+        }
+        VenueConfig::Phoenix(venue) => {
+            let (live, order_rules) = crate::phoenix::build_phoenix_live_venue(config, remaining)?;
+            Ok((live, crate::phoenix::phoenix_shutdown_grace(venue), order_rules))
         }
         VenueConfig::Qfex(venue) => {
             let (live, order_rules) = crate::qfex::build_qfex_live_venue(config)?;

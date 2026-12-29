@@ -24,6 +24,7 @@ use crate::live_publish::{
 };
 use crate::merged_book::{DepthSpec, MergedBook, MergedUpdate};
 use crate::recorded_instruments::load_recorded;
+use crate::recorder_output;
 use crate::recorder_common::{
     AvroCodecChoice, ShutdownSignal, WsLevel, WsStr, env_var_any, market_data_root_env,
     now_timestamp_ns, optional_long_value, parse_buy_sell_side, parse_non_negative_decimal_f64,
@@ -572,20 +573,11 @@ impl App {
     /// Publish every market's gathered envelope, then queue the archive rows
     /// held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 }
 

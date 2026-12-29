@@ -1,5 +1,6 @@
 use super::*;
 use super::live::{between_messages, shut_down, tests::quoting_strategy_runtime};
+use monte_execution::{ExecutionLimits, FundingPayment, GuardedExecutionVenue};
 use monte_venues::bitget::DcpLease;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -17,9 +18,11 @@ struct FakeVenue(
 #[derive(Default)]
 struct FakeVenueState {
     batches: Vec<Vec<InternalOrderId>>,
+    cancel_all_calls: Vec<Vec<InternalOrderId>>,
     submitted: Vec<InternalOrderId>,
     canceled: Vec<InternalOrderId>,
     events: Vec<OrderEvent>,
+    funding: Vec<FundingPayment>,
     failure: Option<ExecutionError>,
     /// Refuse every batch, having sent nothing.
     refuse_batches: bool,
@@ -100,8 +103,27 @@ impl ExecutionVenue for FakeVenue {
         Ok(())
     }
 
+    fn cancel_all(&mut self, cancels: Vec<CancelOrderRequest>) -> Result<(), BatchSendError> {
+        if self.state().refuse_batches {
+            return Err(ExecutionError::new("rpc down").into());
+        }
+        let ids: Vec<InternalOrderId> = cancels
+            .iter()
+            .map(|cancel| cancel.internal_order_id.clone())
+            .collect();
+        self.state().cancel_all_calls.push(ids);
+        for cancel in cancels {
+            self.cancel(cancel)?;
+        }
+        Ok(())
+    }
+
     fn poll(&mut self) -> Vec<OrderEvent> {
         std::mem::take(&mut self.state().events)
+    }
+
+    fn poll_funding(&mut self) -> Vec<FundingPayment> {
+        std::mem::take(&mut self.state().funding)
     }
 
     fn defers_action_records_until_timing(&self) -> bool {
@@ -166,6 +188,31 @@ fn a_batch_reaches_each_venue_as_its_own_batch_in_order() {
         vec![ids(&["p1", "p2"]), ids(&["p3"])]
     );
     assert_eq!(venue.venue_label(), "kuru+crystal");
+}
+
+/// Funding settles on each venue's own account, and all of it reaches the
+/// strategy through the wrappers.
+#[test]
+fn funding_is_polled_from_every_venue() {
+    let (kuru2, crystal) = (FakeVenue::default(), FakeVenue::default());
+    let payment = |instrument, quote| FundingPayment {
+        instrument: InstrumentId::from(instrument),
+        quote,
+        timestamp: 1,
+    };
+    kuru2.state().funding.push(payment(KURU2, -0.5));
+    crystal.state().funding.push(payment(CRYSTAL, 0.25));
+    let mut venue = GuardedExecutionVenue::new(
+        two_venues(&kuru2, &crystal),
+        "Test",
+        ExecutionLimits::default(),
+    );
+
+    assert_eq!(
+        venue.poll_funding(),
+        vec![payment(KURU2, -0.5), payment(CRYSTAL, 0.25)]
+    );
+    assert!(venue.poll_funding().is_empty());
 }
 
 /// One venue refusing its batch does not keep the other's from going out,
@@ -487,6 +534,67 @@ fn venues_sharing_a_key_are_refused_only_where_their_nonces_collide() {
     );
 }
 
+#[test]
+fn hyperliquid_distinct_api_wallets_cannot_share_a_vault_balance() {
+    use serde_json::json;
+    const VAULT: &str = "0x076c54ad0d44620723cf7a3280455a09382478bb";
+    let venue = |n: usize, coin: &str| {
+        let key = format!("MULTI_VENUE_HL_TEST_KEY_{n}");
+        // Distinct test keys under names only this test reads.
+        unsafe { std::env::set_var(&key, format!("0x{n:064x}")) };
+        json!({"type": "Hyperliquid", "instrument": format!("HYPERLIQUID.{coin}USDCP"),
+               "native_id": coin, "tick_size": 1, "leverage": 5,
+               "private_key_env": key, "vault_address": VAULT})
+    };
+    let json = two_venue_config_json()
+        .replace(KURU2, "HYPERLIQUID.ETHUSDCP")
+        .replace(CRYSTAL, "HYPERLIQUID.BTCUSDCP");
+    let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+    config["venues"] = json!([venue(1, "ETH"), venue(2, "BTC")]);
+    let config = RuntimeConfig::from_json(&config.to_string()).unwrap();
+    let error = refuse_shared_signers(&config).unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("share one balance (vault_address {VAULT})")),
+        "{error}"
+    );
+    assert!(!error.contains("nonce"), "{error}");
+}
+
+/// A Lighter API key, 32 bytes for ECDSA or 40 for Schnorr, is told apart by its
+/// account and index, not an Ethereum address. Beside another venue it starts,
+/// and two venues signing with one key are still refused.
+#[test]
+fn a_lighter_venue_runs_beside_another_but_not_on_the_same_api_key() {
+    use serde_json::json;
+    for key_bytes in [32, 40] {
+        // Names only this test reads.
+        unsafe {
+            std::env::set_var("MULTI_VENUE_LIGHTER_TEST_EVM", format!("0x{:064x}", 7));
+            std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_A", "07".repeat(key_bytes));
+            std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_B", "07".repeat(key_bytes));
+        }
+        let lighter = |coin: &str, market_index: i64, env: &str| {
+            json!({"type": "Lighter", "instrument": format!("LIGHTER.{coin}USDCP"), "tick_size": 0.1,
+                   "market_index": market_index, "account_index": 7, "api_key_index": 5,
+                   "private_key_env": format!("MULTI_VENUE_LIGHTER_TEST_{env}")})
+        };
+        let json = two_venue_config_json()
+            .replace("KURU2_PRIVATE_KEY", "MULTI_VENUE_LIGHTER_TEST_EVM")
+            .replace(CRYSTAL, "LIGHTER.BTCUSDCP")
+            .replace(r#""modify""#, r#""cancel_and_submit""#);
+        let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+        config["venues"][1] = lighter("BTC", 1, "KEY_A");
+        refuse_shared_signers(&RuntimeConfig::from_json(&config.to_string()).unwrap()).unwrap();
+
+        let json = config.to_string().replace(KURU2, "LIGHTER.ETHUSDCP");
+        let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+        config["venues"][0] = lighter("ETH", 0, "KEY_B");
+        let config = RuntimeConfig::from_json(&config.to_string()).unwrap();
+        let error = refuse_shared_signers(&config).unwrap_err().to_string();
+        assert!(error.contains("sign with the same key"), "{error}");
+    }
+}
+
 /// Two Bitget perpetuals of one strategy whose API keys trade `uids`, on a fake
 /// REST API that names each key's account and keeps every request line.
 fn two_bitget_venues(uids: [&'static str; 2]) -> (RuntimeConfig, Arc<Mutex<Vec<String>>>) {
@@ -547,7 +655,7 @@ fn two_bitget_venues_on_one_account_are_refused_before_either_changes_anything()
     assert_eq!(*requests.lock().unwrap(), reads);
 }
 
-/// Records each method called on it, all 14 of [`ExecutionVenue`], and
+/// Records each method called on it, all 15 of [`ExecutionVenue`], and
 /// answers each in a way only it would.
 #[derive(Clone, Default)]
 struct EveryMethod(Arc<Mutex<Vec<&'static str>>>);
@@ -595,6 +703,10 @@ impl ExecutionVenue for EveryMethod {
         self.saw("poll_venue_times");
         Vec::new()
     }
+    fn poll_funding(&mut self) -> Vec<FundingPayment> {
+        self.saw("poll_funding");
+        Vec::new()
+    }
     fn check_health(&mut self) -> Result<(), ExecutionError> {
         self.saw("check_health");
         Err(ExecutionError::fatal(
@@ -623,7 +735,7 @@ impl ExecutionVenue for EveryMethod {
 /// A wrapped venue gets every call as it was made, none turned into others
 /// by a default, and its answer comes back.
 #[test]
-fn a_wrapped_venue_is_passed_all_fourteen_methods() {
+fn a_wrapped_venue_is_passed_all_fifteen_methods() {
     let inner = EveryMethod::default();
     let slot = LiveVenueSlot::Wrapped {
         venue: Box::new(inner.clone()),
@@ -681,6 +793,7 @@ fn a_wrapped_venue_is_passed_all_fourteen_methods() {
         venue.poll_action_lifecycle_timestamps().is_empty(),
     );
     check("poll_venue_times", venue.poll_venue_times().is_empty());
+    check("poll_funding", venue.poll_funding().is_empty());
     let health = venue.check_health().unwrap_err();
     check(
         "check_health",
@@ -706,7 +819,7 @@ fn a_wrapped_venue_is_passed_all_fourteen_methods() {
         .lines()
         .filter_map(|line| line.strip_prefix("    fn ")?.split_once('(').map(|(name, _)| name))
         .collect();
-    assert_eq!(declared.len(), 14, "{declared:?}");
+    assert_eq!(declared.len(), 15, "{declared:?}");
     declared.sort_unstable();
     expected.sort_unstable();
     assert_eq!(declared, expected);
@@ -1104,5 +1217,472 @@ fn a_dual_run_ticks_for_each_venue_and_touches_both_leases() {
     assert_eq!(
         seen,
         [(KURU2, run.quotes[0].len()), (CRYSTAL, run.quotes[1].len())]
+    );
+}
+
+fn cancel_order_req(instrument: &str, id: &str) -> CancelOrderRequest {
+    CancelOrderRequest {
+        timestamp: 2,
+        internal_order_id: InternalOrderId::from(id),
+        venue_order_id: None,
+        actor_id: monte_core::ActorId::from("Quoter:q"),
+        instrument: InstrumentId::from(instrument),
+        side: monte_core::Side::Buy,
+    }
+}
+
+#[test]
+fn multi_venue_forwards_cancel_all_natively_instead_of_send_batch() {
+    const UNIV4: &str = "UNIV4.143.MONUSDC_500";
+    let (univ4, crystal) = (FakeVenue::default(), FakeVenue::default());
+    let mut venue = MultiLiveVenue::new(vec![
+        (InstrumentId::from(UNIV4), univ4.slot("univ4")),
+        (InstrumentId::from(CRYSTAL), crystal.slot("crystal")),
+    ])
+    .unwrap();
+
+    venue
+        .send_shutdown_cancels(&[
+            OrderRequest::Cancel(cancel_order_req(UNIV4, "u1")),
+            OrderRequest::Cancel(cancel_order_req(UNIV4, "u2")),
+            OrderRequest::Cancel(cancel_order_req(CRYSTAL, "c1")),
+        ])
+        .unwrap();
+
+    assert_eq!(
+        univ4.state().cancel_all_calls,
+        vec![ids(&["u1", "u2"])],
+        "UNIV4 must receive one native cancel_all call"
+    );
+    assert!(
+        univ4.state().batches.is_empty(),
+        "UNIV4 must not fall back to send_batch"
+    );
+    assert_eq!(crystal.state().batches, vec![ids(&["c1"])]);
+    assert!(crystal.state().cancel_all_calls.is_empty());
+
+    // Direct mixed-venue cancel_all during shutdown sets aside a failing venue
+    // while still forwarding native cancel_all to the healthy venue.
+    univ4.state().cancel_all_calls.clear();
+    crystal.state().refuse_batches = true;
+    venue.begin_shutdown();
+    venue
+        .cancel_all(vec![
+            cancel_order_req(CRYSTAL, "c2"),
+            cancel_order_req(UNIV4, "u3"),
+        ])
+        .unwrap();
+    assert_eq!(univ4.state().cancel_all_calls, vec![ids(&["u3"])]);
+    assert_eq!(venue.failed_venues(), vec!["crystal(rpc down)"]);
+}
+
+#[test]
+fn worker_venue_runs_shutdown_sweep_when_cancels_outlast_grace() {
+    use crate::worker_venue::guard;
+    use monte_venues::clmm::abi::{ClmmTarget, LIMIT_PLACED_SIG};
+    use monte_venues::clmm::live::{ClmmLiveSettings, spawn_clmm_live_venue};
+    use monte_venues::clmm::venue::{ClmmExecutionVenue, ClmmPoolParams};
+    use monte_venues::evm::abi::{event_topic_hex, int_word, uint_word};
+    use monte_venues::evm::hex::{address_hex, hex_data};
+    use monte_venues::evm::transport::{ChainLog, ChainReceipt, ChainTransport};
+    use monte_venues::univ4::PoolKey;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const UNIV4_INST: &str = "UNIV4.143.MONUSDC_500";
+    const EXECUTOR: [u8; 20] = [0x22; 20];
+    const POOL_MANAGER: [u8; 20] = [0x33; 20];
+
+    struct SlowCancelTransport {
+        pool_hash_hex: String,
+        sent: Arc<Mutex<Vec<String>>>,
+        receipts: Vec<ChainReceipt>,
+        next_tx: u64,
+        place_confirmed: bool,
+    }
+
+    impl ChainTransport for SlowCancelTransport {
+        fn send(&mut self, _data: Vec<u8>, _gas_limit: u64) -> Result<String, ExecutionError> {
+            self.next_tx += 1;
+            let hash = format!("0x{:064x}", self.next_tx);
+            self.sent.lock().unwrap().push(hash.clone());
+            // Confirm only the first LimitPlaced so the order rests; hold back
+            // cancel receipts so shutdown grace expires with an open order.
+            if !self.place_confirmed {
+                self.place_confirmed = true;
+                let mut data = Vec::new();
+                for word in [
+                    int_word(-323_280),
+                    int_word(-323_220),
+                    uint_word(1_000_000),
+                    uint_word(0),
+                    uint_word(2_500_000),
+                ] {
+                    data.extend_from_slice(&word);
+                }
+                self.receipts.push(ChainReceipt {
+                    transaction_hash: hash.clone(),
+                    timestamp: now_timestamp_ns(),
+                    success: true,
+                    logs: vec![ChainLog {
+                        address: address_hex(&EXECUTOR),
+                        topics: vec![
+                            event_topic_hex(LIMIT_PLACED_SIG),
+                            self.pool_hash_hex.clone(),
+                            hex_data(uint_word(1)),
+                        ],
+                        data: hex_data(data),
+                        log_index: "0x0".to_owned(),
+                        removed: false,
+                    }],
+                });
+            }
+            Ok(hash)
+        }
+
+        fn poll(&mut self) -> Result<Vec<ChainReceipt>, ExecutionError> {
+            Ok(std::mem::take(&mut self.receipts))
+        }
+    }
+
+    let params = ClmmPoolParams {
+        instrument: InstrumentId::from(UNIV4_INST),
+        chain_id: 143,
+        target: ClmmTarget::V4 {
+            pool_manager: POOL_MANAGER,
+            key: PoolKey {
+                currency0: [0; 20],
+                currency1: [0x44; 20],
+                fee: 500,
+                tick_spacing: 10,
+                hooks: [0; 20],
+            },
+        },
+        executor: EXECUTOR,
+        base_decimals: 18,
+        quote_decimals: 6,
+        fee_pips: 500,
+        protocol_fee: 0,
+        tick_spacing: 10,
+        range_tick_spacings: 1,
+        inverted: false,
+    };
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sweeps = Arc::new(AtomicUsize::new(0));
+    let sweeps_hook = Arc::clone(&sweeps);
+    let clmm = ClmmExecutionVenue::new(
+        SlowCancelTransport {
+            pool_hash_hex: params.target.pool_key_hash_hex(),
+            sent: Arc::clone(&sent),
+            receipts: Vec::new(),
+            next_tx: 0,
+            place_confirmed: false,
+        },
+        params.clone(),
+    )
+    .unwrap()
+    .with_fatal_sweep(Box::new(move |_| {
+        sweeps_hook.fetch_add(1, Ordering::SeqCst);
+        Ok(1)
+    }));
+    let worker = spawn_clmm_live_venue(
+        "UNIV4",
+        "test-univ4-sweep",
+        clmm,
+        ClmmLiveSettings {
+            poll_interval: Duration::from_millis(5),
+            max_consecutive_poll_failures: 5,
+        },
+    )
+    .unwrap();
+    let multi = MultiLiveVenue::new(vec![(
+        InstrumentId::from(UNIV4_INST),
+        LiveVenueSlot::Worker(Box::new(guard(worker, None, None))),
+    )])
+    .unwrap();
+
+    let config_json = r#"
+    {
+      "strategy_id": "Strategy:test",
+      "venues": [
+        {
+          "type": "Univ4",
+          "instrument": "UNIV4.143.MONUSDC_500",
+          "currency0": "0x0000000000000000000000000000000000000000",
+          "currency1": "0x4444444444444444444444444444444444444444",
+          "fee": 500,
+          "tick_spacing": 10,
+          "tick_size": 0.0001,
+          "executor_address": "0x2222222222222222222222222222222222222222"
+        }
+      ],
+      "strategy": {
+        "actors": [
+          {
+            "id": "Quoter:u4",
+            "type": "Quoter",
+            "valuation": "Midpoint:fair",
+            "instrument": "UNIV4.143.MONUSDC_500",
+            "quantity": 10.0,
+            "iterations_widen": 2,
+            "iterations_max": 4,
+            "baseline_edge_bps": 10,
+            "prop_skew_entry": 0.1,
+            "prop_skew_exit": 0.05,
+            "prop_maintain": 0.4,
+            "post_only": true,
+            "price_change_mode": "modify"
+          }
+        ],
+        "signals": [
+          {"id": "Midpoint:fair", "type": "Midpoint", "instrument": "COINBASE.MONUSD"}
+        ],
+        "feeds": [
+          {"instrument": "UNIV4.143.MONUSDC_500"},
+          {"instrument": "COINBASE.MONUSD"}
+        ],
+        "pnl_mark_signal": "Midpoint:fair",
+        "pnl_monitor_params": {
+          "drawdown_reduce": 10,
+          "drawdown_shutdown": 20
+        }
+      }
+    }
+    "#;
+    let config = RuntimeConfig::from_json(config_json).unwrap();
+    let engine = crate::build_strategy_engine_starting_at(
+        &config,
+        &SignalRegistry::with_builtins(),
+        0,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut runtime = LiveRuntime::new(
+        StrategyRunner::new(engine, multi, RuntimePostTradeSink::disconnected()),
+        &config,
+        Duration::from_millis(25),
+        None,
+    )
+    .unwrap();
+    runtime.apply_initial_mode(Some(monte_strategy::StrategyMode::Normal));
+
+    // Place a resting order directly through the runner so it lands on the worker.
+    let intents = vec![monte_actors::OrderIntent::SubmitLimit {
+        actor_id: monte_core::ActorId::from("Quoter:u4"),
+        instrument: InstrumentId::from(UNIV4_INST),
+        side: monte_core::Side::Buy,
+        price: 0.025,
+        quantity: 10.0,
+        post_only: true,
+    }];
+    let requests = runtime
+        .runner
+        .engine
+        .order_manager
+        .apply_intents(intents, now_timestamp_ns())
+        .unwrap();
+    runtime.runner.venue.send_batch(&requests).unwrap();
+
+    // Wait for the worker to confirm placement (venue_order_id assigned while still open).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let _ = runtime.runner.poll_venue().unwrap();
+        let confirmed_open = runtime
+            .runner
+            .engine
+            .order_manager
+            .orders()
+            .values()
+            .any(|o| o.venue_order_id.is_some() && o.is_open());
+        if confirmed_open {
+            break;
+        }
+        assert!(Instant::now() < deadline, "order never confirmed on worker");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut stats = ShadowLiveStats::default();
+    let summary = super::live::graceful_shutdown(&mut runtime, &mut stats, "venue_error").unwrap();
+    assert_eq!(
+        sweeps.load(Ordering::SeqCst),
+        1,
+        "Worker venue with unresolved resting order must run shutdown sweep when grace expires"
+    );
+    assert!(
+        summary.contains("univ4_shutdown_sweep_cancels=1"),
+        "expected sweep summary, got: {summary}"
+    );
+    // Clean shutdown with zero open orders does not invoke the Worker fatal sweep.
+    let clean_sweeps = Arc::new(AtomicUsize::new(0));
+    let clean_sweeps_hook = Arc::clone(&clean_sweeps);
+    let clean_clmm = ClmmExecutionVenue::new(
+        SlowCancelTransport {
+            pool_hash_hex: params.target.pool_key_hash_hex(),
+            sent: Arc::new(Mutex::new(Vec::new())),
+            receipts: Vec::new(),
+            next_tx: 0,
+            place_confirmed: false,
+        },
+        params.clone(),
+    )
+    .unwrap()
+    .with_fatal_sweep(Box::new(move |_| {
+        clean_sweeps_hook.fetch_add(1, Ordering::SeqCst);
+        Ok(0)
+    }));
+    let clean_worker = spawn_clmm_live_venue(
+        "UNIV4",
+        "test-univ4-clean",
+        clean_clmm,
+        ClmmLiveSettings {
+            poll_interval: Duration::from_millis(5),
+            max_consecutive_poll_failures: 5,
+        },
+    )
+    .unwrap();
+    let clean_multi = MultiLiveVenue::new(vec![(
+        InstrumentId::from(UNIV4_INST),
+        LiveVenueSlot::Worker(Box::new(guard(clean_worker, None, None))),
+    )])
+    .unwrap();
+    let clean_engine = crate::build_strategy_engine_starting_at(
+        &config,
+        &SignalRegistry::with_builtins(),
+        0,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut clean_runtime = LiveRuntime::new(
+        StrategyRunner::new(clean_engine, clean_multi, RuntimePostTradeSink::disconnected()),
+        &config,
+        Duration::from_millis(25),
+        None,
+    )
+    .unwrap();
+    let mut clean_stats = ShadowLiveStats::default();
+    let _ = super::live::graceful_shutdown(&mut clean_runtime, &mut clean_stats, "signal").unwrap();
+    assert_eq!(clean_sweeps.load(Ordering::SeqCst), 0);
+
+    // A panic shutdown still sweeps healthy Worker venues even with zero tracked open orders.
+    let panic_sweeps = Arc::new(AtomicUsize::new(0));
+    let panic_sweeps_hook = Arc::clone(&panic_sweeps);
+    let panic_clmm = ClmmExecutionVenue::new(
+        SlowCancelTransport {
+            pool_hash_hex: params.target.pool_key_hash_hex(),
+            sent: Arc::new(Mutex::new(Vec::new())),
+            receipts: Vec::new(),
+            next_tx: 0,
+            place_confirmed: false,
+        },
+        params.clone(),
+    )
+    .unwrap()
+    .with_fatal_sweep(Box::new(move |_| {
+        panic_sweeps_hook.fetch_add(1, Ordering::SeqCst);
+        Ok(0)
+    }));
+    let panic_worker = spawn_clmm_live_venue(
+        "UNIV4",
+        "test-univ4-panic",
+        panic_clmm,
+        ClmmLiveSettings {
+            poll_interval: Duration::from_millis(5),
+            max_consecutive_poll_failures: 5,
+        },
+    )
+    .unwrap();
+    let panic_multi = MultiLiveVenue::new(vec![(
+        InstrumentId::from(UNIV4_INST),
+        LiveVenueSlot::Worker(Box::new(guard(panic_worker, None, None))),
+    )])
+    .unwrap();
+    let panic_engine = crate::build_strategy_engine_starting_at(
+        &config,
+        &SignalRegistry::with_builtins(),
+        0,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut panic_runtime = LiveRuntime::new(
+        StrategyRunner::new(panic_engine, panic_multi, RuntimePostTradeSink::disconnected()),
+        &config,
+        Duration::from_millis(25),
+        None,
+    )
+    .unwrap();
+    let mut panic_stats = ShadowLiveStats::default();
+    let _ = super::live::graceful_shutdown(&mut panic_runtime, &mut panic_stats, "panic").unwrap();
+    assert_eq!(panic_sweeps.load(Ordering::SeqCst), 1);
+
+    // An unhealthy Worker whose fatal sweep already failed must surface that
+    // cached error during shutdown even when OrderManager tracks zero open orders.
+    struct FailingPollTransport;
+    impl ChainTransport for FailingPollTransport {
+        fn send(&mut self, _data: Vec<u8>, _gas_limit: u64) -> Result<String, ExecutionError> {
+            Err(ExecutionError::new("transport failed"))
+        }
+
+        fn poll(&mut self) -> Result<Vec<ChainReceipt>, ExecutionError> {
+            Err(ExecutionError::new("poll failed"))
+        }
+    }
+
+    let fatal_sweeps = Arc::new(AtomicUsize::new(0));
+    let fatal_sweeps_hook = Arc::clone(&fatal_sweeps);
+    let fatal_clmm = ClmmExecutionVenue::new(FailingPollTransport, params)
+        .unwrap()
+        .with_fatal_sweep(Box::new(move |_| {
+            fatal_sweeps_hook.fetch_add(1, Ordering::SeqCst);
+            Err(ExecutionError::new("cached sweep rpc failure"))
+        }));
+    let fatal_worker = spawn_clmm_live_venue(
+        "UNIV4",
+        "test-univ4-fatal-sweep",
+        fatal_clmm,
+        ClmmLiveSettings {
+            poll_interval: Duration::from_millis(5),
+            max_consecutive_poll_failures: 1,
+        },
+    )
+    .unwrap();
+    let fatal_multi = MultiLiveVenue::new(vec![(
+        InstrumentId::from(UNIV4_INST),
+        LiveVenueSlot::Worker(Box::new(guard(fatal_worker, None, None))),
+    )])
+    .unwrap();
+    let fatal_engine = crate::build_strategy_engine_starting_at(
+        &config,
+        &SignalRegistry::with_builtins(),
+        0,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut fatal_runtime = LiveRuntime::new(
+        StrategyRunner::new(fatal_engine, fatal_multi, RuntimePostTradeSink::disconnected()),
+        &config,
+        Duration::from_millis(25),
+        None,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fatal_runtime.runner.venue.check_health().is_ok() {
+        assert!(Instant::now() < deadline, "worker never marked unhealthy");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut fatal_stats = ShadowLiveStats::default();
+    let err = super::live::graceful_shutdown(&mut fatal_runtime, &mut fatal_stats, "venue_error")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("cached sweep rpc failure"),
+        "expected cached fatal sweep error, got: {err}"
+    );
+    assert_eq!(
+        fatal_sweeps.load(Ordering::SeqCst),
+        1,
+        "fatal sweep must not run a second time on shutdown"
     );
 }

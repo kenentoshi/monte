@@ -28,17 +28,15 @@ pub(crate) trait BackgroundAvroWriterBackend: Send + 'static {
 /// The thread that owns the handle reads the venue and publishes the live
 /// stream, so nothing it calls while recording waits on the writer: appends
 /// and rotation are queued, and the writer runs them in order. A failure is
-/// kept in `failure`, and the next append or rotation returns it. Only
+/// kept in the queue, and the next append or rotation returns it. Only
 /// `close` and drop, at the end of a run, wait for the writer.
 ///
 /// The one exception is a full queue, which holds up the queueing thread until
 /// the writer takes a command: a row waits rather than being dropped.
 /// [`Backlog`] warns before it comes to that, and when it does.
 pub(crate) struct BackgroundAvroWriter {
-    sender: mpsc::SyncSender<WriterCommand>,
+    queue: WriterQueue,
     handle: Option<thread::JoinHandle<()>>,
-    label: &'static str,
-    failure: Arc<OnceLock<String>>,
     /// Rows held back until [`Self::release`]: queued after the live stream
     /// publishes them, so waking the writer never comes first.
     held: Vec<WriterCommand>,
@@ -141,6 +139,33 @@ impl Backlog {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct WriterQueue {
+    sender: mpsc::SyncSender<WriterCommand>,
+    label: &'static str,
+    failure: Arc<OnceLock<String>>,
+    /// The writer's [`Backlog::queued`], which it takes one off per command.
+    queued: Arc<AtomicUsize>,
+}
+
+impl WriterQueue {
+    /// The writer's failure, if it has had one.
+    fn check(&self) -> Result<()> {
+        match self.failure.get() {
+            Some(error) => Err(anyhow!("{} failed: {error}", self.label)),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn close_expired(&self, now_ns: i64) -> Result<()> {
+        self.check()?;
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        self.sender
+            .send(WriterCommand::CloseExpired { now_ns })
+            .with_context(|| format!("failed to queue rotation for {}", self.label))
+    }
+}
+
 /// A row the writer thread builds itself, so the thread that queues it does
 /// not pay for the `Value` tree.
 type BuildRow = Box<dyn FnOnce() -> Value + Send + Sync>;
@@ -196,10 +221,13 @@ impl BackgroundAvroWriter {
             })
             .with_context(|| format!("failed to spawn {label}"))?;
         Ok(Self {
-            sender,
+            queue: WriterQueue {
+                sender,
+                label,
+                failure,
+                queued: Arc::clone(&backlog.queued),
+            },
             handle: Some(handle),
-            label,
-            failure,
             held: Vec::new(),
             backlog,
         })
@@ -211,33 +239,32 @@ impl BackgroundAvroWriter {
         self
     }
 
-    fn queue(&mut self, command: WriterCommand, what: &str) -> Result<()> {
-        if self.backlog.send(&self.sender, command) {
+    fn enqueue(&mut self, command: WriterCommand, what: &str) -> Result<()> {
+        if self.backlog.send(&self.queue.sender, command) {
             Ok(())
         } else {
             Err(anyhow!(
                 "failed to queue {what} for {}: its thread ended",
-                self.label
+                self.queue.label
             ))
         }
     }
 
-    /// The writer's failure, if it has had one.
-    fn check(&self) -> Result<()> {
-        match self.failure.get() {
-            Some(error) => Err(anyhow!("{} failed: {error}", self.label)),
-            None => Ok(()),
-        }
+    /// While disconnected the recorder has released all held rows. Keep a
+    /// queue handle for rotation while the connection attempt borrows the app.
+    pub(crate) fn rotation_queue(&self) -> WriterQueue {
+        debug_assert!(self.held.is_empty());
+        self.queue.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn append(&mut self, timestamp_ns: i64, value: Value) -> Result<()> {
-        self.check()?;
+        self.queue.check()?;
         let command = WriterCommand::Append {
             timestamp_ns,
             value,
         };
-        self.queue(command, "append")
+        self.enqueue(command, "append")
     }
 
     /// Hold a row for [`Self::release`].
@@ -271,10 +298,10 @@ impl BackgroundAvroWriter {
         if self.held.is_empty() {
             return Ok(());
         }
-        self.check()?;
+        self.queue.check()?;
         for command in self.held.drain(..) {
-            if !self.backlog.send(&self.sender, command) {
-                return Err(anyhow!("failed to queue append for {}", self.label));
+            if !self.backlog.send(&self.queue.sender, command) {
+                return Err(anyhow!("failed to queue append for {}", self.queue.label));
             }
         }
         Ok(())
@@ -296,8 +323,8 @@ impl BackgroundAvroWriter {
     pub(crate) fn close_expired(&mut self, now_ns: i64) -> Result<()> {
         // A held row belongs before any rotation queued after it.
         self.release()?;
-        self.check()?;
-        self.queue(WriterCommand::CloseExpired { now_ns }, "rotation")
+        self.queue.check()?;
+        self.enqueue(WriterCommand::CloseExpired { now_ns }, "rotation")
     }
 
     fn request<T>(
@@ -305,10 +332,10 @@ impl BackgroundAvroWriter {
         build_command: impl FnOnce(mpsc::Sender<WriterReply<T>>) -> WriterCommand,
     ) -> Result<T> {
         let (reply, response) = mpsc::channel();
-        self.queue(build_command(reply), "a command")?;
+        self.enqueue(build_command(reply), "a command")?;
         response
             .recv()
-            .with_context(|| format!("{} dropped command response", self.label))?
+            .with_context(|| format!("{} dropped command response", self.queue.label))?
             .map_err(|error| anyhow!(error))
     }
 }
@@ -318,7 +345,7 @@ impl Drop for BackgroundAvroWriter {
         let _ = self.release();
         let (reply, response) = mpsc::channel();
         if self
-            .queue(WriterCommand::Shutdown { reply }, "shutdown")
+            .enqueue(WriterCommand::Shutdown { reply }, "shutdown")
             .is_ok()
         {
             let _ = response.recv();
@@ -456,6 +483,35 @@ mod tests {
             BackgroundAvroWriter::spawn("test-writer", "test-writer", backend).unwrap(),
             log,
         )
+    }
+
+    /// No websocket frames arrive to surface the writer failure. The timer
+    /// must run while a handshake is pending, without restarting that attempt.
+    #[tokio::test]
+    async fn a_stalled_reconnect_keeps_rotating_and_reports_writer_failures() {
+        use crate::recorder_websocket::{RECONNECT_LIMIT_ENV, Session, record_connections};
+        use tokio_tungstenite::tungstenite::Error as WsError;
+
+        let _env = crate::test_env::env_guard(&[(RECONNECT_LIMIT_ENV, Some("3"))]);
+        let (writer, _) = spawn(Duration::ZERO, 1);
+        let steps = (
+            async |attempts: &mut usize| -> Result<()> {
+                *attempts += 1;
+                if *attempts > 1 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            },
+            async |_: &mut usize, (), _: &mut (), _: Session<'_>| {
+                Err(WsError::ConnectionClosed.into())
+            },
+            |_: &mut usize| Ok(vec![writer.rotation_queue()]),
+        );
+        let mut attempts = 0;
+        let run = record_connections(Some(Duration::from_secs(5)), &mut attempts, (), steps);
+        let error = run.await.unwrap_err();
+        assert!(error.to_string().contains("disk full"), "{error:#}");
+        assert_eq!(attempts, 2);
     }
 
     /// Rotation is queued, not waited for, and runs in order with appends.

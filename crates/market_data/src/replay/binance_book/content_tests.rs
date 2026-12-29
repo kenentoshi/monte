@@ -368,7 +368,9 @@ impl Run {
         self.met.fast_leads += u64::from(u > held);
         let changes = self.venue.diff(frame);
         let ms = Some(self.venue.ms(u));
-        let deltas = self.state.apply_fast_l2_update(u, ms, &changes);
+        let deltas = self
+            .state
+            .apply_fast_l2_update(u, ms, Some(previous), &changes);
         self.consumer.apply(&deltas);
         self.check();
     }
@@ -416,7 +418,7 @@ impl Run {
             .state
             .apply_bbo(Some(u), Some(1), bid, bid_size, ask, ask_size);
         assert!(deltas.is_empty());
-        assert!(self.state.apply_fast_l2_update(u, Some(1), &[]).is_empty());
+        assert!(self.state.apply_fast_l2_update(u, Some(1), Some(u), &[]).is_empty());
         assert_eq!(self.state.content(false, false, false), None);
 
         let behind = self.venue.rng.below((u - self.canonical_u + 1) as u64) as i64;
@@ -922,7 +924,7 @@ fn an_image_older_than_fast_depth_keeps_the_stamp() {
     let mut state = BinanceBookState::default();
     let bids = [lvl(100.0, 3.0), lvl(99.0, 5.0)];
     state.apply_snapshot(Some(200), Some(1_000), None, &bids, &asks());
-    state.apply_fast_l2_update(205, Some(1_005), &[chg(Side::Buy, 100.0, 4.0)]);
+    state.apply_fast_l2_update(205, Some(1_005), Some(200), &[chg(Side::Buy, 100.0, 4.0)]);
     let before = state.content(false, false, false);
     state.apply_snapshot(Some(202), None, None, &bids, &asks());
     assert_eq!(state.content(false, false, false), before);

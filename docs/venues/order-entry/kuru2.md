@@ -112,7 +112,7 @@ Shutdown:
 | `account_id` | Relay | Signer's root (`direct`) | Owner key's AccountCore root account ID (number); refused if missing on Relay |
 | `target_base_quantity` | Yes | — | Base balance held when flat |
 | `gas` | No | See [Gas](#gas) | `direct` only (`packed_base`, `packed_per_op`, `ioc`; refused with `relay`) |
-| `max_fee_per_gas_gwei` | No | `eth_gasPrice` (≤ 500) | `direct` only (refused with `relay`) |
+| `max_fee_per_gas_gwei` | No | `eth_gasPrice` + 25% (≤ 500) | `direct` only (refused with `relay`) |
 | `max_priority_fee_per_gas_gwei` | No | `2` | `direct` only (refused with `relay`) |
 | `max_order_quantity` | No | *(none)* | Optional per-order base size cap |
 | `max_order_quote_notional` | No | *(none)* | Optional per-order quote notional cap; unknown fields rejected |
@@ -160,7 +160,7 @@ With `direct`, Monad charges the gas limit, not gas used. Configure in `venue` (
 | `gas.packed_base` | `420,000` | Base gas limit for `replaceBySlotPacked` before its orders |
 | `gas.packed_per_op` | `100,000` | Added per order (a post-only reprice = 1 call, 2 orders) |
 | `gas.ioc` | `600,000` | Gas limit for an IOC |
-| `max_fee_per_gas_gwei` | `eth_gasPrice` (≤ 500 gwei) | Total gas price cap |
+| `max_fee_per_gas_gwei` | `eth_gasPrice` + 25% (≤ 500 gwei) | Total gas price cap |
 | `max_priority_fee_per_gas_gwei` | `2` gwei (≤ `max_fee_per_gas`) | Tip; cannot exceed `max_fee_per_gas_gwei` (or 500 gwei default) |
 
 - Running out of gas reverts, pays the whole limit, and places no orders. Lower limits only as far as `eth_estimateGas` plus headroom allows (new price levels and multi-maker crossing orders cost more).
@@ -175,13 +175,31 @@ See [Keys And Accounts](../../architecture/kuru-relay.md#keys-and-accounts) for 
 
 ### Onboarding
 
-Run once per trading key off the trading host with the owner key:
+Run once per trading key off the trading host. Use a hardware wallet for the owner.
 
 1. Deposit into AccountCore with the owner key (first deposit creates the root account).
-2. Put `RPC_URL`, `KURU2_OWNER_PRIVATE_KEY`, and `STRATEGY_PRIVATE_KEY` in `onboard.env`, preview with `kuru2_onboard --secrets-env onboard.env`.
-3. Run with `--submit` (one Relay request grants `TRADE` + EIP-7702 delegation; Relay pays gas; prints `account_id`).
+2. On a trusted administration host, set `umask 077` and create a private directory outside all checkouts. Put `RPC_URL`, `KURU2_OWNER_ADDRESS`, and `STRATEGY_PRIVATE_KEY` in `$HOME/.config/monte/onboard.env`. Preview with the reviewed binary using `kuru2_onboard --secrets-env "$HOME/.config/monte/onboard.env"`.
+3. Stop strategies using this root. For each new signer, choose a positive grant
+   lifetime under your account policy. Run the same command with
+   `--submit --expiry-days "$DAYS"`. The tool prints EIP-712 typed data.
+4. Use the owner's hardware wallet to review the chain ID, verified AccountCore
+   contract, owner, signer, TRADE permission, nonce, expiry and five-minute
+   signature deadline. Compare them against independently approved values.
+   Reject blind signing. Paste the 65-byte signature as hex at the prompt.
+   The tool checks the signer and sends the grant and any required delegation
+   through Relay. A signature is usable until its deadline. Keep it private.
+5. Check the receipt and permissions. Record the account ID, public signer,
+   expiry and renewal date in the private control repo. Remove the temporary
+   file after verification. Expiry does not cancel resting orders. Schedule
+   rotation and a restart before expiry.
 
-- Fresh trading keys only (already-delegated keys are refused). Optional overrides: `KURU_RELAY_URL`, `KURU_ACCOUNT_CORE`, `KURU_TRADING_WALLET_DELEGATE`.
+Existing grants are unchanged. Running the tool for an already authorized and
+delegated key does not renew its expiry. Revoke old grants through the reviewed account
+owner interface and verify the signer can no longer trade. Do not export an
+owner key for onboarding. Review previously exported keys with the account
+owner and migrate custody before reuse.
+
+- Use fresh trading keys for rotation. Delegations to another contract are refused. Optional overrides: `KURU_RELAY_URL`, `KURU_ACCOUNT_CORE`, `KURU_TRADING_WALLET_DELEGATE`.
 - **Rotating:** stop strategy → onboard new key → revoke old key with owner → restart. **Retiring:** stop → revoke → withdraw with owner.
 
 ### Funding and Account

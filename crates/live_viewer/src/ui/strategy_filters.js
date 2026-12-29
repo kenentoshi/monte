@@ -158,10 +158,9 @@ window.StrategyFilters = class StrategyFilters {
     const focused = document.activeElement;
     const focusValue = filter.contains(focused) ? focused.dataset.value : undefined;
     const focusOnly = filter.contains(focused) ? focused.dataset.only : undefined;
-    const escape = window.MarketFilters.escape;
     filter.querySelector(".filter-options").innerHTML = rows.map(({ value, count }) => `<div class="filter-option">
-      <label><input type="checkbox" data-value="${escape(value)}" ${(this.selected[key] === null || this.selected[key].has(value)) ? "checked" : ""}><span>${escape(value)}</span><span class="filter-count">${count}</span></label>
-      <button type="button" data-only="${escape(value)}" aria-label="Only ${escape(value)}">Only</button>
+      <label><input type="checkbox" data-value="${escapeHtml(value)}" ${(this.selected[key] === null || this.selected[key].has(value)) ? "checked" : ""}><span>${escapeHtml(value)}</span><span class="filter-count">${count}</span></label>
+      <button type="button" data-only="${escapeHtml(value)}" aria-label="Only ${escapeHtml(value)}">Only</button>
     </div>`).join("") || '<div class="filter-no-matches">No matches</div>';
     if (focusValue !== undefined || focusOnly !== undefined) {
       [...filter.querySelectorAll('[data-value], [data-only]')].find(element =>

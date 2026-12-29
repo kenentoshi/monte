@@ -35,7 +35,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **Order IDs** | Unique `client_order_id` (`cb-<run_ms>-<seq>`) sent for idempotency and WS correlation; cancels require exchange `order_id` (`client_order_ids: false`) |
 | **GTC** | `OrderType::Limit`, `TimeInForce::Gtc` → `limit_limit_gtc` with `post_only` as configured |
 | **Post-only** | Crossing post-only refused with `INVALID_LIMIT_PRICE_POST_ONLY` → `PostOnlyWouldCross` (counts toward [submit-reject policy](../../architecture/prod-strategy-architecture.md#submit-rejects)) |
-| **IOC** | `OrderType::Limit`, `TimeInForce::Ioc` → `sor_limit_ioc` (`Ioc` + `post_only` rejected locally); unfilled remainder maps to `Expired` |
+| **IOC** | `TimeInForce::Ioc` → `sor_limit_ioc` (`Ioc` + `post_only` rejected locally); unfilled remainder maps to `Expired`, as does an IOC refused with `INVALID_NO_LIQUIDITY` or `PREVIEW_INVALID_NO_LIQUIDITY`; neither is counted as a submit rejection |
 | **Cancel batching** | Queued cancels go in one `POST /api/v3/brokerage/orders/batch_cancel` (up to **50** order IDs per call) |
 | **Modify** | Refused by strategy validation (`price_change_mode: modify`), live and in simulation |
 | **Price & size checks** | Startup reads `quote_increment`, `base_increment`, `base_min_size`, `base_max_size`, `quote_min_size`, `quote_max_size` from `GET /api/v3/brokerage/products/{product_id}`; `tick_size` must be a multiple of `quote_increment`. Off-grid/under-minimum orders fail fast (`InvalidPrice`, `InvalidSize`, `BelowMinimumValue`) |
@@ -78,7 +78,7 @@ Shutdown:
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **HTTP 429** | Backoff | `RejectReason::RateLimited` → strategy rate-limit backoff |
-| **Dropped/silent `user` WS (60 s) or `sequence_num` gap** | Recoverable | Reconnects WS, cancels open orders on `product_id`, settles acknowledged orders via `orders/historical/{id}` and unacknowledged via `orders/historical/batch` (`NotSent` after deadline), and verifies base balance matches `initial_base + net_filled` |
+| **Dropped/silent `user` WS (60 s) or `sequence_num` gap** | Recoverable | Reconnects WS, cancels open orders on `product_id`, settles acknowledged orders via `orders/historical/{id}` and unacknowledged via `orders/historical/batch` (stop if still unresolved at the deadline), checks the product has no open orders, and verifies base balance matches `initial_base + net_filled` |
 | **REST 5xx, timeout, or network error** | Recoverable | Triggers the same reconnect and order/balance reconciliation flow |
 | **HTTP 401/403 or `user` WS error frame** | Fatal | REST `batch_cancel` sweep on `product_id` and stop |
 | **Unknown order or fill on `product_id`** | Fatal | REST `batch_cancel` sweep on `product_id` and stop |

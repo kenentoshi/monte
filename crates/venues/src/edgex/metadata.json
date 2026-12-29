@@ -1,0 +1,44 @@
+{
+  "code": "SUCCESS",
+  "data": {
+    "contractList": [
+      {
+        "contractId": "30000001",
+        "contractName": "BTCUSDC",
+        "quoteCoinId": "1000",
+        "tickSize": "0.1",
+        "stepSize": "0.001",
+        "minOrderSize": "0.001",
+        "maxOrderSize": "100",
+        "resolution": "10000000000",
+        "defaultMakerFeeRate": "0.0004",
+        "defaultTakerFeeRate": "0.00045",
+        "enableTrade": true
+      },
+      {
+        "contractId": "30000002",
+        "contractName": "ETHUSDC",
+        "quoteCoinId": "1000",
+        "tickSize": "0.01",
+        "stepSize": "0.01",
+        "minOrderSize": "0.03",
+        "maxOrderSize": "1500",
+        "resolution": "1000000000",
+        "defaultMakerFeeRate": "0.0004",
+        "defaultTakerFeeRate": "0.00045",
+        "enableTrade": true
+      }
+    ],
+    "coinList": [
+      {
+        "coinId": "1000",
+        "coinName": "USDC",
+        "resolution": "0xf4240"
+      }
+    ],
+    "global": {
+      "nativeChainId": "3343",
+      "contractAddress": "0xeeb3fb05cca17745cbdf193a9b16537efb68fac8"
+    }
+  }
+}

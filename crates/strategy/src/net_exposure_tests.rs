@@ -5,7 +5,7 @@ use monte_actors::{
     RestingOrder,
 };
 use monte_core::{ActorId, BookEvent, BookLevel, SignalId};
-use monte_execution::{FillLiquidity, RejectReason};
+use monte_execution::{FillLiquidity, GroupFill, RejectReason};
 use monte_signals::{SignalSnapshot, SignalValue};
 use proptest::prelude::*;
 
@@ -286,6 +286,90 @@ fn a_fill_that_makes_no_sense_is_a_mismatch() {
         LedgerUpdate::Mismatch(MismatchWhy::FillConflict)
     );
     assert_eq!(wrong_side.snapshot().primary_pos, 0.4);
+}
+
+fn group_fill(fill_id: &str, side: Side, quantity: f64) -> OrderEvent {
+    GroupFill {
+        candidates: vec!["run|1".into(), "run|2".into()],
+        venue_order_id: "77".into(),
+        fill_id: fill_id.to_owned(),
+        liquidity: FillLiquidity::Passive,
+        side,
+        price: 100.0,
+        quantity,
+        fee_quote: 0.0,
+        transaction_hash: None,
+    }
+    .into_event(0)
+}
+
+fn reversed(id: &str, fill_id: &str, side: Side, quantity: f64) -> OrderEvent {
+    OrderEvent::FillReversed {
+        timestamp: 0,
+        internal_order_id: id.into(),
+        fill_id: fill_id.to_owned(),
+        side,
+        price: 100.0,
+        quantity,
+        fee_quote: 0.0,
+    }
+}
+
+#[test]
+fn a_fill_of_one_of_several_orders_is_booked_once_and_is_a_mismatch() {
+    let mut ledger = ledger(0.0, 0.0);
+    assert!(ledger.register_order(order(HEDGE, "run|1", Side::Sell, 1.0), 0));
+    let event = group_fill("e1", Side::Sell, 0.2);
+    assert_eq!(event.internal_order_id().as_str(), "run|group-77");
+    for _ in 0..2 {
+        assert_eq!(
+            apply(&mut ledger, HEDGE, event.clone()),
+            LedgerUpdate::Mismatch(MismatchWhy::UnknownOrder)
+        );
+        assert_eq!(ledger.snapshot().hedge_pos, -0.2);
+        assert_eq!(ledger.snapshot().hedge_quality, ExposureQuality::Mismatch);
+    }
+    assert_eq!(ledger.snapshot().primary_quality, ExposureQuality::Confirmed);
+
+    // An execution booked before does not leave the leg trusted either.
+    let mut booked = self::ledger(0.0, 0.0);
+    assert!(booked.register_order(order(HEDGE, "s1", Side::Sell, 1.0), 0));
+    apply(&mut booked, HEDGE, fill("s1", "e1", Side::Sell, 0.2));
+    assert_eq!(
+        apply(&mut booked, HEDGE, event),
+        LedgerUpdate::Mismatch(MismatchWhy::UnknownOrder)
+    );
+    assert_eq!(booked.snapshot().hedge_pos, -0.2);
+    assert_eq!(booked.snapshot().hedge_quality, ExposureQuality::Mismatch);
+}
+
+#[test]
+fn a_reversed_fill_leaves_the_position_once_and_is_a_mismatch() {
+    let mut ledger = ledger(0.5, 0.0);
+    assert!(ledger.register_order(order(PRIMARY, "b1", Side::Buy, 1.0), 0));
+    apply(&mut ledger, PRIMARY, fill("b1", "e1", Side::Buy, 0.25));
+    assert_eq!(ledger.snapshot().primary_pos, 0.75);
+    for _ in 0..2 {
+        assert_eq!(
+            apply(&mut ledger, PRIMARY, reversed("b1", "e1", Side::Buy, 0.25)),
+            LedgerUpdate::Mismatch(MismatchWhy::FillReversed)
+        );
+        assert_eq!(ledger.snapshot().primary_pos, 0.5);
+        assert_eq!(ledger.snapshot().primary_quality, ExposureQuality::Mismatch);
+    }
+    apply(&mut ledger, PRIMARY, fill("b1", "e1", Side::Buy, 0.25));
+    assert_eq!(ledger.snapshot().primary_pos, 0.5);
+
+    // The fill can also come after its reversal, or never.
+    let mut early = self::ledger(0.5, 0.0);
+    assert!(early.register_order(order(PRIMARY, "b1", Side::Buy, 1.0), 0));
+    assert_eq!(
+        apply(&mut early, PRIMARY, reversed("b1", "e1", Side::Buy, 0.25)),
+        LedgerUpdate::Mismatch(MismatchWhy::FillReversed)
+    );
+    apply(&mut early, PRIMARY, fill("b1", "e1", Side::Buy, 0.25));
+    assert_eq!(early.snapshot().primary_pos, 0.5);
+    assert_eq!(early.snapshot().primary_quality, ExposureQuality::Mismatch);
 }
 
 #[test]
@@ -705,10 +789,14 @@ fn build(
     runtime
 }
 
+/// A `cancel_and_submit` Quoter looks again at every refused cancel by itself.
+/// This one leaves that to the runtime.
+const WAITS_FOR_CANCEL: &str = r#", "price_change_mode": "cancel_then_submit""#;
+
 fn reducing(ledger: &NetExposure) -> StrategyRuntime {
     let snapshot = ledger.snapshot();
     build(
-        &[quoter(PRIMARY, "")],
+        &[quoter(PRIMARY, WAITS_FOR_CANCEL)],
         StrategyMode::ReducePosition,
         snapshot.primary_pos,
         snapshot.hedge_pos,
@@ -717,7 +805,7 @@ fn reducing(ledger: &NetExposure) -> StrategyRuntime {
 }
 
 fn reducing_single(primary: f64, hedge: f64) -> StrategyRuntime {
-    let actors = [quoter(PRIMARY, "")];
+    let actors = [quoter(PRIMARY, WAITS_FOR_CANCEL)];
     build(&actors, StrategyMode::ReducePosition, primary, hedge, None)
 }
 

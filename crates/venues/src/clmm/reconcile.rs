@@ -5,11 +5,11 @@ use super::abi::{
     ExecutorEvent, REJECT_ORDER_NOT_LIVE, REJECT_POST_ONLY_WOULD_CROSS, decode_log,
     encode_cancel_limit,
 };
-use super::math::raw_to_human;
+use super::math::{human_to_raw, raw_to_human};
 use super::venue::{CANCEL_LIMIT_GAS_LIMIT, ClmmExecutionVenue, PendingAction, QTY_EPSILON};
 use crate::evm::transport::{ChainReceipt, ChainTransport};
 use monte_core::{InternalOrderId, Side, VenueOrderId};
-use monte_execution::{ExecutionError, FillLiquidity, OrderEvent, RejectReason};
+use monte_execution::{ExecutionError, FillLiquidity, OrderEvent, RejectReason, fill_slack};
 use std::collections::HashSet;
 
 impl<T: ChainTransport> ClmmExecutionVenue<T> {
@@ -38,9 +38,8 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
 
         for ev in decoded {
             let tick = match ev {
-                ExecutorEvent::PoolSwapTick { tick } | ExecutorEvent::SwapExecuted { tick, .. } => {
-                    tick
-                }
+                ExecutorEvent::PoolSwapTick { tick, .. }
+                | ExecutorEvent::SwapExecuted { tick, .. } => tick,
                 _ => continue,
             };
             self.trigger_auto_burns(tick);
@@ -49,6 +48,10 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
     }
 
     fn trigger_auto_burns(&mut self, pool_tick: i32) {
+        // A failed venue sends nothing more.
+        if self.health.is_some() {
+            return;
+        }
         let crossed: Vec<(InternalOrderId, u64)> = self
             .orders
             .iter()
@@ -144,7 +147,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                     });
                 }
             }
-            PendingAction::CancelAll(ids) => {
+            PendingAction::CancelAll { ids, .. } => {
                 for id in ids {
                     out.push(OrderEvent::CancelRejected {
                         timestamp: ts,
@@ -173,6 +176,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                 let cloid = order.cloid;
                 let side = order.side;
                 let order_qty = order.quantity;
+                let limit = order.price;
                 order.live = false;
                 let Some((a0, a1)) = decoded.iter().find_map(|e| match e {
                     ExecutorEvent::SwapExecuted {
@@ -205,29 +209,79 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                         raw_to_human(a1.unsigned_abs(), self.params.quote_decimals),
                     )
                 };
-                if base > QTY_EPSILON && quote > QTY_EPSILON {
+                // An older executor may settle a one-sided swap. Stop
+                // trading rather than recording a debit as an expiration.
+                if (a0 < 0 && a1 <= 0) || (a1 < 0 && a0 <= 0) {
+                    return Err(ExecutionError::new(format!(
+                        "swap {tx_hash} debited input without output ({a0}, {a1}), reconcile balances"
+                    )));
+                }
+                if base > 0.0 && quote > 0.0 {
+                    let raw_base = if self.params.inverted { a1 } else { a0 }.unsigned_abs();
+                    let raw_order = human_to_raw(order_qty, self.params.named_base_decimals())
+                        .map_err(ExecutionError::new)?;
+                    // One part in a billion is rounding, not a partial fill. Neither is
+                    // anything within OrderManager's own fill slack, which is wider for
+                    // tiny orders: it cannot expire an order it already counts as filled.
+                    let fully_filled = raw_base >= raw_order - raw_order / 1_000_000_000
+                        || order_qty - base <= fill_slack(order_qty);
                     let reported_base = base.min(order_qty);
-                    let fee_rate = f64::from(self.params.fee_pips)
-                        / f64::from(crate::univ4::PIPS_DENOMINATOR);
-                    let gross_price = quote / reported_base;
-                    let pre_fee_price = match side {
-                        Side::Buy => gross_price * (1.0 - fee_rate),
-                        Side::Sell => gross_price / (1.0 - fee_rate),
+                    // Each executor swap targets one pool. Prefer its Swap
+                    // event over slot0 at startup if the protocol fee changed.
+                    let fee_pips = decoded
+                        .iter()
+                        .find_map(|event| match event {
+                            ExecutorEvent::PoolSwapTick {
+                                fee_pips: Some(pips),
+                                ..
+                            } => Some(*pips),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| self.params.taker_fee_pips(side));
+                    let (input, output) = if self.params.zero_for_one(side) {
+                        (a0.unsigned_abs(), a1.unsigned_abs())
+                    } else {
+                        (a1.unsigned_abs(), a0.unsigned_abs())
                     };
+                    let no_net_input = || ExecutionError::new("swap has no net input");
+                    let net_input =
+                        super::math::net_swap_input(input, fee_pips).ok_or_else(no_net_input)?;
+                    let pre_fee_price = super::math::pre_fee_swap_price(
+                        side,
+                        quote / reported_base,
+                        input,
+                        fee_pips,
+                    )
+                    .ok_or_else(no_net_input)?;
+                    // Whatever this moves out of the price goes into the fee.
+                    let pre_fee_price = super::math::undo_dust_rounding(
+                        side,
+                        pre_fee_price,
+                        limit,
+                        net_input,
+                        output,
+                    );
                     let fee_quote = (quote - pre_fee_price * reported_base).abs();
                     let fill_id = self.next_fill_id(&tx_hash);
                     out.push(OrderEvent::Filled {
                         timestamp: ts,
-                        internal_order_id: id,
+                        internal_order_id: id.clone(),
                         fill_id,
                         liquidity: FillLiquidity::Aggressive,
                         side,
                         price: pre_fee_price,
                         quantity: reported_base,
                         fee_quote,
-                        transaction_hash: Some(tx_hash),
-                        left_book: true,
+                        transaction_hash: Some(tx_hash.clone()),
+                        left_book: fully_filled,
                     });
+                    if !fully_filled {
+                        out.push(OrderEvent::Expired {
+                            timestamp: ts,
+                            internal_order_id: id,
+                            transaction_hash: Some(tx_hash),
+                        });
+                    }
                 } else {
                     out.push(OrderEvent::Expired {
                         timestamp: ts,
@@ -308,7 +362,12 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                         "confirmed cancel receipt {tx_hash} missing LimitCanceled for cloid {cloid}"
                     )));
                 };
-                self.emit_burn_settlement(&id, burn_ev, auto_burn, ts, &tx_hash, out);
+                let kind = if auto_burn {
+                    BurnKind::AutoBurn
+                } else {
+                    BurnKind::RequestedCancel
+                };
+                self.emit_burn_settlement(&id, burn_ev, kind, ts, &tx_hash, out);
             }
             PendingAction::ReplaceLimit { parent, child } => {
                 let Some(parent_cloid) = self.orders.get(&parent).map(|o| o.cloid) else {
@@ -365,7 +424,14 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                         "confirmed replace receipt {tx_hash} missing LimitReplaced for cloids {parent_cloid}->{child_cloid}"
                     )));
                 };
-                self.emit_burn_settlement(&parent, old_burn, false, ts, &tx_hash, out);
+                self.emit_burn_settlement(
+                    &parent,
+                    old_burn,
+                    BurnKind::RequestedCancel,
+                    ts,
+                    &tx_hash,
+                    out,
+                );
                 if let Some(child_order) = self.orders.get_mut(&child) {
                     child_order.deposited0 = new_dep.0;
                     child_order.deposited1 = new_dep.1;
@@ -379,8 +445,8 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                     transaction_hash: Some(tx_hash),
                 });
             }
-            PendingAction::CancelAll(ids) => {
-                let mut settled = HashSet::new();
+            PendingAction::CancelAll { ids, .. } => {
+                let mut remaining: HashSet<_> = ids.into_iter().collect();
                 for ev in decoded {
                     if let ExecutorEvent::LimitCanceled {
                         cloid,
@@ -395,21 +461,24 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                                 "cancelAll receipt {tx_hash} burned unknown cloid {cloid}"
                             ))
                         })?;
+                        // A failed replace can restore a parent while cancelAll
+                        // is in flight. Its burn ends it without a cancel request.
+                        let kind = if remaining.remove(&id) {
+                            BurnKind::RequestedCancel
+                        } else {
+                            BurnKind::UnsolicitedCancel
+                        };
                         self.emit_burn_settlement(
                             &id,
                             (*amount0, *amount1, *fee0, *fee1),
-                            false,
+                            kind,
                             ts,
                             &tx_hash,
                             out,
                         );
-                        settled.insert(id);
                     }
                 }
-                for id in ids {
-                    if settled.contains(&id) {
-                        continue;
-                    }
+                for id in remaining {
                     if self.orders.get(&id).is_some_and(|o| o.live) {
                         return Err(ExecutionError::new(format!(
                             "cancelAll receipt {tx_hash} left live order {id} unburned"
@@ -425,7 +494,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
         &mut self,
         id: &InternalOrderId,
         burn: (u128, u128, u128, u128),
-        auto_burn: bool,
+        kind: BurnKind,
         ts: monte_core::Timestamp,
         tx_hash: &str,
         out: &mut Vec<OrderEvent>,
@@ -479,6 +548,7 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
         let fee_quote = -rebate;
 
         let fully_filled = reported_qty >= order_qty - QTY_EPSILON;
+        let fill_closes_order = matches!(kind, BurnKind::AutoBurn) || fully_filled;
         if reported_qty > QTY_EPSILON {
             let fill_id = self.next_fill_id(tx_hash);
             out.push(OrderEvent::Filled {
@@ -491,27 +561,33 @@ impl<T: ChainTransport> ClmmExecutionVenue<T> {
                 quantity: reported_qty,
                 fee_quote,
                 transaction_hash: Some(tx_hash.to_owned()),
-                left_book: auto_burn || fully_filled,
+                left_book: fill_closes_order,
             });
-            if auto_burn || fully_filled {
+            if fill_closes_order {
                 return;
             }
         }
 
-        if auto_burn {
-            out.push(OrderEvent::Expired {
+        match kind {
+            BurnKind::RequestedCancel => out.push(OrderEvent::CancelAccepted {
                 timestamp: ts,
                 internal_order_id: id.clone(),
                 transaction_hash: Some(tx_hash.to_owned()),
-            });
-        } else {
-            out.push(OrderEvent::CancelAccepted {
+            }),
+            BurnKind::AutoBurn | BurnKind::UnsolicitedCancel => out.push(OrderEvent::Expired {
                 timestamp: ts,
                 internal_order_id: id.clone(),
                 transaction_hash: Some(tx_hash.to_owned()),
-            });
+            }),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BurnKind {
+    RequestedCancel,
+    AutoBurn,
+    UnsolicitedCancel,
 }
 
 fn find_limit_rejected(decoded: &[ExecutorEvent], cloid: u64) -> Option<u8> {

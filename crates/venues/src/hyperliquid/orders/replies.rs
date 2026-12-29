@@ -1,12 +1,12 @@
 //! Reading the replies to the posts the order state sent: each placement's
 //! and cancel's status, or one error for the whole post.
 
+use super::modify::GroupCancel;
 #[cfg(test)]
 use super::text;
-use super::modify::GroupCancel;
 use super::{
-    Batch, CancelState, Cloid, EndKind, Ending, HyperliquidOrders, IOC_MISSED, ORDER_GONE, fatal,
-    is_rate_limited, raw_text,
+    Batch, CancelState, Cloid, HyperliquidOrders, IOC_MISSED, ORDER_GONE, fatal, is_rate_limited,
+    raw_text,
 };
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::Timestamp;
@@ -152,7 +152,8 @@ impl HyperliquidOrders {
                 "Hyperliquid post reply not understood ({error}): {data}"
             ))
         })?;
-        let Some((_, batch)) = post.id.and_then(|id| self.in_flight.remove(&id)) else {
+        let Some(super::InFlight { batch, .. }) = post.id.and_then(|id| self.in_flight.remove(&id))
+        else {
             // A reply to a post this state no longer tracks, such as one
             // sent before a lost connection.
             return Ok(());
@@ -237,7 +238,7 @@ impl HyperliquidOrders {
         now: Timestamp,
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), ExecutionError> {
-        let Some((_, batch)) = data["id"]
+        let Some(super::InFlight { batch, .. }) = data["id"]
             .as_u64()
             .and_then(|id| self.in_flight.remove(&id))
         else {
@@ -327,11 +328,12 @@ impl HyperliquidOrders {
                     && let Some(order) = self.orders.get_mut(&cloid)
                     && order.tif == "Ioc"
                 {
-                    order.ending.get_or_insert(Ending {
-                        kind: EndKind::Cancelled,
-                        venue_filled: 0,
-                        at: Stamp::Local(now),
-                    });
+                    order
+                        .core
+                        .fills
+                        .observe(order.core.quantity, 0, true)
+                        .map_err(ExecutionError::new)?;
+                    order.ending.get_or_insert(Stamp::Local(now));
                     return self.try_finish(cloid, events);
                 }
                 return self.reject(cloid, &reason, Stamp::Local(now), events);
@@ -350,7 +352,6 @@ impl HyperliquidOrders {
                 )));
             }
         };
-        self.acknowledge(cloid, oid, Stamp::Local(now), now, events)?;
         // An order filled on arrival ends once its fills arrive; an IOC that
         // filled only in part ends there too, its remainder dropped.
         if let (Some((total_sz, raw)), Some(order)) = (filled_total_sz, self.orders.get_mut(&cloid))
@@ -359,21 +360,18 @@ impl HyperliquidOrders {
                 .as_deref()
                 .ok_or_else(|| fatal(format!("Hyperliquid fill status without totalSz: {raw}")))
                 .and_then(|text| self.units.reported_quantity(text).map_err(fatal))?;
-            let kind = if total >= order.quantity {
-                EndKind::Filled
-            } else if order.tif == "Ioc" {
-                EndKind::Cancelled
-            } else {
-                return Ok(());
-            };
-            order.ending.get_or_insert(Ending {
-                kind,
-                venue_filled: total,
-                at: Stamp::Local(now),
-            });
-            self.try_finish(cloid, events)?;
+            let terminal = total == order.core.quantity || order.core.ioc;
+            order
+                .core
+                .fills
+                .observe(order.core.quantity, total, terminal)
+                .map_err(ExecutionError::new)?;
+            if terminal {
+                order.ending.get_or_insert(Stamp::Local(now));
+            }
         }
-        Ok(())
+        self.acknowledge(cloid, oid, Stamp::Local(now), now, events)?;
+        self.try_finish(cloid, events)
     }
 
     fn on_cancel_status(
@@ -440,7 +438,7 @@ impl HyperliquidOrders {
         order.cancel = CancelState::None;
         events.push(VenueEvent::local(OrderEvent::CancelRejected {
             timestamp: now,
-            internal_order_id: order.internal_order_id.clone(),
+            internal_order_id: order.core.id.clone(),
             reason,
             transaction_hash: None,
         }));

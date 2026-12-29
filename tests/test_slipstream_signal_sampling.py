@@ -12,8 +12,9 @@ import unittest
 from monte.signal_sampling import (
     BookSampler, ClockSampler, SignalSampling, SignalSamplingSpec, TradeSampler,
 )
-from monte.signals import BookField, PriceForNotional, TradeAttrImpulse
+from monte.signals import BookField, PriceForNotional
 from tests.signal_sampling_fixture import assert_matches_fixture
+from tests.venue_sampling import book_level_fields, trade_fields
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -23,12 +24,8 @@ INSTRUMENT = "SLIPSTREAM.99901.HYPEUSDC_100"
 
 def sampling_spec(output_path):
     fields = [
-        BookField(INSTRUMENT, "bid", "price", 0),
-        BookField(INSTRUMENT, "bid", "quantity", 0),
-        BookField(INSTRUMENT, "ask", "quantity", 0),
-        BookField(INSTRUMENT, "ask", "price", 0),
-        TradeAttrImpulse(INSTRUMENT, "signed_quantity"),
-        TradeAttrImpulse(INSTRUMENT, "price"),
+        *book_level_fields(INSTRUMENT),
+        *trade_fields(INSTRUMENT),
         # Where the touch's curve ranges start (both the pool's price) and
         # where the best ask's ends.
         BookField(INSTRUMENT, "bid", "near_price", 0),
@@ -52,6 +49,8 @@ def sampling_spec(output_path):
         end_ts="2026-12-12T11:30:00 GMT",
         output_path=str(output_path),
         output_format="csv",
+        # The notional walks have no depth limit.
+        feed_settings={INSTRUMENT: {"max_book_depth_bps": 0}},
     )
 
 

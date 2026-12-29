@@ -21,7 +21,7 @@
 
 use crate::avro_files::require_segment_spool;
 use crate::background_avro_writer::BackgroundAvroWriter;
-use crate::level_events::{ArchivedTradeSide, Level, LevelPayload, TradeExtra};
+use crate::level_events::{Level, LevelPayload, TradeExtra};
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
@@ -39,12 +39,12 @@ use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use apache_avro::{Codec, Schema, types::Value};
 use dotenvy::dotenv;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream};
 use monte_core::Side;
 use monte_venues::extended::{self, MarketDefinition, MarketKind};
 use serde::Deserialize;
 use std::path::PathBuf;
-use tokio::time::{Duration, Instant, interval, sleep_until};
+use tokio::time::{Duration, Instant, interval, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{
     Message,
     client::IntoClientRequest,
@@ -53,17 +53,31 @@ use tokio_tungstenite::tungstenite::{
 
 const VENUE_LABEL: &str = "Extended";
 const EXTENDED_DATA_DIR_NAME: &str = "extended";
+/// How long one attempt to open a stream may take. No ping is answered before
+/// all streams are open, and Extended closes a stream after 16 s without an
+/// answer, so a stalled attempt and its retry must fit well within that.
+const CONNECT_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
+const CONNECT_ATTEMPTS: usize = 2;
 
 use crate::extended_merger::{ExtendedBookMerger, MergeOutcome};
 
 #[derive(Clone, Debug)]
 struct ExtendedTradeExtra {
+    batch_event_ts_ns: i64,
+    batch_start: bool,
     trade_type: String,
 }
 
 impl TradeExtra for ExtendedTradeExtra {
     fn avro_fields(self) -> Vec<(String, Value)> {
-        vec![("tradeType".to_owned(), Value::String(self.trade_type))]
+        vec![
+            ("tradeType".to_owned(), Value::String(self.trade_type)),
+            ("batchStart".to_owned(), Value::Boolean(self.batch_start)),
+        ]
+    }
+
+    fn starts_batch(&self) -> bool {
+        self.batch_start
     }
 
     fn is_book_trade(&self) -> bool {
@@ -197,6 +211,31 @@ struct App {
     markets: Vec<MarketRuntime>,
 }
 
+/// Open the stream at `url`, trying again if an attempt stalls. Also returns
+/// when the successful attempt started, in Unix milliseconds.
+async fn open_stream(url: &str) -> Result<(i64, RecorderWebSocket, ReceiveClock)> {
+    for attempt in 1..=CONNECT_ATTEMPTS {
+        let mut req = url
+            .into_client_request()
+            .with_context(|| format!("build WS request for {url}"))?;
+        req.headers_mut().insert(
+            HeaderName::from_static("user-agent"),
+            HeaderValue::from_static(extended::USER_AGENT),
+        );
+        let connect_time_ms = now_timestamp_ns()? / 1_000_000;
+        match timeout(CONNECT_LIMIT, connect_websocket(req)).await {
+            Ok(opened) => {
+                let (ws, clock) = opened.with_context(|| format!("connect Extended WS {url}"))?;
+                return Ok((connect_time_ms, ws, clock));
+            }
+            Err(_) => eprintln!(
+                "Extended WS {url} not open after {CONNECT_LIMIT:?} (attempt {attempt}/{CONNECT_ATTEMPTS})"
+            ),
+        }
+    }
+    bail!("connect Extended WS {url}: timed out {CONNECT_ATTEMPTS} times")
+}
+
 impl App {
     fn from_config(config: Config, schema: &'static Schema) -> Result<Self> {
         let recording_start_ns = now_timestamp_ns()?;
@@ -254,32 +293,34 @@ impl App {
 
     async fn run_loop(&mut self) -> Result<()> {
         let mut shutdown = ShutdownSignal::new()?;
-        let mut conns = Vec::with_capacity(self.markets.len() * 3);
-        for (market_idx, market) in self.markets.iter_mut().enumerate() {
+        let mut opening = Vec::with_capacity(self.markets.len() * 3);
+        for (market_idx, market) in self.markets.iter().enumerate() {
             for kind in [StreamKind::FullBook, StreamKind::Bbo, StreamKind::Trades] {
-                if kind == StreamKind::Trades {
-                    market.connect_time_ms = now_timestamp_ns()? / 1_000_000;
-                }
                 let url = kind.url(&self.ws_url, &market.definition.market_name);
-                let mut req = url
-                    .as_str()
-                    .into_client_request()
-                    .with_context(|| format!("build WS request for {url}"))?;
-                req.headers_mut().insert(
-                    HeaderName::from_static("user-agent"),
-                    HeaderValue::from_static(extended::USER_AGENT),
-                );
-                let (ws, clock) = connect_websocket(req)
-                    .await
-                    .with_context(|| format!("connect Extended WS {url}"))?;
-                conns.push(StreamConn {
-                    market_idx,
-                    kind,
-                    ws,
-                    clock,
-                    last_rx: Instant::now(),
+                opening.push(async move {
+                    let (connect_time_ms, ws, clock) = open_stream(&url).await?;
+                    let conn = StreamConn {
+                        market_idx,
+                        kind,
+                        ws,
+                        clock,
+                        last_rx: Instant::now(),
+                    };
+                    Ok::<_, anyhow::Error>((connect_time_ms, conn))
                 });
             }
+        }
+        // Opened together to finish before Extended closes the first ones; see
+        // `CONNECT_LIMIT`.
+        const MAX_CONNECTING: usize = 16;
+        let mut opening = stream::iter(opening).buffer_unordered(MAX_CONNECTING);
+        let mut conns = Vec::with_capacity(self.markets.len() * 3);
+        while let Some(opened) = opening.next().await {
+            let (connect_time_ms, conn) = opened?;
+            if conn.kind == StreamKind::Trades {
+                self.markets[conn.market_idx].connect_time_ms = connect_time_ms;
+            }
+            conns.push(conn);
         }
 
         let stop_at = self.run_seconds.map(|d| Instant::now() + d);
@@ -551,33 +592,20 @@ impl App {
                 }
             }
             StreamKind::Trades => {
-                let mut msg: WsTradesEnvelope = serde_json::from_str(text)
+                let msg: WsTradesEnvelope = serde_json::from_str(text)
                     .with_context(|| format!("parse Extended trades message: {text}"))?;
                 let event_ts_ns = msg
                     .ts
                     .map(|ts| timestamp_ms_to_ns(VENUE_LABEL, ts))
                     .transpose()?;
                 let seq = msg.seq;
-                // Sort ascending by trade ID so newest-first initial backlogs never
-                // prematurely advance last_trade_id past live trades in the same batch.
-                msg.data.sort_by_key(|t| t.id);
-                for trade in msg.data {
-                    // Skip historical trades sent in the initial connect backlog (seq == 1).
+                let mut latest = None;
+                let mut trades = msg.data;
+                retain_fresh_trades(&mut trades, &mut market.last_trade_id);
+                for trade in trades {
                     if seq == 1 && trade.t_ms + 2_000 < market.connect_time_ms {
-                        market.last_trade_id = Some(
-                            market
-                                .last_trade_id
-                                .map_or(trade.id, |prev| prev.max(trade.id)),
-                        );
                         continue;
                     }
-                    if market
-                        .last_trade_id
-                        .is_some_and(|prev| trade.id <= prev)
-                    {
-                        continue;
-                    }
-                    market.last_trade_id = Some(trade.id);
                     let side = match trade.side.as_str() {
                         "BUY" => Side::Buy,
                         "SELL" => Side::Sell,
@@ -589,6 +617,12 @@ impl App {
                         continue;
                     }
                     let trade_ts_ns = timestamp_ms_to_ns(VENUE_LABEL, trade.t_ms)?;
+                    // Even non-book trades set the envelope time. They are absent
+                    // from NATS updates, so the parser cannot recover it from prints.
+                    let batch_start = latest.is_none();
+                    let newest = (trade.id, trade_ts_ns);
+                    let highest = latest.unwrap_or(newest).max(newest);
+                    latest = Some(highest);
                     record_event(
                         market,
                         kind,
@@ -602,6 +636,8 @@ impl App {
                             size,
                             trade_id: trade.id.to_string(),
                             extra: ExtendedTradeExtra {
+                                batch_start,
+                                batch_event_ts_ns: highest.1,
                                 trade_type: trade.trade_type,
                             },
                         },
@@ -641,6 +677,21 @@ impl App {
     }
 }
 
+/// Compare every ID with the high-water mark from *before* the message.
+/// Advancing it between entries would drop valid trades in a descending batch.
+fn retain_fresh_trades(trades: &mut Vec<WsTrade>, last: &mut Option<u64>) {
+    let previous = *last;
+    let mut seen = std::collections::HashSet::new();
+    let multiple = trades.len() > 1;
+    trades.retain(|trade| {
+        if previous.is_some_and(|id| trade.id <= id) || (multiple && !seen.insert(trade.id)) {
+            return false;
+        }
+        *last = Some(last.map_or(trade.id, |id| id.max(trade.id)));
+        true
+    });
+}
+
 fn record_event(
     market: &mut MarketRuntime,
     kind: StreamKind,
@@ -658,10 +709,17 @@ fn record_event(
         .max(market.last_flushed_received_ns.saturating_add(1));
     market.last_received_ns = received_ns;
 
-    let live_updates = payload.live_updates(ArchivedTradeSide::Aggressor);
+    if payload.starts_trade_batch() {
+        market.live.mark_raw_trade_batch(received_ns);
+    }
+    let live_event_ts_ns = match &payload {
+        LevelPayload::Trade { extra, .. } => extra.batch_event_ts_ns,
+        _ => timestamp_ns,
+    };
+    let live_updates = payload.live_batch_updates(timestamp_ns);
     let seq = market
         .live
-        .add(timestamp_ns, received_ns, source_sequence, live_updates);
+        .add(live_event_ts_ns, received_ns, source_sequence, live_updates);
     market.sequence_number = seq;
 
     let market_type = market.definition.kind.as_str().to_owned();
@@ -808,6 +866,136 @@ mod tests {
     use super::*;
     use crate::level_events::LevelChange;
 
+    #[test]
+    fn descending_batches_keep_unseen_ids_in_exchange_order() {
+        let trade = |id| WsTrade {
+            id,
+            side: "BUY".into(),
+            trade_type: "TRADE".into(),
+            t_ms: 1,
+            price: "10".into(),
+            qty: "1".into(),
+        };
+        let mut last = Some(8);
+        let mut trades = vec![trade(12), trade(9), trade(12), trade(8), trade(10)];
+        retain_fresh_trades(&mut trades, &mut last);
+        assert_eq!(trades.iter().map(|t| t.id).collect::<Vec<_>>(), [12, 9, 10]);
+        assert_eq!(last, Some(12));
+        retain_fresh_trades(&mut trades, &mut last);
+        assert!(trades.is_empty());
+    }
+
+    #[test]
+    fn raw_batches_keep_message_boundaries_and_filter_non_book_trades() {
+        use crate::test_env::{archived_rows, replay_recent, segment_files, with_recorder_env};
+        use serde_json::json;
+
+        let (nats_url, payloads) = crate::test_env::capturing_nats();
+        let env = [("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))];
+        with_recorder_env::<serde_json::Value>("extended_trade_batches", &[], &env, |root| {
+            let schema = Box::leak(Box::new(
+                Schema::parse_str(include_str!("../schemas/extended_market_event.avsc")).unwrap(),
+            ));
+            let config = Config {
+                ws_url: String::new(),
+                data_dir: root.join("extended"),
+                segment_duration: Some(Duration::from_secs(900)),
+                avro_codec: AvroCodecChoice::Null,
+                run_seconds: None,
+                markets: vec![MarketDefinition {
+                    schema_version: extended::DEFINITION_SCHEMA_VERSION,
+                    instrument: "EXTENDED.BTCUSDCP".into(),
+                    market_name: "BTC-USD".into(),
+                    kind: MarketKind::Perp,
+                    base: "BTC".into(),
+                    quote: "USDC".into(),
+                    asset_precision: 5,
+                    collateral_precision: 6,
+                    size_step: "0.00001".into(),
+                    price_tick: "0.1".into(),
+                    min_order_size: "0.0001".into(),
+                    max_limit_order_value: None,
+                    category: None,
+                }],
+            };
+            let mut app = App::from_config(config, schema).unwrap();
+            let now = now_timestamp_ns().unwrap();
+            let base_ms = now / 1_000_000 - 100;
+            let trade = |i: u64, kind: &str| {
+                json!({
+                    "i": i, "p": i.to_string(), "q": "1", "S": "BUY", "tT": kind, "T": base_ms + i as i64
+                })
+            };
+            for message in [
+                json!({"seq":1,"data":[trade(12,"TRADE"),trade(9,"TRADE"),trade(11,"TRADE")]}),
+                json!({"seq":2,"data":[trade(15,"LIQUIDATION"),trade(14,"TRADE"),trade(12,"TRADE"),trade(13,"TRADE")]}),
+            ] {
+                app.handle_text_message(0, StreamKind::Trades, &message.to_string(), now)
+                    .unwrap();
+            }
+            let live = &app.markets[0].live;
+            let wire =
+                crate::live_publish::encode_live_updates(live.pending_updates().unwrap()).unwrap();
+            let raw: Vec<serde_json::Value> = serde_json::from_str(&wire).unwrap();
+            let ids: Vec<_> = raw.iter().map(|row| row["trade_id"].as_str()).collect();
+            assert_eq!(
+                ids,
+                [
+                    None,
+                    Some("12"),
+                    Some("9"),
+                    Some("11"),
+                    None,
+                    Some("14"),
+                    Some("13")
+                ]
+            );
+            app.flush_live().unwrap();
+
+            // A final message containing only filtered rows also sets the time.
+            for message in [
+                json!({"seq":3,"data":[trade(16,"TRADE")]}),
+                json!({"seq":4,"data":[trade(18,"LIQUIDATION"),trade(17,"LIQUIDATION")]}),
+            ] {
+                app.handle_text_message(0, StreamKind::Trades, &message.to_string(), now + 1)
+                    .unwrap();
+            }
+            app.flush_live().unwrap();
+            app.close_writers().unwrap();
+            let published = crate::test_env::captured_envelopes(&payloads, "EXTENDED.BTCUSDCP", 2);
+            for (envelope, id) in published.iter().zip([15, 18]) {
+                let expected = Some(((base_ms + id) * 1_000_000) as u64);
+                assert_eq!(envelope.meta.event_ts_ns, expected);
+                assert_eq!(envelope.meta.normalized_ts_ns, expected);
+            }
+
+            let files = segment_files(&root.join("extended/perp/events/BTCUSDCP"));
+            let raw = archived_rows(&files[0]);
+            let ids: Vec<_> = raw
+                .iter()
+                .map(|row| row["payload"]["tradeId"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, ["12", "9", "11", "15", "14", "13", "16", "18", "17"]);
+            let packets = replay_recent(root, "EXTENDED.BTCUSDCP").unwrap();
+            assert_eq!(packets.len(), 2);
+            for (i, expected) in [vec![9.0, 11.0, 12.0, 13.0, 14.0], vec![16.0]]
+                .iter()
+                .enumerate()
+            {
+                for updates in [
+                    published[i].packet.as_ref().unwrap().updates(),
+                    packets[i].updates(),
+                ] {
+                    let prices: Vec<_> = updates
+                        .iter()
+                        .map(|u| u.as_trade_update().unwrap().price)
+                        .collect();
+                    assert_eq!(&prices, expected);
+                }
+            }
+        });
+    }
+
     fn lvl(price: f64, size: f64) -> Level {
         Level { price, size }
     }
@@ -929,6 +1117,124 @@ mod tests {
             m.apply_bbo_snapshot(1, 1120, Some(lvl(100.0, 2.0)), Some(lvl(101.0, 1.0))),
             MergeOutcome::None
         );
+    }
+
+    fn test_app(root: &std::path::Path, ws_url: String) -> App {
+        let market = |base: &str| {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": extended::DEFINITION_SCHEMA_VERSION,
+                "instrument": format!("EXTENDED.{base}USDCP"),
+                "market_name": format!("{base}-USD"), "kind": "perp", "base": base,
+                "quote": "USDC", "asset_precision": 5, "collateral_precision": 6,
+                "size_step": "0.00001", "price_tick": "1", "min_order_size": "0.0001"
+            }))
+            .unwrap()
+        };
+        let config = Config {
+            ws_url,
+            data_dir: root.join("extended"),
+            segment_duration: crate::test_env::ONE_SEGMENT,
+            avro_codec: AvroCodecChoice::Null,
+            run_seconds: Some(Duration::ZERO),
+            markets: vec![market("BTC"), market("ETH")],
+        };
+        let schema = Schema::parse_str(include_str!("../schemas/extended_market_event.avsc"));
+        App::from_config(config, Box::leak(Box::new(schema.unwrap()))).unwrap()
+    }
+
+    /// Run a two-market recorder against `ws_url` until its six streams are open.
+    fn open_six_streams(runtime: &tokio::runtime::Runtime, ws_url: String, test_name: &str) {
+        crate::test_env::with_recorder_env::<serde_json::Value>(
+            test_name,
+            &[],
+            &[],
+            |root| {
+                let app = test_app(root, ws_url);
+                crate::test_env::run_until_done(runtime, || app.run()).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn live_trades_keep_their_venue_time() {
+        let (nats_url, payloads) = crate::test_env::capturing_nats();
+        crate::test_env::with_recorder_env::<serde_json::Value>(
+            "extended_live_trade_time",
+            &[],
+            &[("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))],
+            |root| {
+                let mut app = test_app(root, String::new());
+                let received_ns = now_timestamp_ns().unwrap();
+                let first_ms = received_ns / 1_000_000 - 50;
+                let trades = |seq: u64, rows: &[(u64, i64)]| {
+                    let rows: Vec<_> = rows
+                        .iter()
+                        .map(|(id, ms)| {
+                            serde_json::json!({"i": id, "S": "BUY", "tT": "TRADE",
+                                "T": first_ms + ms, "p": "50001", "q": "0.25"})
+                        })
+                        .collect();
+                    serde_json::json!({"ts": first_ms + 2, "seq": seq, "data": rows}).to_string()
+                };
+                let mut handle = |text: String, received_ns| {
+                    app.handle_text_message(0, StreamKind::Trades, &text, received_ns)
+                        .unwrap()
+                };
+                handle(trades(2, &[(1, 0), (2, 1)]), received_ns);
+                handle(trades(3, &[(3, 1)]), received_ns + 1_000_000);
+                app.flush_live().unwrap();
+                app.close_writers().unwrap();
+                crate::test_env::assert_live_matches_archive(&payloads, root, "EXTENDED.BTCUSDCP");
+            },
+        );
+    }
+
+    #[test]
+    fn a_slow_handshake_does_not_hold_up_the_other_streams() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ws_url = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                // Answers no handshake before all six streams have asked.
+                let mut asking = Vec::new();
+                while asking.len() < 6 {
+                    asking.push(listener.accept().await.unwrap().0);
+                }
+                let mut open = Vec::new();
+                for stream in asking {
+                    open.push(tokio_tungstenite::accept_async(stream).await.unwrap());
+                }
+                std::future::pending::<()>().await;
+            });
+            url
+        });
+        open_six_streams(&runtime, ws_url, "extended_streams_open_together");
+    }
+
+    #[test]
+    fn a_stalled_handshake_is_tried_again() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (ws_url, accepted) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = accepted.clone();
+            tokio::spawn(async move {
+                // Never answers the first connection, and answers every other.
+                let _stalled = listener.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut open = Vec::new();
+                loop {
+                    let stream = listener.accept().await.unwrap().0;
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    open.push(tokio_tungstenite::accept_async(stream).await.unwrap());
+                }
+            });
+            (url, accepted)
+        });
+        open_six_streams(&runtime, ws_url, "extended_stalled_handshake");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 7);
     }
 
     #[test]

@@ -42,7 +42,8 @@ static SNAPSHOT_SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
     Schema::parse_str(
         r#"{"type":"record","name":"Snap","fields":[
             {"name":"block","type":"long"},
-            {"name":"events","type":"long"}
+            {"name":"events","type":"long"},
+            {"name":"receivedTimestampNs","type":["null","long"],"default":null}
         ]}"#,
     )
     .unwrap()
@@ -427,6 +428,50 @@ fn engine_settings(root: &Path) -> EngineSettings<'_> {
         spool: None,
         follow: true,
         write_in_background: false,
+    }
+}
+
+struct StreamRun<'a> {
+    engine: Engine<FilteredVenue>,
+    settings: EngineSettings<'a>,
+    fallback: &'a CountingLogSource,
+    finalized: RecordingSink,
+    proposed: RecordingSink,
+}
+
+impl<'a> StreamRun<'a> {
+    async fn start(root: &'a Path, fallback: &'a CountingLogSource) -> Self {
+        let settings = engine_settings(root);
+        let mut engine = Engine::open(FilteredVenue::new(), fallback, &settings, START)
+            .await
+            .unwrap();
+        let mut finalized = RecordingSink::default();
+        engine
+            .record_to(fallback, &settings, &mut finalized, START)
+            .await
+            .unwrap();
+        // Count only RPC calls made after startup catch-up.
+        fallback.reset_counts();
+        Self {
+            engine,
+            settings,
+            fallback,
+            finalized,
+            proposed: RecordingSink::default(),
+        }
+    }
+
+    async fn follow_until_error(&mut self, stream: &mut impl ChainEventReceiver) -> anyhow::Error {
+        follow_event_stream(
+            &mut self.engine,
+            self.fallback,
+            &self.settings,
+            stream,
+            &mut self.finalized,
+            self.proposed.clone(),
+        )
+        .await
+        .unwrap_err()
     }
 }
 
@@ -971,7 +1016,6 @@ async fn stream_fails_fast_on_eof_truncated_frame_malformed_json_and_oversized_f
 #[tokio::test]
 async fn tcp_end_to_end_push_stream_skips_rpc_handles_abandoned_reorg_and_fills_gaps() {
     let dir = TempDir::new("tcp_e2e");
-    let settings = engine_settings(dir.path());
 
     // Fallback chain holds block 103 (which the push stream intentionally skips).
     let mut fallback = CountingLogSource::default();
@@ -988,16 +1032,7 @@ async fn tcp_end_to_end_push_stream_skips_rpc_handles_abandoned_reorg_and_fills_
         )],
     );
 
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    // Silent startup catch-up through block 100.
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+    let mut run = StreamRun::start(dir.path(), &fallback).await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1105,17 +1140,7 @@ async fn tcp_end_to_end_push_stream_skips_rpc_handles_abandoned_reorg_and_fills_
     });
 
     let mut stream = ChainEventStream::connect(&endpoint).await.unwrap();
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
+    let err = run.follow_until_error(&mut stream).await;
     server.await.unwrap();
 
     // Stream EOF fails fast with a descriptive error.
@@ -1155,7 +1180,7 @@ async fn tcp_end_to_end_push_stream_skips_rpc_handles_abandoned_reorg_and_fills_
     // - minute boundary snapshots at T0_S + 60s (before block 104 applies): A count=3, B count=1
     // - block 104: A log 8 (count 4)
     assert_eq!(
-        finalized_sink.take(),
+        run.finalized.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -1176,7 +1201,7 @@ async fn tcp_end_to_end_push_stream_skips_rpc_handles_abandoned_reorg_and_fills_
     // - winning block 102 published on new session (not duplicated on finalize)
     // - gap block 103 + block 104 forwarded from finalized (with minute snapshot due at block 104)
     assert_eq!(
-        proposed_sink.take(),
+        run.proposed.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -1257,17 +1282,8 @@ async fn tcp_end_to_end_push_stream_skips_rpc_handles_abandoned_reorg_and_fills_
 #[tokio::test]
 async fn competing_finalized_block_without_abandoned_frame_resyncs_proposed_channel() {
     let dir = TempDir::new("competing_finalized");
-    let settings = engine_settings(dir.path());
     let fallback = CountingLogSource::default();
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+    let mut run = StreamRun::start(dir.path(), &fallback).await;
 
     let wire = [
         json!({
@@ -1294,23 +1310,13 @@ async fn competing_finalized_block_without_abandoned_frame_resyncs_proposed_chan
     .collect::<String>();
 
     let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://reorg");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
+    let err = run.follow_until_error(&mut stream).await;
     assert!(format!("{err:#}").contains("EOF"), "{err:#}");
     assert!(fallback.logs_calls.borrow().is_empty());
     assert!(fallback.block_calls.borrow().is_empty());
 
     assert_eq!(
-        finalized_sink.take(),
+        run.finalized.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -1318,7 +1324,7 @@ async fn competing_finalized_block_without_abandoned_frame_resyncs_proposed_chan
         ]
     );
     assert_eq!(
-        proposed_sink.take(),
+        run.proposed.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -1335,17 +1341,8 @@ async fn competing_finalized_block_without_abandoned_frame_resyncs_proposed_chan
 async fn unix_socket_end_to_end_push_stream_drives_engine_and_speculator() {
     let dir = TempDir::new("unix_e2e");
     let sock_path = dir.path().join("events.sock");
-    let settings = engine_settings(dir.path());
     let fallback = CountingLogSource::default();
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+    let mut run = StreamRun::start(dir.path(), &fallback).await;
 
     let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
     let endpoint = EventStreamEndpoint::parse(&format!("unix://{}", sock_path.display())).unwrap();
@@ -1381,17 +1378,7 @@ async fn unix_socket_end_to_end_push_stream_drives_engine_and_speculator() {
     });
 
     let mut stream = ChainEventStream::connect(&endpoint).await.unwrap();
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
+    let err = run.follow_until_error(&mut stream).await;
     server.await.unwrap();
 
     assert!(format!("{err:#}").contains("EOF"), "{err:#}");
@@ -1399,7 +1386,7 @@ async fn unix_socket_end_to_end_push_stream_drives_engine_and_speculator() {
     assert!(fallback.proposed_calls.borrow().is_empty());
     assert!(fallback.block_calls.borrow().is_empty());
     assert_eq!(
-        finalized_sink.take(),
+        run.finalized.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -1407,7 +1394,7 @@ async fn unix_socket_end_to_end_push_stream_drives_engine_and_speculator() {
         ]
     );
     assert_eq!(
-        proposed_sink.take(),
+        run.proposed.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -1419,17 +1406,8 @@ async fn unix_socket_end_to_end_push_stream_drives_engine_and_speculator() {
 #[tokio::test]
 async fn out_of_order_proposals_apply_in_order_and_finalized_hash_mismatch_fails_fast() {
     let dir = TempDir::new("ooo_and_dup");
-    let settings = engine_settings(dir.path());
     let fallback = CountingLogSource::default();
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+    let mut run = StreamRun::start(dir.path(), &fallback).await;
 
     let wire = [
         // 102 arrives BEFORE its parent 101.
@@ -1486,24 +1464,14 @@ async fn out_of_order_proposals_apply_in_order_and_finalized_hash_mismatch_fails
     .collect::<String>();
 
     let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://ooo");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
+    let err = run.follow_until_error(&mut stream).await;
     assert!(
         format!("{err:#}").contains("hash mismatch"),
         "expected finalized hash mismatch error, got: {err:#}"
     );
     assert!(fallback.logs_calls.borrow().is_empty());
     assert_eq!(
-        proposed_sink.take(),
+        run.proposed.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -1512,7 +1480,7 @@ async fn out_of_order_proposals_apply_in_order_and_finalized_hash_mismatch_fails
         ]
     );
     assert_eq!(
-        finalized_sink.take(),
+        run.finalized.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -1625,17 +1593,8 @@ async fn finalized_contiguous_invalid_header_rejected_without_recording() {
         (100, block_ts_ns(99), "timestamp regressed"),
     ] {
         let dir = TempDir::new("contiguous_parent_mismatch");
-        let settings = engine_settings(dir.path());
         let fallback = CountingLogSource::default();
-        let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-            .await
-            .unwrap();
-        let mut finalized_sink = RecordingSink::default();
-        engine
-            .record_to(&fallback, &settings, &mut finalized_sink, START)
-            .await
-            .unwrap();
-        fallback.reset_counts();
+        let mut run = StreamRun::start(dir.path(), &fallback).await;
 
         let wire = format!(
             "{}\n",
@@ -1651,34 +1610,24 @@ async fn finalized_contiguous_invalid_header_rejected_without_recording() {
         );
 
         let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://bad-parent");
-        let proposed_sink = RecordingSink::default();
-        let err = follow_event_stream(
-            &mut engine,
-            &fallback,
-            &settings,
-            &mut stream,
-            &mut finalized_sink,
-            proposed_sink.clone(),
-        )
-        .await
-        .unwrap_err();
+        let err = run.follow_until_error(&mut stream).await;
 
         assert!(
             format!("{err:#}").contains(expected),
             "expected {expected} error, got: {err:#}"
         );
-        assert_eq!(engine.last_block().number, 100);
-        assert_eq!(engine.last_block().hash, canonical_hash(100));
-        assert_eq!(engine.next_block(), 101);
+        assert_eq!(run.engine.last_block().number, 100);
+        assert_eq!(run.engine.last_block().hash, canonical_hash(100));
+        assert_eq!(run.engine.next_block(), 101);
         assert!(fallback.logs_calls.borrow().is_empty());
         assert!(fallback.block_calls.borrow().is_empty());
         assert!(fallback.prefetch_calls.borrow().is_empty());
         assert_eq!(
-            finalized_sink.take(),
+            run.finalized.take(),
             vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
         );
         assert_eq!(
-            proposed_sink.take(),
+            run.proposed.take(),
             vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
         );
     }
@@ -1687,7 +1636,6 @@ async fn finalized_contiguous_invalid_header_rejected_without_recording() {
 #[tokio::test]
 async fn finalized_gap_rejects_bad_parent_hash_before_recovering_missing_heights() {
     let dir = TempDir::new("gap_parent_mismatch");
-    let settings = engine_settings(dir.path());
     let mut fallback = CountingLogSource::default();
     fallback.block_logs.insert(
         101,
@@ -1702,15 +1650,7 @@ async fn finalized_gap_rejects_bad_parent_hash_before_recovering_missing_heights
         )],
     );
 
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+    let mut run = StreamRun::start(dir.path(), &fallback).await;
 
     let wire = format!(
         "{}\n",
@@ -1726,17 +1666,7 @@ async fn finalized_gap_rejects_bad_parent_hash_before_recovering_missing_heights
     );
 
     let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://gap-bad-parent");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
+    let err = run.follow_until_error(&mut stream).await;
 
     assert!(
         format!("{err:#}").contains("parent_hash mismatch"),
@@ -1744,21 +1674,21 @@ async fn finalized_gap_rejects_bad_parent_hash_before_recovering_missing_heights
     );
     // Pre-validating parent_hash against block 101 fails fast BEFORE recording gap block 101
     // or publishing any live updates.
-    assert_eq!(engine.last_block().number, START);
-    assert_eq!(engine.last_block().hash, canonical_hash(START));
-    assert_eq!(engine.next_block(), 101);
+    assert_eq!(run.engine.last_block().number, START);
+    assert_eq!(run.engine.last_block().hash, canonical_hash(START));
+    assert_eq!(run.engine.next_block(), 101);
     assert_eq!(*fallback.block_calls.borrow(), vec![101]);
     assert!(fallback.logs_calls.borrow().is_empty());
     assert!(fallback.prefetch_calls.borrow().is_empty());
     assert_eq!(
-        finalized_sink.take(),
+        run.finalized.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
         ]
     );
     assert_eq!(
-        proposed_sink.take(),
+        run.proposed.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -1830,43 +1760,24 @@ async fn duplicate_tx_and_log_index_rejected_in_proposed_and_finalized_frames() 
 
     // Stream-level check: duplicate trade log fails fast and never applies or double-applies.
     let dir = TempDir::new("dup_log_stream");
-    let settings = engine_settings(dir.path());
     let fallback = CountingLogSource::default();
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+    let mut run = StreamRun::start(dir.path(), &fallback).await;
 
     let wire = format!("{dup_finalized}\n");
     let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://dup-log");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
+    let err = run.follow_until_error(&mut stream).await;
 
     assert!(
         format!("{err:#}").contains("duplicate (transactionIndex, logIndex)"),
         "expected duplicate log error, got: {err:#}"
     );
-    assert_eq!(engine.last_block().number, 100);
+    assert_eq!(run.engine.last_block().number, 100);
     assert_eq!(
-        finalized_sink.take(),
+        run.finalized.take(),
         vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
     );
     assert_eq!(
-        proposed_sink.take(),
+        run.proposed.take(),
         vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
     );
 }
@@ -1874,7 +1785,6 @@ async fn duplicate_tx_and_log_index_rejected_in_proposed_and_finalized_frames() 
 #[tokio::test]
 async fn incomplete_finalized_block_falls_back_to_rpc_logs_while_complete_uses_zero_rpc() {
     let dir = TempDir::new("incomplete_finalized");
-    let settings = engine_settings(dir.path());
     let mut fallback = CountingLogSource::default();
     // Block 101: stream marks logs_complete=false with logs=[]; RPC holds real trade.
     fallback.block_logs.insert(
@@ -1940,15 +1850,7 @@ async fn incomplete_finalized_block_falls_back_to_rpc_logs_while_complete_uses_z
         ],
     );
 
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+    let mut run = StreamRun::start(dir.path(), &fallback).await;
 
     let wire = [
         json!({
@@ -1996,17 +1898,7 @@ async fn incomplete_finalized_block_falls_back_to_rpc_logs_while_complete_uses_z
     .collect::<String>();
 
     let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://incomplete-finalized");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
+    let err = run.follow_until_error(&mut stream).await;
     assert!(format!("{err:#}").contains("EOF"), "{err:#}");
 
     // Fallback logs() and canonical header verification ran ONLY for
@@ -2017,7 +1909,7 @@ async fn incomplete_finalized_block_falls_back_to_rpc_logs_while_complete_uses_z
     assert!(fallback.prefetch_calls.borrow().is_empty());
 
     assert_eq!(
-        finalized_sink.take(),
+        run.finalized.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -2030,7 +1922,7 @@ async fn incomplete_finalized_block_falls_back_to_rpc_logs_while_complete_uses_z
         ]
     );
     assert_eq!(
-        proposed_sink.take(),
+        run.proposed.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -2047,17 +1939,8 @@ async fn incomplete_finalized_block_falls_back_to_rpc_logs_while_complete_uses_z
 #[tokio::test]
 async fn incomplete_proposed_block_skips_speculative_application() {
     let dir = TempDir::new("incomplete_proposed");
-    let settings = engine_settings(dir.path());
     let fallback = CountingLogSource::default();
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+    let mut run = StreamRun::start(dir.path(), &fallback).await;
 
     // Case 1: only an incomplete ProposedBlock arrives before EOF -> zero speculative trades.
     let partial_only = format!(
@@ -2074,20 +1957,10 @@ async fn incomplete_proposed_block_skips_speculative_application() {
         })
     );
     let mut stream = ChainEventStream::from_reader(partial_only.as_bytes(), "test://partial-only");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
+    let err = run.follow_until_error(&mut stream).await;
     assert!(format!("{err:#}").contains("EOF"), "{err:#}");
     assert_eq!(
-        proposed_sink.take(),
+        run.proposed.take(),
         vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
     );
 
@@ -2095,16 +1968,7 @@ async fn incomplete_proposed_block_skips_speculative_application() {
     // Partial 101 is skipped (no speculative publish and no resync on finalization);
     // once 101 finalizes, 101 forwards cleanly and queued complete proposal 102 drains next.
     let dir2 = TempDir::new("incomplete_proposed_then_finalize");
-    let settings2 = engine_settings(dir2.path());
-    let mut engine2 = Engine::open(FilteredVenue::new(), &fallback, &settings2, START)
-        .await
-        .unwrap();
-    let mut finalized_sink2 = RecordingSink::default();
-    engine2
-        .record_to(&fallback, &settings2, &mut finalized_sink2, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+    let mut run2 = StreamRun::start(dir2.path(), &fallback).await;
 
     let wire = [
         json!({
@@ -2145,21 +2009,11 @@ async fn incomplete_proposed_block_skips_speculative_application() {
     .collect::<String>();
 
     let mut stream2 = ChainEventStream::from_reader(wire.as_bytes(), "test://partial-then-fin");
-    let proposed_sink2 = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine2,
-        &fallback,
-        &settings2,
-        &mut stream2,
-        &mut finalized_sink2,
-        proposed_sink2.clone(),
-    )
-    .await
-    .unwrap_err();
+    let err = run2.follow_until_error(&mut stream2).await;
     assert!(format!("{err:#}").contains("EOF"), "{err:#}");
     assert!(fallback.logs_calls.borrow().is_empty());
     assert_eq!(
-        finalized_sink2.take(),
+        run2.finalized.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -2168,7 +2022,7 @@ async fn incomplete_proposed_block_skips_speculative_application() {
         ]
     );
     assert_eq!(
-        proposed_sink2.take(),
+        run2.proposed.take(),
         vec![
             "snapshot MARKET_A count=0",
             "snapshot MARKET_B count=0",
@@ -2179,35 +2033,16 @@ async fn incomplete_proposed_block_skips_speculative_application() {
     );
 }
 
-#[tokio::test]
-async fn incomplete_finalized_block_rejects_mismatched_rpc_log_hash() {
-    let dir = TempDir::new("incomplete_mismatched_log_hash");
-    let settings = engine_settings(dir.path());
-    let mut fallback = CountingLogSource::default();
-    // Fallback block(101) returns canonical_hash(101), but eth_getLogs returns
-    // a log tagged with a different fork hash.
-    fallback.block_logs.insert(
-        101,
-        vec![make_rpc_log(
-            101,
-            Some(&canonical_hash(999)),
-            MARKET_A_ADDR,
-            &[TRADE_TOPIC],
-            0,
-            5,
-            None,
-        )],
-    );
-
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+/// Feed block 101 without its logs. The stream ends after this frame, so
+/// a verified empty block reaches EOF while invalid evidence fails earlier.
+async fn assert_incomplete_block(
+    case: &str,
+    fallback: &CountingLogSource,
+    expected_error: &str,
+    last_block: u64,
+) {
+    let dir = TempDir::new(case);
+    let mut run = StreamRun::start(dir.path(), fallback).await;
 
     let wire = format!(
         "{}\n",
@@ -2222,247 +2057,87 @@ async fn incomplete_finalized_block_rejects_mismatched_rpc_log_hash() {
             "logs_complete": false,
         })
     );
-    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://mismatch-log-hash");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
+    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), case);
+    let err = run.follow_until_error(&mut stream).await;
 
     assert!(
-        format!("{err:#}").contains("does not match expected finalized hash"),
-        "expected log blockHash mismatch error, got: {err:#}"
+        format!("{err:#}").contains(expected_error),
+        "{case}: expected {expected_error}, got {err:#}"
     );
-    assert_eq!(engine.last_block().number, 100);
-    assert_eq!(engine.next_block(), 101);
+    assert_eq!(run.engine.last_block().number, last_block);
+    assert_eq!(run.engine.last_block().hash, canonical_hash(last_block));
+    assert_eq!(run.engine.next_block(), last_block + 1);
     assert_eq!(*fallback.block_calls.borrow(), vec![101]);
+    assert_eq!(
+        run.finalized.take(),
+        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+    );
+    assert_eq!(
+        run.proposed.take(),
+        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
+    );
+}
+
+async fn assert_invalid_rpc_log_hash(case: &str, log_hash: Option<&str>, expected: &str) {
+    let mut fallback = CountingLogSource::default();
+    fallback.block_logs.insert(
+        101,
+        vec![make_rpc_log(
+            101,
+            log_hash,
+            MARKET_A_ADDR,
+            &[TRADE_TOPIC],
+            0,
+            5,
+            None,
+        )],
+    );
+
+    assert_incomplete_block(case, &fallback, expected, START).await;
     assert_eq!(*fallback.logs_calls.borrow(), vec![(101, 101)]);
-    assert_eq!(
-        finalized_sink.take(),
-        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
-    );
-    assert_eq!(
-        proposed_sink.take(),
-        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
-    );
+}
+
+#[tokio::test]
+async fn incomplete_finalized_block_rejects_mismatched_rpc_log_hash() {
+    assert_invalid_rpc_log_hash(
+        "incomplete_mismatched_log_hash",
+        Some(&canonical_hash(999)),
+        "does not match expected finalized hash",
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn incomplete_finalized_block_rejects_missing_rpc_log_hash() {
-    let dir = TempDir::new("incomplete_missing_log_hash");
-    let settings = engine_settings(dir.path());
-    let mut fallback = CountingLogSource::default();
-    fallback.block_logs.insert(
-        101,
-        vec![make_rpc_log(
-            101,
-            None,
-            MARKET_A_ADDR,
-            &[TRADE_TOPIC],
-            0,
-            5,
-            None,
-        )],
-    );
-
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
-
-    let wire = format!(
-        "{}\n",
-        json!({
-            "schema_version": 1,
-            "type": "FinalizedBlock",
-            "block_number": 101,
-            "block_hash": canonical_hash(101),
-            "parent_hash": canonical_hash(100),
-            "timestamp_ns": block_ts_ns(101),
-            "logs": [],
-            "logs_complete": false,
-        })
-    );
-    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://missing-log-hash");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
-
-    assert!(
-        format!("{err:#}").contains("missing blockHash"),
-        "expected missing blockHash error, got: {err:#}"
-    );
-    assert_eq!(engine.last_block().number, 100);
-    assert_eq!(engine.next_block(), 101);
-    assert_eq!(*fallback.block_calls.borrow(), vec![101]);
-    assert_eq!(*fallback.logs_calls.borrow(), vec![(101, 101)]);
+    assert_invalid_rpc_log_hash("incomplete_missing_log_hash", None, "missing blockHash").await;
 }
 
 #[tokio::test]
 async fn incomplete_finalized_block_rejects_mismatched_or_lagging_rpc_header() {
-    let wire = format!(
-        "{}\n",
-        json!({
-            "schema_version": 1,
-            "type": "FinalizedBlock",
-            "block_number": 101,
-            "block_hash": canonical_hash(101),
-            "parent_hash": canonical_hash(100),
-            "timestamp_ns": block_ts_ns(101),
-            "logs": [],
-            "logs_complete": false,
-        })
-    );
-
-    // Case 1: fallback RPC serves a different block hash for 101 while eth_getLogs
-    // would return []. Must fail fast before calling logs() and never record empty 101.
-    let dir1 = TempDir::new("incomplete_mismatched_header");
-    let settings1 = engine_settings(dir1.path());
     let mut mismatched = CountingLogSource::default();
     mismatched
         .block_hash_overrides
         .insert(101, canonical_hash(999));
-    let mut engine1 = Engine::open(FilteredVenue::new(), &mismatched, &settings1, START)
-        .await
-        .unwrap();
-    let mut finalized_sink1 = RecordingSink::default();
-    engine1
-        .record_to(&mismatched, &settings1, &mut finalized_sink1, START)
-        .await
-        .unwrap();
-    mismatched.reset_counts();
+    assert_incomplete_block("mismatched_header", &mismatched, "hash mismatch", START).await;
+    assert!(mismatched.logs_calls.borrow().is_empty());
 
-    let mut stream1 = ChainEventStream::from_reader(wire.as_bytes(), "test://mismatched-header");
-    let err1 = follow_event_stream(
-        &mut engine1,
-        &mismatched,
-        &settings1,
-        &mut stream1,
-        &mut finalized_sink1,
-        RecordingSink::default(),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        format!("{err1:#}").contains("hash mismatch"),
-        "expected RPC header hash mismatch, got: {err1:#}"
-    );
-    assert_eq!(engine1.last_block().number, 100);
-    assert_eq!(*mismatched.block_calls.borrow(), vec![101]);
-    assert!(
-        mismatched.logs_calls.borrow().is_empty(),
-        "fallback logs() must not be called when canonical header check fails"
-    );
-
-    // Case 2: fallback RPC lags behind block 101 and returns an error from block(101).
-    let dir2 = TempDir::new("incomplete_lagging_header");
-    let settings2 = engine_settings(dir2.path());
     let mut lagging = CountingLogSource::default();
     lagging.failing_blocks.insert(101);
-    let mut engine2 = Engine::open(FilteredVenue::new(), &lagging, &settings2, START)
-        .await
-        .unwrap();
-    let mut finalized_sink2 = RecordingSink::default();
-    engine2
-        .record_to(&lagging, &settings2, &mut finalized_sink2, START)
-        .await
-        .unwrap();
-    lagging.reset_counts();
-
-    let mut stream2 = ChainEventStream::from_reader(wire.as_bytes(), "test://lagging-header");
-    let err2 = follow_event_stream(
-        &mut engine2,
+    assert_incomplete_block(
+        "lagging_header",
         &lagging,
-        &settings2,
-        &mut stream2,
-        &mut finalized_sink2,
-        RecordingSink::default(),
+        "Block requested not found",
+        START,
     )
-    .await
-    .unwrap_err();
-    assert!(
-        format!("{err2:#}").contains("Block requested not found"),
-        "expected lagging RPC header error, got: {err2:#}"
-    );
-    assert_eq!(engine2.last_block().number, 100);
-    assert_eq!(*lagging.block_calls.borrow(), vec![101]);
-    assert!(
-        lagging.logs_calls.borrow().is_empty(),
-        "fallback logs() must not be called when RPC lags behind header"
-    );
+    .await;
+    assert!(lagging.logs_calls.borrow().is_empty());
 }
 
 #[tokio::test]
 async fn incomplete_finalized_block_accepts_verified_empty_rpc_result() {
-    let dir = TempDir::new("incomplete_verified_empty");
-    let settings = engine_settings(dir.path());
     let fallback = CountingLogSource::default();
-
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
-
-    let wire = format!(
-        "{}\n",
-        json!({
-            "schema_version": 1,
-            "type": "FinalizedBlock",
-            "block_number": 101,
-            "block_hash": canonical_hash(101),
-            "parent_hash": canonical_hash(100),
-            "timestamp_ns": block_ts_ns(101),
-            "logs": [],
-            "logs_complete": false,
-        })
-    );
-    let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://verified-empty");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
-
-    assert!(format!("{err:#}").contains("EOF"), "{err:#}");
-    assert_eq!(engine.last_block().number, 101);
-    assert_eq!(engine.last_block().hash, canonical_hash(101));
-    assert_eq!(engine.next_block(), 102);
-    assert_eq!(*fallback.block_calls.borrow(), vec![101]);
+    assert_incomplete_block("verified_empty", &fallback, "EOF", 101).await;
     assert_eq!(*fallback.logs_calls.borrow(), vec![(101, 101)]);
-    assert_eq!(
-        finalized_sink.take(),
-        vec!["snapshot MARKET_A count=0", "snapshot MARKET_B count=0"]
-    );
 }
 
 #[tokio::test]
@@ -2623,17 +2298,8 @@ async fn event_stream_read_timeout_fails_fast_on_silent_stream() {
 #[tokio::test]
 async fn proposed_log_cache_full_of_future_proposals_still_applies_base_plus_one() {
     let dir = TempDir::new("proposed_cache_eviction");
-    let settings = engine_settings(dir.path());
     let fallback = CountingLogSource::default();
-    let mut engine = Engine::open(FilteredVenue::new(), &fallback, &settings, START)
-        .await
-        .unwrap();
-    let mut finalized_sink = RecordingSink::default();
-    engine
-        .record_to(&fallback, &settings, &mut finalized_sink, START)
-        .await
-        .unwrap();
-    fallback.reset_counts();
+    let mut run = StreamRun::start(dir.path(), &fallback).await;
 
     let mut wire = String::new();
     // Fill proposed_logs to capacity with future proposals at heights > START + 1.
@@ -2667,20 +2333,10 @@ async fn proposed_log_cache_full_of_future_proposals_still_applies_base_plus_one
     ));
 
     let mut stream = ChainEventStream::from_reader(wire.as_bytes(), "test://cache-eviction");
-    let proposed_sink = RecordingSink::default();
-    let err = follow_event_stream(
-        &mut engine,
-        &fallback,
-        &settings,
-        &mut stream,
-        &mut finalized_sink,
-        proposed_sink.clone(),
-    )
-    .await
-    .unwrap_err();
+    let err = run.follow_until_error(&mut stream).await;
     assert!(format!("{err:#}").contains("EOF"), "{err:#}");
 
-    let events = proposed_sink.take();
+    let events = run.proposed.take();
     assert!(
         events.iter().any(|e| e == "trade MARKET_A log=1 count=1"),
         "expected START+1 proposal to be applied rather than evicted, got: {events:?}"

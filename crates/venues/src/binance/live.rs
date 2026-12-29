@@ -459,7 +459,7 @@ impl Session {
                     match read_frame(socket, frame, VENUE).await {
                         Ok(Some(text)) => {
                             self.last_user_stream_frame = Instant::now();
-                            if let Some(end) = self.handle_user_stream_text(&text) {
+                            if let Some(end) = self.handle_user_stream_text(&text).await {
                                 return end;
                             }
                         }
@@ -869,19 +869,7 @@ impl Session {
                 }
                 Err(error) => return Some(fatal(error)),
             }
-            // Re-send any early cancel that was deferred waiting for placement ack.
-            let deferred = self.orders.drain_deferred_cancels(self.rest.adjusted_now_ms());
-            for req in deferred {
-                if let Some(gate) = &self.gate {
-                    gate.cancel_sent();
-                }
-                if let Err(error) = send_text(&mut self.ws_api, req.payload).await {
-                    return Some(disconnected(format!(
-                        "Binance deferred cancel send failed: {error}"
-                    )));
-                }
-            }
-            return None;
+            return self.send_deferred_cancels().await;
         }
         // Spot user data events arrive on the same WS API socket.
         if self.category == Category::Spot {
@@ -902,6 +890,7 @@ impl Session {
                 Ok(events) => {
                     if !events.is_empty() {
                         self.output.emit_all(events);
+                        return self.send_deferred_cancels().await;
                     }
                 }
                 Err(error) => return Some(fatal(error)),
@@ -910,7 +899,7 @@ impl Session {
         None
     }
 
-    fn handle_user_stream_text(&mut self, text: &str) -> Option<SessionEnd> {
+    async fn handle_user_stream_text(&mut self, text: &str) -> Option<SessionEnd> {
         let msg: Value = match serde_json::from_str(text) {
             Ok(v) => v,
             Err(error) => {
@@ -933,11 +922,28 @@ impl Session {
             Ok(events) => {
                 if !events.is_empty() {
                     self.output.emit_all(events);
+                    return self.send_deferred_cancels().await;
                 }
                 None
             }
             Err(error) => Some(fatal(error)),
         }
+    }
+
+    // Either the placement reply or a user data event can confirm an order first.
+    async fn send_deferred_cancels(&mut self) -> Option<SessionEnd> {
+        let deferred = self.orders.drain_deferred_cancels(self.rest.adjusted_now_ms());
+        for req in deferred {
+            if let Some(gate) = &self.gate {
+                gate.cancel_sent();
+            }
+            if let Err(error) = send_text(&mut self.ws_api, req.payload).await {
+                return Some(disconnected(format!(
+                    "Binance deferred cancel send failed: {error}"
+                )));
+            }
+        }
+        None
     }
 
     /// After a fatal error, keep draining commands until the strategy drops the

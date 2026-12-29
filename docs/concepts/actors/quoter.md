@@ -37,6 +37,12 @@ Related: [Aggressor](aggressor.md), [Global Position](global-position.md).
 
 ## Submit vs maintenance edges
 
+When `baseline_edge_bps` is [a Signal](README.md#edge-from-a-signal), a change
+in it alone can move a resting order. As the required edge grows, the Quoter moves the
+order outward if its edge falls below the new band. Inside the band it
+keeps its queue position. An invalid, non-finite or negative value
+pulls both sides until it recovers.
+
 Fair value jitters around tick boundaries. Repricing every time the ideal
 price moves a tick would churn cancels and submits and give up queue priority
 at that price level, so a Quoter submits at one edge and keeps an order while
@@ -50,8 +56,8 @@ cancel_inward_edge  = submit_edge_bps * (1 + prop_improve)
 
 When `submit_edge_bps <= 1e-9` (zero, near-zero float residue, or negative edge
 from aggressive exit skew), the band width scales off
-`scale = baseline_edge_bps.abs()` instead so the band does not invert or
-collapse:
+`scale = baseline_edge_bps` (the edge before skew) so the band does not
+invert or collapse:
 
 ```text
 cancel_outward_edge = submit_edge_bps - scale * prop_maintain
@@ -303,8 +309,8 @@ value.
   price, and the edge its resting order is maintained by. Edge, skew,
   widening, rounding, and levels work as before, measured from it.
 - **`valuation` is still the Actor's fair value.** Post-trade records and
-  fill edge are measured against it, and it is the PnL mark fallback. While it
-  is invalid the Quoter cancels everything, whatever the side valuations say.
+  fill edge are measured against it. While it is invalid the Quoter cancels
+  everything, whatever the side valuations say.
 - **A side valuation that is invalid cancels its side only;** the other side
   keeps quoting.
 - **A change to a side valuation wakes the Quoter** just as a change to

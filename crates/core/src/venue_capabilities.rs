@@ -6,7 +6,7 @@
 //! simulation as its venue lets it behave live.
 
 use crate::queue_position::QueueOnAmend;
-use crate::{InstrumentId, is_perp_symbol};
+use crate::{InstrumentId, is_perp_instrument, is_perp_symbol};
 
 /// Whether a Quoter can reprice with a modify (`price_change_mode: modify`):
 /// one request that cancels the resting order and rests a new one.
@@ -17,6 +17,9 @@ pub enum ModifySupport {
     Unsupported,
     /// Only for a post-only order (KURU2: one in-place `replaceBySlotPacked`).
     PostOnlyOnly,
+    /// Only for an order with no fills (QFEX). A modify of a partially filled
+    /// order is refused.
+    UnfilledOnly,
     Supported,
 }
 
@@ -92,6 +95,19 @@ const UNVERIFIED_AMEND: AmendCapability = AmendCapability {
     parent_survives_rejection: true,
 };
 
+/// What a venue does with a modify whose new total quantity, fills included,
+/// is no more than the order has already filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilledTotal {
+    /// The order ends as filled.
+    Completes,
+    /// The order ends as filled if the total equals its fills. A lower total
+    /// is refused and the old order keeps resting.
+    CompletesIfExact,
+    /// The order is canceled and the modify refused.
+    Cancels,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VenueCapabilities {
     /// Whether the adapter names each order by an ID it assigns before
@@ -118,6 +134,10 @@ pub struct VenueCapabilities {
     /// Whether the venue refuses resting orders that could take liquidity, so
     /// a Quoter must be post-only.
     pub requires_post_only: bool,
+    /// Whether the venue's minimum order value covers IOC orders too. `false`
+    /// means only resting orders must meet it (Crystal), so an Aggressor may
+    /// trade less.
+    pub min_notional_covers_ioc: bool,
     /// Whether each fill reports the fee it paid. Where it does not
     /// (HelloTrade), the adapter charges each fill configured fees, and only
     /// there may a live config set them.
@@ -178,7 +198,7 @@ impl VenueCapabilities {
         match self.modify {
             ModifySupport::Unsupported => false,
             ModifySupport::PostOnlyOnly => post_only,
-            ModifySupport::Supported => true,
+            ModifySupport::UnfilledOnly | ModifySupport::Supported => true,
         }
     }
 
@@ -221,6 +241,7 @@ const NO_ADAPTER: VenueCapabilities = VenueCapabilities {
     rejected_modify_keeps_parent: true,
     modify_pipelining: ModifyPipelining::None,
     requires_post_only: false,
+    min_notional_covers_ioc: true,
     fills_report_fees: true,
     cancel_all: false,
     reduce_only: false,
@@ -258,9 +279,12 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             ..NO_ADAPTER
         },
         // `replaceOrder` keeps the parent's cloid, assigned before sending. No
-        // cancel-all: `batchOrders` takes a cancel action per order.
+        // cancel-all: `batchOrders` takes a cancel action per order. The
+        // market's `min_size` is the quote a resting order must lock:
+        // `marketOrder` fills less (checked with `eth_call` on mainnet).
         "CRYSTAL" => VenueCapabilities {
             requires_post_only: true,
+            min_notional_covers_ioc: false,
             ..NO_ADAPTER
         },
         // The trader order ID is assigned before sending; no modify. A signed
@@ -309,6 +333,24 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             rejected_modify_keeps_parent: false,
             modify_pipelining: ModifyPipelining::None,
             requires_post_only: false,
+            min_notional_covers_ioc: true,
+            fills_report_fees: true,
+            cancel_all: true,
+            reduce_only: false,
+            priority_fee: false,
+            amend: UNVERIFIED_AMEND,
+            reports_amend_capacity: false,
+        },
+        // EdgeX V2 accepts client IDs, but the REST worker serializes writes:
+        // cancels wait for the create ack. The SDK exposes contract cancel-all,
+        // no replace, and fillFee on trades.
+        "EDGEX" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Unsupported,
+            rejected_modify_keeps_parent: false,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            min_notional_covers_ioc: true,
             fills_report_fees: true,
             cancel_all: true,
             reduce_only: false,
@@ -356,6 +398,9 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // trade on the `executions` channel reports its fee in quote currency
         // (every order sets `fee_preference` to `quote`). No cancel-all:
         // Kraken's `cancel_all` spans the entire account rather than one pair.
+        // Unified WS v2 derivatives add_order and cancel_order use cl_ord_id
+        // (UUIDv4). GTC limits can cross. Executions include signed USD fees.
+        // The adapter issues neither edits nor account-wide cancels.
         "KRAKEN" => VenueCapabilities {
             modify: ModifySupport::Unsupported,
             ..NO_ADAPTER
@@ -376,6 +421,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             rejected_modify_keeps_parent: true,
             modify_pipelining: ModifyPipelining::None,
             requires_post_only: false,
+            min_notional_covers_ioc: true,
             fills_report_fees: true,
             cancel_all: false,
             reduce_only: false,
@@ -517,6 +563,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             rejected_modify_keeps_parent: true,
             modify_pipelining: ModifyPipelining::None,
             requires_post_only: false,
+            min_notional_covers_ioc: true,
             fills_report_fees: true,
             cancel_all: false,
             reduce_only: false,
@@ -546,7 +593,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         // there is no native modify or cancel-replace endpoint; limit orders
         // support GTC, GTD, FOK, and FAK (IOC) plus optional `postOnly: true`,
         // so resting orders need not be post-only; user WS `trade` events and
-        // `GET /data/trades` report `fee_rate_bps` and `trader_side`; and
+        // `GET /data/trades` report `trader_side` (`fee_rate_bps` is deprecated); and
         // `DELETE /cancel-market-orders` scoped by `market` + `asset_id` cancels
         // all resting orders on one outcome token and returns the `canceled`
         // order IDs alongside user WS `CANCELLATION` events.
@@ -556,16 +603,33 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: true,
             ..NO_ADAPTER
         },
+        // Ondo Perps REST orders use orderId for cancellation. The adapter
+        // supports post-only and IOC, individual cancels and ApiFill fees.
+        // PATCH amendments are not exposed as atomic replacements.
+        "ONDO" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Unsupported,
+            rejected_modify_keeps_parent: false,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            min_notional_covers_ioc: true,
+            fills_report_fees: true,
+            cancel_all: false,
+            reduce_only: false,
+            priority_fee: false,
+            amend: UNVERIFIED_AMEND,
+            reports_amend_capacity: false,
+        },
         // Established from QFEX API docs (`docs.qfex.com`, 2026-12):
         // - Orders carry a unique `client_order_id` assigned before sending,
         //   and `cancel_order` with `cancel_order_id_type: "client_order_id"`
         //   cancels by it (enabling cancels before ACK).
         // - `modify_order` takes the venue-assigned `order_id` (known after
         //   ACK), replaces `order_id` on success, and rejects partially filled
-        //   orders (`CANNOT_MODIFY_PARTIAL_FILL`), so modifies are supported
-        //   without pipelining (`ModifyPipelining::None`). Rejected modifies
-        //   leave the resting order intact per QFEX error status docs (should
-        //   be verified live).
+        //   orders (`CANNOT_MODIFY_PARTIAL_FILL`), so only unfilled orders can
+        //   be modified, without pipelining (`ModifyPipelining::None`).
+        //   Rejected modifies leave the resting order intact per QFEX error
+        //   status docs (should be verified live).
         // - Both `LIMIT GTC` (500 ms speed bump) and `ALO GTC` (no speed bump)
         //   are accepted, so resting orders need not be post-only.
         // - `fill_response` and `get_user_trades` report per-fill `fee`.
@@ -573,10 +637,11 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
         //   account, so `cancel_all` stays false.
         "QFEX" => VenueCapabilities {
             client_order_ids: true,
-            modify: ModifySupport::Supported,
+            modify: ModifySupport::UnfilledOnly,
             rejected_modify_keeps_parent: true,
             modify_pipelining: ModifyPipelining::None,
             requires_post_only: false,
+            min_notional_covers_ioc: true,
             fills_report_fees: true,
             cancel_all: false,
             reduce_only: false,
@@ -610,6 +675,7 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             rejected_modify_keeps_parent: true,
             modify_pipelining: ModifyPipelining::None,
             requires_post_only: false,
+            min_notional_covers_ioc: true,
             fills_report_fees: true,
             cancel_all: false,
             reduce_only: false,
@@ -622,6 +688,41 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
                 partial_fill_amend: true,
                 ..UNVERIFIED_AMEND
             },
+            reports_amend_capacity: false,
+        },
+        // Established from the Phoenix Eternal program source
+        // (`programs/eternal-lib/src/processor`) and the order-entry adapter
+        // (`crates/venues/src/phoenix/order_entry`):
+        // - Orders are named by `(price_in_ticks, order_sequence_number)`, which
+        //   only the `traderState` stream's order row provides; the packet's
+        //   `client_order_id` is not a cancel target, so no cancel before ack.
+        // - No modify: `CancelOrdersById` of an order that has just filled
+        //   only logs and succeeds, so a cancel and place in one transaction
+        //   would still rest the new order while a `Supported` modify of a
+        //   filled parent places nothing. The adapter refuses replaces; the
+        //   order manager sends a cancel and a separate submit.
+        // - Limit orders may take liquidity, so resting orders need not be
+        //   post-only.
+        // - A fill read from an order row's falling size carries no fee, so
+        //   the adapter charges configured fees there (by default the
+        //   market's, times the trader's fee override multiplier); fills from
+        //   `tradeHistory` rows carry their own fee, used unless the config
+        //   sets fees.
+        // - `CancelAll` names the market's orderbook, so it cancels only this
+        //   instrument; the adapter ends each order it covers from the
+        //   stream's closed rows.
+        "PHOENIX" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Unsupported,
+            rejected_modify_keeps_parent: true,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            min_notional_covers_ioc: true,
+            fills_report_fees: false,
+            cancel_all: true,
+            reduce_only: false,
+            priority_fee: false,
+            amend: UNVERIFIED_AMEND,
             reports_amend_capacity: false,
         },
         _ => NO_ADAPTER,
@@ -652,6 +753,35 @@ pub fn venue_capabilities_for_instrument(instrument: &InstrumentId) -> VenueCapa
         };
     }
     capabilities
+}
+
+/// Set for an instrument whose modify names the order's new total quantity,
+/// so a fill that lands while the modify is in flight leaves less to rest.
+/// `None` where the new order rests at the size the modify asks for, such as
+/// Binance Spot, whose modify cancels and places a separate order.
+///
+/// - Kalshi: see the `KALSHI` entry of [`venue_capabilities`].
+/// - OKX: a total at or below the filled quantity turns the order `filled`
+///   (`newSz`, okx.com/docs-v5).
+/// - Binance USD-M and Based: a total at or below `executedQty` cancels the
+///   order (docs/venues/order-entry/binance.md, docs.based.trade/differences).
+pub fn modify_total_rule(instrument: &InstrumentId) -> Option<FilledTotal> {
+    let (venue, _) = instrument.as_str().split_once('.')?;
+    match venue {
+        "KALSHI" => Some(FilledTotal::CompletesIfExact),
+        "OKX" => Some(FilledTotal::Completes),
+        "BASED" => Some(FilledTotal::Cancels),
+        "BINANCE" if is_perp_instrument(instrument.as_str()) => Some(FilledTotal::Cancels),
+        _ => None,
+    }
+}
+
+/// Whether a cancel sent for the new order of an unanswered modify ends the
+/// old order when the venue refuses the modify. QFEX's adapter sends that
+/// cancel by the client order ID both orders share, so it reaches whichever
+/// rests. OKX's adapter holds it back until the modify is answered.
+pub fn child_cancel_reaches_parent(instrument: &InstrumentId) -> bool {
+    instrument.as_str().starts_with("QFEX.")
 }
 
 #[cfg(test)]
@@ -700,6 +830,38 @@ mod tests {
             reduce_only_amend: false,
             applied_by,
             parent_survives_rejection,
+        }
+    }
+
+    #[test]
+    fn only_qfex_child_cancels_reach_the_parent() {
+        for (instrument, reaches) in [
+            ("QFEX.AAPLUSDP", true),
+            ("OKX.BTCUSDTP", false),
+            ("KALSHI.TEST", false),
+            ("BASED.BTCUSDP", false),
+        ] {
+            assert_eq!(
+                child_cancel_reaches_parent(&instrument.into()),
+                reaches,
+                "{instrument}"
+            );
+        }
+    }
+
+    #[test]
+    fn modifies_that_name_a_total_quantity() {
+        for (instrument, rule) in [
+            ("KALSHI.TEST", Some(FilledTotal::CompletesIfExact)),
+            ("OKX.BTCUSDT", Some(FilledTotal::Completes)),
+            ("OKX.BTCUSDTP", Some(FilledTotal::Completes)),
+            ("BASED.BTCUSDP", Some(FilledTotal::Cancels)),
+            ("BINANCE.BTCUSDTP", Some(FilledTotal::Cancels)),
+            ("BINANCE.BTCUSDT", None),
+            ("HYPERLIQUID.BTCUSDCP", None),
+            ("KURU2.MONUSDC", None),
+        ] {
+            assert_eq!(modify_total_rule(&instrument.into()), rule, "{instrument}");
         }
     }
 
@@ -878,6 +1040,16 @@ mod tests {
                 true,
             ),
             (
+                "EDGEX",
+                false,
+                ModifySupport::Unsupported,
+                false,
+                ModifyPipelining::None,
+                false,
+                true,
+                true,
+            ),
+            (
                 "UNIV4",
                 true,
                 ModifySupport::Supported,
@@ -908,9 +1080,29 @@ mod tests {
                 true,
             ),
             (
+                "ONDO",
+                false,
+                ModifySupport::Unsupported,
+                false,
+                ModifyPipelining::None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "PHOENIX",
+                false,
+                ModifySupport::Unsupported,
+                true,
+                ModifyPipelining::None,
+                false,
+                false,
+                true,
+            ),
+            (
                 "QFEX",
                 true,
-                ModifySupport::Supported,
+                ModifySupport::UnfilledOnly,
                 true,
                 ModifyPipelining::None,
                 false,
@@ -947,6 +1139,7 @@ mod tests {
                     rejected_modify_keeps_parent: keeps_parent,
                     modify_pipelining: pipelining,
                     requires_post_only: post_only,
+                    min_notional_covers_ioc: venue != "CRYSTAL",
                     fills_report_fees: reports_fees,
                     cancel_all,
                     // The adapters that send reduce-only orders. Any other
@@ -1038,6 +1231,7 @@ mod tests {
     fn modify_and_pipelining_follow_the_venue() {
         assert!(!venue_capabilities("KURU2").allows_modify(false));
         assert!(venue_capabilities("KURU2").allows_modify(true));
+        assert!(venue_capabilities("QFEX").allows_modify(false));
         assert!(!venue_capabilities("HELLOTRADE").allows_modify(true));
         assert!(!venue_capabilities("LIGHTER").allows_modify(true));
         assert!(venue_capabilities("LIGHTER").cancels_before_ack());

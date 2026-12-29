@@ -38,7 +38,9 @@ pub(super) struct ContentRow {
 /// An envelope's content rows in order. Nearly every envelope has one or two.
 pub(super) type ContentRows = SmallVec<[ContentRow; 8]>;
 
-/// One entry per trade in the envelope's updates.
+/// One entry per trade in the envelope's updates, less those that carry their
+/// own `trade_ts_ns`. Those are the only ones a raw batch reorders, so the
+/// order of the rest is still the publisher's.
 pub(super) type TradeTimes = Vec<Option<i64>>;
 
 static TRADE_TS_MISALIGNED: AtomicU64 = AtomicU64::new(0);
@@ -98,7 +100,7 @@ impl RowTimes {
 
 fn is_trade(update: &WireUpdate) -> bool {
     match update {
-        WireUpdate::Flat(FlatUpdate::Trade { .. }) => true,
+        WireUpdate::Flat(FlatUpdate::Trade { trade_ts_ns, .. }) => trade_ts_ns.is_none(),
         WireUpdate::Legacy(value) => update_type(value).is_ok_and(|kind| kind == "trade"),
         WireUpdate::Flat(_) | WireUpdate::Update(_) => false,
     }

@@ -11,6 +11,7 @@
 //! minutes (retrying every 30 seconds on failure) before Kraken's 15-minute
 //! expiry. A lost or silent connection is recovered in [`recovery`].
 
+pub(crate) mod futures;
 mod recovery;
 
 use super::MarketDefinition;
@@ -83,7 +84,7 @@ pub(crate) fn spawn_live_venue_with(
         STARTUP_TIMEOUT,
         move |runtime, output| {
             start(runtime, config, creds, limits, command_rx, output)
-                .map(|(definition, session)| (definition, session.run()))
+                .map(|(definition, session)| (definition, session.run_spot()))
         },
     )
 }
@@ -128,6 +129,7 @@ fn start(
     Ok((
         definition,
         Session {
+            futures: None,
             websocket_url: config.websocket_url,
             rest,
             limits,
@@ -143,6 +145,7 @@ fn start(
 }
 
 struct Session {
+    futures: Option<futures::State>,
     websocket_url: String,
     rest: Rest,
     limits: RecoveryLimits,
@@ -155,8 +158,22 @@ struct Session {
     last_frame: Instant,
 }
 
+/// While a socket write is pending the session cannot poll shutdown or
+/// silence. Include automatic pong writes in the same Futures deadline.
+async fn active_io<T>(
+    deadline: Option<Instant>,
+    operation: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, operation)
+            .await
+            .map_err(|_| "Kraken Futures socket write timed out".to_owned())?,
+        None => operation.await,
+    }
+}
+
 impl Session {
-    async fn run(mut self) {
+    async fn run_spot(mut self) {
         let mut end = self.trade().await;
         while let SessionEnd::Disconnected(reason) = end {
             end = match self.recover(reason).await {
@@ -183,6 +200,13 @@ impl Session {
         }
     }
 
+    fn write_deadline(&self) -> Option<Instant> {
+        self.futures.as_ref().map(|state| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            state.deadline().map_or(deadline, |at| deadline.min(at))
+        })
+    }
+
     async fn trade(&mut self) -> SessionEnd {
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         heartbeat.tick().await;
@@ -202,7 +226,15 @@ impl Session {
 
             let silence = self.last_frame + SILENCE_LIMIT;
             let token_due = token_task.is_none();
+            let position_deadline = self.futures.as_ref().and_then(futures::State::deadline);
+            let request_deadline = self.orders.reply_deadline();
             tokio::select! {
+                _ = tokio::time::sleep_until(request_deadline.unwrap_or(silence)), if request_deadline.is_some() => {
+                    if let Some(task) = token_task.take() {
+                        task.abort();
+                    }
+                    return disconnected("Kraken Futures order reply timed out".into());
+                }
                 command = self.commands.recv() => {
                     let Some(command) = command else {
                         if let Some(task) = token_task.take() {
@@ -216,7 +248,7 @@ impl Session {
                     }
                 }
                 frame = self.socket.next() => {
-                    match read_frame(&mut self.socket, frame, VENUE).await {
+                    match active_io(self.write_deadline(), read_frame(&mut self.socket, frame, VENUE)).await {
                         Ok(Some(text)) => {
                             self.last_frame = Instant::now();
                             if let Err(end) = self.on_text(&text) {
@@ -240,7 +272,7 @@ impl Session {
                 _ = heartbeat.tick() => {
                     let req_id = self.orders.next_req_id();
                     let ping = json!({"method": "ping", "req_id": req_id}).to_string();
-                    if let Err(error) = send_text(&mut self.socket, ping).await {
+                    if let Err(error) = active_io(self.write_deadline(), send_text(&mut self.socket, ping)).await {
                         if let Some(task) = token_task.take() {
                             task.abort();
                         }
@@ -268,6 +300,15 @@ impl Session {
                         }
                     }
                 }
+                _ = tokio::time::sleep_until(position_deadline.unwrap_or(silence)), if position_deadline.is_some() => {
+                    if let Some(task) = token_task.take() {
+                        task.abort();
+                    }
+                    return SessionEnd::Fatal {
+                        error: ExecutionError::new("Kraken Futures position unexplained by fills"),
+                        connected: true,
+                    };
+                }
                 _ = sleep(silence.saturating_duration_since(Instant::now())) => {
                     if let Some(task) = token_task.take() {
                         task.abort();
@@ -282,8 +323,16 @@ impl Session {
     }
 
     fn handle_command(&mut self, command: WorkerCommand) {
-        self.untimed.take(&command);
         let now = now_timestamp_ns();
+        if self.futures.is_some() && self.commands.is_closed() {
+            self.output.answered_locally(&command);
+            self.output.emit_all(command.rejected(
+                now,
+                RejectReason::NotSent("Kraken Futures shutting down".into()),
+            ));
+            return;
+        }
+        self.untimed.take(&command);
         let now_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -341,21 +390,46 @@ impl Session {
     }
 
     async fn flush(&mut self) -> Result<(), SessionEnd> {
-        let requests = self.orders.next_requests(&self.ws_token);
-        for req in requests {
-            let send_start = now_timestamp_ns();
-            let result = send_text(&mut self.socket, req.text).await;
-            let send_done = result.is_ok().then(now_timestamp_ns);
-            self.untimed
-                .sent(&self.output, &req.requests, send_start, send_done);
-            if let Err(error) = result {
-                return Err(disconnected(format!("Kraken send failed: {error}")));
+        let deadline = self.write_deadline();
+        loop {
+            // Closing the sender leaves buffered commands readable. Check at
+            // the wire boundary, including between writes of a queued batch.
+            if self.futures.is_some() && self.commands.is_closed() {
+                while let Ok(command) = self.commands.try_recv() {
+                    self.handle_command(command);
+                }
+                self.output
+                    .emit_all(self.orders.reject_unsent(now_timestamp_ns()));
+                self.untimed.drain(&self.output);
+                return Err(SessionEnd::Shutdown);
+            }
+            let requests = if self.futures.is_some() {
+                self.orders.request_batch(&self.ws_token, 1)
+            } else {
+                self.orders.next_requests(&self.ws_token)
+            };
+            if requests.is_empty() {
+                return Ok(());
+            }
+            for req in requests {
+                let send_start = now_timestamp_ns();
+                let result = active_io(deadline, send_text(&mut self.socket, req.text)).await;
+                let send_done = result.is_ok().then(now_timestamp_ns);
+                self.untimed
+                    .sent(&self.output, &req.requests, send_start, send_done);
+                if let Err(error) = result {
+                    return Err(disconnected(format!("Kraken send failed: {error}")));
+                }
             }
         }
-        Ok(())
     }
 
     fn on_text(&mut self, text: &str) -> Result<(), SessionEnd> {
+        if let Some(state) = &mut self.futures {
+            return state
+                .dispatch(text, &mut self.orders, &self.output, futures::Phase::Trading)
+                .map_err(|error| SessionEnd::Fatal { error, connected: true });
+        }
         let value: Value = match serde_json::from_str(text) {
             Ok(value) => value,
             Err(error) => {

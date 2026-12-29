@@ -7,7 +7,7 @@ On-chain concentrated-liquidity AMM feed for Aerodrome Slipstream on Base (`8453
 | **Products & IDs** | Multi-chain Slipstream pools (`SLIPSTREAM.<chain ID>.<BASE><QUOTE>_<tick_spacing>`, e.g. `SLIPSTREAM.99901.KNTQHYPE_200`, `SLIPSTREAM.8453.ETHUSDC_100`) |
 | **Chain & finality** | Base (`8453`), Elysium (`99901`) · `default` records **finalized** blocks; `proposed` publishes from proposed blocks |
 | **Book** | **Level** book drawn from pool state (1 level/tick out to 500 ticks either side at far edge net of active fee, with `CurveRange` per level); two streams (`incremental` events + 1-minute `snapshot`s) |
-| **Trades vs. book** | **Same packet** — each `Swap` emits a `TradeUpdate` (signs flipped to swapper's side) followed by a `MultiLevelBookUpdate` |
+| **Trades vs. book** | **Same packet** — each `Swap` emits a `TradeUpdate` (signs flipped to swapper's side) followed by a `MultiLevelBookUpdate`. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none. The pool holds no orders |
 | **Per-event updates** | Yes for price/liquidity-moving pool logs — each `Swap`, `Mint`, and `Burn` archives 1:1 and emits updates when touching the ±500-tick window (non-book logs are omitted; window-boundary `fee()`/`unstakedFee()` changes emit a `MultiLevelBookUpdate`). |
 | **Same-event correlation** | Yes in Avro and on book updates via `(blockNumber, transactionIndex)` / `transactionHash` and `logIndex` (`BlockchainAttrs`); a `Swap`'s `TradeUpdate` carries no `BlockchainAttrs` and is paired positionally right before its `MultiLevelBookUpdate`. |
 | **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
@@ -82,6 +82,13 @@ Three pool events decoded by `crate::univ3::events` change the book:
   - **Multi-window replay:** when continuing into the next 15-minute window, `PoolReplay::refresh_on_continue` seeds the live book's `dynamic_fee_pips` and `unstaked_fee_pips` from that window's opening snapshot.
   - **Intra-window volatility fees:** because Slipstream fees adjust dynamically per swap/window rather than emitting `FeeUpdated` logs, intra-window fee moves between 15m boundary samples are not reflected until the next window boundary (for example, in the Elysium fixture window, swaps realized `501–529 pips` against a `549 pips` window-start fee).
 
+## Simulation
+
+The simulator cannot match orders on receive time or on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time). Slipstream
+can change swap fees while a pool is active. The CLMM fill model assumes a fixed
+rate, so setting explicit fees cannot enable it. The feed can still drive Signals in
+strategy simulation.
+
 ## Recording and Development
 
 Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/recorder-setup/onchain.md).
@@ -127,7 +134,7 @@ Shared on-chain recorder setup: [On-chain Venue Recording](../../operations/reco
 | Elysium | `99901` | `(6, 13, 14, 15)` | Slot `12` is `stakedLiquidity` |
 
 - **`crates/market_data/schemas/slipstream_pool_event.avsc` (`SlipstreamPoolEvent`):** `Swap`, `Mint`, and `Burn` event rows sharing `Univ3PoolEvent`'s field layout (`timestampNs`, `blockNumber`, `transactionIndex`, `logIndex`, `transactionHash`, `eventType`, amounts, post-swap `sqrtPriceX96`/`liquidity`/`tick`, `tickLower`/`tickUpper`/`amount`, `receivedTimestampNs`).
-- **`crates/market_data/schemas/slipstream_pool_snapshot.avsc` (`SlipstreamPoolSnapshot`):** `snapshotTimestampNs`, `blockNumber`, `blockHash`, `sqrtPriceX96`, `tick`, `liquidity`, dynamic `fee` (pips), `unstakedFee` (pips), and initialized `ticks` (`tick`, `liquidityNet`).
+- **`crates/market_data/schemas/slipstream_pool_snapshot.avsc` (`SlipstreamPoolSnapshot`):** `snapshotTimestampNs`, `blockNumber`, `blockHash`, `sqrtPriceX96`, `tick`, `liquidity`, dynamic `fee` (pips), `unstakedFee` (pips), initialized `ticks` (`tick`, `liquidityNet`), and `receivedTimestampNs`.
 :::
 
 ### Output

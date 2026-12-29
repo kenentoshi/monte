@@ -17,6 +17,7 @@ use crate::live_publish::{
 };
 use crate::local_book::SequencedLocalBook;
 use crate::recorded_instruments::{RECORDED_INSTRUMENTS_ENV, load_recorded};
+use crate::recorder_output;
 use crate::recorder_common::{
     AvroCodecChoice, IMAGE_TICK, ShutdownSignal, env_var_any, initial_lookback_env,
     market_data_root_env, next_image_ns, now_timestamp_ns, parse_decimal_f64,
@@ -469,27 +470,20 @@ impl App {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets_by_pair_id.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(
+            self.markets_by_pair_id.values_mut().map(|m| &mut m.writer),
+            now_ns,
+        )
     }
 
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets_by_pair_id.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets_by_pair_id.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets_by_pair_id, |m| {
+            (&mut m.live, &mut m.writer)
+        })
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets_by_pair_id.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets_by_pair_id.values_mut().map(|m| &mut m.writer))
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
@@ -876,7 +870,12 @@ fn record_market_event(
     checksum: Option<String>,
     payload: TravixPayload,
 ) -> Result<()> {
-    let updates = payload.live_updates(ArchivedTradeSide::Aggressor);
+    let updates = payload.live_updates_for(
+        ArchivedTradeSide::Aggressor,
+        market.live.instrument_id(),
+        received_timestamp_ns,
+        crate::replay::venue_time(timestamp_ns, received_timestamp_ns),
+    );
     let venue_symbol = market.config.venue_symbol.clone();
     let pair_id = market.config.pair_id;
     let sequence_number = market.live.add(

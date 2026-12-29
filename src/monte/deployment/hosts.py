@@ -592,7 +592,7 @@ def _bootstrap_command(
         _service_user_home_command(become, services_config),
         _repo_owner_command(host_config, services_config, repo_path),
         _as_service_user(services_config, _rustup_command(host_config.rust_toolchain)),
-        needrestart_exclusion_command(become),
+        needrestart_exclusion_command(become, nats=host_config.install_services),
     ]
     if host_config.install_services:
         commands.append(nats_server_command(become))
@@ -637,11 +637,11 @@ def _repo_checkout_command(
                 (
                     f"if [ ! -d {repo_path_q}/.git ]; then "
                     f"{git} clone --branch {branch} {repo_url} {repo_path_q}; "
-                    f"else cd {repo_path_q} && {git} fetch origin {branch} "
+                    f"else cd {repo_path_q} && git remote set-url origin {repo_url} "
+                    f"&& {git} fetch origin {branch} "
                     f"&& git checkout {branch} && {git} pull --ff-only origin {branch}; "
                     "fi"
                 ),
-                f"cd {repo_path_q} && git remote set-url origin {repo_url}",
                 (
                     f"cd {repo_path_q} && git config core.sshCommand "
                     f"{shlex.quote(host_config.git_ssh_command)}"
@@ -696,19 +696,12 @@ def _bootstrap_dirs(
     services_config: DeploymentConfig,
     repo_path: str,
 ) -> set[str]:
-    dirs = {
+    return {
         "/etc/monte",
         "/opt/monte/bin",
-        services_config.market_data_root,
-        services_config.catalog_root,
-        services_config.segment_spool_root,
-        services_config.diagnostic_spool_root,
-        DEFAULT_HISTORICAL_OUTPUT_ROOT,
         repo_path,
+        *_service_writable_dirs(services_config),
     }
-    if services_config.market_stats_job.enabled:
-        dirs.add(services_config.market_stats_job.output_root)
-    return dirs
 
 
 def _service_writable_dirs(services_config: DeploymentConfig) -> set[str]:
@@ -719,8 +712,9 @@ def _service_writable_dirs(services_config: DeploymentConfig) -> set[str]:
         services_config.diagnostic_spool_root,
         DEFAULT_HISTORICAL_OUTPUT_ROOT,
     }
-    if services_config.market_stats_job.enabled:
-        dirs.add(services_config.market_stats_job.output_root)
+    job = services_config.market_stats_job
+    if job.enabled:
+        dirs.update((job.output_root, job.catalog_root))
     return dirs
 
 

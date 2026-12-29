@@ -46,6 +46,19 @@ pub fn claim(address: &str) -> Result<(), RuntimeBuildError> {
     })
 }
 
+/// Claim the Solana wallet `pubkey` (base58) for this process until it
+/// exits. Base58 is case-sensitive, so the address is kept as it is: two
+/// wallets differing only in case are two wallets.
+pub fn claim_solana_wallet(pubkey: &str) -> Result<(), RuntimeBuildError> {
+    let pubkey = pubkey.trim();
+    claim_named(&format!("solana-{pubkey}"), |holder| {
+        format!(
+            "Solana wallet {pubkey} is already trading under {holder}. Each strategy needs its \
+             own wallet; give this one a separate key or stop the other first."
+        )
+    })
+}
+
 /// Claim the trading account `account` (for example `kuru2-143-account-12`)
 /// for this process until it exits.
 pub fn claim_account(account: &str) -> Result<(), RuntimeBuildError> {
@@ -248,6 +261,14 @@ pub fn claim_kraken_api_key(fingerprint: &str) -> Result<(), RuntimeBuildError> 
     claim_api_key("Kraken", "kraken-key", fingerprint)
 }
 
+/// Unlike a signing key, this account can never be shared even by two
+/// workers in the same process. Each startup sweeps all orders on its product.
+pub fn claim_kraken_futures_account(fingerprint: &str) -> Result<(), RuntimeBuildError> {
+    claim_exclusive(&format!("kraken-futures-account-{fingerprint}"), |holder| {
+        format!("Kraken Futures account {fingerprint} is already trading under {holder}")
+    })
+}
+
 /// Claim OKX API key `api_key` for this process until it exits so two
 /// strategies cannot trade the same OKX API key concurrently. Uses a SHA-256
 /// fingerprint so the raw API key is never written to the lock directory.
@@ -384,6 +405,12 @@ fn claim_named(name: &str, held: impl Fn(&str) -> String) -> Result<(), RuntimeB
     if held_here.contains(name) {
         return Ok(());
     }
+    claim_exclusive(name, held)?;
+    held_here.insert(name.to_owned());
+    Ok(())
+}
+
+fn claim_exclusive(name: &str, held: impl Fn(&str) -> String) -> Result<(), RuntimeBuildError> {
     let dir = env::var_os(WALLET_LOCK_DIR_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -391,7 +418,6 @@ fn claim_named(name: &str, held: impl Fn(&str) -> String) -> Result<(), RuntimeB
     let file = acquire(&dir, name, held)?;
     process_lock::hold_for_process(file)
         .map_err(|error| RuntimeBuildError::Venue(format!("wallet lock: {error:#}")))?;
-    held_here.insert(name.to_owned());
     Ok(())
 }
 
@@ -502,6 +528,13 @@ mod tests {
         let name = "0xreclaim-test-wallet";
         claim_named(name, |_| unreachable!()).unwrap();
         claim_named(name, |holder| format!("held by {holder}")).unwrap();
+        // Two different keys can trade one Kraken Futures account. Even in
+        // this process the second worker must stop before its startup sweep.
+        claim_kraken_api_key("first-key").unwrap();
+        claim_kraken_futures_account("shared").unwrap();
+        claim_kraken_api_key("second-key").unwrap();
+        assert!(claim_kraken_futures_account("shared").is_err());
+        claim_kraken_futures_account("different").unwrap();
         // Another process would still find it held.
         let error = acquire(&dir, name, |holder| format!("held by {holder}"))
             .unwrap_err()

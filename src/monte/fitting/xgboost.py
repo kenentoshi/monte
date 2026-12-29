@@ -225,6 +225,7 @@ def xgboost_to_signal(
     prune_unused_features: bool = True,
     output_margin: bool = False,
     iteration_range: tuple[int, int] | None = None,
+    clock: Signal | None = None,
 ) -> TreeEnsemble:
     """Convert a fitted XGBoost model into a runtime `TreeEnsemble` Signal.
 
@@ -286,21 +287,13 @@ def xgboost_to_signal(
             f"unsupported XGBoost gradient_booster {gb_name!r}; expected 'gbtree' or 'dart'"
         )
 
-    gb_model = gb.get("model")
-    if not isinstance(gb_model, Mapping):
+    booster = gb.get("gbtree") if gb_name == "dart" else gb
+    tree_model = booster.get("model") if isinstance(booster, Mapping) else None
+    if not isinstance(tree_model, Mapping):
         raise ValueError("XGBoost JSON is missing 'gradient_booster.model'")
-    if gb_name == "dart":
-        weight_drop = [float(w) for w in gb_model.get("weight_drop", [])]
-        gbtree_obj = gb_model.get("gbtree")
-        if not isinstance(gbtree_obj, Mapping):
-            raise ValueError("DART XGBoost JSON is missing 'gradient_booster.model.gbtree'")
-        inner_model = gbtree_obj.get("model")
-        if not isinstance(inner_model, Mapping):
-            raise ValueError("DART XGBoost JSON is missing 'gradient_booster.model.gbtree.model'")
-        tree_model = inner_model
-    else:
-        weight_drop = None
-        tree_model = gb_model
+    # Dropout weights sit beside the model up to XGBoost 3.3, and inside it from 3.4.
+    raw_weights = gb.get("weight_drop", tree_model.get("weight_drop"))
+    weight_drop = [float(w) for w in raw_weights] if raw_weights is not None else None
 
     raw_trees = tree_model.get("trees")
     if not isinstance(raw_trees, list):
@@ -324,7 +317,7 @@ def xgboost_to_signal(
                 f"tree {tree_idx} uses categorical splits, which are not supported"
             )
         tree_param = raw_tree.get("tree_param") or {}
-        if int(tree_param.get("size_leaf_vector", 0)) > 0 or raw_tree.get("leaf_vector"):
+        if int(tree_param.get("size_leaf_vector", 0)) > 1 or raw_tree.get("leaf_vector"):
             raise ValueError(
                 f"tree {tree_idx} uses vector leaves, which are not supported"
             )
@@ -397,4 +390,5 @@ def xgboost_to_signal(
         base_margin=base_margin,
         link=link,
         allow_missing=allow_missing,
+        clock=clock,
     )

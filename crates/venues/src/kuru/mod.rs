@@ -287,6 +287,7 @@ pub enum KuruRequestError {
         expected: InstrumentId,
         actual: InstrumentId,
     },
+    PostOnlyIoc,
     UnsupportedSubmitShape {
         order_type: OrderType,
         time_in_force: TimeInForce,
@@ -313,6 +314,7 @@ impl fmt::Display for KuruRequestError {
                     "request instrument {actual} does not match Kuru market instrument {expected}"
                 )
             }
+            Self::PostOnlyIoc => write!(f, "IOC order cannot be post_only"),
             Self::UnsupportedSubmitShape {
                 order_type,
                 time_in_force,
@@ -723,6 +725,7 @@ struct PendingKuruTransactionRequest {
     /// A KURU2 call as a trading-wallet intent and its `clientOrderId`, for
     /// sending through Kuru Relay instead of as `request`'s calldata.
     kuru2_intent: Option<(v2::WalletIntent, [u8; 32])>,
+    relay_fees: KuruRelayFees,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -845,7 +848,19 @@ enum KuruAsyncSendCommand {
     Shutdown,
 }
 
+/// Optional sponsor fees in wei, outside the signed KURU2 wallet intent.
+/// None leaves the corresponding route at Relay's default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KuruRelayFees {
+    pub prio_fee_wei: Option<std::num::NonZeroU128>,
+    pub fastlane_bid_wei: Option<std::num::NonZeroU128>,
+}
+
+type RelayFeeProvider =
+    Box<dyn Fn(&[KuruCancelOrderRequest], &[KuruLimitOrderRequest]) -> KuruRelayFees + Send + Sync>;
+
 pub struct KuruAsyncExecutionClient {
+    relay_fee_provider: Option<RelayFeeProvider>,
     params: KuruOrderBookParams,
     /// Events answered without a send, such as a KURU2 cancel of an order
     /// that has already left the book.
@@ -912,6 +927,7 @@ impl KuruAsyncExecutionClient {
             .expect("failed to spawn Kuru receipt poll worker");
 
         Self {
+            relay_fee_provider: None,
             params,
             local_events: VecDeque::new(),
             local_action_timings: VecDeque::new(),
@@ -924,6 +940,22 @@ impl KuruAsyncExecutionClient {
             _send_handle: send_handle,
             _receipt_handle: receipt_handle,
         }
+    }
+
+    /// Sample fees once before queuing a cancel-only or fully post-only Relay
+    /// submission. The callback sees the original batch (including any locally
+    /// rejected legs), runs on the strategy thread and should not block.
+    pub fn with_relay_fee_provider(
+        mut self,
+        provider: impl Fn(&[KuruCancelOrderRequest], &[KuruLimitOrderRequest]) -> KuruRelayFees
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        if self.kuru2_sweep.is_some() {
+            self.relay_fee_provider = Some(Box::new(provider));
+        }
+        self
     }
 
     pub fn params(&self) -> &KuruOrderBookParams {
@@ -1001,7 +1033,14 @@ impl KuruAsyncExecutionClient {
             self.answer_locally(event);
         }
         match request {
-            Some(request) => self.enqueue(request),
+            Some(mut request) => {
+                if let Some(provider) = &self.relay_fee_provider
+                    && submits.iter().all(|order| order.post_only)
+                {
+                    request.relay_fees = provider(cancels, submits);
+                }
+                self.enqueue(request)
+            }
             None => Ok(()),
         }
     }
@@ -2008,6 +2047,10 @@ impl<C: KuruExecutionClient> ExecutionVenue for KuruExecutionVenue<C> {
     /// Kuru has no modify: a replace goes out as its cancel and its submit,
     /// batched into one packed call when both can be.
     fn send_batch(&mut self, requests: &[OrderRequest]) -> Result<(), BatchSendError> {
+        // Validate before splitting a replace so its parent stays live on error.
+        for request in requests {
+            request.validate_post_only()?;
+        }
         let mut sent_internal_order_ids = Vec::new();
         let result = (|| {
             for call in batch::plan_calls(requests) {
@@ -2125,6 +2168,9 @@ pub fn to_kuru_ioc_order(
     ensure_not_reduce_only(request)?;
     ensure_no_priority_fee(request)?;
 
+    request
+        .validate_post_only()
+        .map_err(|_| KuruRequestError::PostOnlyIoc)?;
     if request.order_type != OrderType::Ioc || request.time_in_force != TimeInForce::Ioc {
         return Err(KuruRequestError::UnsupportedSubmitShape {
             order_type: request.order_type,
@@ -2742,6 +2788,26 @@ mod tests {
             unreachable!()
         };
         OrderRequest::Replace(monte_execution::ReplaceOrderRequest { cancel, submit })
+    }
+
+    #[test]
+    fn post_only_ioc_replace_does_not_cancel_the_parent() {
+        let mut venue = KuruExecutionVenue::new(FakeKuruClient::default(), market());
+        let OrderRequest::Replace(mut replacement) = replace(Side::Sell, true) else {
+            unreachable!()
+        };
+        replacement.submit.order_type = OrderType::Ioc;
+        replacement.submit.time_in_force = TimeInForce::Ioc;
+
+        assert!(matches!(
+            to_kuru_ioc_order(&replacement.submit, &market()),
+            Err(KuruRequestError::PostOnlyIoc)
+        ));
+        let error = venue
+            .send_batch(&[OrderRequest::Replace(replacement)])
+            .unwrap_err();
+        assert!(error.sent_internal_order_ids.is_empty());
+        assert!(venue.client().calls.is_empty());
     }
 
     #[test]

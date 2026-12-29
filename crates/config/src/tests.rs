@@ -1,6 +1,34 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[test]
+fn baseline_edge_takes_a_number_or_a_known_signal_on_both_actor_types() {
+    let with_edge = |edge: &str| {
+        let json = VALID_STRATEGY
+            .replace(r#""baseline_edge_bps": 1"#, &format!(r#""baseline_edge_bps": {edge}"#))
+            .replace(r#""baseline_edge_bps": 2"#, &format!(r#""baseline_edge_bps": {edge}"#));
+        StrategyConfig::from_json(&json)
+    };
+    for (edge, expected) in [
+        ("3", EdgeConfig::Fixed(3.0)),
+        ("1e-05", EdgeConfig::Fixed(1e-5)),
+        (
+            r#""Midpoint:okx""#,
+            EdgeConfig::Signal(SignalId::from("Midpoint:okx")),
+        ),
+    ] {
+        let config = with_edge(edge).unwrap();
+        assert_eq!(config.actors.len(), 2);
+        for actor in &config.actors {
+            assert_eq!(actor.fields().baseline_edge_bps, &expected);
+        }
+    }
+    for edge in ["-1", r#""Midpoint:missing""#, "true", "null", "[2]"] {
+        let error = with_edge(edge).unwrap_err().to_string();
+        assert!(error.contains("baseline_edge_bps"), "{edge}: {error}");
+    }
+}
+
 const VALID_STRATEGY: &str = r#"
     {
       "actors": [
@@ -587,6 +615,29 @@ fn max_feed_silence_seconds_names_a_feed_and_a_positive_limit() {
 }
 
 #[test]
+fn a_strategy_sets_a_positive_silence_limit_per_feed() {
+    let with = |seconds: &str| {
+        let mut raw: serde_json::Value = serde_json::from_str(&valid_runtime_json()).unwrap();
+        raw["strategy"]["feed_settings"] = serde_json::from_str(&format!(
+            r#"{{"COINBASE.MONUSD": {{"max_feed_silence_seconds": {seconds}}}}}"#
+        ))
+        .unwrap();
+        RuntimeConfig::from_json(&raw.to_string())
+    };
+    let config = with("2.5").unwrap();
+    assert_eq!(
+        max_feed_silence_from_settings(&config.strategy.feed_settings),
+        BTreeMap::from([(InstrumentId::from("COINBASE.MONUSD"), 2.5)])
+    );
+    for bad in ["0", "-1", "86401"] {
+        assert_validation_message_contains(
+            with(bad),
+            "feed_settings.COINBASE.MONUSD.max_feed_silence_seconds: must be a positive number of seconds, at most 86400",
+        );
+    }
+}
+
+#[test]
 fn parses_kuru_order_limits() {
     let json = valid_runtime_json().replace(
         r#"  "venue": {
@@ -656,7 +707,15 @@ fn rejects_invalid_runtime_and_venue_configs() {
         (
             "rejects_unknown_venue_type",
             valid_runtime_json().replace("\"type\": \"Kuru2\"", "\"type\": \"OtherVenue\""),
-            Json("OtherVenue"),
+            Json("unknown venue type OtherVenue"),
+        ),
+        (
+            "reports_unknown_venue_type_before_fee_settings",
+            valid_runtime_json().replace(
+                "\"type\": \"Kuru2\"",
+                "\"type\": \"OtherVenue\", \"maker_fee_bps\": 1.0",
+            ),
+            Json("unknown venue type OtherVenue"),
         ),
         (
             "rejects_runtime_actor_instrument_that_does_not_match_single_venue",
@@ -846,6 +905,88 @@ fn strategy_with(field: &str) -> String {
         "\"max_short_position\": 500000",
         &format!("\"max_short_position\": 500000,\n      {field}"),
     )
+}
+
+#[test]
+fn order_reference_aliases_must_agree() {
+    let config = |entries: &str| {
+        StrategyConfig::from_json(
+            &strategy_with(&format!(r#""order_reference_price": {{{entries}}}"#))
+                .replace("KURU2.MONUSDC", "KURU1.MONUSDC"),
+        )
+    };
+    for entries in [
+        r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"LinearCombination:fair""#,
+        r#""KURU1.MONUSDC":"LinearCombination:fair","KURU.MONUSDC":"Midpoint:okx""#,
+        r#""KURU1.MONUSDC":"LinearCombination:fair","KURU1.MONUSDC":"Midpoint:okx""#,
+    ] {
+        let error = config(entries).unwrap_err();
+        assert!(
+            error.to_string().contains("conflicting order_reference_price for KURU1.MONUSDC"),
+            "{error}"
+        );
+    }
+    let same = config(r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"Midpoint:okx""#).unwrap();
+    assert_eq!(same.order_reference_price.unwrap().signal_ids().len(), 1);
+}
+
+#[test]
+fn runtime_preserves_order_reference_entries_for_validation() {
+    let load = |entries: &str| {
+        let strategy = strategy_with(&format!(r#""order_reference_price": {{{entries}}}"#));
+        RuntimeConfig::from_json(&valid_runtime_json_with_strategy(&strategy))
+    };
+    for (entries, instrument) in [
+        (
+            r#""KURU2.MONUSDC":"Midpoint:okx","KURU2.MONUSDC":"LinearCombination:fair""#,
+            "KURU2.MONUSDC",
+        ),
+        (
+            r#""KURU.MONUSDC":"Midpoint:okx","KURU1.MONUSDC":"LinearCombination:fair""#,
+            "KURU1.MONUSDC",
+        ),
+    ] {
+        assert_json_error_contains(
+            load(entries),
+            &format!("strategy: conflicting order_reference_price for {instrument}"),
+        );
+    }
+    let same = load(r#""KURU2.MONUSDC":"Midpoint:okx","KURU2.MONUSDC":"Midpoint:okx""#).unwrap();
+    assert_eq!(
+        same.strategy
+            .order_reference_price
+            .unwrap()
+            .signal_ids()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn validates_order_reference_price() {
+    for value in [r#""Midpoint:okx""#, r#"{"KURU2.MONUSDC":"Midpoint:okx"}"#] {
+        let config = StrategyConfig::from_json(&strategy_with(&format!(
+            r#""order_reference_price": {value}"#
+        )))
+        .unwrap();
+        assert!(config.order_reference_price.is_some());
+        assert!(config.pnl_mark_signal.is_none());
+    }
+    for value in [
+        r#""Midpoint:unknown""#,
+        r#"{"OKX.MONUSDT":"Midpoint:okx"}"#,
+        "{}",
+        r#"{"KURU2.MONUSDC":"Midpoint:unknown"}"#,
+    ] {
+        let error = StrategyConfig::from_json(&strategy_with(&format!(
+            r#""order_reference_price": {value}"#
+        )))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("order_reference_price"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -1732,6 +1873,18 @@ fn parses_hyperliquid_venue() {
     let venue = config.venues[0].as_hyperliquid().unwrap();
     assert_eq!(venue.network, Some(HyperliquidNetworkConfig::Testnet));
     assert!(venue.account_address.is_some());
+    assert_eq!(venue.vault_address, None);
+
+    let venue = format!(
+        "{HYPERLIQUID_VENUE},\n    \"vault_address\": \
+         \"0x076c54ad0d44620723cf7a3280455a09382478bb\""
+    );
+    let config = RuntimeConfig::from_json(&hyperliquid_runtime_json(&venue)).unwrap();
+    let venue = config.venues[0].as_hyperliquid().unwrap();
+    assert_eq!(
+        venue.vault_address.as_deref(),
+        Some("0x076c54ad0d44620723cf7a3280455a09382478bb")
+    );
 }
 
 #[test]
@@ -1768,6 +1921,18 @@ fn hyperliquid_venue_trades_one_main_dex_perp() {
         (
             format!("{HYPERLIQUID_VENUE},\n    \"account_address\": \"0x1234\""),
             "venue.account_address: must be a 0x-prefixed 20-byte hex address",
+        ),
+        (
+            format!("{HYPERLIQUID_VENUE},\n    \"vault_address\": \"0x1234\""),
+            "venue.vault_address: must be a 0x-prefixed 20-byte hex address",
+        ),
+        (
+            format!(
+                "{HYPERLIQUID_VENUE},\n    \"vault_address\": \
+                 \"0x076c54ad0d44620723cf7a3280455a09382478bb\",\n    \"account_address\": \
+                 \"0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a\""
+            ),
+            "venue.account_address: not used with vault_address",
         ),
     ] {
         assert_validation_message_contains(
@@ -1869,6 +2034,40 @@ const LIGHTER_VENUE: &str = r#"    "instrument": "LIGHTER.MONUSDCP",
     "account_index": 12345,
     "api_key_index": 4,
     "max_order_quantity": 5000"#;
+
+#[test]
+fn lighter_key_roles_are_exclusive() {
+    let build = |keys: &str| {
+        RuntimeConfig::from_json(&lighter_runtime_json(
+            &LIGHTER_VENUE.replace(r#""api_key_index": 4"#, &format!(r#""api_keys": {keys}"#)),
+        ))
+    };
+    let keys = r#"[{"role":"taker","api_key_index":5,"private_key_env":"KEY_A"},{"role":"maker","api_key_index":6,"private_key_env":"KEY_B"}]"#;
+    let config = build(keys).unwrap();
+    assert_eq!(config.venues[0].private_key_env(), "KEY_B");
+    assert_eq!(
+        config.venues[0]
+            .as_lighter()
+            .unwrap()
+            .taker_key()
+            .unwrap()
+            .api_key_index,
+        5
+    );
+    for bad in [
+        keys.replace('6', "5"),
+        keys.replace("KEY_B", "KEY_A"),
+        keys.replace("KEY_B", "!"),
+        keys.replace("taker", "maker"),
+        keys.replace("maker", "generic"),
+        keys.replace('5', "4"),
+        "[]".to_owned(),
+        format!(r#"{keys},"api_key_index":5"#),
+    ] {
+        assert!(build(&bad).is_err(), "{bad}");
+    }
+    assert!(build(r#"[{"role":"generic","api_key_index":5,"private_key_env":"KEY_A"}]"#).is_ok());
+}
 
 #[test]
 fn parses_lighter_venue() {
@@ -2557,6 +2756,10 @@ fn strategy_validation_applies_each_actors_venue_rules() {
         "actors[0].post_only: CRYSTAL only accepts post-only resting orders",
     );
     StrategyConfig::from_json(&on("CRYSTAL.MONUSDC", ", \"post_only\": true")).unwrap();
+    assert_validation_message_contains(
+        StrategyConfig::from_json(&on("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", "")),
+        "actors[0]: PENDLE is an AMM pool that only accepts IOC swaps and does not support a Quoter",
+    );
 }
 
 /// The error a rejected config must report: which path (validation or JSON
@@ -2936,12 +3139,16 @@ fn venues_share_a_key_only_where_their_nonces_cannot_collide() {
 
 #[test]
 fn a_key_shares_one_account_nonce_sender_and_one_relay_signer_at_most() {
-    use KeyUse::{AccountNonce, RelayIntents, Unshared};
+    use KeyUse::{AccountNonce, RelayIntents, SolanaBlockhash, Unshared};
     assert!(KeyUse::can_share(&[Unshared]));
     assert!(KeyUse::can_share(&[RelayIntents, AccountNonce]));
+    assert!(KeyUse::can_share(&[SolanaBlockhash, SolanaBlockhash]));
     assert!(!KeyUse::can_share(&[AccountNonce, AccountNonce]));
     assert!(!KeyUse::can_share(&[RelayIntents, RelayIntents]));
     assert!(!KeyUse::can_share(&[Unshared, RelayIntents]));
+    assert!(!KeyUse::can_share(&[SolanaBlockhash, AccountNonce]));
+    assert!(!KeyUse::can_share(&[SolanaBlockhash, RelayIntents]));
+    assert!(!KeyUse::can_share(&[SolanaBlockhash, Unshared]));
 }
 
 /// Every actor trades on some venue, each instrument on one, and every venue
@@ -3062,6 +3269,30 @@ fn kraken_venue_config_validates_fields_and_rejects_fees_and_modify() {
         }
     });
     let parsed = RuntimeConfig::from_json(&valid.to_string()).unwrap();
+    let mut futures: Value = serde_json::from_str(
+        &valid
+            .to_string()
+            .replace("KRAKEN.BTCUSD", "KRAKEN.BTCUSDP"),
+    )
+    .unwrap();
+    futures["venue"]["native_id"] = Value::from("PF_XBTUSD");
+    futures["venue"]["tick_size"] = Value::from(1.0);
+    assert!(RuntimeConfig::from_json(&futures.to_string()).is_err());
+    futures["venue"]
+        .as_object_mut()
+        .unwrap()
+        .remove("target_base_quantity");
+    let perp = RuntimeConfig::from_json(&futures.to_string()).unwrap();
+    assert!(perp.venues[0].as_kraken().unwrap().is_perp());
+    assert!(!parsed.venues[0].as_kraken().unwrap().is_perp());
+    assert_eq!(perp.venues[0].key_use(), KeyUse::Unshared);
+    for invalid in ["PI_XBTUSD", "BTC/USD"] {
+        futures["venue"]["native_id"] = Value::from(invalid);
+        assert!(RuntimeConfig::from_json(&futures.to_string()).is_err());
+    }
+    let mut spot = valid.clone();
+    spot["venue"]["native_id"] = Value::from("PF_XBTUSD");
+    assert!(RuntimeConfig::from_json(&spot.to_string()).is_err());
     let kraken = parsed.venues[0].as_kraken().unwrap();
     assert_eq!(kraken.native_id.as_deref(), Some("BTC/USD"));
     assert_eq!(kraken.api_key_env(), DEFAULT_KRAKEN_API_KEY_ENV);
@@ -3636,4 +3867,24 @@ fn based_perp_and_spot_venue_config_validation() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("BASED spot has no native modify"), "{err}");
+}
+
+#[test]
+fn edgex_venue_requires_a_dedicated_key_and_valid_contract() {
+    let json = valid_runtime_json()
+        .replace(DEFAULT_VENUE, r#""venue": {
+            "type": "EdgeX", "instrument": "EDGEX.BTCUSDCP",
+            "account_id": 42, "contract_id": 30000001, "tick_size": 0.1
+        }"#)
+        .replace("KURU2.MONUSDC", "EDGEX.BTCUSDCP");
+    let config = RuntimeConfig::from_json(&json).unwrap();
+    let venue = &config.venues[0];
+    assert_eq!(venue.key_use(), KeyUse::Unshared);
+    assert_eq!(venue.venue_type(), "EdgeX");
+    assert_eq!(venue.tick_size(), Some(0.1));
+    assert_eq!(venue.target_base_quantity(), None);
+    assert_validation_message_contains(
+        RuntimeConfig::from_json(&json.replace("30000001", "0")),
+        "venue.contract_id: must be positive",
+    );
 }

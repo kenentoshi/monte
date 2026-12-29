@@ -1,8 +1,9 @@
 use super::*;
 use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
 use crate::test_env::{
-    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, captured_envelopes, capturing_nats,
-    frames, one_segment_books, reconnecting_socket, replay_recent, run_until_done, scripted_socket,
+    Hangup, Pace, assert_gave_up, assert_idle_unhealthy, assert_recorder_stops,
+    captured_envelopes, capturing_nats,
+    frames, reconnect_books, reconnecting_socket, replay_recent, run_until_done, scripted_socket,
     segment_files, serve_json, whole_books, write_recorded_instruments,
 };
 use std::path::Path;
@@ -97,7 +98,59 @@ fn ant_book(time_ms: i64, bids: &[&str], asks: &[&str]) -> JsonValue {
     json!({"channel": "l2", "data": {"s": book}})
 }
 
-/// An expired connection is recovered into the one open segment, its book unseeded. Its `bbo`
+/// A resubscription can repeat old trades and fill a gap in the same batch.
+/// Distinct trades in one block share the same timestamp.
+#[test]
+fn reconnect_records_overlapping_trades_once_live_and_in_replay() {
+    const INSTRUMENT: &str = "HYPERLIQUID.XYZ.ANTUSDCP";
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let trade = |id: i64| json!({
+        "coin": "xyz:ANT", "side": "B", "px": id.to_string(), "sz": "0.5",
+        "time": now, "hash": "0xabc", "tid": id, "users": ["0x1", "0x2"]
+    });
+    let batch = |a, b| json!({"channel": "trades", "data": [trade(a), trade(b)]});
+    let socket = runtime.block_on(reconnecting_socket(
+        3,
+        Pace::Now,
+        vec![
+            (frames([batch(101, 102)]), Hangup::Expired),
+            (frames([batch(102, 103)]), Hangup::Drop),
+        ],
+    ));
+    let (nats_url, payloads) = capturing_nats();
+    with_recorder_env(
+        &runtime,
+        "hyperliquid_overlap",
+        &["xyz:ANT"],
+        &[
+            ("HYPERLIQUID_WS_URL", Some(socket.url.as_str())),
+            ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+            // Other recorder tests may hold the environment lock for several seconds.
+            ("INITIAL_LOOKBACK_SECONDS", Some("3600")),
+            (RECONNECT_LIMIT_ENV, Some("1")),
+        ],
+        |root| {
+            let error = run_until_done(&runtime, run_from_env).expect_err("gave up");
+            assert_eq!(error.to_string(), "gave up after 1 reconnects in a row");
+            let prices = |packets: &[monte_engine::MarketDataPacket]| {
+                packets.iter().flat_map(|packet| packet.updates())
+                    .filter_map(|update| update.as_trade_update())
+                    .map(|trade| trade.price)
+                    .collect::<Vec<_>>()
+            };
+            let replayed = replay_recent(&root.join("market_data"), INSTRUMENT).unwrap();
+            let live: Vec<_> = captured_envelopes(&payloads, INSTRUMENT, 4)
+                .into_iter()
+                .filter_map(|envelope| envelope.packet)
+                .collect();
+            assert_eq!(prices(&replayed), [101.0, 102.0, 103.0]);
+            assert_eq!(prices(&live), prices(&replayed));
+        },
+    );
+}
+
+/// An expired connection is recovered without splitting a window, its book unseeded. Its `bbo`
 /// (venue time +2000 ms) is newer than the next one's first book (+1999 ms), a snapshot or a
 /// `bbo`; either way, live and in replay, the new book holds none of the old: neither the old
 /// top over the new snapshot, nor the new `bbo` dropped as stale. Losing it too gives up.
@@ -114,7 +167,10 @@ fn lost_connections_reconnect_in_process() {
         let own = [("HYPERLIQUID_WS_URL", Some(ws_url))];
         let (vars, mut ended) = ([&own[..], vars].concat(), None);
         with_recorder_env(&runtime, "hl_reconnect", &["xyz:ANT"], &vars, |root| {
-            ended = Some(run_until_done(&runtime, run_from_env));
+            // Exclude time spent waiting for other tests to release the environment lock.
+            let started = std::time::Instant::now();
+            let result = run_until_done(&runtime, run_from_env);
+            ended = Some((result, started.elapsed()));
             check(root);
         });
         ended.unwrap()
@@ -129,7 +185,7 @@ fn lost_connections_reconnect_in_process() {
         ant_book(now_ms + 1_000, &["100.0", "99.0"], &["101.0"]),
         bbo(2_000, "100.5", "100.8"),
     ]);
-    // The whole books both show, ending with the new one's: its loss gives up.
+    // Both losses clear the book, including the one that exhausts the budget.
     let old_books = [(vec![100.0, 99.0], vec![101.0]), (vec![], vec![])];
     for bbo_first in [false, true] {
         let (mut next, mut books) = (Vec::new(), old_books.to_vec());
@@ -142,15 +198,17 @@ fn lost_connections_reconnect_in_process() {
         next.push(ant_book(now_ms + 1_999, &["99.0"], &["102.0"]));
         books.push((vec![99.0], vec![102.0]));
         rows.push("L2Book [99.0]");
-        // One live envelope per message, and one for the loss between.
-        let (envelopes, next) = (old.len() + 1 + next.len(), frames(next));
+        books.push((vec![], vec![]));
+        rows.push("L2Book []");
+        // One live envelope per message and per loss.
+        let (envelopes, next) = (old.len() + 2 + next.len(), frames(next));
         let scripts = vec![(old.clone(), Hangup::Expired), (next, Hangup::Drop)];
         let socket = runtime.block_on(reconnecting_socket(3, Pace::Now, scripts));
         let (nats_url, payloads) = capturing_nats();
         let limit = (RECONNECT_LIMIT_ENV, Some("1"));
         let vars = [limit, ("MARKET_DATA_NATS_URL", Some(nats_url.as_str()))];
-        let result = record(&socket.url, &vars, &mut |root| {
-            let archived = one_segment_books(&root.join(EVENTS));
+        let (result, _) = record(&socket.url, &vars, &mut |root| {
+            let archived = reconnect_books(&root.join(EVENTS));
             assert_eq!(archived, rows, "{bbo_first}");
             let replayed = replay_recent(&root.join("market_data"), INSTRUMENT).unwrap();
             assert_eq!(whole_books(&replayed), books, "{bbo_first}: replay");
@@ -170,7 +228,7 @@ fn lost_connections_reconnect_in_process() {
     let idle = (3, Hangup::Away, "closed by the venue");
     let controls = vec![vec![], control, fast, general];
     assert_idle_unhealthy(&runtime, idle, controls, |url| {
-        record(url, &[(RECONNECT_LIMIT_ENV, Some("1"))], &mut |_| {})
+        record(url, &[(RECONNECT_LIMIT_ENV, Some("1"))], &mut |_| {}).0
     });
 
     let book = frames([ant_book(now_ms, &["101.5"], &["102.0"])]);
@@ -178,13 +236,12 @@ fn lost_connections_reconnect_in_process() {
     let socket = runtime.block_on(reconnecting_socket(3, Pace::Now, scripts));
     let limit = (RECONNECT_LIMIT_ENV, Some("1000"));
     let vars = [limit, ("RUN_SECONDS", Some("1"))];
-    let started = std::time::Instant::now();
-    let result = record(&socket.url, &vars, &mut |root| {
-        let rows = one_segment_books(&root.join(EVENTS));
+    let (result, elapsed) = record(&socket.url, &vars, &mut |root| {
+        let rows = reconnect_books(&root.join(EVENTS));
         assert_eq!(rows, ["L2Book [101.5]", "L2Book []"]);
     });
     result.expect("stopped, not failed");
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(elapsed < Duration::from_secs(5), "shutdown took {elapsed:?}");
     assert_eq!(socket.connections.load(Ordering::SeqCst), 1);
 }
 
@@ -200,16 +257,7 @@ fn a_recording_carries_the_definition_it_looked_up() {
         &["xyz:ANT"],
         &[("HYPERLIQUID_WS_URL", Some(ws_url.as_str()))],
         |root| {
-            let result = runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-            });
-            let error = result
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
-            assert!(
-                error.to_string().contains("closed by the venue"),
-                "{error:#}"
-            );
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
 
             let files = segment_files(&root.join("market_data/hyperliquid/events/xyz:ANT"));
             assert_eq!(files.len(), 1, "{files:?}");
@@ -272,19 +320,16 @@ fn reloading_config_does_not_reclaim_the_archive() {
         &["MON", "@107"],
         &[],
         |_| {
-            let config = runtime
-                .block_on(Config::from_env())
-                .expect("startup config");
+            let (config, _) = crate::test_env::startup_and_reload(
+                || runtime.block_on(Config::from_env()),
+                |config| &config.data_dir,
+            );
             let symbols: Vec<&str> = config
                 .markets
                 .iter()
                 .map(|market| market.symbol.as_str())
                 .collect();
             assert_eq!(symbols, ["MONUSDCP", "HYPEUSDC"]);
-            crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-            runtime
-                .block_on(Config::from_env())
-                .expect("a config reload while this process holds the archive");
         },
     );
 }
@@ -352,6 +397,8 @@ fn live_updates_are_what_replay_builds_from_the_recording() {
             instrument: market.instrument(),
             l2_book: None,
             l2_timestamp_ns: None,
+            min_trade_timestamp_ns: 0,
+            recent_trades: Default::default(),
             book: HyperliquidBookState::default(),
             live: LiveBatcher::new(
                 BestEffortNatsPublisher::disabled(),
@@ -497,7 +544,7 @@ fn live_updates_are_what_replay_builds_from_the_recording() {
     });
 }
 
-/// `l2Book` and `bbo` messages older than `min_event_timestamp_ns` must not be
+/// `l2Book` and `bbo` messages older than `min_trade_timestamp_ns` must not be
 /// dropped, while stale trades older than the lookback are still filtered.
 #[test]
 fn book_and_bbo_older_than_lookback_are_not_dropped() {
@@ -545,33 +592,10 @@ fn book_and_bbo_older_than_lookback_are_not_dropped() {
         &["xyz:ANT"],
         &[("HYPERLIQUID_WS_URL", Some(socket.url.as_str()))],
         |root| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
-            assert!(
-                error.to_string().contains("closed by the venue"),
-                "{error:#}"
-            );
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
             let files = segment_files(&root.join("market_data/hyperliquid/events/xyz:ANT"));
             assert_eq!(files.len(), 1, "{files:?}");
-            let reader =
-                apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
-            let event_types: Vec<String> = reader
-                .map(|row| match row.unwrap() {
-                    apache_avro::types::Value::Record(fields) => fields
-                        .into_iter()
-                        .find(|(name, _)| name == "eventType")
-                        .and_then(|(_, value)| match value {
-                            apache_avro::types::Value::Enum(_, label) => Some(label),
-                            _ => None,
-                        })
-                        .expect("eventType enum"),
-                    other => panic!("expected record, got {other:?}"),
-                })
-                .collect();
+            let event_types = crate::test_env::segment_event_types(&files[0]);
             assert_eq!(
                 event_types,
                 vec!["L2Book".to_string(), "Bbo".to_string()],
@@ -620,16 +644,7 @@ fn a_multi_trade_frame_shares_one_envelope_sequence() {
         &["xyz:ANT"],
         &[("HYPERLIQUID_WS_URL", Some(socket.url.as_str()))],
         |root| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
-            assert!(
-                error.to_string().contains("closed by the venue"),
-                "{error:#}"
-            );
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
             let files = segment_files(&root.join("market_data/hyperliquid/events/xyz:ANT"));
             assert_eq!(files.len(), 1, "{files:?}");
             let reader =
@@ -746,16 +761,7 @@ fn l2_snapshot_and_diffs_reconstruct_and_replay_across_bbo() {
         &[("HYPERLIQUID_WS_URL", Some(socket.url.as_str()))],
         |root| {
             let before_ns = now_timestamp_ns().unwrap() - 60_000_000_000;
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("the venue closed");
-            assert!(
-                error.to_string().contains("closed by the venue"),
-                "{error:#}"
-            );
+            assert_recorder_stops(&runtime, run_from_env, "closed by the venue");
             let after_ns = now_timestamp_ns().unwrap() + 60_000_000_000;
 
             let reader =
@@ -868,6 +874,45 @@ fn subscribe_market_uses_l2_bbo_and_trades() {
     });
 }
 
+/// Subscribing a coin sends its latest trades. One added while recording skips
+/// those from before it was added, as every coin does at startup.
+#[test]
+fn a_hot_added_coin_skips_older_trades() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_recorder_env(&runtime, "hyperliquid_hot_add", &["xyz:ANT"], &[], |_| {
+        let updated = runtime.block_on(Config::from_env()).unwrap();
+        let mut config = updated.clone();
+        config.markets.clear();
+        // Recording began an hour before the coin was added.
+        config.initial_lookback = Duration::from_secs(3600);
+        let schema = Box::leak(Box::new(
+            Schema::parse_str(include_str!("../schemas/hyperliquid_market_event.avsc")).unwrap(),
+        ));
+        let mut app = App::new(config, schema).unwrap();
+        app.add_market(&updated, updated.markets[0].clone())
+            .unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let trade = |id: i64, time: i64| {
+            json!({
+                "coin": "xyz:ANT", "side": "B", "px": "101.75", "sz": "0.5",
+                "time": time, "hash": "0xabc", "tid": id, "users": ["0x1", "0x2"]
+            })
+        };
+        let trades = json!({
+            "channel": "trades",
+            "data": [trade(1, now_ms - 600_000), trade(2, now_ms)]
+        });
+        app.handle_text(&trades.to_string(), now_ms * 1_000_000)
+            .unwrap();
+        let recorded: Vec<_> = app.markets["xyz:ANT"]
+            .recent_trades
+            .iter()
+            .map(|(_, id)| id.as_str())
+            .collect();
+        assert_eq!(recorded, ["2"]);
+    });
+}
+
 /// An `l2` diff before the initial snapshot fails the recorder so the service
 /// restarts and re-seeds cleanly.
 #[test]
@@ -892,12 +937,8 @@ fn l2_diff_before_snapshot_errors() {
         &["xyz:ANT"],
         &[("HYPERLIQUID_WS_URL", Some(socket.url.as_str()))],
         |_| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("diff before snapshot must error");
+            let error =
+                run_until_done(&runtime, run_from_env).expect_err("diff before snapshot must error");
             assert!(
                 format!("{error:#}").contains("arrived before snapshot"),
                 "{error:#}"
@@ -943,12 +984,8 @@ fn l2_diff_out_of_bounds_removal_errors() {
         &["xyz:ANT"],
         &[("HYPERLIQUID_WS_URL", Some(socket.url.as_str()))],
         |_| {
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .expect("the recorder ends")
-                .expect_err("out-of-bounds removal must error");
+            let error =
+                run_until_done(&runtime, run_from_env).expect_err("out-of-bounds removal must error");
             assert!(format!("{error:#}").contains("out of bounds"), "{error:#}");
         },
     );
@@ -1008,12 +1045,7 @@ fn recorded_duplicate_initial_l2_diff_preserves_book_and_replay() {
         &[("HYPERLIQUID_WS_URL", Some(socket.url.as_str()))],
         |root| {
             let before = now_timestamp_ns().unwrap() - 60_000_000_000;
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .unwrap()
-                .unwrap_err();
+            let error = run_until_done(&runtime, run_from_env).unwrap_err();
             assert!(
                 format!("{error:#}").contains("closed by the venue"),
                 "{error:#}"
@@ -1104,12 +1136,7 @@ fn hip4_outcome_omits_bbo_and_replays_l2_and_trades() {
         &[("HYPERLIQUID_WS_URL", Some(socket.url.as_str()))],
         |root| {
             let before = now_timestamp_ns().unwrap() - 60_000_000_000;
-            let error = runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), run_from_env()).await
-                })
-                .unwrap()
-                .unwrap_err();
+            let error = run_until_done(&runtime, run_from_env).unwrap_err();
             assert!(
                 format!("{error:#}").contains("closed by the venue"),
                 "{error:#}"

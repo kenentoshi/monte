@@ -36,6 +36,12 @@ ema   = alpha * input + (1.0 - alpha) * previous
   `alpha = 2.0 / (effective_length + 1.0)`.
 - The first valid clocked sample initializes the EMA to `input`. Later updates
   emit `alpha * input + (1.0 - alpha) * previous`.
+- Internally, the EMA tracks the residual between the sampled input and the
+  mean. With a constant input, the residual shrinks by a factor of
+  `1 - alpha` per sample even after the published mean rounds to the input.
+  When the residual exceeds half the input magnitude, the update uses the
+  weighted sum above to preserve small means after large jumps.
+  [BollingerBand](bollinger-band.md) shares this calculation.
 
 ## Python Usage
 

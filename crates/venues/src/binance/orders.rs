@@ -24,12 +24,14 @@ mod events;
 mod replies;
 mod settle;
 
-pub(crate) use settle::{RestOrderStatus, RestTrade};
+pub(crate) use crate::binance_compat::{FillInput, RestOrderStatus, RestTrade};
 
 use super::Category;
 use super::fee_gate::{FeeWatch, FillFee};
 use super::signing::BinanceSigner;
 use super::units::OrderUnits;
+use crate::binance_compat::held::HeldModify;
+use crate::recovery::live::LiveOrder;
 use crate::worker::{Stamp, VenueEvent};
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
@@ -44,65 +46,23 @@ use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CancelState {
     None,
-    /// Early cancel rejected as `-2011` while placement was still in flight;
-    /// re-sent once placement is acknowledged.
+    /// An early cancel got `-2011` or cancel-all raced placement.
+    /// Send a targeted cancel once placement is acknowledged.
     Deferred,
     Sent,
+    /// USD-M REST success does not identify which placements it canceled.
+    DeferredAfterRestCancelAll,
+    RetryAfterRestCancelAll,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EndKind {
-    Cancelled,
-    Expired,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Ending {
-    pub(crate) kind: EndKind,
-    /// Cumulative filled quantity (in steps, across the exchange order's
-    /// lifetime) reported by Binance when the order ended; the terminal event
-    /// waits until cumulative fills for that `clientOrderId` catch up.
-    pub(crate) venue_filled: u64,
-    pub(crate) at: Stamp,
-}
-
-#[derive(Debug)]
-pub(crate) struct Order {
-    pub(crate) internal_order_id: InternalOrderId,
-    pub(crate) client_order_id: String,
-    pub(crate) side: Side,
-    pub(crate) post_only: bool,
-    /// Placed with `reduceOnly`, which an `order.modify` leaves as it is.
-    pub(crate) reduce_only: bool,
-    /// Exchange order's total `origQty` in steps (for USD-M `order.modify`
-    /// children this includes fills already executed before the modify).
-    pub(crate) quantity_steps: u64,
-    pub(crate) order_id: Option<u64>,
-    pub(crate) placing: bool,
-    pub(crate) accepted: bool,
-    /// The cancel the order manager asked for, on its own or as part of a
-    /// replace. One the session sends by itself is `sweeping` instead.
-    pub(crate) cancel: CancelState,
-    pub(crate) cancel_early: bool,
-    /// A cancel the session sent by itself is unanswered.
-    pub(crate) sweeping: bool,
-    pub(crate) pending_replace: Option<InternalOrderId>,
-    pub(crate) filled_steps: u64,
-    pub(crate) ending: Option<Ending>,
-    pub(crate) terminal: bool,
-    pub(crate) rejected: bool,
-}
+type Order = crate::binance_compat::order::Order<CancelState>;
 
 impl Order {
-    /// How the order ends if it leaves the book unfilled now. The order
-    /// manager takes a `CancelAccepted` only for an order it asked to cancel;
+    /// Whether the order ends as cancelled if it leaves the book unfilled now,
+    /// rather than as expired. The order manager takes a `CancelAccepted` only for an order it asked to cancel;
     /// one that anything else took down has expired.
-    fn end_kind(&self) -> EndKind {
-        if self.cancel != CancelState::None || self.pending_replace.is_some() {
-            EndKind::Cancelled
-        } else {
-            EndKind::Expired
-        }
+    fn cancelled(&self) -> bool {
+        self.cancel != CancelState::None || self.pending_replace.is_some()
     }
 
     /// The cancel the order manager asked for was refused, so it holds the
@@ -111,9 +71,7 @@ impl Order {
     fn cancel_refused(&mut self) {
         self.cancel = CancelState::None;
         self.cancel_early = false;
-        if let Some(ending) = &mut self.ending {
-            ending.kind = EndKind::Expired;
-        }
+        self.live.cancel_refused();
     }
 }
 
@@ -172,16 +130,16 @@ pub(crate) struct BinanceOrders {
     next_cloid_seq: u64,
     next_ws_req_id: u64,
     pub(crate) orders: HashMap<InternalOrderId, Order>,
+    // Avoid scanning order history on every user stream update.
+    has_deferred_cancels: bool,
     pub(crate) by_cloid: HashMap<String, InternalOrderId>,
     pub(crate) by_oid: HashMap<u64, InternalOrderId>,
     pub(crate) inflight: HashMap<String, InflightRequest>,
     pub(crate) seen_trades: HashSet<u64>,
-    /// Cumulative filled steps per `clientOrderId`, across in-place USD-M
-    /// `order.modify` transitions so WS API / `fstream` reordering never
-    /// double-counts or stalls terminal events.
-    pub(crate) cum_filled_by_cloid: HashMap<String, u64>,
     /// Highest trade ID seen in this session, for `fromId` pagination on recovery.
     pub(crate) last_trade_id: Option<u64>,
+    /// Applied modifies whose missed trades recovery has yet to split.
+    held_modifies: Vec<HeldModify>,
     /// Expected position in steps (for Perp) or net base delta in steps (for Spot).
     pub(crate) expected_position_steps: i128,
     /// Starting base balance for Spot (in base units, `f64`).
@@ -219,12 +177,13 @@ impl BinanceOrders {
             next_cloid_seq: 1,
             next_ws_req_id: 1,
             orders: HashMap::new(),
+            has_deferred_cancels: false,
             by_cloid: HashMap::new(),
             by_oid: HashMap::new(),
             inflight: HashMap::new(),
             seen_trades: HashSet::new(),
-            cum_filled_by_cloid: HashMap::new(),
             last_trade_id: None,
+            held_modifies: Vec::new(),
             expected_position_steps: 0,
             spot_starting_base_balance: 0.0,
             spot_base_balance_delta: 0.0,
@@ -255,15 +214,84 @@ impl BinanceOrders {
     }
 
     pub(crate) fn cum_filled_for(&self, cloid: &str) -> u64 {
-        self.cum_filled_by_cloid.get(cloid).copied().unwrap_or(0)
+        self.by_cloid
+            .get(cloid)
+            .and_then(|id| self.orders.get(id))
+            .map_or(0, |order| order.live.executed())
     }
 
     pub(crate) fn last_trade_id(&self) -> Option<u64> {
-        self.last_trade_id
+        // A held modify needs every missed trade, including any older than
+        // the newest one seen.
+        if !self.held_modifies.is_empty() {
+            return None;
+        }
+        Order::replay_watermark(&self.orders, self.last_trade_id)
+    }
+
+    pub(super) fn exposure(&self) -> Result<crate::recovery::Exposure, ExecutionError> {
+        let mut exposure = crate::recovery::Exposure::default();
+        for order in self.orders.values().filter(|o| !o.live.complete()) {
+            exposure.track(
+                order.live.id(),
+                crate::recovery::Tracked {
+                    side: order.live.side(),
+                    step: self.units.step_size(),
+                    quantity: order.live.quantity(),
+                    executed: order.live.executed(),
+                    reported: order.live.reported(),
+                    terminal: order.live.ending(),
+                    accepted: order.live.accepted(),
+                    cancel_pending: order.cancel != CancelState::None,
+                },
+            )?;
+        }
+        Ok(exposure)
     }
 
     pub(crate) fn has_open_orders(&self) -> bool {
-        self.orders.values().any(|order| !order.terminal)
+        self.orders.values().any(|order| !order.live.complete())
+    }
+
+    /// USD-M shares the ended parent's ID. On Spot, STOP_ON_FAILURE rules
+    /// out a replacement only if the parent filled in full. A cancellation
+    /// may instead be the first half of a successful cancel-replace.
+    pub(crate) fn settle_orphaned_modify_children(&mut self, now_ns: Timestamp) -> Vec<VenueEvent> {
+        let orphaned: Vec<(InternalOrderId, InternalOrderId)> = self
+            .orders
+            .values()
+            .filter_map(|parent| {
+                let child_id = parent.pending_replace.as_ref()?;
+                let child = self.orders.get(child_id)?;
+                (!child.live.accepted()
+                    && !child.live.complete()
+                    && match self.category {
+                        Category::Perp => parent.live.complete(),
+                        Category::Spot => {
+                            parent.live.executed() == parent.live.quantity()
+                                || parent.live.reported() == parent.live.quantity()
+                        }
+                    })
+                    .then(|| (parent.live.id().clone(), child_id.clone()))
+            })
+            .collect();
+        let mut events = Vec::new();
+        for (parent_id, child_id) in orphaned {
+            if let Some(parent) = self.orders.get_mut(&parent_id) {
+                parent.pending_replace = None;
+            }
+            if let Some(child) = self.orders.get_mut(&child_id) {
+                child.placing = false;
+                if let Err(error) = child.live.reject(
+                    RejectReason::ReplacedOrderGone,
+                    Stamp::Local(now_ns),
+                    &mut events,
+                ) {
+                    self.needs_recovery = Some(error.to_string());
+                }
+            }
+        }
+        events
     }
 
     pub(crate) fn open_order_client_ids(&self) -> Vec<(InternalOrderId, String, Option<u64>)> {
@@ -274,20 +302,27 @@ impl BinanceOrders {
         let shadowed_children: HashSet<&InternalOrderId> = self
             .orders
             .values()
-            .filter(|order| !order.terminal)
+            .filter(|order| !order.live.complete())
             .filter_map(|parent| {
                 let child_id = parent.pending_replace.as_ref()?;
                 let child = self.orders.get(child_id)?;
-                (!child.accepted && child.client_order_id == parent.client_order_id)
+                (!child.live.accepted() && child.client_order_id == parent.client_order_id)
                     .then_some(child_id)
             })
             .collect();
-        self.orders
+        let mut open: Vec<_> = self.orders
             .values()
-            .filter(|order| !order.terminal && !shadowed_children.contains(&order.internal_order_id))
+            .filter(|order| !order.live.complete() && !shadowed_children.contains(order.live.id()))
+            .collect();
+        if self.category == Category::Spot {
+            // A missing child aborts this sweep. Read its parent first so a
+            // full execution can rule out the child on the next sweep.
+            open.sort_unstable_by_key(|order| order.pending_replace.is_none());
+        }
+        open.into_iter()
             .map(|order| {
                 (
-                    order.internal_order_id.clone(),
+                    order.live.id().clone(),
                     order.client_order_id.clone(),
                     order.order_id,
                 )
@@ -319,7 +354,7 @@ impl BinanceOrders {
 
     /// Whether the order may still be on the book.
     pub(crate) fn is_live(&self, id: &InternalOrderId) -> bool {
-        self.orders.get(id).is_some_and(|order| !order.terminal)
+        self.orders.get(id).is_some_and(|order| !order.live.complete())
     }
 
     /// Whether the order is live and the order manager has not asked to cancel
@@ -327,7 +362,7 @@ impl BinanceOrders {
     pub(crate) fn is_uncancelled(&self, id: &InternalOrderId) -> bool {
         self.orders
             .get(id)
-            .is_some_and(|order| !order.terminal && order.cancel == CancelState::None)
+            .is_some_and(|order| !order.live.complete() && order.cancel == CancelState::None)
     }
 
     /// Orders that may be on the book with no cancel for them on its way.
@@ -335,12 +370,12 @@ impl BinanceOrders {
         self.orders
             .values()
             .filter(|order| {
-                !order.terminal
+                !order.live.complete()
                     && order.cancel == CancelState::None
                     && !order.sweeping
-                    && order.ending.is_none()
+                    && !order.live.ending()
             })
-            .map(|order| order.internal_order_id.clone())
+            .map(|order| order.live.id().clone())
             .collect()
     }
 
@@ -361,6 +396,13 @@ impl BinanceOrders {
                     units.step_size()
                 ));
             }
+        }
+        // Recovery tells an applied modify by its price, so the limits of the
+        // orders on the book are counted in the new ticks too.
+        for order in self.orders.values_mut() {
+            order.price_ticks = order
+                .price_ticks
+                .and_then(|ticks| units.convert_ticks(ticks, &self.units));
         }
         self.expected_position_steps = steps;
         self.units = units;
@@ -464,6 +506,7 @@ impl BinanceOrders {
         }
         let price = request.price;
         let price_str = self.units.format_price(price).map_err(reject)?;
+        let price_ticks = self.units.price_from_str(&price_str).ok();
         let (qty_steps, qty_str) = self.units.format_quantity(request.quantity).map_err(reject)?;
         self.check_notional(request).map_err(reject)?;
 
@@ -504,23 +547,23 @@ impl BinanceOrders {
         }
 
         let order = Order {
-            internal_order_id: request.internal_order_id.clone(),
+            live: LiveOrder::submitted(
+                request.internal_order_id.clone(),
+                request.side,
+                qty_steps,
+                request.time_in_force == TimeInForce::Ioc,
+            ),
             client_order_id: cloid.clone(),
-            side: request.side,
             post_only: request.post_only,
             reduce_only: request.reduce_only,
-            quantity_steps: qty_steps,
+            price_ticks,
+            cancel_all_followup: false,
             order_id: None,
             placing: true,
-            accepted: false,
             cancel: CancelState::None,
             cancel_early: false,
             sweeping: false,
             pending_replace: None,
-            filled_steps: 0,
-            ending: None,
-            terminal: false,
-            rejected: false,
         };
         self.by_cloid.insert(cloid, request.internal_order_id.clone());
         self.orders.insert(request.internal_order_id.clone(), order);
@@ -552,7 +595,7 @@ impl BinanceOrders {
                 transaction_hash: None,
             })]);
         };
-        if order.terminal {
+        if order.live.complete() {
             return Err(vec![VenueEvent::local(OrderEvent::CancelRejected {
                 timestamp: now_ns,
                 internal_order_id: internal_order_id.clone(),
@@ -562,7 +605,7 @@ impl BinanceOrders {
         }
         let cloid = order.client_order_id.clone();
         order.cancel = CancelState::Sent;
-        order.cancel_early = order.placing && !order.accepted;
+        order.cancel_early = order.placing && !order.live.accepted();
 
         let mut params = BTreeMap::new();
         params.insert("symbol".into(), Value::String(self.symbol.clone()));
@@ -588,7 +631,7 @@ impl BinanceOrders {
         timestamp_ms: u64,
     ) -> Option<OutboundWsRequest> {
         let order = self.orders.get_mut(internal_order_id)?;
-        if order.terminal {
+        if order.live.complete() {
             return None;
         }
         order.sweeping = true;
@@ -644,7 +687,7 @@ impl BinanceOrders {
                 transaction_hash: None,
             })]);
         };
-        if parent.terminal {
+        if parent.live.complete() {
             return Err(vec![VenueEvent::local(OrderEvent::Rejected {
                 timestamp: now_ns,
                 internal_order_id: child_id,
@@ -667,6 +710,7 @@ impl BinanceOrders {
         }
         let price = request.submit.price;
         let price_str = self.units.format_price(price).map_err(reject_pair)?;
+        let price_ticks = self.units.price_from_str(&price_str).ok();
         let (qty_steps, qty_str) = self
             .units
             .format_quantity(request.submit.quantity)
@@ -712,23 +756,23 @@ impl BinanceOrders {
                 }
 
                 let child = Order {
-                    internal_order_id: child_id.clone(),
+                    live: LiveOrder::submitted(
+                        child_id.clone(),
+                        request.submit.side,
+                        qty_steps,
+                        request.submit.time_in_force == TimeInForce::Ioc,
+                    ),
                     client_order_id: child_cloid.clone(),
-                    side: request.submit.side,
                     post_only: request.submit.post_only,
                     reduce_only: request.submit.reduce_only,
-                    quantity_steps: qty_steps,
+                    price_ticks,
+                    cancel_all_followup: false,
                     order_id: None,
                     placing: true,
-                    accepted: false,
                     cancel: CancelState::None,
                     cancel_early: false,
                     sweeping: false,
                     pending_replace: None,
-                    filled_steps: 0,
-                    ending: None,
-                    terminal: false,
-                    rejected: false,
                 };
                 self.by_cloid.insert(child_cloid, child_id.clone());
                 self.orders.insert(child_id.clone(), child);
@@ -771,23 +815,23 @@ impl BinanceOrders {
                 }
 
                 let child = Order {
-                    internal_order_id: child_id.clone(),
+                    live: LiveOrder::submitted(
+                        child_id.clone(),
+                        request.submit.side,
+                        total_orig_steps,
+                        request.submit.time_in_force == TimeInForce::Ioc,
+                    ),
                     client_order_id: parent_cloid,
-                    side: request.submit.side,
                     post_only: request.submit.post_only,
                     reduce_only: request.submit.reduce_only,
-                    quantity_steps: total_orig_steps,
+                    price_ticks,
+                    cancel_all_followup: false,
                     order_id: parent_oid,
                     placing: true,
-                    accepted: false,
                     cancel: CancelState::None,
                     cancel_early: false,
                     sweeping: false,
                     pending_replace: None,
-                    filled_steps: 0,
-                    ending: None,
-                    terminal: false,
-                    rejected: false,
                 };
                 self.orders.insert(child_id.clone(), child);
 
@@ -815,20 +859,18 @@ impl BinanceOrders {
         let mut ids = Vec::new();
         for request in requests {
             if let Some(order) = self.orders.get_mut(&request.internal_order_id)
-                && !order.terminal
+                && !order.live.complete()
             {
                 order.cancel = CancelState::Sent;
+                order.cancel_early = order.placing && !order.live.accepted();
                 ids.push(request.internal_order_id.clone());
             }
         }
         if ids.is_empty() && !self.has_open_orders() {
             return CancelAllAction::NothingOpen;
         }
-        for order in self.orders.values_mut() {
-            if !order.terminal && order.cancel == CancelState::None {
-                order.cancel = CancelState::Sent;
-            }
-        }
+        // An instrument-wide cancel can also close orders outside the request,
+        // e.g. a parent restored by a failed modify. Keep their own cancel state.
         match self.category {
             Category::Spot => {
                 let mut params = BTreeMap::new();
@@ -851,16 +893,28 @@ impl BinanceOrders {
 
     /// Build any deferred early cancels whose placement was just acknowledged.
     pub(crate) fn drain_deferred_cancels(&mut self, timestamp_ms: u64) -> Vec<OutboundWsRequest> {
-        let ready: Vec<(InternalOrderId, String)> = self
-            .orders
-            .values_mut()
-            .filter(|order| !order.terminal && order.accepted && order.cancel == CancelState::Deferred)
-            .map(|order| {
-                order.cancel = CancelState::Sent;
-                order.cancel_early = false;
-                (order.internal_order_id.clone(), order.client_order_id.clone())
-            })
-            .collect();
+        if !self.has_deferred_cancels {
+            return Vec::new();
+        }
+        self.has_deferred_cancels = false;
+        let mut ready = Vec::new();
+        for order in self.orders.values_mut() {
+            if order.live.complete() || order.live.ending() {
+                continue;
+            }
+            let sent = match order.cancel {
+                CancelState::Deferred => CancelState::Sent,
+                CancelState::DeferredAfterRestCancelAll => CancelState::RetryAfterRestCancelAll,
+                _ => continue,
+            };
+            if !order.live.accepted() {
+                self.has_deferred_cancels = true;
+                continue;
+            }
+            order.cancel = sent;
+            order.cancel_early = false;
+            ready.push((order.live.id().clone(), order.client_order_id.clone()));
+        }
         ready
             .into_iter()
             .map(|(internal_order_id, cloid)| {
@@ -883,120 +937,65 @@ impl BinanceOrders {
     /// Apply one fill from either a User Data Stream event or REST recovery,
     /// deduplicating by trade ID, updating position and Spot base balance
     /// tracking, and flushing any deferred terminal event once fills catch up.
-    pub(crate) fn apply_fill(&mut self, fill: FillInput<'_>) -> EventResult {
-        if self
-            .orders
-            .get(fill.internal_order_id)
-            .is_some_and(|order| order.rejected)
-        {
-            return Err(ExecutionError::new(format!(
-                "Binance reported a fill for rejected order {} (orderId={}, tradeId={})",
-                fill.internal_order_id, fill.order_id, fill.trade_id
-            )));
-        }
-        if fill.trade_id > 0 {
-            if !self.seen_trades.insert(fill.trade_id) {
-                return Ok(Vec::new());
-            }
-            self.last_trade_id = Some(
-                self.last_trade_id
-                    .map_or(fill.trade_id, |prev| prev.max(fill.trade_id)),
-            );
+    pub(crate) fn apply_fill(&mut self, input: FillInput<'_>) -> EventResult {
+        if input.trade_id > 0 && self.seen_trades.contains(&input.trade_id) {
+            return Ok(Vec::new());
         }
         let steps = self
             .units
-            .qty_from_str(fill.qty_str)
+            .qty_from_str(input.qty_str)
             .map_err(ExecutionError::new)?;
-        let qty_f64 = self.units.qty_to_f64(steps);
-        let fee_quote = self.fee_in_quote(
-            fill.commission,
-            fill.commission_asset,
-            fill.price,
-            qty_f64,
-            fill.is_maker,
+        let qty = self.units.qty_to_f64(steps);
+        let fee = self.fee_in_quote(
+            input.commission,
+            input.commission_asset,
+            input.price,
+            qty,
+            input.is_maker,
         );
-
+        let order = self
+            .orders
+            .get_mut(input.internal_order_id)
+            .ok_or_else(|| ExecutionError::new("fill for unknown order"))?;
+        let id = if input.trade_id > 0 {
+            format!("binance-{}", input.trade_id)
+        } else {
+            format!("binance-{}-{}", input.order_id, input.stamp.timestamp())
+        };
+        let events = order.execute(&input, id, steps, qty, fee)?;
+        if input.trade_id > 0 {
+            self.seen_trades.insert(input.trade_id);
+            self.last_trade_id = Some(
+                self.last_trade_id
+                    .map_or(input.trade_id, |prev| prev.max(input.trade_id)),
+            );
+        }
         if let Some(fees) = &self.fees {
             fees.borrow_mut().record(FillFee {
-                trade_id: fill.trade_id,
-                commission: fill.commission,
-                asset: fill.commission_asset,
-                price: fill.price,
-                quantity: qty_f64,
-                is_maker: fill.is_maker,
-                time_ms: fill.stamp.timestamp() / 1_000_000,
+                trade_id: input.trade_id,
+                commission: input.commission,
+                asset: input.commission_asset,
+                price: input.price,
+                quantity: qty,
+                is_maker: input.is_maker,
+                time_ms: input.stamp.timestamp() / 1_000_000,
             });
         }
-
-        let cloid = self
-            .orders
-            .get(fill.internal_order_id)
-            .expect("order looked up by caller")
-            .client_order_id
-            .clone();
-        let cum_filled = {
-            let entry = self.cum_filled_by_cloid.entry(cloid).or_insert(0);
-            *entry = entry.saturating_add(steps);
-            *entry
-        };
-
-        let (side, left_book) = {
-            let order = self
-                .orders
-                .get_mut(fill.internal_order_id)
-                .expect("order looked up by caller");
-            order.placing = false;
-            order.filled_steps = order.filled_steps.saturating_add(steps);
-            let filled_all = fill.reported_filled || cum_filled >= order.quantity_steps;
-            if filled_all {
-                order.terminal = true;
-                order.ending = None;
-            }
-            (order.side, filled_all)
-        };
-
-        match side {
-            Side::Buy => {
-                self.expected_position_steps += i128::from(steps);
-                self.spot_base_balance_delta += qty_f64;
-            }
-            Side::Sell => {
-                self.expected_position_steps -= i128::from(steps);
-                self.spot_base_balance_delta -= qty_f64;
-            }
-        }
-        if fill
-            .commission_asset
-            .is_some_and(|a| a.eq_ignore_ascii_case(&self.base))
-            && fill.commission.is_finite()
-        {
-            self.spot_base_balance_delta -= fill.commission;
-        }
-
-        let fill_id = if fill.trade_id > 0 {
-            format!("binance-{}", fill.trade_id)
+        let sign = if order.live.side() == Side::Buy {
+            1i128
         } else {
-            format!("binance-{}-{}", fill.order_id, fill.stamp.timestamp())
+            -1
         };
-        let mut events = vec![fill.stamp.event(OrderEvent::Filled {
-            timestamp: fill.stamp.timestamp(),
-            internal_order_id: fill.internal_order_id.clone(),
-            fill_id,
-            liquidity: if fill.is_maker {
-                FillLiquidity::Passive
-            } else {
-                FillLiquidity::Aggressive
-            },
-            side,
-            price: fill.price,
-            quantity: qty_f64,
-            fee_quote,
-            transaction_hash: None,
-            left_book,
-        })];
-
-        if let Some(ended) = self.maybe_flush_ending(fill.internal_order_id) {
-            events.push(ended);
+        self.expected_position_steps += sign * i128::from(steps);
+        if self.category == Category::Spot {
+            self.spot_base_balance_delta += sign as f64 * qty;
+            if input.commission.is_finite()
+                && input
+                    .commission_asset
+                    .is_some_and(|asset| asset.eq_ignore_ascii_case(&self.base))
+            {
+                self.spot_base_balance_delta -= input.commission;
+            }
         }
         Ok(events)
     }
@@ -1056,39 +1055,6 @@ impl BinanceOrders {
         self.needs_recovery = None;
     }
 
-    /// Flush a deferred `Ending` on `order_id` once cumulative fills for its
-    /// `clientOrderId` have caught up with Binance's reported `executedQty`.
-    pub(crate) fn maybe_flush_ending(
-        &mut self,
-        internal_order_id: &InternalOrderId,
-    ) -> Option<VenueEvent> {
-        let (cloid, ending) = {
-            let order = self.orders.get(internal_order_id)?;
-            if order.terminal {
-                return None;
-            }
-            (order.client_order_id.clone(), order.ending?)
-        };
-        if self.cum_filled_for(&cloid) < ending.venue_filled {
-            return None;
-        }
-        let order = self.orders.get_mut(internal_order_id)?;
-        order.ending = None;
-        order.terminal = true;
-        let event = match ending.kind {
-            EndKind::Cancelled => OrderEvent::CancelAccepted {
-                timestamp: ending.at.timestamp(),
-                internal_order_id: internal_order_id.clone(),
-                transaction_hash: None,
-            },
-            EndKind::Expired => OrderEvent::Expired {
-                timestamp: ending.at.timestamp(),
-                internal_order_id: internal_order_id.clone(),
-                transaction_hash: None,
-            },
-        };
-        Some(ending.at.event(event))
-    }
 }
 
 pub(crate) fn binance_side(side: Side) -> &'static str {
@@ -1096,6 +1062,13 @@ pub(crate) fn binance_side(side: Side) -> &'static str {
         Side::Buy => "BUY",
         Side::Sell => "SELL",
     }
+}
+
+/// Whether a refused cancel says the venue no longer has the order. `-2011`
+/// covers every refused cancel, so only its "Unknown order" message counts:
+/// after any other, such as "Market is closed.", the order may still rest.
+pub(crate) fn cancel_found_no_order(code: i64, msg: &str) -> bool {
+    code == -2013 || (code == -2011 && msg.to_ascii_lowercase().contains("unknown order"))
 }
 
 /// Map a Binance API error code and message to a specific [`RejectReason`].
@@ -1132,21 +1105,6 @@ pub(crate) fn classify_reject(code: i64, msg: &str, is_cancel: bool) -> RejectRe
         }
         _ => RejectReason::VenueError(detail),
     }
-}
-
-/// Normalized fill fields shared by stream events and REST recovery trades.
-pub(crate) struct FillInput<'a> {
-    pub(crate) internal_order_id: &'a InternalOrderId,
-    pub(crate) order_id: u64,
-    pub(crate) trade_id: u64,
-    pub(crate) price: f64,
-    pub(crate) qty_str: &'a str,
-    /// Not finite if Binance's text could not be read.
-    pub(crate) commission: f64,
-    pub(crate) commission_asset: Option<&'a str>,
-    pub(crate) is_maker: bool,
-    pub(crate) reported_filled: bool,
-    pub(crate) stamp: Stamp,
 }
 
 /// Fatal if `err` is unrecoverable; helper to keep reply/event signatures clean.

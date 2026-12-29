@@ -300,7 +300,7 @@ fn records_and_replays_every_image_level_for_level() {
     std::fs::create_dir_all(&dir).unwrap();
     crate::test_env::with_env(&[("MARKET_DATA_SEGMENT_SPOOL", Some("none"))], || {
         let schema = Box::leak(Box::new(
-            Schema::parse_str(include_str!("../schemas/ondo_market_event.avsc")).unwrap(),
+            Schema::parse_str(include_str!("../schemas/ondo_events_market_event.avsc")).unwrap(),
         ));
         let def = definition();
         let config = Config {
@@ -424,7 +424,7 @@ fn records_and_replays_every_image_level_for_level() {
             let update = &packet.updates()[0];
             assert_eq!(
                 update.header.source_exchange,
-                SourceExchange::Other("ONDO".to_owned())
+                SourceExchange::Ondo
             );
             assert!(update.header.venue_timestamp_ns.is_some());
             match (&update.payload, expect) {
@@ -487,19 +487,18 @@ fn records_and_replays_every_image_level_for_level() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// ONDO replays and samples through `Other("ONDO")`, but no simulator queue
-/// model or venue clock is enabled for it, so a simulation on it is refused
-/// until its book lead is measured.
+/// This archive holds the same books and trades as `crate::ondo`'s, so it is
+/// simulated by the lead measured there.
 #[test]
-fn ondo_is_an_unsimulated_level_venue() {
+fn ondo_is_simulated_as_a_level_venue_whose_trades_lead() {
     let instrument = InstrumentId::from("ONDO.XAUUSDP");
     assert_eq!(
         SourceExchange::from_instrument(&instrument),
-        SourceExchange::Other("ONDO".to_owned())
+        SourceExchange::Ondo
     );
-    assert!(!SourceExchange::from_instrument(&instrument).trades_lead_the_book());
-    assert!(!monte_simulator::OrderBookExchangeSimulator::simulates(
+    assert!(SourceExchange::from_instrument(&instrument).trades_lead_the_book());
+    assert!(monte_simulator::OrderBookExchangeSimulator::simulates(
         &instrument
     ));
-    assert!(!monte_simulator::supports_venue_time(&instrument));
+    assert!(monte_simulator::supports_venue_time(&instrument));
 }

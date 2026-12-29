@@ -28,6 +28,8 @@ pub(super) enum GroupCancel {
 pub(super) struct ModifyGroup {
     /// Local keys still awaiting a reply, a terminal update or a final fill.
     pub(super) members: Vec<Cloid>,
+    /// Recently ended oids that can reappear in historicalOrders.
+    pub(super) retired: std::collections::VecDeque<u64>,
     /// Updates that arrived before the post reply bound the venue oid.
     pub(super) waiting: Vec<serde_json::Value>,
     /// An explicit cancel applies to whichever version survives.
@@ -35,6 +37,16 @@ pub(super) struct ModifyGroup {
     /// Failed placements can have a history row even though their post
     /// errors gave us no oid to retire. Track their price and size.
     pub(super) rejected_without_oid: std::collections::HashSet<(String, u64)>,
+}
+
+impl ModifyGroup {
+    pub(super) fn retire_oid(&mut self, oid: u64) {
+        // The venue returns at most 2,000 historical orders.
+        if self.retired.len() == super::HISTORY_LIMIT {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(oid);
+    }
 }
 
 impl HyperliquidOrders {
@@ -60,13 +72,13 @@ impl HyperliquidOrders {
         if old.tif == "Ioc" || old.cancel != CancelState::None || old.ending.is_some() {
             return Err(RejectReason::OrderNotLive(format!(
                 "Hyperliquid order {} is leaving the book",
-                old.internal_order_id
+                old.core.id
             )));
         }
         if !old.placement_sent {
             return Err(RejectReason::OrderNotLive(format!(
                 "Hyperliquid order {} has not been sent yet",
-                old.internal_order_id
+                old.core.id
             )));
         }
         if !matches!(
@@ -93,7 +105,7 @@ impl HyperliquidOrders {
             .members
             .iter()
             .copied()
-            .filter(|key| *key == wire || self.orders[key].accepted)
+            .filter(|key| *key == wire || self.orders[key].core.venue().is_some())
             .collect();
         group.members.push(child);
         let new = self.orders.get_mut(&child).unwrap();
@@ -210,7 +222,7 @@ impl HyperliquidOrders {
             if order.oid.is_none() && group.rejected_without_oid.len() < super::HISTORY_LIMIT {
                 group
                     .rejected_without_oid
-                    .insert((order.price.clone(), order.quantity));
+                    .insert((order.price.clone(), order.core.quantity));
             }
             return self.reject(child, placement, Stamp::Local(now), events);
         }
@@ -235,7 +247,7 @@ impl HyperliquidOrders {
         let order = self.remove(cloid);
         events.push(VenueEvent::local(OrderEvent::Rejected {
             timestamp,
-            internal_order_id: order.internal_order_id,
+            internal_order_id: order.core.id,
             reason,
             transaction_hash: None,
         }));
@@ -268,7 +280,7 @@ impl HyperliquidOrders {
         order.cancel = CancelState::None;
         events.push(VenueEvent::local(OrderEvent::CancelRejected {
             timestamp: now,
-            internal_order_id: order.internal_order_id.clone(),
+            internal_order_id: order.core.id.clone(),
             reason,
             transaction_hash: None,
         }));
@@ -294,11 +306,15 @@ impl HyperliquidOrders {
             // Retain canceled versions for late fills, but they cannot
             // survive. A full fill consumes the entire shared cloid.
             let mut possible = group.members.iter().copied().filter(|key| {
-                !matches!(self.orders[key].ending, Some(end) if end.kind == super::EndKind::Cancelled)
+                let order = &self.orders[key].core;
+                order
+                    .fills
+                    .total()
+                    .is_none_or(|total| total == order.quantity)
             });
             if let Some(key) = possible.next()
                 && possible.next().is_none()
-                && self.orders[&key].accepted
+                && self.orders[&key].core.venue().is_some()
             {
                 self.restore(key, RejectReason::ModifyOvertaken, now, events);
             }

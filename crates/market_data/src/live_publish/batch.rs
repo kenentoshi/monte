@@ -35,7 +35,36 @@ pub(crate) struct LiveBatcher {
     sent: Option<Vec<Vec<u8>>>,
 }
 
+/// Optional exchange fields on an emitted book row. Synthetic rows and
+/// trades have no book source.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(crate) struct BookSource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub book_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_channel: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_final_update_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_update_id: Option<i64>,
+}
+
+/// Indices refer to the wire updates array, including row boundaries.
+#[derive(serde::Serialize)]
+pub(super) struct BookRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_ts_ns: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preceding_trade_ts_ns: Option<i64>,
+    update_index: usize,
+    update_count: usize,
+    source_sequence: Option<i64>,
+    #[serde(flatten)]
+    source: BookSource,
+}
+
 struct PendingEnvelope {
+    books: Vec<BookRow>,
     sequence: i64,
     event_ts_ns: i64,
     received_ts_ns: i64,
@@ -67,6 +96,28 @@ impl LiveBatcher {
         &self.instrument_id
     }
 
+    /// A leading boundary also distinguishes raw batches from older
+    /// publishers that already applied the venue's trade ordering.
+    pub(crate) fn mark_raw_trade_batch(&mut self, received_ts_ns: i64) {
+        self.sequence_for(received_ts_ns);
+        self.pending
+            .as_mut()
+            .expect("sequence_for opened the envelope")
+            .updates
+            .push(LiveMarketDataUpdate::RowBoundary);
+    }
+
+    /// Keep separate trade messages in one socket read distinguishable without
+    /// starting a new strategy cycle. A boundary decodes to no engine update.
+    pub(crate) fn start_trade_batch(&mut self, received_ts_ns: i64) {
+        if let Some(pending) = &mut self.pending
+            && pending.received_ts_ns == received_ts_ns
+            && !pending.updates.is_empty()
+        {
+            pending.updates.push(LiveMarketDataUpdate::RowBoundary);
+        }
+    }
+
     /// Adds one event's updates to the envelope of its receive time, first
     /// publishing the pending envelope if it holds another receive time.
     /// Returns the envelope's publisher sequence, which the event's archive
@@ -82,7 +133,14 @@ impl LiveBatcher {
         source_sequence: Option<i64>,
         updates: Vec<LiveMarketDataUpdate>,
     ) -> i64 {
-        self.add_row(event_ts_ns, received_ts_ns, source_sequence, updates, None)
+        self.add_with(
+            event_ts_ns,
+            received_ts_ns,
+            source_sequence,
+            updates,
+            None,
+            None,
+        )
     }
 
     /// Like [`Self::add`], for a book row that says when its quantities are
@@ -95,13 +153,51 @@ impl LiveBatcher {
         updates: Vec<LiveMarketDataUpdate>,
         content: Option<BookContent>,
     ) -> i64 {
+        self.add_with(
+            event_ts_ns,
+            received_ts_ns,
+            source_sequence,
+            updates,
+            content,
+            None,
+        )
+    }
+
+    pub(crate) fn add_with_book_source(
+        &mut self,
+        event_ts_ns: i64,
+        received_ts_ns: i64,
+        source_sequence: Option<i64>,
+        updates: Vec<LiveMarketDataUpdate>,
+        source: Option<BookSource>,
+    ) -> i64 {
+        self.add_with(
+            event_ts_ns,
+            received_ts_ns,
+            source_sequence,
+            updates,
+            None,
+            source,
+        )
+    }
+
+    /// [`Self::add`] for a book row with either or both of the two things an
+    /// envelope says of one: when its quantities are from, and the venue's own
+    /// fields for it.
+    pub(crate) fn add_with(
+        &mut self,
+        event_ts_ns: i64,
+        received_ts_ns: i64,
+        source_sequence: Option<i64>,
+        updates: Vec<LiveMarketDataUpdate>,
+        content: Option<BookContent>,
+        source: Option<BookSource>,
+    ) -> i64 {
         self.sequence_for(received_ts_ns);
         let pending = self
             .pending
             .as_mut()
             .expect("sequence_for opened the envelope");
-        pending.event_ts_ns = event_ts_ns;
-        pending.source_sequence = source_sequence;
         // A consumer folds a run of book deltas into one level batch. Two
         // rows' deltas are two batches in replay, so a row boundary between
         // them keeps them apart: it parses to nothing but ends the run.
@@ -116,6 +212,24 @@ impl LiveBatcher {
                 content,
             });
         }
+        if let Some(source) = source {
+            // A suppressed depth update must not overwrite the last trade's
+            // time. Even a filtered trade batch has a leading row boundary.
+            let raw = source.book_mode.is_some();
+            pending.books.push(BookRow {
+                event_ts_ns: raw.then_some(event_ts_ns),
+                preceding_trade_ts_ns: (raw
+                    && pending.source_sequence.is_none()
+                    && !pending.updates.is_empty())
+                .then_some(pending.event_ts_ns),
+                update_index: pending.updates.len(),
+                update_count: updates.len(),
+                source_sequence,
+                source,
+            });
+        }
+        pending.event_ts_ns = event_ts_ns;
+        pending.source_sequence = source_sequence;
         if pending.updates.is_empty() {
             // Most envelopes hold one event: keep its list rather than copy it.
             pending.updates = updates;
@@ -143,6 +257,7 @@ impl LiveBatcher {
                 let sequence = *next_sequence;
                 *next_sequence += 1;
                 PendingEnvelope {
+                    books: Vec::new(),
                     sequence,
                     event_ts_ns: received_ts_ns,
                     received_ts_ns,
@@ -191,19 +306,21 @@ impl LiveBatcher {
         .with_source_sequence(pending.source_sequence);
         #[cfg(any(test, feature = "test-support"))]
         if let Some(sent) = &mut self.sent {
-            sent.push(super::encode_rows(
+            sent.push(super::encode_batch(
                 &self.header,
                 &fields,
                 &pending.updates,
                 &pending.rows,
+                &pending.books,
             ));
         }
-        self.publisher.publish_rows_with(
+        self.publisher.publish_batch(
             &mut self.ring,
             &self.header,
             fields,
             &pending.updates,
             &pending.rows,
+            &pending.books,
         );
     }
 
@@ -335,5 +452,54 @@ mod tests {
                 delta(4.0)
             ]
         );
+    }
+
+    #[test]
+    fn book_metadata_tracks_rows_without_changing_updates_or_packet_boundaries() {
+        let mut live = batcher();
+        for seq in [101, 104] {
+            live.add_with_book_source(
+                1,
+                100,
+                Some(seq),
+                vec![delta(seq as f64)],
+                Some(BookSource {
+                    first_update_id: Some(seq - 1),
+                    ..Default::default()
+                }),
+            );
+        }
+        live.add(2, 100, None, vec![trade(3.0)]);
+        let pending = live.pending.as_ref().unwrap();
+        let fields = LiveEnvelopeFields::new(pending.sequence, 2, 100);
+        let bytes = crate::live_publish::EnvelopeBody::encode_with_books(
+            &live.header,
+            &fields,
+            &pending.updates,
+            &pending.rows,
+            &pending.books,
+        )
+        .unwrap()
+        .stamped(101);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            json["source"]["book_rows"],
+            serde_json::json!([
+                {"source_sequence":101, "first_update_id":100, "update_index":0, "update_count":1},
+                {"source_sequence":104, "first_update_id":103, "update_index":2, "update_count":1}
+            ])
+        );
+        let decode = |raw: &[u8]| {
+            crate::live_consume::parse_market_data_envelope(raw)
+                .unwrap()
+                .unwrap()
+                .packet
+                .unwrap()
+        };
+        let original =
+            crate::live_publish::EnvelopeBody::encode(&live.header, &fields, &pending.updates, &[])
+                .unwrap()
+                .stamped(101);
+        assert_eq!(decode(&bytes).updates(), decode(&original).updates());
     }
 }

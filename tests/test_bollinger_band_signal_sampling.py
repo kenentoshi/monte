@@ -18,9 +18,10 @@ from monte.signal_sampling import (
     ClockSampler, EOPSignalSampler, SignalSampling, SignalSamplingSpec, TradeSampler,
 )
 from monte.signals import (
-    BollingerBand, BookField, Constant, EMA, Expression, Midpoint, TimeClock, TradeAttrImpulse,
+    BollingerBand, Constant, EMA, Expression, Midpoint, TimeClock,
 )
-from tests.signal_sampling_fixture import assert_matches_fixture
+from tests.signal_sampling_fixture import assert_matches_fixture, trades_lead
+from tests.venue_sampling import book_level_fields, trade_fields
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
@@ -44,12 +45,8 @@ BREAKOUT = Expression("(s0 > 1) + (s0 < 0)", [BANDS["percent_b"]])
 
 def sampling_spec(output_path):
     fields = [
-        BookField(INSTRUMENT, "bid", "price", 0),
-        BookField(INSTRUMENT, "bid", "quantity", 0),
-        BookField(INSTRUMENT, "ask", "quantity", 0),
-        BookField(INSTRUMENT, "ask", "price", 0),
-        TradeAttrImpulse(INSTRUMENT, "signed_quantity"),
-        TradeAttrImpulse(INSTRUMENT, "price"),
+        *book_level_fields(INSTRUMENT),
+        *trade_fields(INSTRUMENT),
         MIDPOINT,
         MIDPOINT_TICKS,
         CLOCK,
@@ -67,6 +64,7 @@ def sampling_spec(output_path):
         ],
         start_ts="2026-06-23T09:00:00 GMT",
         end_ts="2026-06-23T09:05:00 GMT",
+        feed_settings=trades_lead(INSTRUMENT),
         output_path=str(output_path),
         output_format="csv",
     )
@@ -105,11 +103,54 @@ class BollingerBandSignalSamplingTests(unittest.TestCase):
             # Within the table's six-decimal rounding.
             self.assertTrue(math.isclose(upper - middle, middle - lower, abs_tol=2e-6))
             percent_b = number(row, BANDS["percent_b"])
+            if upper == lower:
+                self.assertIsNone(percent_b)
             if percent_b is not None:
                 breakouts += number(row, BREAKOUT) == 1.0
                 self.assertEqual(number(row, BREAKOUT), float(percent_b > 1 or percent_b < 0))
         # The window has breakouts, so the sampler and `percent_b` both matter.
         self.assertGreater(breakouts, 0)
+
+    def test_min_std_floors_band_width_and_keeps_percent_b_valid(self):
+        floor = Constant(10.0)
+        floored = {
+            output: BollingerBand(MIDPOINT_TICKS, CLOCK, LENGTH, NUM_STD, output, min_std=floor)
+            for output in ("middle", "upper", "lower", "percent_b")
+        }
+        # Distinct IDs from unfloored bands, and min_std=None matches omitted default.
+        self.assertNotEqual(floored["percent_b"].id, BANDS["percent_b"].id)
+        self.assertEqual(
+            BollingerBand(MIDPOINT_TICKS, CLOCK, LENGTH, NUM_STD, "percent_b", min_std=None).id,
+            BANDS["percent_b"].id,
+        )
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "floored.csv"
+            fields = [MIDPOINT_TICKS, *floored.values()]
+            spec = SignalSamplingSpec(
+                signals=fields,
+                output_signals=fields,
+                samplers=[ClockSampler(interval_ms=2000)],
+                start_ts="2026-06-23T09:00:00 GMT",
+                end_ts="2026-06-23T09:05:00 GMT",
+                output_path=str(output),
+                output_format="csv",
+            )
+            SignalSampling.run(spec, env={"MARKET_DATA_ROOT": FIXTURES / "market_data"})
+            with output.open() as handle:
+                rows = list(csv.DictReader(handle))
+        self.assertGreaterEqual(len(rows), 100)
+        checked = 0
+        for row in rows:
+            mid = row[floored["middle"].id]
+            if mid in ("", "nan"):
+                continue
+            upper = float(row[floored["upper"].id])
+            lower = float(row[floored["lower"].id])
+            pct_b = float(row[floored["percent_b"].id])
+            self.assertGreaterEqual(upper - lower, 40.0 - 1e-6)
+            self.assertTrue(math.isfinite(pct_b))
+            checked += 1
+        self.assertGreaterEqual(checked, 100)
 
 
 if __name__ == "__main__":

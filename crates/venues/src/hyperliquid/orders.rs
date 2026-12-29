@@ -47,10 +47,13 @@
 //! oids, and terminal updates identify which order survived a race.
 
 mod grouping;
+mod invalidation;
 mod modify;
+mod recovery_book;
 mod replies;
 mod retired;
 mod settle;
+pub(crate) use settle::GroupPlan;
 
 use super::MarketKind;
 use super::signing::HyperliquidSigner;
@@ -73,6 +76,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub(crate) const MAX_POSTS_IN_FLIGHT: usize = 64;
 /// Number of rows returned by historicalOrders.
 pub(crate) const HISTORY_LIMIT: usize = 2000;
+/// Completed orders with fills remembered for delayed open updates.
+const RECENTLY_FILLED_OID_LIMIT: usize = 200;
 
 /// Maximum entries in a single signed `order`, `cancelByCloid`, `cancel`, or
 /// `batchModify` action, keeping every signed action safely below Hyperliquid's
@@ -132,14 +137,6 @@ enum EndKind {
     Cancelled,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Ending {
-    kind: EndKind,
-    /// How much the venue says the order filled before it ended, in lots.
-    venue_filled: u64,
-    at: Stamp,
-}
-
 /// How long after the post's reply, which accepts the order on our clock,
 /// the venue's `open` update has to bring the accept's venue time. The
 /// update follows the reply on the same socket.
@@ -153,23 +150,19 @@ struct Order {
     replacing: bool,
     /// Orders known to have landed before this modify was sent.
     predecessors: Vec<Cloid>,
-    internal_order_id: InternalOrderId,
-    side: Side,
+    core: crate::recovery::Order,
     tif: &'static str,
     /// Sent as `r`: the venue lets the order only reduce the position.
     reduce_only: bool,
     /// The grouping of the action that may place it, with its priority fee.
     grouping: Grouping,
     price: String,
-    /// In lots.
-    quantity: u64,
     submitted_ms: u64,
     oid: Option<u64>,
     /// The placement has had no reply or update yet.
     placing: bool,
     /// The placement, or the modify carrying it, has been posted.
     placement_sent: bool,
-    accepted: bool,
     /// When the post's reply accepted the order, while the accept's venue
     /// time waits for the venue's `open` update; see [`ACCEPT_WAIT_NS`].
     venue_time_due: Option<Timestamp>,
@@ -177,9 +170,7 @@ struct Order {
     /// The cancel in flight was sent before the placement was acknowledged,
     /// and has not been sent again.
     cancel_early: bool,
-    /// Filled so far, in lots.
-    filled: u64,
-    ending: Option<Ending>,
+    ending: Option<Stamp>,
 }
 
 /// An explicit cancel can outlive the local order that requested it.
@@ -198,6 +189,12 @@ enum Batch {
     Cancel(Vec<CancelTarget>),
     /// Each modify's old and new order.
     Modify(Vec<(Cloid, Cloid)>),
+}
+
+struct InFlight {
+    sent: Timestamp,
+    nonce: u64,
+    batch: Batch,
 }
 
 impl Batch {
@@ -248,9 +245,7 @@ pub(crate) struct HyperliquidOrders {
     changed_groups: BTreeSet<Cloid>,
     cloids: HashMap<InternalOrderId, Cloid>,
     oids: HashMap<u64, Cloid>,
-    /// Live orders on this coin with no local request, e.g. from a previous run.
-    /// Reconcile by venue ID without creating a strategy order or emitting an ack.
-    unexpected_oids: BTreeSet<u64>,
+    recovery_book: recovery_book::RecoveryBook,
     /// Orders of ours that ended, whose updates can still be in transit.
     retired: retired::RetiredOids,
     queued_places: Vec<Cloid>,
@@ -260,7 +255,10 @@ pub(crate) struct HyperliquidOrders {
     queued_modifies: Vec<(Cloid, Cloid)>,
     /// Post IDs increase in send order. A missing reply must trigger
     /// recovery even while pongs and unrelated replies keep arriving.
-    in_flight: BTreeMap<u64, (Timestamp, Batch)>,
+    in_flight: BTreeMap<u64, InFlight>,
+    pending_invalidations: Vec<(u64, Vec<Cloid>)>,
+    /// Successful noops awaiting a complete fill read, including across retries.
+    confirmed_invalidations: Vec<Vec<Cloid>>,
     next_post_id: u64,
     /// Trade IDs already counted, so a fill that two streams report (or a
     /// recovery reads again) counts once.
@@ -295,12 +293,14 @@ impl HyperliquidOrders {
             changed_groups: Default::default(),
             cloids: HashMap::new(),
             oids: HashMap::new(),
-            unexpected_oids: Default::default(),
+            recovery_book: Default::default(),
             retired: Default::default(),
             queued_places: Vec::new(),
             queued_cancels: Vec::new(),
             queued_modifies: Vec::new(),
             in_flight: BTreeMap::new(),
+            pending_invalidations: Vec::new(),
+            confirmed_invalidations: Vec::new(),
             next_post_id: 1,
             seen_fills: HashSet::new(),
             parked_fills: Vec::new(),
@@ -313,12 +313,20 @@ impl HyperliquidOrders {
         &self.units
     }
 
-    pub(crate) fn has_open_orders(&self) -> bool {
-        !self.orders.is_empty() || !self.unexpected_oids.is_empty()
+    pub(super) fn exposure(&self) -> Result<crate::recovery::Exposure, ExecutionError> {
+        let mut exposure = crate::recovery::Exposure::default();
+        for order in self.orders.values() {
+            let mut claim = order
+                .core
+                .tracked(10f64.powi(-(self.units.sz_decimals() as i32)));
+            claim.cancel_pending = order.cancel != CancelState::None;
+            exposure.track(&order.core.id, claim)?;
+        }
+        Ok(exposure)
     }
 
-    pub(crate) fn unexpected_oids(&self) -> &BTreeSet<u64> {
-        &self.unexpected_oids
+    pub(crate) fn has_open_orders(&self) -> bool {
+        !self.orders.is_empty() || self.unexpected_oids().next().is_some()
     }
 
     pub(crate) fn position(&self) -> i128 {
@@ -397,22 +405,23 @@ impl HyperliquidOrders {
                 wire_cloid: cloid,
                 replacing: false,
                 predecessors: Vec::new(),
-                internal_order_id: request.internal_order_id.clone(),
-                side: request.side,
+                core: crate::recovery::Order::submitted_lots(
+                    request.internal_order_id.clone(),
+                    request.side,
+                    quantity,
+                    tif == "Ioc",
+                ),
                 tif,
                 reduce_only: request.reduce_only,
                 grouping,
                 price,
-                quantity,
                 submitted_ms: now / 1_000_000,
                 oid: None,
                 placing: true,
                 placement_sent: false,
-                accepted: false,
                 venue_time_due: None,
                 cancel: CancelState::None,
                 cancel_early: false,
-                filled: 0,
                 ending: None,
             },
         );
@@ -466,7 +475,7 @@ impl HyperliquidOrders {
         let mut cancelled = Vec::new();
         if let Some(pos) = self.queued_places.iter().position(|&c| c == target) {
             self.queued_places.remove(pos);
-            cancelled.push(self.remove(target).internal_order_id);
+            cancelled.push(self.remove(target).core.id);
             return cancelled;
         }
         // An order not yet sent waits in one of the two queues; anywhere
@@ -481,7 +490,7 @@ impl HyperliquidOrders {
         };
         let (parent, _) = self.queued_modifies.remove(pos);
         let removed = self.remove(target);
-        cancelled.push(removed.internal_order_id);
+        cancelled.push(removed.core.id);
         self.queued_cancels.push(CancelTarget {
             wire: removed.wire_cloid,
             key: parent,
@@ -613,7 +622,7 @@ impl HyperliquidOrders {
                 .expect("prepared order is open")
                 .placement_sent = true;
         };
-        match &self.in_flight[&id].1 {
+        match &self.in_flight[&id].batch {
             Batch::Place(keys) => keys.iter().for_each(mark),
             Batch::Modify(pairs) => pairs.iter().for_each(|(_, child)| mark(child)),
             Batch::Cancel(_) => {}
@@ -640,9 +649,12 @@ impl HyperliquidOrders {
         let order = &self.orders[&cloid];
         Wire::Map(vec![
             ("a", Wire::UInt(u64::from(self.units.asset))),
-            ("b", Wire::Bool(order.side == Side::Buy)),
+            ("b", Wire::Bool(order.core.side == Side::Buy)),
             ("p", Wire::Str(order.price.clone())),
-            ("s", Wire::Str(self.units.quantity_text(order.quantity))),
+            (
+                "s",
+                Wire::Str(self.units.quantity_text(order.core.quantity)),
+            ),
             ("r", Wire::Bool(order.reduce_only)),
             (
                 "t",
@@ -676,7 +688,11 @@ impl HyperliquidOrders {
     /// Sign `action` as a websocket post, remembering what it carried if its
     /// reply is to be read here.
     fn post(&mut self, action: Wire, batch: Option<Batch>, now: Timestamp) -> Result<Post, String> {
-        let signed = self.signer.sign(action, now / 1_000_000)?;
+        let now_ms = now / 1_000_000;
+        // Bound delayed placement. Expiration alone never settles it.
+        let expires = matches!(batch, Some(Batch::Place(_)))
+            .then(|| now_ms.saturating_add(10_000));
+        let signed = self.signer.sign_fresh(action, now_ms, expires)?;
         let id = self.next_post_id;
         self.next_post_id += 1;
         let requests = batch.as_ref().map_or_else(Vec::new, |batch| {
@@ -693,11 +709,18 @@ impl HyperliquidOrders {
             cloids
                 .iter()
                 .filter_map(|cloid| self.orders.get(cloid))
-                .map(|order| order.internal_order_id.clone())
+                .map(|order| order.core.id.clone())
                 .collect()
         });
         if let Some(batch) = batch {
-            self.in_flight.insert(id, (now, batch));
+            self.in_flight.insert(
+                id,
+                InFlight {
+                    sent: now,
+                    nonce: signed.nonce,
+                    batch,
+                },
+            );
         }
         Ok(Post {
             id,
@@ -707,7 +730,7 @@ impl HyperliquidOrders {
     }
 
     pub(super) fn oldest_post_sent(&self) -> Option<Timestamp> {
-        self.in_flight.first_key_value().map(|(_, (sent, _))| *sent)
+        self.in_flight.first_key_value().map(|(_, post)| post.sent)
     }
 
     /// The body of a POST to `/exchange` carrying `action`, signed now.
@@ -859,6 +882,7 @@ impl HyperliquidOrders {
         match order.oid {
             None => {
                 order.oid = Some(oid);
+                self.recovery_book.tracked(oid);
                 if self.oids.insert(oid, cloid).is_some() {
                     return Err(fatal(format!("Hyperliquid reused active oid {oid}")));
                 }
@@ -869,19 +893,18 @@ impl HyperliquidOrders {
             Some(known) if known != oid => {
                 return Err(fatal(format!(
                     "Hyperliquid reported order {} as oid {oid} after {known}",
-                    order.internal_order_id
+                    order.core.id
                 )));
             }
             Some(_) => {}
         }
-        if !order.accepted {
-            order.accepted = true;
-            let accepted = OrderEvent::Accepted {
-                timestamp: at.timestamp(),
-                internal_order_id: order.internal_order_id.clone(),
-                venue_order_id: oid.to_string().into(),
-                transaction_hash: None,
-            };
+        let mut actions = Vec::new();
+        order
+            .core
+            .accept(&oid.to_string().into(), &mut actions)
+            .map_err(ExecutionError::new)?;
+        for action in actions {
+            let accepted = action.order_event(at, || unreachable!())?.event;
             events.push(match at {
                 Stamp::Venue(_) => VenueEvent::venue(accepted),
                 Stamp::Local(timestamp) => {
@@ -911,7 +934,7 @@ impl HyperliquidOrders {
             if let Some(timestamp) = venue_ts {
                 order.venue_time_due = None;
                 self.venue_times.push(VenueTime {
-                    internal_order_id: order.internal_order_id.clone(),
+                    internal_order_id: order.core.id.clone(),
                     venue_ts: Some(timestamp),
                 });
             }
@@ -946,7 +969,7 @@ impl HyperliquidOrders {
         };
         if order.venue_time_due.take().is_some() {
             self.venue_times.push(VenueTime {
-                internal_order_id: order.internal_order_id.clone(),
+                internal_order_id: order.core.id.clone(),
                 venue_ts: None,
             });
         }
@@ -1009,10 +1032,10 @@ impl HyperliquidOrders {
         let Some(order) = self.orders.get(&cloid) else {
             return Ok(());
         };
-        if order.accepted {
+        if order.core.venue().is_some() {
             return Err(fatal(format!(
                 "Hyperliquid rejected order {} after accepting it: {reason}",
-                order.internal_order_id
+                order.core.id
             )));
         }
         let order = self.remove(cloid);
@@ -1033,7 +1056,7 @@ impl HyperliquidOrders {
         };
         events.push(at.event(OrderEvent::Rejected {
             timestamp: at.timestamp(),
-            internal_order_id: order.internal_order_id,
+            internal_order_id: order.core.id,
             reason,
             transaction_hash: None,
         }));
@@ -1069,8 +1092,13 @@ impl HyperliquidOrders {
         update: &OrderUpdateView<'_>,
         wire: Option<Cloid>,
     ) -> Result<(), ExecutionError> {
-        if update.oid.is_some_and(|oid| self.retired.contains(oid, wire)) {
-            return Ok(());
+        if let Some(oid) = update.oid {
+            if self.retired.contains(oid, wire) {
+                return Ok(());
+            }
+            if self.retired.contradicts(oid, wire) {
+                self.recovery_book.contradict(oid);
+            }
         }
         if update.status == "open" {
             let oid = update.oid.ok_or_else(|| {
@@ -1079,27 +1107,30 @@ impl HyperliquidOrders {
                     update.raw
                 ))
             })?;
-            if self.unexpected_oids.insert(oid) {
+            if self.recovery_book.observe_untracked(oid) {
                 eprintln!(
                     "Hyperliquid unexpected open order {oid} on {}",
                     self.units.coin
                 );
             }
-        } else if let Some(oid) = update.oid
-            && self.unexpected_oids.contains(&oid)
-        {
+        } else if let Some(oid) = update.oid {
             match update.status {
                 "filled" | "liquidatedCanceled" => {
-                    return Err(fatal(format!(
-                        "Hyperliquid unexpected order {oid} ended as {}",
-                        update.status
-                    )));
+                    if self.recovery_book.accepts_terminal(oid) {
+                        return Err(fatal(format!(
+                            "Hyperliquid unexpected order {oid} ended as {}",
+                            update.status
+                        )));
+                    }
                 }
                 status
                     if matches!(status, "canceled" | "scheduledCancel")
                         || status.ends_with("Canceled") =>
                 {
-                    self.unexpected_oids.remove(&oid);
+                    let lots = |size: Option<&str>| {
+                        size.and_then(|s| self.units.reported_quantity(s).ok())
+                    };
+                    self.recovery_book.cancel_untracked(oid, lots(update.orig_sz), lots(update.sz))?;
                 }
                 _ => {}
             }
@@ -1122,6 +1153,16 @@ impl HyperliquidOrders {
             }
             return self.untracked_update(update, None);
         };
+        if update
+            .oid
+            // An `open` without its cloid can come before the reply that names
+            // the oid. Once a request is bound to it, its updates are ours.
+            .is_some_and(|oid| {
+                self.recovery_book.untracked(oid) && !self.oids.contains_key(&oid)
+            })
+        {
+            return self.untracked_update(update, Some(wire));
+        }
         let cloid = if let Some(group) = self.groups.get_mut(&wire) {
             if let Some(&key) = update.oid.and_then(|oid| self.oids.get(&oid)) {
                 if self.orders[&key].wire_cloid != wire {
@@ -1188,7 +1229,7 @@ impl HyperliquidOrders {
                 })
         };
         let (original, remaining) = (lots(update.orig_sz, "origSz")?, lots(update.sz, "sz")?);
-        let quantity = self.orders[&cloid].quantity;
+        let quantity = self.orders[&cloid].core.quantity;
         if original != quantity || remaining > original {
             return Err(fatal(format!(
                 "Hyperliquid order update does not match the order's size {}: {}",
@@ -1196,33 +1237,34 @@ impl HyperliquidOrders {
                 update.raw
             )));
         }
-        // Only an `open` update times the accept. One that ends the order
-        // shows the venue had it, but its time is the end's: an accept it
-        // brings is on our clock, and one waiting for its time gives up.
+        // A partly filled IOC also ends as `filled`, its remainder dropped.
+        if kind == EndKind::Filled && remaining != 0 && !self.orders[&cloid].core.ioc {
+            return Err(fatal(format!(
+                "Hyperliquid filled order has remaining size: {}",
+                update.raw
+            )));
+        }
+        // Bind the total before acknowledgment drains fills that arrived first.
+        let order = self.orders.get_mut(&cloid).unwrap();
+        order
+            .core
+            .fills
+            .observe(quantity, original - remaining, true)
+            .map_err(ExecutionError::new)?;
+        let first = order.ending.replace(at).is_none();
         self.acknowledge(cloid, oid, Stamp::Local(now), now, events)?;
-        if let Some(order) = self.orders.get_mut(&cloid) {
-            if self.groups.contains_key(&wire) {
-                self.changed_groups.insert(wire);
-                // A later request may have landed first. Its order is no
-                // longer a quote, even if the fill stream is lagging. Keep
-                // the exposure reserved until we can account for the fills.
-                if kind == EndKind::Cancelled
-                    && order.filled < original - remaining
-                    && order.ending.is_none()
-                {
-                    events.push(at.event(OrderEvent::CancelRejected {
-                        reason: RejectReason::ModifyFillPending,
-                        timestamp: at.timestamp(),
-                        internal_order_id: order.internal_order_id.clone(),
-                        transaction_hash: None,
-                    }));
-                }
+        if let Some(order) = self.orders.get(&cloid)
+            && self.groups.contains_key(&wire)
+        {
+            self.changed_groups.insert(wire);
+            if kind == EndKind::Cancelled && order.core.fills.missing() && first {
+                events.push(at.event(OrderEvent::CancelRejected {
+                    reason: RejectReason::ModifyFillPending,
+                    timestamp: at.timestamp(),
+                    internal_order_id: order.core.id.clone(),
+                    transaction_hash: None,
+                }));
             }
-            order.ending = Some(Ending {
-                kind,
-                venue_filled: original - remaining,
-                at,
-            });
         }
         self.try_finish(cloid, events)
     }
@@ -1237,49 +1279,31 @@ impl HyperliquidOrders {
         let Some(order) = self.orders.get(&cloid) else {
             return Ok(());
         };
-        let Some(ending) = order.ending else {
+        let Some(at) = order.ending else {
             return Ok(());
         };
-        if order.filled < ending.venue_filled {
+        if order.core.fills.missing() {
             return Ok(());
         }
-        if order.filled > ending.venue_filled {
-            return Err(fatal(format!(
-                "Hyperliquid says order {} filled {}, but its fills add up to {}",
-                order.internal_order_id,
-                self.units.quantity_text(ending.venue_filled),
-                self.units.quantity_text(order.filled)
-            )));
-        }
-        let requested = order.cancel != CancelState::None;
         self.release_venue_time(cloid);
-        let order = self.remove(cloid);
-        match ending.kind {
-            // The fills ended it.
-            EndKind::Filled if order.filled == order.quantity => {}
-            EndKind::Filled => {
-                return Err(fatal(format!(
-                    "Hyperliquid says order {} filled, but only {} of {} did",
-                    order.internal_order_id,
-                    self.units.quantity_text(order.filled),
-                    self.units.quantity_text(order.quantity)
-                )));
+        let mut order = self.remove(cloid);
+        if let Some(venue) = order.core.venue().cloned() {
+            order.core.cancel_pending = order.cancel != CancelState::None;
+            let mut actions = Vec::new();
+            order
+                .core
+                .close(&venue, order.core.fills.total(), &mut actions)
+                .map_err(ExecutionError::new)?;
+            for action in actions {
+                events.push(action.order_event(at, || unreachable!())?);
             }
-            // Anything we did not ask for, such as self-trade prevention or
-            // margin, left the book on the venue's own.
-            EndKind::Cancelled => events.push(ending.at.event(if requested {
-                OrderEvent::CancelAccepted {
-                    timestamp: ending.at.timestamp(),
-                    internal_order_id: order.internal_order_id,
-                    transaction_hash: None,
-                }
-            } else {
-                OrderEvent::Expired {
-                    timestamp: ending.at.timestamp(),
-                    internal_order_id: order.internal_order_id,
-                    transaction_hash: None,
-                }
-            })),
+        } else {
+            // An IOC that missed has no venue ID or acceptance.
+            events.push(at.event(OrderEvent::Expired {
+                timestamp: at.timestamp(),
+                internal_order_id: order.core.id,
+                transaction_hash: None,
+            }));
         }
         Ok(())
     }
@@ -1360,10 +1384,10 @@ impl HyperliquidOrders {
                 )));
             }
         };
-        if side != order.side {
+        if side != order.core.side {
             return Err(fatal(format!(
                 "Hyperliquid fill side does not match order {}: {}",
-                order.internal_order_id, fill.raw
+                order.core.id, fill.raw
             )));
         }
         let lots = fill
@@ -1371,16 +1395,28 @@ impl HyperliquidOrders {
             .ok_or_else(|| "no sz".to_owned())
             .and_then(|text| self.units.reported_quantity(text))
             .map_err(|error| fatal(format!("Hyperliquid fill {error}: {}", fill.raw)))?;
-        order.filled += lots;
-        if order.filled > order.quantity {
+        let price = decimal_opt(fill.px, "px", fill.raw)?;
+        let quantity = decimal_opt(fill.sz, "sz", fill.raw)?;
+        let fee_quote = decimal_opt(fill.fee, "fee", fill.raw)?;
+        if lots == 0 || price <= 0.0 {
             return Err(fatal(format!(
-                "Hyperliquid filled order {} past its size: {}",
-                order.internal_order_id, fill.raw
+                "invalid Hyperliquid execution: {}",
+                fill.raw
             )));
         }
+        order
+            .core
+            .fills
+            .execute(order.core.quantity, lots)
+            .map_err(|e| {
+                fatal(format!(
+                    "Hyperliquid filled order {} past its size or final total: {e}: {}",
+                    order.core.id, fill.raw
+                ))
+            })?;
         self.seen_fills.insert(tid);
-        let internal_order_id = order.internal_order_id.clone();
-        let filled_all = order.filled == order.quantity;
+        let internal_order_id = order.core.id.clone();
+        let filled_all = order.core.fills.executed() == order.core.quantity;
         self.release_venue_time(cloid);
         self.position += match side {
             Side::Buy => i128::from(lots),
@@ -1397,10 +1433,10 @@ impl HyperliquidOrders {
                 None => FillLiquidity::Unknown,
             },
             side,
-            price: decimal_opt(fill.px, "px", fill.raw)?,
-            quantity: decimal_opt(fill.sz, "sz", fill.raw)?,
+            price,
+            quantity,
             // Negative for a maker rebate.
-            fee_quote: decimal_opt(fill.fee, "fee", fill.raw)?,
+            fee_quote,
             transaction_hash: None,
             left_book: false,
         }));
@@ -1432,6 +1468,9 @@ impl HyperliquidOrders {
     fn remove(&mut self, cloid: Cloid) -> Order {
         let order = self.orders.remove(&cloid).expect("removed orders are open");
         if let Some(group) = self.groups.get_mut(&order.wire_cloid) {
+            if let Some(oid) = order.oid {
+                group.retire_oid(oid);
+            }
             group.members.retain(|key| *key != cloid);
             if group.members.is_empty() {
                 self.groups.remove(&order.wire_cloid);
@@ -1439,13 +1478,17 @@ impl HyperliquidOrders {
                 self.changed_groups.insert(order.wire_cloid);
             }
         }
-        self.cloids.remove(&order.internal_order_id);
+        self.cloids.remove(&order.core.id);
         if let Some(oid) = order.oid {
             self.oids.remove(&oid);
             self.retired.insert(oid, order.wire_cloid);
-            // An `open` without its cloid can come before the reply that
-            // names the oid. No later update would clear it.
-            self.unexpected_oids.remove(&oid);
+            self.recovery_book.close(
+                oid,
+                settle::TerminalSize {
+                    quantity: order.core.quantity,
+                    executed: order.core.fills.executed(),
+                },
+            );
         }
         order
     }

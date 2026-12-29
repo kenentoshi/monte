@@ -6,19 +6,19 @@ Live-only full-depth 100 ms book, 10 ms BBO overlay, and public trade feed for E
 | --- | --- |
 | **Products & IDs** | Perpetuals (`EXTENDED.BTCUSDCP`) and spot (`EXTENDED.BTCUSDC`), addressed by native `market` name (`BTC-USD`, `BTCSPOT-USD`); RFQ markets refused |
 | **Book** | Full-depth 100 ms snapshot + deltas (`orderbooks/{market}`) merged with 10 ms BBO snapshots (`orderbooks/{market}?depth=1`) by `ExtendedBookMerger`; capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **No local cleaning** (`trades_lead_the_book: false`; 7 of 9 BTC trades led BBO by 5.6–13.2 ms, 2 trailed by 0.7–3.2 ms) — the Engine does not subtract trades from the book |
+| **Trades vs. book** | **No local cleaning** (`trades_lead_the_book: false`; trades came first on 83% of 36,681 matched trades on 2026-12-23 and 12-26) — the Engine does not subtract trades from the book. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27. Request for Quote markets are a separate mechanism and are not recorded |
 | **Per-event updates** | **No** for book (merges 100 ms full-depth deltas and 10 ms BBO snapshots); **Yes** for trades (`publicTrades` emits per-match prints). |
 | **Same-event correlation** | **No** — `sourceSequence` (`seq`) is independent per stream (`full`, `bbo`, `trades`), and no order, match, or tx ID links streams or groups fills from one sweep. |
 | **Venue time ⇒ distinct event** | **No** — `trades` stamp match time `T` while `bbo` (10 ms) and `full` (100 ms) stamp stream publish time `ts` (and synthetic minute images use receive time), so one match carries distinct timestamps across streams. |
-| **Clock** | Replay on receive time (monotonically clamped across all three sockets, strictly advancing across flushes); venue ms timestamps preserved (`supports_venue_time`: **no**) |
+| **Clock** | Replay on receive time (monotonically clamped across all three sockets, strictly advancing across flushes); venue ms timestamps preserved (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Waits for a `Snapshot` (subscribe image or 60 s periodic merged-book image); **live-only** (no backfill) |
 | **Simulation & trading** | `Levels` queue model (level changes, `images: false`, 5 ms book lead) · [Extended Order Entry](../order-entry/extended.md) |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — `MARKET_DATA_RECORDED_INSTRUMENTS` is read at startup; restart the service to add or remove markets |
 
 ::: warning Watch out
-- **Mixed trade-vs-book ordering (no local cleaning):** 7 of 9 matched live BTC trades arrived 5.6–13.2 ms before the 10 ms BBO update, while 2 of 9 arrived 0.7–3.2 ms after it. `trades_lead_the_book` is therefore `false` so the Engine does not double-subtract book-first prints.
-- **No venue-time simulation yet:** `supports_venue_time` is `false` until multi-hour live recordings characterize clock stability across the 100 ms full-book, 10 ms BBO, and public-trades streams.
+- **Mixed trade-vs-book ordering (no local cleaning):** 83% of matched trades arrive before the book shows them, but the rest can trail it by tens of milliseconds. `trades_lead_the_book` is `false` because subtracting trades barely improves the book: it helped in 305 of 390 recordings but cut the time the best bid or ask was wrong by less than 10%.
+- **Venue-time simulation** benefits from checking clock stability across the 100 ms full-book, 10 ms BBO, and public-trades streams.
 - **No config hot-reload:** adding or removing markets requires restarting `monte-recorder-extended.service`.
 - **Order-book USD/USDC markets only:** Request for Quote (`RFQ`, bilateral off-book quote markets where `isRfq: true`) and markets whose `collateralAssetName` is not `USD` or `USDC` are refused at startup.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
@@ -54,22 +54,34 @@ Live-only full-depth 100 ms book, 10 ms BBO overlay, and public trade feed for E
 ### Trades and book alignment
 
 - **Trade rows & non-book filtering:** `publicTrades/{market}` delivers prints with price, quantity, aggressor side (`BUY`/`SELL`), trade ID (`i`), trade type (`TRADE`, `LIQUIDATION`, `DELEVERAGE`), and match timestamp (`T`). All three trade types are archived with `tradeType`, while both live publishing (`ExtendedTradeExtra::is_book_trade`) and replay (`book_trade_type: Some("TRADE")`) filter out `LIQUIDATION` and `DELEVERAGE` so only regular order-book `TRADE` prints reach consumers and signals.
-- **Initial backlog skipped:** on subscribe (`seq == 1`), Extended replays a recent trade-history batch. Batches are sorted ascending by trade ID, and initial-batch prints older than `connect_time_ms - 2000 ms` are skipped so live and replay streams start cleanly at the connection boundary.
+- **Initial backlog skipped:** on subscribe (`seq == 1`), Extended replays a recent trade-history batch. The recorder drops initial trades older than `connect_time_ms - 2000 ms` and skips repeated IDs. Avro and NATS preserve the order of retained trades. The live and replay parsers sort each marked message by increasing trade ID. Older recordings already have that order.
 - **Positive price and size only:** prints without a positive price and size are dropped before archiving and live publishing; see [Trades](../../architecture/venue-book-messages.md#trades).
-- **Trade-vs-book timing:** in a 7-minute live mainnet capture on `BTC-USD` (2026-12-11), 7 of 9 matched trades arrived 5.6–13.2 ms (median 8.9 ms) before the 10 ms BBO update, while 2 of 9 arrived 0.7–3.2 ms after it. `trades_lead_the_book` is left `false` so the Engine does not double-subtract book-first trades; see [Handling Leading Trades](../../analysis/leading-trades.md) and [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** uses `QueueModel::Levels` configured for incremental level diffs rather than full book images (`images: false`), a 5 ms book lead (`book_lead_ns: 5 ms`), and standard cancel-race fills (`crossing_spares_canceling: false`, meaning an opposing quote crossing our resting price still fills our order while a cancel is in flight); see [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#extended).
+- **Trade-vs-book timing:** in the Tokyo recordings of 2026-12-23 and 2026-12-26, trades came first on 83% of 36,681 matched trades. Of the trades that came after the book, only about a quarter did so within 5 ms, and 86% within 100 ms. The simulator's 5 ms book lead therefore misses most of them, and can count such a trade once as a cancel and again as a trade. `trades_lead_the_book` is `false`; see [Handling Leading Trades](../../analysis/leading-trades.md#extended) and [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
 
 ### Clock and latency
 
 - **Replay clock:** runs on the recorder's receive time (`receivedTimestampNs`), monotonically clamped per market across its three WebSocket streams and strictly advancing past the previous flushed envelope so live NATS envelopes and Avro replay packets share identical packet boundaries. Each row also preserves `timestampNs` (venue ms timestamp converted to ns, or clamped receive time on 1-minute recorder snapshots), nullable `eventTimestampNs` (envelope `ts` on trades), and `sourceStream` (`full`, `bbo`, or `trades`). See [Timestamps](../../concepts/timestamps.md).
-- **Venue time (`supports_venue_time: false`):** deferred until multi-hour recordings characterize clock stability across the three streams; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **Venue time (`supports_venue_time: true`):** check clock stability across the three streams before interpreting fills. See [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 
 - **Live-only:** a stopped recorder leaves a gap; only an independent recording can fill it.
 - **Sequence continuity check:** on the `full` (`orderbooks/{market}`) stream, the recorder verifies monotonic sequence numbers (`seq == prev + 1`). On a book sequence gap, it emits an empty-snapshot unseed marker and exits with an error so systemd restarts and re-snapshots cleanly.
-- **Keepalive and fail-fast disconnects:** the recorder sends WebSocket pings every 20 s on all three streams and exits with an error on any websocket error, close frame, or 60 s silence (`DEFAULT_SILENCE_LIMIT`) on any stream so the service restarts and subscribes fresh.
+- **Keepalive and fail-fast disconnects:** the recorder sends WebSocket pings every 20 s on all three streams and exits with an error on any websocket error, close frame, or 60 s silence (`DEFAULT_SILENCE_LIMIT`) on any stream so the service restarts and subscribes fresh. Extended closes a stream that answers no ping for 16 s, so the recorder opens up to 16 streams at a time and starts reading once all are open. An attempt to open a stream that takes over 5 s is dropped and tried once more; if that also stalls, the recorder exits with an error.
 - **Feed validity:** a feed goes stale after 30 s without data; see [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 5 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model treats unexplained reductions as
+cancels and estimates how much was ahead. A matching print within the lead replaces
+that estimate to avoid counting the reduction twice.
+
+The 10 ms BBO sometimes beats the trade. An opposing quote that crosses a resting
+order can still fill it while a cancel is in flight. See [Level Venue Measurements](../../concepts/simulator-fill-model/level-venue-measurements.md#extended).
 
 ## Recording and Development
 

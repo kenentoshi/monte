@@ -1,9 +1,12 @@
+pub mod book_reach;
 pub mod candles;
 pub mod event_loop;
 pub mod feed_policy;
 pub mod feeds;
+pub mod live_feed_health;
 pub mod market_data_engine;
 
+pub use book_reach::{BookReachError, BookReachProblem};
 pub use event_loop::*;
 pub use feed_policy::{
     FeedPolicyOverride, ResolvedFeedPolicy, feed_policy_overrides_from_runtime,

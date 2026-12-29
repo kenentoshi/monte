@@ -15,6 +15,16 @@ import {
 } from "./og.mjs";
 import { generateLlmsFiles } from "./llms.mjs";
 
+// Give headings the same IDs as GitHub, so that a link to a heading works in
+// both places. VitePress's own rule turns "1. Ticks" into "_1-ticks", for example.
+// `scripts/docs/check_links.py` checks links against this rule; keep them the same.
+const githubSlug = (heading: string) =>
+  heading
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}_\s-]/gu, "")
+    .replace(/\s/g, "-");
+
 const siteUrl = resolveSiteUrl();
 const ogPages = new Map<
   string,
@@ -44,6 +54,7 @@ const config = withMermaid({
   ignoreDeadLinks: true,
   markdown: {
     html: false,
+    anchor: { slugify: githubSlug },
     config(md) {
       const repoGithubUrl = "https://github.com/monad-xyz/monte";
       const configDir = path.dirname(fileURLToPath(import.meta.url));
@@ -303,6 +314,7 @@ const config = withMermaid({
         collapsed: true,
         items: [
           { text: "Historical Candle Replay", link: "/core-workflow/candle-replay" },
+          { text: "Validate Offline Market Data", link: "/market-data-quality" },
           { text: "Sample Signals", link: "/core-workflow/signal-sampling" },
           { text: "Signal Viewer", link: "/core-workflow/signal-viewer" },
           { text: "Fit a Model", link: "/core-workflow/fitting-a-model" },
@@ -336,6 +348,7 @@ const config = withMermaid({
                 link: "/signals/price-for-resting-quantity",
               },
               { text: "BookField", link: "/signals/book-field" },
+              { text: "BookActivityImpulse", link: "/signals/book-activity-impulse" },
               { text: "PassiveOFIImpulse", link: "/signals/passive-ofi-impulse" },
             ],
           },
@@ -348,6 +361,11 @@ const config = withMermaid({
                 text: "TradePacketAccumulatorImpulse",
                 link: "/signals/trade-packet-accumulator-impulse",
               },
+              {
+                text: "AggressorTradeImpulse",
+                link: "/signals/aggressor-trade-impulse",
+              },
+              { text: "TradeImpactImpulse", link: "/signals/trade-impact-impulse" },
               { text: "CandleField", link: "/signals/candle-field" },
               { text: "BlockchainAttr", link: "/signals/blockchain-attr" },
               { text: "ExternalScalar", link: "/signals/external-scalar" },
@@ -363,6 +381,7 @@ const config = withMermaid({
               { text: "TimeToExpiry", link: "/signals/time-to-expiry" },
               { text: "Hold", link: "/signals/hold" },
               { text: "PreviousPacket", link: "/signals/previous-packet" },
+              { text: "TimeLag", link: "/signals/time-lag" },
               { text: "Accumulator", link: "/signals/accumulator" },
               { text: "Aggregate", link: "/signals/aggregate" },
             ],
@@ -374,7 +393,9 @@ const config = withMermaid({
               { text: "EMA", link: "/signals/ema" },
               { text: "WeightedEMA", link: "/signals/weighted-ema" },
               { text: "VolumeClockedEMA", link: "/signals/volume-clocked-ema" },
+              { text: "EWCovariance", link: "/signals/ew-covariance" },
               { text: "BollingerBand", link: "/signals/bollinger-band" },
+              { text: "RollingRank", link: "/signals/rolling-rank" },
             ],
           },
           {
@@ -383,6 +404,7 @@ const config = withMermaid({
             items: [
               { text: "Expression", link: "/signals/expression" },
               { text: "ImpliedApy", link: "/signals/implied-apy" },
+              { text: "RealizedApy", link: "/signals/realized-apy" },
               { text: "LinearCombination", link: "/signals/linear-combination" },
               { text: "TreeEnsemble", link: "/signals/tree-ensemble" },
               { text: "Cond", link: "/signals/cond" },
@@ -418,24 +440,31 @@ const config = withMermaid({
               { text: "Crystal", link: "/venues/market-data/crystal" },
               { text: "Aero Slipstream (SLIPSTREAM)", link: "/venues/market-data/slipstream" },
               { text: "Aftermath Perps (AFPERPS)", link: "/venues/market-data/aftermath-perps" },
+              { text: "Aster", link: "/venues/market-data/aster" },
               { text: "ATLAS", link: "/venues/market-data/atlas" },
               { text: "Based (Atlas)", link: "/venues/market-data/based" },
               { text: "Binance", link: "/venues/market-data/binance" },
               { text: "Bitget", link: "/venues/market-data/bitget" },
+              { text: "Bullet", link: "/venues/market-data/bullet" },
               { text: "Bybit", link: "/venues/market-data/bybit" },
               { text: "Coinbase", link: "/venues/market-data/coinbase" },
               { text: "Crypto.com (CDC)", link: "/venues/market-data/cdc" },
+              { text: "EdgeX", link: "/venues/market-data/edgex" },
               { text: "Extended", link: "/venues/market-data/extended" },
               { text: "Gate", link: "/venues/market-data/gate" },
+              { text: "Gum Perps", link: "/venues/market-data/gum" },
               { text: "Hyperliquid", link: "/venues/market-data/hyperliquid" },
               { text: "Kalshi", link: "/venues/market-data/kalshi" },
               { text: "Kraken", link: "/venues/market-data/kraken" },
+              { text: "Kraken Futures", link: "/venues/market-data/kraken-futures" },
               { text: "KuCoin", link: "/venues/market-data/kucoin" },
               { text: "Lighter", link: "/venues/market-data/lighter" },
               { text: "OKX", link: "/venues/market-data/okx" },
               { text: "Pendle V2 AMM (PENDLE)", link: "/venues/market-data/pendle" },
               { text: "Pendle LOB", link: "/venues/market-data/pendle-lob" },
+              { text: "Phoenix Eternal (PHOENIX)", link: "/venues/market-data/phoenix" },
               { text: "Polymarket", link: "/venues/market-data/polymarket" },
+              { text: "Ondo Perps", link: "/venues/market-data/ondo" },
               { text: "QFEX", link: "/venues/market-data/qfex" },
               { text: "Travix", link: "/venues/market-data/travix" },
               { text: "Uniswap v3 (UNIV3)", link: "/venues/market-data/univ3" },
@@ -448,10 +477,11 @@ const config = withMermaid({
               { text: "Cboe EDGX", link: "/venues/market-data/edgx" },
               { text: "IEX", link: "/venues/market-data/iex" },
               { text: "Databento Blended Markets", link: "/venues/market-data/databento" },
-              { text: "Tardis.dev Backfill", link: "/venues/market-data/tardis" },
               { text: "Pyth Pro", link: "/venues/market-data/pyth" },
             ],
           },
+          { text: "Tardis.dev Replay Fallback", link: "/venues/market-data/tardis" },
+          { text: "CryptoHFTData (Aster Backfill)", link: "/venues/market-data/cryptohftdata" },
           {
             text: "Order Entry by Venue",
             link: "/venues/order-entry/",
@@ -467,13 +497,17 @@ const config = withMermaid({
               { text: "Bitget", link: "/venues/order-entry/bitget" },
               { text: "Bybit", link: "/venues/order-entry/bybit" },
               { text: "Coinbase", link: "/venues/order-entry/coinbase" },
+              { text: "EdgeX", link: "/venues/order-entry/edgex" },
               { text: "Extended", link: "/venues/order-entry/extended" },
               { text: "Hyperliquid", link: "/venues/order-entry/hyperliquid" },
               { text: "Kalshi", link: "/venues/order-entry/kalshi" },
               { text: "Kraken", link: "/venues/order-entry/kraken" },
+              { text: "Kraken Futures", link: "/venues/order-entry/kraken-futures" },
               { text: "Lighter", link: "/venues/order-entry/lighter" },
               { text: "OKX", link: "/venues/order-entry/okx" },
+              { text: "Phoenix Eternal", link: "/venues/order-entry/phoenix" },
               { text: "Polymarket", link: "/venues/order-entry/polymarket" },
+              { text: "Ondo Perps", link: "/venues/order-entry/ondo" },
               { text: "QFEX", link: "/venues/order-entry/qfex" },
               { text: "Travix", link: "/venues/order-entry/travix" },
               { text: "Uniswap v3 (UNIV3)", link: "/venues/order-entry/univ3" },
@@ -516,6 +550,7 @@ const config = withMermaid({
           { text: "Feed Validity", link: "/architecture/feed-validity" },
           { text: "Packet Lifecycle", link: "/architecture/packet-lifecycle" },
           { text: "Prod Strategy Architecture", link: "/architecture/prod-strategy-architecture" },
+          { text: "Deterministic Simulation Testing", link: "/architecture/deterministic-simulation-testing" },
           { text: "Config Schema", link: "/reference/config-schema" },
           { text: "CLI Commands", link: "/reference/cli-commands" },
           { text: "Instruments", link: "/reference/instruments" },

@@ -11,8 +11,9 @@ import unittest
 from monte.signal_sampling import (
     BookSampler, ClockSampler, SignalSampling, SignalSamplingSpec, TradeSampler,
 )
-from monte.signals import BookField, PriceForNotional, TradeAttrImpulse
+from monte.signals import BookField, PriceForNotional
 from tests.signal_sampling_fixture import assert_matches_fixture
+from tests.venue_sampling import book_level_fields, trade_fields
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -22,12 +23,8 @@ INSTRUMENT = "UNIV3.143.MONUSDC_3000"
 
 def sampling_spec(output_path):
     fields = [
-        BookField(INSTRUMENT, "bid", "price", 0),
-        BookField(INSTRUMENT, "bid", "quantity", 0),
-        BookField(INSTRUMENT, "ask", "quantity", 0),
-        BookField(INSTRUMENT, "ask", "price", 0),
-        TradeAttrImpulse(INSTRUMENT, "signed_quantity"),
-        TradeAttrImpulse(INSTRUMENT, "price"),
+        *book_level_fields(INSTRUMENT),
+        *trade_fields(INSTRUMENT),
         # Where the touch's curve ranges start (both the pool's price) and
         # where the best ask's ends.
         BookField(INSTRUMENT, "bid", "near_price", 0),
@@ -54,6 +51,8 @@ def sampling_spec(output_path):
         end_ts="2026-11-29T08:45:00 GMT",
         output_path=str(output_path),
         output_format="csv",
+        # The notional walks have no depth limit.
+        feed_settings={INSTRUMENT: {"max_book_depth_bps": 0}},
     )
 
 
@@ -73,16 +72,13 @@ class Univ3SignalSamplingTests(unittest.TestCase):
             )
             assert_matches_fixture(self, output.read_text(), FIXTURES / f"{STEM}.csv")
 
-    def test_the_touch_is_the_pool_price_either_side_of_its_fee(self):
-        # Best bid and ask sit at the edges of the tick the price is in, net
-        # of the 30 bp fee each way: about 61 bp apart, or 62 when the price
-        # is on a tick's lower edge and that tick shows no bid.
+    def test_the_touch_spans_one_or_two_ticks_before_fees(self):
         rows = read_rows()
         self.assertGreaterEqual(len(rows), 200)
         for row in rows:
             bid, ask = float(row["best_bid_price_0"]), float(row["best_ask_price_0"])
             spread_bps = (ask / bid - 1) * 1e4
-            self.assertTrue(61.0 < spread_bps < 62.3, (row["timestamp"], spread_bps))
+            self.assertTrue(0.9999 < spread_bps < 2.0002, (row["timestamp"], spread_bps))
 
     def test_trades_print_within_the_touch_around_them(self):
         # Each level is priced at its tick's far edge, so a swap inside the
@@ -115,6 +111,7 @@ class Univ3CurveRangeTests(unittest.TestCase):
             self.assertLess(float(row["best_bid_price_0"]), bid_near)
             self.assertLess(ask_near, float(row["best_ask_price_0"]))
             far = float(row["best_ask_far_price_0"])
+            self.assertEqual(float(row["best_ask_price_0"]), far)
             self.assertTrue(0 <= far / ask_near - 1 <= 1.0001e-4, row["timestamp"])
 
 

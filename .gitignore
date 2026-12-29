@@ -1,5 +1,6 @@
 # .env files with secrets
 .env
+*.env
 # Real deployment configs belong in your control repo, not here. Configs
 # kept in deploy/ before the control repo stay ignored so they are never
 # committed to this repo.
@@ -29,6 +30,15 @@ __pycache__/
 # Rust build output
 target/
 
+# Foundry build artifacts
+contracts/out/
+contracts/cache/
+
+# Nix build outputs and direnv cache
+result
+result-*
+.direnv/
+
 # Database files
 *.db
 *.session
@@ -40,7 +50,6 @@ examples/*_sampling*.csv
 .DS_Store
 *.swp
 .vercel
-apps/live-viewer/config.js
 
 # local data files that are not supposed to be committed
 local_*.txt

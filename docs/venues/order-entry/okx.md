@@ -39,14 +39,14 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 | **GTC** | `Gtc` + `post_only: false` → `limit` (market orders refused locally) |
 | **Post-only** | `Gtc` + `post_only: true` → `post_only`. Crossing pushes `state: "canceled"` with `cancelSource: "31"` (no `live`) and crossing amends return `51511` → `PostOnlyWouldCross`. Other immediate cancels (e.g. STP — self-trade prevention, `cancelSource: "32"`) map to `Expired` |
 | **IOC** | `Ioc` → `ioc` (`Ioc` + `post_only` refused locally); unmatched IOC maps to `Expired`, not counted as submit rejection |
-| **Modify** | In-place `batch-amend-orders` (`cxlOnFail: false`, `newPx`, `newSz` = total size incl. filled). Gateway `sCode: "0"` is not final; resolves on `orders` push by `reqId`: `amendResult: "0"` transitions parent → child, while `amendResult: "-1"` or non-zero `sCode` keeps parent resting (`BatchRolledBack`). Cancels targeting the child while in flight wait until resolution. Not [pipelined](../../concepts/order-management.md#pipelined-modifies) (`ModifyPipelining::None`) |
+| **Modify** | In-place `batch-amend-orders` (`cxlOnFail: false`, `newPx`, `newSz` = total size incl. filled; at or below the filled size, the order ends as filled). Gateway `sCode: "0"` is not final; resolves on `orders` push by `reqId`: `amendResult: "0"` transitions parent → child, while `amendResult: "-1"` or non-zero `sCode` keeps parent resting (`BatchRolledBack`). Cancels targeting the child while in flight wait until resolution. Not [pipelined](../../concepts/order-management.md#pipelined-modifies) (`ModifyPipelining::None`) |
 | **Price grid** | Multiples of `tickSz` (`InvalidPrice`, never rounded) |
 | **Size grid** | Multiples of `lotSz * ctVal` and ≥ `minSz * ctVal` (`InvalidSize`); simulation reads the same limits via `recorded_size_rules` |
 
 ## Fills and Fees
 
 - **Acceptance:** plain `limit` accepts on `batch-orders` reply (`sCode: "0"`) or first `orders` push (recording `ordId`). `post_only` and `ioc` wait for the `orders` push so crossing `post_only` orders reject cleanly without a spurious `Accepted`.
-- **Fills:** from `orders` WS channel (and `GET /api/v5/trade/fills` on recovery), deduplicated by `tradeId`. `execType` `"M"` → `Passive`, `"T"` → `Aggressive`.
+- **Fills:** from `orders` WS channel (and `GET /api/v5/trade/fills` on recovery), deduplicated by `tradeId`. While an amend is in flight, a fill reported at the old price is the parent's. `execType` `"M"` → `Passive`, `"T"` → `Aggressive`.
 - **Fees:** negated from `fillFee` / `fee` (OKX reports paid fees as negative, rebates as positive). Spot buy fees charged in base currency (`fillFeeCcy == base`) convert via `-raw_fee * fill_price`. `maker_fee_bps` and `taker_fee_bps` are refused.
 
 ## Position and Margin
@@ -62,7 +62,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 Startup, before any order:
 
 1. Claims exclusive locks on hashed API key and OKX `uid` (`GET /api/v5/account/config`, refusing if `uid` is missing) before any account mutation.
-2. Resolves `native_id` from `GET /api/v5/public/instruments`, checking `instrument` mapping and `tick_size` as a multiple of `tickSz`.
+2. Resolves `native_id` from `GET /api/v5/public/instruments`, checking `instrument` mapping and `tick_size` as a multiple of `tickSz`, and reads the `instIdCode` that WS order requests carry instead of `instId`.
 3. Perps: verifies `leverage <= lever` and `posMode == "net_mode"`.
 4. Lists all open orders (`GET /api/v5/trade/orders-pending`); any order on another instrument stops startup. Cancels own instrument in batches of 20 (`resting_at_startup`).
 5. Perps: sets cross-margin leverage and reads starting position. Spot: reads starting base balance.
@@ -87,6 +87,7 @@ Shutdown:
 | **Ambiguous timeouts** (`50004`, `51149`) | Recoverable | Triggers reconnect recovery to reconcile order state over REST |
 | **Failed dead-man switch refresh** | Recoverable | Treated as health failure: triggers reconnect recovery; fatal if `cancel-all-after` cannot be re-armed |
 | **Liquidation, ADL, or delivery** (Auto-Deleveraging forced unwind or contract expiry settlement: `full_liquidation`, `partial_liquidation`, `adl`, `delivery`) | Fatal | Socket cancels + REST sweep (disarming switch only if sweep succeeds) and stop |
+| **`orders` subscription ended by the connection limit** (`channel-conn-count-error`, 30 connections per sub-account) | Fatal | Socket cancels + REST sweep and stop |
 | **Foreign instrument or unknown `clOrdId`** | Fatal | Socket cancels + REST sweep and stop |
 | **Vanished acknowledged order or recovery timeout** | Fatal | Socket cancels + REST sweep and stop |
 | **Balance or position mismatch** | Fatal | Socket cancels + REST sweep and stop |

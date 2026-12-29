@@ -38,6 +38,7 @@ fn market(pair: &str, symbol: &str, price_precision: u32) -> MarketConfig {
         min_base_amount: None,
         min_quote_amount: None,
         tick_size: None,
+        maker_protection_millis: None,
     })
     .unwrap()
 }
@@ -50,11 +51,13 @@ fn test_app_for(root: &std::path::Path, markets: Vec<MarketConfig>) -> App {
     let schema = Box::leak(Box::new(
         Schema::parse_str(include_str!("../../schemas/kraken_market_event.avsc")).unwrap(),
     ));
+    let futures = markets[0].futures;
     let config = Config {
+        futures,
         ws_url: "ws://127.0.0.1:1".to_string(),
         data_dir: root.join("kraken"),
         run_seconds: None,
-        segment_duration: Some(Duration::from_secs(900)),
+        segment_duration: crate::test_env::ONE_SEGMENT,
         avro_codec: AvroCodecChoice::Null,
         book_depth: 1000,
         markets,
@@ -81,14 +84,19 @@ fn quiet_env(body: impl FnOnce()) {
 #[test]
 fn the_archive_replays_to_the_book_the_recorder_verified() {
     let root = temp_root("archive");
-    quiet_env(|| {
+    let (nats_url, payloads) = crate::test_env::capturing_nats();
+    let vars = [
+        ("MARKET_DATA_SEGMENT_SPOOL", Some("none")),
+        ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+    ];
+    with_env(&vars, || {
         let mut app = test_app(&root);
         for line in MESSAGES.lines() {
             app.handle_text(line, now_timestamp_ns().unwrap()).unwrap();
         }
         assert!(app.resubscribe.is_empty(), "every checksum matched");
         let market = &app.markets[PAIR];
-        assert!(market.synced);
+        assert!(market.state.synced());
         let (bids, asks) = market.book.image();
         let envelopes = market.live.sequences_taken() as usize;
         app.close_writers().unwrap();
@@ -104,6 +112,7 @@ fn the_archive_replays_to_the_book_the_recorder_verified() {
         // `{"side":"buy","price":0.9997,"qty":222.65616526,...}`: a buyer
         // took the ask.
         assert_eq!(replayed.trades[0], (Side::Buy, 0.9997, 222.65616526));
+        crate::test_env::assert_live_matches_archive(&payloads, &root, "KRAKEN.USDCUSD");
     });
     let _ = fs::remove_dir_all(&root);
 }
@@ -251,7 +260,7 @@ fn a_checksum_mismatch_drops_the_book_until_a_new_snapshot() {
             3,
             "optimistic diff + immediate unseed snapshot"
         );
-        assert!(!app.markets[PAIR].synced);
+        assert!(!app.markets[PAIR].state.synced());
         assert_eq!(app.resubscribe, vec![PAIR.to_string()]);
 
         app.handle_text(lines.next().unwrap(), now_timestamp_ns().unwrap())
@@ -270,7 +279,7 @@ fn a_checksum_mismatch_drops_the_book_until_a_new_snapshot() {
 
         app.handle_text(snapshot, now_timestamp_ns().unwrap())
             .unwrap();
-        assert!(app.markets[PAIR].synced);
+        assert!(app.markets[PAIR].state.synced());
         assert_eq!(app.markets[PAIR].live.sequences_taken(), 4);
 
         // A second mismatch straight after the snapshot is still recovered
@@ -353,7 +362,7 @@ fn a_crossed_diff_is_never_published_optimistically() {
             2,
             "crossed diff must not be published optimistically; only unseed marker emitted"
         );
-        assert!(!app.markets[PAIR].synced);
+        assert!(!app.markets[PAIR].state.synced());
         assert_eq!(app.resubscribe, vec![PAIR.to_string()]);
         app.flush_live().unwrap();
         app.close_writers().unwrap();
@@ -447,7 +456,6 @@ fn a_failed_request_ends_the_recorder() {
 
 #[test]
 fn recorded_events_match_the_schema() {
-    let schema = Schema::parse_str(include_str!("../../schemas/kraken_market_event.avsc")).unwrap();
     let level = |price, size| Level { price, size };
     let payloads = [
         KrakenPayload::Snapshot {
@@ -478,18 +486,19 @@ fn recorded_events_match_the_schema() {
             extra: KrakenTradeExtra { ord_type: None },
         },
     ];
-    for (sequence_number, payload) in payloads.into_iter().enumerate() {
-        let value = KrakenEvent {
-            timestamp_ns: 1,
-            received_timestamp_ns: 2,
-            source_sequence: Some(3),
-            pair: PAIR.to_string(),
-            symbol: "USDCUSD".to_string(),
-            payload,
-        }
-        .to_avro(sequence_number as i64);
-        assert!(value.validate(&schema), "{value:?}");
-    }
+    let events = payloads.map(|payload| KrakenEvent {
+        timestamp_ns: 1,
+        received_timestamp_ns: 2,
+        source_sequence: Some(3),
+        pair: PAIR.to_string(),
+        symbol: "USDCUSD".to_string(),
+        payload,
+    });
+    crate::test_env::assert_event_schema(
+        include_str!("../../schemas/kraken_market_event.avsc"),
+        events,
+        KrakenEvent::to_avro,
+    );
 }
 
 /// An `AssetPairs` serving trimmed live answers for USDC/USD and DOGE/USD,
@@ -667,19 +676,16 @@ fn reloading_config_does_not_reclaim_the_archive() {
         &["USDC/USD", "DOGE/USD"],
         &[],
         |_| {
-            let config = runtime
-                .block_on(Config::from_env())
-                .expect("startup config");
+            let (config, _) = crate::test_env::startup_and_reload(
+                || runtime.block_on(Config::from_env()),
+                |config| &config.data_dir,
+            );
             let symbols: Vec<&str> = config
                 .markets
                 .iter()
                 .map(|market| market.symbol.as_str())
                 .collect();
             assert_eq!(symbols, ["USDCUSD", "DOGEUSD"]);
-            crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-            runtime
-                .block_on(Config::from_env())
-                .expect("a config reload while this process holds the archive");
         },
     );
 }
@@ -715,4 +721,180 @@ fn default_book_depth_is_500() {
         let config = runtime.block_on(Config::from_env()).unwrap();
         assert_eq!(config.book_depth, 500);
     });
+}
+
+#[test]
+fn kraken_futures_socket_close_finalizes_a_replayable_segment() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rest = runtime.block_on(crate::test_env::serve_json(|target, _| {
+        assert_eq!(target, "/instruments");
+        (
+            200,
+            json!({"instruments":[{
+                "symbol":"PF_XBTUSD","type":"flexible_futures","tickSize":1,
+                "contractSize":1,"tradeable":true,"suspended":false,"isExpired":false,
+                "base":"BTC","quote":"USD","contractValueTradePrecision":4
+            }]}),
+        )
+    }));
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let trade = json!({"channel":"trade","type":"update","data":[{
+        "symbol":"PF_XBTUSD","side":"buy","price":46705,"qty":0.0467,
+        "ord_type":"limit","trade_id":118133020,"timestamp":now
+    }]});
+    let socket = runtime.block_on(crate::test_env::scripted_socket(2, vec![trade]));
+    with_recorder_env(
+        &runtime,
+        "futures",
+        &["PF_XBTUSD"],
+        &[
+            ("KRAKEN_FUTURES_WS_URL", Some(socket.url.as_str())),
+            ("KRAKEN_FUTURES_REST_URL", Some(&rest)),
+        ],
+        |root| {
+            let err = runtime.block_on(run_futures_from_env()).unwrap_err();
+            assert!(err.to_string().contains("closed by the venue"), "{err:#}");
+            let data = root.join("market_data");
+            let files =
+                crate::test_env::segment_files(&data.join("kraken/events/PF_XBTUSD"));
+            assert_eq!(files.len(), 1);
+            let definition: monte_venues::kraken::MarketDefinition =
+                crate::test_env::segment_definition(&files[0]);
+            assert_eq!(definition.instrument, "KRAKEN.BTCUSDP");
+            assert_eq!(definition.qty_precision, 4);
+            let recent = crate::test_env::replay_recent(&data, &definition.instrument).unwrap();
+            assert_eq!(recent.len(), 1);
+            let updates = recent[0].updates();
+            assert_eq!(updates.len(), 2);
+            let marker = updates[0].as_book_snapshot().unwrap();
+            assert!(marker.bids.is_empty() && marker.asks.is_empty());
+            assert_eq!(updates[1].header.source_sequence, Some(118133020));
+        },
+    );
+}
+
+fn futures_product(pair: &str, instrument: &str) -> MarketConfig {
+    MarketConfig::new(monte_venues::kraken::MarketDefinition {
+        schema_version: 1,
+        instrument: instrument.into(),
+        pair: pair.into(),
+        kind: "perp".into(),
+        base: "USDC".into(),
+        quote: "USD".into(),
+        price_precision: 4,
+        qty_precision: 8,
+        min_base_amount: None,
+        min_quote_amount: None,
+        tick_size: None,
+        maker_protection_millis: None,
+    })
+    .unwrap()
+}
+
+#[test]
+fn kraken_futures_last_level_deleted_reseeds_on_the_first_returning_delta() {
+    let root = temp_root("futures-empty");
+    quiet_env(|| {
+        let pair = "PF_USDCUSD";
+        let mut app = test_app_for(&root, vec![futures_product(pair, "KRAKEN.USDCUSDP")]);
+        let now = now_timestamp_ns().unwrap();
+        for (i, kind, qty, expected) in [
+            (0, "snapshot", 1, BookState::Verified),
+            (1, "update", 0, BookState::Empty),
+            (2, "update", 1, BookState::Verified),
+        ] {
+            let checksum = if qty == 0 { 0 } else { crc32fast::hash(b"11") };
+            let frame = json!({"channel":"book","type":kind,"data":[{"symbol":pair,
+                "timestamp":"2026-12-20T02:47:37.208666294Z",
+                "bids":[{"price":1,"qty":qty}],"asks":[],"checksum":checksum}]});
+            app.handle_text(&frame.to_string(), now + i).unwrap();
+            assert!(app.markets[pair].state == expected);
+        }
+        app.close_writers().unwrap();
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn kraken_futures_verifies_before_publishing_and_batches_one_read() {
+    let root = temp_root("futures-batch");
+    quiet_env(|| {
+        // Reuse the captured book digits and checksums with a linear product ID.
+        let pair = "PF_USDCUSD";
+        let instrument = "KRAKEN.USDCUSDP";
+        let product = futures_product(pair, instrument);
+        let mut app = test_app_for(&root, vec![product]);
+        let requested = Instant::now() - SILENCE_LIMIT - Duration::from_millis(1);
+        app.markets.get_mut(pair).unwrap().trade_requested = Some(requested);
+        assert!(app.markets[pair].check_subscription(pair).is_err());
+        app.handle_text(&json!({"method":"subscribe","success":true,"result":{"symbol":pair,"channel":"trade"}}).to_string(), 1).unwrap();
+        app.markets[pair].check_subscription(pair).unwrap();
+        app.markets.get_mut(pair).unwrap().book_requested = Some(requested);
+        assert!(app.markets[pair].check_subscription(pair).is_err());
+        let mut frames = MESSAGES
+            .lines()
+            .filter(|s| s.contains("\"channel\":\"book\""))
+            .map(|s| s.replace(PAIR, pair));
+        let now = now_timestamp_ns().unwrap();
+        app.handle_text(&frames.next().unwrap(), now).unwrap();
+        app.markets[pair].check_subscription(pair).unwrap();
+        app.flush_live().unwrap();
+        for _ in 0..3 {
+            app.handle_text(&frames.next().unwrap(), now + 1).unwrap();
+        }
+        // One socket read can include several engine timestamps.
+        let trades = json!({"channel":"trade","type":"update","data":[
+            {"symbol":pair,"trade_id":118134940,"price":1,"qty":0.3217,"side":"sell","timestamp":"2026-12-20T02:47:37.208666294Z"},
+            {"symbol":pair,"trade_id":118134941,"price":1,"qty":0.008,"side":"sell","timestamp":"2026-12-20T02:47:37.209161977Z"}
+        ]});
+        app.handle_text(&trades.to_string(), now + 1).unwrap();
+        let batch = &app.markets[pair].live;
+        let (event, received) = batch.pending_timestamps().unwrap();
+        let meta = crate::live_publish::LiveEnvelopeMeta::new(
+            "KRAKEN",
+            "USDCUSDP",
+            1,
+            "test",
+            event,
+            received,
+        );
+        let wire =
+            crate::live_publish::encode_envelope(meta, batch.pending_updates().unwrap().to_vec());
+        let decoded = crate::live_consume::parse_market_data_envelope(&wire)
+            .unwrap()
+            .unwrap()
+            .packet
+            .unwrap();
+        app.flush_live().unwrap();
+        assert!(app.markets[pair].state.synced());
+        assert_eq!(app.markets[pair].live.sequences_taken(), 2);
+        app.handle_text(&corrupt(&frames.next().unwrap()), now + 2)
+            .unwrap();
+        app.flush_live().unwrap();
+        assert!(!app.markets[pair].state.synced());
+        assert_eq!(app.markets[pair].live.sequences_taken(), 3);
+        app.close_writers().unwrap();
+        let packets = crate::replay::load_kraken_test_packets(
+            &root,
+            &InstrumentId::from(instrument),
+            (now - 1) as u64,
+            (now + 3) as u64,
+        )
+        .unwrap();
+        let live = decoded.updates();
+        let archived = packets[1].updates();
+        assert_eq!(live.len(), 5);
+        assert_ne!(
+            live[3].header.venue_timestamp_ns,
+            live[4].header.venue_timestamp_ns
+        );
+        assert_eq!(live, archived);
+        assert_eq!(live[3].header.source_sequence, Some(118134940));
+        assert_eq!(live[4].header.source_sequence, Some(118134941));
+        assert_eq!(packets[2].updates()[0].header.venue_timestamp_ns, None);
+        let replay = replay_archive(&root, instrument, 10_000.);
+        assert_eq!(replay.packets, 3);
+        assert!(replay.bids.is_empty() && replay.asks.is_empty());
+    });
+    let _ = fs::remove_dir_all(&root);
 }

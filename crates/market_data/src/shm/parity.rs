@@ -5,7 +5,9 @@ use super::codec::{self, RingIdentity};
 use super::{FrameFields, RingMeta};
 use crate::live_consume::{ParsedEnvelope, parse_market_data_envelope};
 use crate::live_publish::{LiveBookRow, LiveMarketDataUpdate};
-use monte_engine::{LevelUpdate, MarketDataUpdate, MarketDataUpdatePayload, SnapshotUpdate};
+use monte_engine::{
+    LevelUpdate, MarketDataUpdate, MarketDataUpdatePayload, SnapshotUpdate, SourceExchange,
+};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -159,10 +161,12 @@ fn assert_exact(identity: &RingIdentity, sent: &[LiveMarketDataUpdate], decoded:
     let multiplier = catalog
         .quantity_multiplier(identity.instrument.as_str())
         .unwrap_or(1.0);
-    let mut expected = Vec::new();
+    let (mut expected, mut trades) = (Vec::new(), Vec::new());
     for update in sent {
         match update {
-            LiveMarketDataUpdate::Update(update) => numbers(update, multiplier, &mut expected),
+            LiveMarketDataUpdate::Update(update) => {
+                numbers(update, multiplier, &mut expected, &mut trades);
+            }
             LiveMarketDataUpdate::BookSnapshot { bids, asks } => {
                 for level in bids.iter().chain(asks) {
                     expected.extend([level.price, level.quantity * multiplier]);
@@ -180,21 +184,38 @@ fn assert_exact(identity: &RingIdentity, sent: &[LiveMarketDataUpdate], decoded:
             ]),
             LiveMarketDataUpdate::Trade {
                 price, quantity, ..
-            } => expected.extend([*price, quantity * multiplier]),
+            }
+            | LiveMarketDataUpdate::TimedTrade {
+                price, quantity, ..
+            } => trades.push([*price, quantity * multiplier].map(f64::to_bits)),
             LiveMarketDataUpdate::Scalar { .. }
             | LiveMarketDataUpdate::Status { .. }
             | LiveMarketDataUpdate::RowBoundary => {}
         }
     }
-    let mut actual = Vec::new();
+    let (mut actual, mut decoded_trades) = (Vec::new(), Vec::new());
     for update in decoded.packet.iter().flat_map(|packet| packet.updates()) {
-        numbers(update, 1.0, &mut actual);
+        numbers(update, 1.0, &mut actual, &mut decoded_trades);
     }
+    // These venues' trades are put in order as they are read. That it is the
+    // right order is for the comparison with NATS to say.
+    if identity.source == SourceExchange::Lighter
+        || crate::trade_order::uses_raw_batches(&identity.source)
+    {
+        trades.sort_unstable();
+        decoded_trades.sort_unstable();
+    }
+    assert_eq!(decoded_trades, trades);
     let bits = |numbers: Vec<f64>| numbers.into_iter().map(f64::to_bits).collect::<Vec<_>>();
     assert_eq!(bits(actual), bits(expected));
 }
 
-fn numbers(update: &MarketDataUpdate, multiplier: f64, out: &mut Vec<f64>) {
+fn numbers(
+    update: &MarketDataUpdate,
+    multiplier: f64,
+    out: &mut Vec<f64>,
+    trades: &mut Vec<[u64; 2]>,
+) {
     match &update.payload {
         MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(book)) => {
             for level in book.bids.iter().chain(&book.asks) {
@@ -212,7 +233,7 @@ fn numbers(update: &MarketDataUpdate, multiplier: f64, out: &mut Vec<f64>) {
         }
         MarketDataUpdatePayload::PublicTrade(trade) => {
             let trade = trade.trade_update();
-            out.extend([trade.price, trade.size * multiplier]);
+            trades.push([trade.price, trade.size * multiplier].map(f64::to_bits));
         }
         _ => {}
     }
@@ -229,10 +250,11 @@ mod tests {
     use monte_core::{InstrumentId, Side};
     use monte_engine::{
         BinanceTradeUpdate, BybitTradeUpdate, GenericSourceEventType, MarketUpdateHeader,
-        PublicTradeUpdate, SourceEventType, SourceExchange,
+        PublicTradeUpdate, SourceEventType,
     };
     use monte_feed::{
-        BookContent, BookOrder, BookSnapshot, DepthStamp, FeedBookLevel, OwnerBand, TradeUpdate,
+        BookContent, BookOrder, BookSnapshot, DepthStamp, FeedBookLevel, LighterTradeUpdate,
+        OwnerBand, TradeUpdate,
     };
     use std::path::{Path, PathBuf};
 
@@ -425,6 +447,125 @@ mod tests {
             );
             assert_eq!(market.whole(&update), (9, update.clone()));
         }
+    }
+
+    #[test]
+    fn a_trade_with_an_rpi_order_keeps_its_times() {
+        for exchange in ["BINANCE", "BITGET"] {
+            for venue in [None, Some(EVENT as u64)] {
+                let mut header = trade_header(&format!("{exchange}.BTCUSDTP"));
+                header.venue_timestamp_ns = venue;
+                let trade = TradeUpdate::new(RECEIVED as u64, Side::Sell, 64_000.1, 1.0 / 3.0)
+                    .with_venue_time(venue);
+                let update = MarketDataUpdate::new(
+                    header,
+                    MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::Rpi(trade)),
+                );
+                let market = Market::new(exchange, "BTCUSDTP");
+                assert_eq!(market.whole(&update), (11, update.clone()));
+            }
+        }
+    }
+
+    /// The prices of a decoded envelope's trades, in order.
+    fn prices(decoded: ParsedEnvelope) -> Vec<f64> {
+        let updates = decoded.packet.unwrap().into_updates();
+        let trades = updates.iter().filter_map(|update| update.as_trade_update());
+        trades.map(|trade| trade.price).collect()
+    }
+
+    /// A venue's own order of trades is set right in the ring as over NATS,
+    /// one marked message at a time.
+    #[test]
+    fn raw_batches_are_put_in_order_one_message_at_a_time() {
+        let trade = |id: &str, ms: i64, price: f64| LiveMarketDataUpdate::TimedTrade {
+            side: LiveSide::Buy,
+            price,
+            quantity: 1.0 / 3.0,
+            trade_id: id.to_owned(),
+            trade_ts_ns: EVENT + ms * 1_000_000,
+        };
+        let boundary = LiveMarketDataUpdate::RowBoundary;
+        let messages = [
+            boundary.clone(),
+            trade("12", 3, 3.0),
+            trade("9", 2, 2.0),
+            trade("7", 1, 1.0),
+            boundary.clone(),
+            trade("30", 5, 5.0),
+            trade("4", 4, 4.0),
+        ];
+        for exchange in ["CDC", "EXTENDED"] {
+            let market = Market::new(exchange, "BTC-PERP");
+            let (tags, decoded) = market.send(&messages, &[]);
+            assert_eq!(tags, [6, 10, 10, 10, 6, 10, 10], "{exchange}");
+            let last = decoded.packet.as_ref().unwrap().updates().last().unwrap();
+            let last_ts = Some((EVENT + 5_000_000) as u64);
+            assert_eq!(last.header.venue_timestamp_ns, last_ts, "{exchange}");
+            assert_eq!(prices(decoded), [1.0, 2.0, 3.0, 4.0, 5.0], "{exchange}");
+            // An archive that is in order already has no mark, and stays.
+            let (_, decoded) = market.send(&messages[1..4], &[]);
+            assert_eq!(prices(decoded), [3.0, 2.0, 1.0], "{exchange}");
+            // A book change ends the message's trades.
+            let mixed = [
+                boundary.clone(),
+                trade("2", 2, 2.0),
+                trade("1", 1, 1.0),
+                delta(8.0, 1.0),
+                trade("0", 0, 0.5),
+            ];
+            let (_, decoded) = market.send(&mixed, &[]);
+            assert_eq!(prices(decoded), [1.0, 2.0, 0.5], "{exchange}");
+        }
+
+        let whole = |price: f64| {
+            let mut header = trade_header("BITGET.BTCUSDTP");
+            header.venue_timestamp_ns = Some(EVENT as u64);
+            let trade = TradeUpdate::new(RECEIVED as u64, Side::Buy, price, 1.0);
+            LiveMarketDataUpdate::Update(Box::new(MarketDataUpdate::new(
+                header,
+                MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::Rpi(trade)),
+            )))
+        };
+        let market = Market::new("BITGET", "BTCUSDTP");
+        let batch = [boundary, whole(2.0), whole(1.0)];
+        assert_eq!(prices(market.send(&batch, &[]).1), [1.0, 2.0]);
+        assert_eq!(prices(market.send(&batch[1..], &[]).1), [2.0, 1.0]);
+    }
+
+    #[test]
+    fn lighter_trades_are_put_in_order_one_message_at_a_time() {
+        let trade = |id: Option<u64>, price: f64| {
+            let trade_update = TradeUpdate::new(RECEIVED as u64, Side::Buy, price, 1.0);
+            LiveMarketDataUpdate::Update(Box::new(MarketDataUpdate::new(
+                trade_header("LIGHTER.BTCUSDCP"),
+                MarketDataUpdatePayload::PublicTrade(PublicTradeUpdate::Lighter(
+                    LighterTradeUpdate {
+                        trade_type: None,
+                        trade_id: id,
+                        trade_update,
+                        tx_hash: None,
+                        is_maker_ask: None,
+                        ask_account_id: None,
+                        bid_account_id: None,
+                        ask_order_id: None,
+                        bid_order_id: None,
+                    },
+                )),
+            )))
+        };
+        let market = Market::new("LIGHTER", "BTCUSDCP");
+        let updates = [
+            trade(Some(9), 9.0),
+            trade(Some(4), 4.0),
+            LiveMarketDataUpdate::RowBoundary,
+            trade(Some(8), 8.0),
+            trade(Some(3), 3.0),
+            trade(None, 1.0),
+            trade(Some(2), 2.0),
+        ];
+        let (_, decoded) = market.send(&updates, &[]);
+        assert_eq!(prices(decoded), [4.0, 9.0, 3.0, 8.0, 1.0, 2.0]);
     }
 
     #[test]

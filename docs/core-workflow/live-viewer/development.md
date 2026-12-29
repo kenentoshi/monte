@@ -10,7 +10,7 @@
 - **Always add `--read-only` against production NATS,** or the strategy
   controls reach the running strategy processes.
 - **The Rust viewer's UI follows the MDS-2026 design specification** in native
-  HTML and CSS; the static frontend in `apps/live-viewer` does not.
+  HTML and CSS.
 
 For changing the viewer's backend or UI. Using it: [LiveViewer](README.md).
 
@@ -18,7 +18,6 @@ For changing the viewer's backend or UI. Using it: [LiveViewer](README.md).
 
 - [The `/events` Stream](#the-events-stream)
 - [Develop the UI Against Live Data](#develop-the-ui-against-live-data)
-- [Private Vercel Frontend](#private-vercel-frontend)
 - [MDS Design Implementation](#mds-design-implementation)
 
 ## The `/events` Stream
@@ -26,7 +25,7 @@ For changing the viewer's backend or UI. Using it: [LiveViewer](README.md).
 - Each `/events` connection supplies a comma-separated `instruments` query
   parameter. A connection without it requests no books. Names are
   case-insensitive; a malformed name is ignored rather than failing the
-  connection. Both viewer web apps send this parameter when the ladder
+  connection. The viewer web app sends this parameter when the ladder
   selection changes.
 - `--subject` and `LIVE_VIEWER_SUBJECTS` limit which subjects ladders can
   request. The default `md.*.*.*` allows all instruments but subscribes to
@@ -62,10 +61,9 @@ NATS_URL=nats://dev-readonly:<password>@127.0.0.1:4222 \
   --ui-from-source --read-only
 ```
 
-- `--ui-from-source` reads the page's files (`crates/live_viewer/src/ui/` and
-  `apps/live-viewer/market-filters.*`) from the source tree the binary was
-  built from on every page load, so a CSS, JavaScript, or HTML edit shows on
-  the next browser refresh. Backend changes still need a rebuild.
+- `--ui-from-source` reads `crates/live_viewer/src/ui/` from the checkout used
+  to build the binary on every page load. CSS, JavaScript, and HTML edits
+  appear on the next browser refresh. Backend changes still need a rebuild.
 - Use the subscribe-only `dev-readonly` NATS user (`--include-dev-readonly` in
   `scripts/deployment/nats-auth.py`; credentials in
   `/etc/monte/nats-dev-readonly.env` on the host) and keep `--read-only` on the
@@ -73,40 +71,6 @@ NATS_URL=nats://dev-readonly:<password>@127.0.0.1:4222 \
   URL, NATS denies all publishes (`publish: { deny: ">" }`). Pass `NATS_URL` via
   the environment rather than `--nats-url` so the password does not appear in
   `ps`.
-
-## Private Vercel Frontend
-
-`apps/live-viewer/` is a static Vercel frontend with the market ladders only;
-the strategy table is served only by the viewer server's own page. Keep the
-Rust backend on Hetzner behind an authenticated Cloudflare Access/Tunnel
-hostname rather than a public port:
-
-```text
-viewer.example.com -> Vercel static frontend
-md-api.example.com -> Cloudflare Access/Tunnel -> Hetzner 127.0.0.1:8787
-```
-
-Vercel project:
-
-```sh
-MARKET_DATA_BACKEND_URL=https://md-api.example.com
-MARKET_DATA_WITH_CREDENTIALS=true
-```
-
-Hetzner viewer service:
-
-```sh
-LIVE_VIEWER_ALLOWED_ORIGINS=https://viewer.example.com,https://md-api.example.com
-```
-
-List the backend's public origin (`https://md-api.example.com`) as well when
-Cloudflare Tunnel forwards `Host: md-api.example.com`, or configure the tunnel
-to rewrite `Host` to `127.0.0.1:8787`; otherwise the `Host` allowlist rejects
-requests with `421`.
-
-Protect both hostnames with Cloudflare Access. CORS is only a browser
-boundary; Access is what blocks direct unauthenticated requests to the
-backend.
 
 ## MDS Design Implementation
 
@@ -116,8 +80,6 @@ MDS-2026 specification
 HTML/CSS implementation.
 
 - It does not use or claim conformance with the React package.
-- The static frontend in `apps/live-viewer` is not part of this style; its
-  shared filter component receives scoped styles only inside the Rust viewer.
 
 Layout:
 
@@ -169,11 +131,13 @@ Fonts:
   requests; other characters use the declared system fallbacks.
 - Font and icon licenses are next to the stylesheet.
 
+Run the UI tests with `node --test crates/live_viewer/tests/*.test.mjs`.
+
 Reference preview (no NATS connection or strategy control endpoint; styles,
 markup, and scripts come from the production source files):
 
 ```sh
-node apps/live-viewer/tests/mds-preview.mjs
+node crates/live_viewer/tests/mds-preview.mjs
 ```
 
 - `http://127.0.0.1:8799/reference?theme=light` or `?theme=dark`: component

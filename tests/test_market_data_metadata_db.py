@@ -5,21 +5,23 @@ import csv
 import json
 from pathlib import Path
 import subprocess
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
-from monte.market_data.legacy_market import render_sidecar, sidecar_payload
 from monte.market_data.metadata_db import (
     SEGMENT_COLUMNS,
     build_manifest_export_query_script,
     build_schema_sql,
     build_upsert_script,
+    build_upsert_update_assignments,
     upsert_manifest_segments,
     write_local_segments_csv,
     write_manifest_segments_csv,
     write_manifests_from_segments_csv,
     write_spool_segments_csv,
 )
+from tests.market_data_fixture import segment_entry, write_file, write_manifest, write_sidecar
 
 
 # The market directories these tests write, and the instrument each one's
@@ -48,7 +50,44 @@ class MarketDataMetadataDbTests(unittest.TestCase):
         self.assertIn("SELECT DISTINCT ON (object_key)", script)
         self.assertIn("ORDER BY object_key, segment_end_ns DESC", script)
         self.assertIn('"market_data_segments".status IN', script)
-        self.assertIn("uploaded_at = COALESCE(EXCLUDED.uploaded_at", script)
+        self.assertIn("THEN COALESCE(EXCLUDED.uploaded_at", script)
+
+    def test_replaced_segment_requeues_and_unchanged_segment_keeps_upload_state(self) -> None:
+        assignments = build_upsert_update_assignments('"market_data_segments"')
+        columns = ", ".join(f"{name} TEXT" for name in SEGMENT_COLUMNS if name != "object_key")
+        insert_columns = ", ".join(SEGMENT_COLUMNS)
+        placeholders = ", ".join("?" for _ in SEGMENT_COLUMNS)
+        with sqlite3.connect(":memory:") as db:
+            db.execute(f"CREATE TABLE market_data_segments (object_key TEXT PRIMARY KEY, {columns})")
+            upsert = (
+                f"INSERT INTO market_data_segments ({insert_columns}) VALUES ({placeholders}) "
+                f"ON CONFLICT(object_key) DO UPDATE SET {assignments}"
+            )
+            def row(
+                hash_value: str, size: int, status: str,
+                uploaded: str | None = None, verified: str | None = None,
+                closed: str | None = None,
+            ) -> tuple[object, ...]:
+                values = dict.fromkeys(SEGMENT_COLUMNS)
+                values.update(
+                    object_key="fal/segment.avro", sha256=hash_value, byte_size=size,
+                    status=status, uploaded_at=uploaded, verified_at=verified, closed_at=closed,
+                )
+                return tuple(values[column] for column in SEGMENT_COLUMNS)
+
+            def state() -> tuple[str, str | None, str | None, str | None]:
+                return db.execute(
+                    "SELECT status, uploaded_at, verified_at, closed_at FROM market_data_segments"
+                ).fetchone()
+
+            db.execute(upsert, row("old", 3, "verified", "upload-time", "verify-time", "old-close"))
+            db.execute(upsert, row("old", 3, "closed_local", closed="new-close"))
+            self.assertEqual(state(), ("verified", "upload-time", "verify-time", "old-close"))
+            db.execute(upsert, row("new", 3, "upload_pending", closed="replacement-close"))
+            self.assertEqual(state(), ("upload_pending", None, None, "replacement-close"))
+            db.execute(upsert, row("new", 3, "uploaded", "new-upload"))
+            db.execute(upsert, row("new", 4, "closed_local"))
+            self.assertEqual(state(), ("closed_local", None, None, None))
 
     def test_schema_quotes_table_and_indexes(self) -> None:
         schema = build_schema_sql(table_name="analytics.market_data_segments")
@@ -63,16 +102,16 @@ class MarketDataMetadataDbTests(unittest.TestCase):
             root = Path(tmp)
             market_data_root = root / "market-data"
             catalog_root = root / "catalog"
-            closed = self._write_file(
+            closed = self._write_legacy_segment(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "100_200.avro",
                 b"closed",
             )
             manifest = catalog_root / "COINBASE" / "MONUSD" / "default" / "2026-06-20" / "manifest.json"
-            self._write_manifest(
+            write_manifest(
                 manifest,
                 market_data_root=market_data_root,
                 segments=[
-                    self._segment(market_data_root, closed, 100, 200, True),
+                    segment_entry(market_data_root, closed, 100, 200, True),
                     {
                         "path": "coinbase/events/MON-USD/2026/06/20/300.avro",
                         "source_stream": "events",
@@ -104,11 +143,11 @@ class MarketDataMetadataDbTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             market_data_root = root / "market-data"
-            self._write_file(
+            self._write_legacy_segment(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "20" / "100_200.avro",
                 b"closed",
             )
-            self._write_file(
+            self._write_legacy_segment(
                 market_data_root / "coinbase" / "events" / "MON-USD" / "2026" / "06" / "21" / "300_400.avro",
                 b"other",
             )
@@ -133,7 +172,7 @@ class MarketDataMetadataDbTests(unittest.TestCase):
             root = Path(tmp)
             market_data_root = root / "market-data"
             spool_root = root / "spool"
-            segment = self._write_file(
+            segment = self._write_legacy_segment(
                 market_data_root / "kuru" / "incremental" / "0x065c9d28e428a0db40191a54d33d5b7c71a9c394" / "2026" / "06" / "20" / "100_200.avro",
                 b"closed",
             )
@@ -182,14 +221,14 @@ class MarketDataMetadataDbTests(unittest.TestCase):
                 ("bybit/linear/events/BTCUSDT", "BYBIT/BTCUSDT"),
             ]
             for partition, catalog_key in cases:
-                segment = self._write_file(
+                segment = self._write_legacy_segment(
                     market_data_root / partition / "2026" / "10" / "11" / "100_200.avro",
                     partition.encode(),
                 )
-                self._write_manifest(
+                write_manifest(
                     catalog_root / catalog_key / "default" / "2026-10-11" / "manifest.json",
                     market_data_root=market_data_root,
-                    segments=[self._segment(market_data_root, segment, 100, 200, True)],
+                    segments=[segment_entry(market_data_root, segment, 100, 200, True)],
                 )
             csv_path = root / "segments.csv"
 
@@ -218,7 +257,7 @@ class MarketDataMetadataDbTests(unittest.TestCase):
             spool_root = root / "spool"
             market = market_data_root / "crystal" / "{}" / "0x39fae95717cfd4bda22317f1c124660a166b6bec"
             for index, stream in enumerate(("incremental", "snapshot")):
-                segment = self._write_file(
+                segment = self._write_legacy_segment(
                     Path(str(market).format(stream)) / "2026" / "10" / "11" / "100_200.avro",
                     stream.encode(),
                 )
@@ -252,14 +291,14 @@ class MarketDataMetadataDbTests(unittest.TestCase):
             root = Path(tmp)
             market_data_root = root / "market-data"
             catalog_root = root / "catalog"
-            segment = self._write_file(
+            segment = self._write_legacy_segment(
                 market_data_root / "kuru" / "incremental" / "0x065c9d28e428a0db40191a54d33d5b7c71a9c394" / "2026" / "06" / "20" / "100_200.avro",
                 b"closed",
             )
-            self._write_manifest(
+            write_manifest(
                 catalog_root / "KURU" / "MONUSDC" / "default" / "2026-06-20" / "manifest.json",
                 market_data_root=market_data_root,
-                segments=[self._segment(market_data_root, segment, 100, 200, True)],
+                segments=[segment_entry(market_data_root, segment, 100, 200, True)],
             )
             calls: list[tuple[list[str], dict[str, str]]] = []
 
@@ -295,9 +334,28 @@ class MarketDataMetadataDbTests(unittest.TestCase):
 
         self.assertIn('FROM "analytics"."market_data_segments"', script)
         # Each colo's manifests list only its own copy of a market.
-        self.assertIn("WHERE colo = 'tok' AND date = '2026-06-20'", script)
-        self.assertIn("status IN ('uploaded', 'verified')", script)
+        ready = "colo = 'tok' AND status IN ('uploaded', 'verified')"
+        self.assertIn(f"WHERE {ready} AND date = '2026-06-20'", script)
         self.assertEqual(script.count("\n"), 1)
+
+    def test_manifest_export_of_updated_days_selects_whole_past_days(self) -> None:
+        def script(**days) -> str:
+            return build_manifest_export_query_script(
+                csv_path="/tmp/export.csv", table_name="segments", colo="tok", **days
+            )
+
+        ready = "colo = 'tok' AND status IN ('uploaded', 'verified')"
+        # Only the inner query looks at the update time. A manifest without the
+        # day's older segments would hide them.
+        self.assertIn(
+            f"WHERE {ready} AND date < (now() AT TIME ZONE 'UTC')::date "
+            'AND (instrument_id, date) IN (SELECT instrument_id, date FROM "segments" '
+            f"WHERE {ready} AND updated_at >= now() - interval '7 days') ORDER BY",
+            script(updated_days=7),
+        )
+        for days in ({}, {"date": "2026-06-20", "updated_days": 7}, {"updated_days": 0}):
+            with self.assertRaises(ValueError):
+                script(**days)
 
     def test_write_manifests_from_segments_csv_exports_uploaded_rows(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -350,26 +408,65 @@ class MarketDataMetadataDbTests(unittest.TestCase):
             )
             self.assertEqual(manifest["segments"][0]["path"], "coinbase/events/MON-USD/2026/06/20/100_200.avro")
 
+    def test_write_manifests_from_segments_csv_keeps_external_channels_apart(self) -> None:
+        markets = {
+            "binance/usdm/events/BTCUSDT": "BINANCE/BTCUSDTP/default",
+            "external/binance/btcusdtp/default": "BINANCE/BTCUSDTP/external_default",
+            "external/binance/btcusdtp/bbo": "BINANCE/BTCUSDTP/bbo",
+            "external/ext_quote/btcusdc/default": "EXT_QUOTE/BTCUSDC/default",
+            "external/ext_quote/btcusdc/bbo": "EXT_QUOTE/BTCUSDC/bbo",
+        }
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "segments.csv"
+            with csv_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=SEGMENT_COLUMNS, restval="")
+                writer.writeheader()
+                for market_dir, partition in markets.items():
+                    exchange, symbol, _ = partition.split("/")
+                    writer.writerow(
+                        {
+                            "exchange": exchange,
+                            "instrument_id": f"{exchange}.{symbol}",
+                            "stream": "events",
+                            "object_key": f"fal/market-data/v1/{market_dir}/2026/11/23/100_200.avro",
+                            "segment_start_ns": "100",
+                            "segment_end_ns": "200",
+                            "date": "2026-11-23",
+                            "byte_size": "6",
+                        }
+                    )
+
+            write_manifests_from_segments_csv(
+                csv_path=csv_path,
+                catalog_root=root / "catalog",
+                market_data_root=root / "market-data",
+                colo="fal",
+            )
+
+            exported = {
+                path.relative_to(root / "catalog").parent.as_posix(): [
+                    segment["path"] for segment in json.loads(path.read_text(encoding="utf-8"))["segments"]
+                ]
+                for path in (root / "catalog").rglob("manifest.json")
+            }
+            self.assertEqual(
+                exported,
+                {
+                    f"{partition}/2026-11-23": [f"{market_dir}/2026/11/23/100_200.avro"]
+                    for market_dir, partition in markets.items()
+                },
+            )
+
     @staticmethod
-    def _write_file(path: Path, body: bytes) -> Path:
+    def _write_legacy_segment(path: Path, body: bytes) -> Path:
         """Write a segment, and its market directory's sidecar as the
         migration wrote it: these segments carry no definition header."""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(body)
+        write_file(path, body)
         market_dir = path.parents[3]
         for suffix, instrument in SIDECAR_INSTRUMENTS.items():
             if market_dir.as_posix().endswith(suffix):
-                (market_dir / "legacy-market.json").write_text(
-                    render_sidecar(
-                        sidecar_payload(
-                            venue=suffix.split("/")[0],
-                            instrument=instrument,
-                            market={},
-                            venue_config={},
-                        )
-                    ),
-                    encoding="utf-8",
-                )
+                write_sidecar(market_dir, instrument)
         return path
 
     def test_relative_path_from_row_rejects_escaped_and_traversal_paths(self) -> None:
@@ -409,45 +506,3 @@ class MarketDataMetadataDbTests(unittest.TestCase):
                     market_data_root=market_data_root,
                     colo="fal",
                 )
-
-    @staticmethod
-    def _segment(
-        market_data_root: Path,
-        path: Path,
-        start_ns: int,
-        end_ns: int,
-        closed: bool,
-    ) -> dict[str, object]:
-        body = path.read_bytes()
-        return {
-            "path": path.relative_to(market_data_root).as_posix(),
-            "source_stream": "events",
-            "start_ns": start_ns,
-            "end_ns": end_ns,
-            "closed": closed,
-            "byte_size": len(body),
-            "sha256": hashlib.sha256(body).hexdigest(),
-        }
-
-    @staticmethod
-    def _write_manifest(
-        path: Path,
-        *,
-        market_data_root: Path,
-        segments: list[dict[str, object]],
-    ) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "exchange": path.parts[-5],
-                    "instrument": path.parts[-4],
-                    "instrument_id": f"{path.parts[-5]}.{path.parts[-4]}",
-                    "date": path.parts[-2],
-                    "market_data_root": str(market_data_root),
-                    "segments": segments,
-                }
-            ),
-            encoding="utf-8",
-        )

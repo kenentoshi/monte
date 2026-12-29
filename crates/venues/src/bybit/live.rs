@@ -198,6 +198,7 @@ fn start(
         last_private_frame: Instant::now(),
         last_trade_frame: Instant::now(),
         started_ms: server_time_ms.unwrap_or_else(now_unix_ms),
+        stream_lost_ms: None,
     };
     Ok((info, session))
 }
@@ -218,6 +219,9 @@ struct Session {
     last_private_frame: Instant,
     last_trade_frame: Instant,
     started_ms: u64,
+    /// When the private stream last sent a message before it was lost, until
+    /// the funding settled since is read.
+    stream_lost_ms: Option<u64>,
 }
 
 impl Session {
@@ -238,6 +242,8 @@ impl Session {
             }
             SessionEnd::Fatal { error, .. } => {
                 eprintln!("Bybit venue stopping: {error}");
+                // Funding in the message that failed still counts.
+                self.emit(Vec::new());
                 self.output.stop(error);
                 self.untimed.drain(&self.output);
                 self.cancel_all_sweep().await;
@@ -384,6 +390,8 @@ impl Session {
                             })
                             .collect();
                         self.emit(events);
+                    } else {
+                        self.orders.confirm_cancel_all();
                     }
                 }
             }
@@ -440,7 +448,10 @@ impl Session {
         }
     }
 
-    fn emit(&self, events: Vec<VenueEvent>) {
+    fn emit(&mut self, events: Vec<VenueEvent>) {
+        for payment in self.orders.take_funding() {
+            self.output.funding(payment);
+        }
         if !events.is_empty() {
             self.output.emit_all(events);
         }
@@ -526,6 +537,25 @@ impl Rest {
             .or_else(|| non_empty_str(&value["result"]["userID"]).map(str::to_owned));
         let server_time_ms = value["time"].as_u64();
         Ok((uid, server_time_ms))
+    }
+
+    // Only emptiness matters here. One row suffices to require another sweep.
+    async fn open_on_symbol(&self, category: Category, symbol: &str) -> Result<Vec<Value>, String> {
+        let query = format!(
+            "category={}&symbol={symbol}&openOnly=0&limit=1",
+            category.as_str()
+        );
+        let value = self
+            .signed_get("/v5/order/realtime", &query, "Bybit open orders")
+            .await?;
+        check_ret_code(&value, "Bybit open orders")?;
+        let list = value["result"]["list"]
+            .as_array()
+            .ok_or("missing Bybit order list")?;
+        if list.is_empty() && non_empty_str(&value["result"]["nextPageCursor"]).is_some() {
+            return Err("incomplete Bybit order list".into());
+        }
+        Ok(list.clone())
     }
 
     /// Regular open orders across spot and linear (`USDT`, `USDC`, plus
@@ -669,14 +699,22 @@ impl Rest {
         {
             return Ok(Some(item));
         }
-        let history = self
-            .signed_get("/v5/order/history", &query, "Bybit order/history")
-            .await?;
-        check_ret_code(&history, "Bybit order/history")?;
-        Ok(history["result"]["list"]
-            .as_array()
-            .and_then(|list| list.first())
-            .cloned())
+        // After a Bybit restart only the history has closed orders, and it
+        // leaves these statuses out unless they are asked for.
+        for statuses in ["", "&orderStatus=Cancelled,Rejected,Deactivated"] {
+            let query = format!("{query}{statuses}");
+            let history = self
+                .signed_get("/v5/order/history", &query, "Bybit order/history")
+                .await?;
+            check_ret_code(&history, "Bybit order/history")?;
+            if let Some(item) = history["result"]["list"]
+                .as_array()
+                .and_then(|list| list.first())
+            {
+                return Ok(Some(item.clone()));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) async fn executions_since(

@@ -15,6 +15,7 @@ use crate::live_publish::{
     LiveMarketDataUpdate, flat_live_updates_from_market_data_updates, new_publisher_session_id,
 };
 use crate::recorded_instruments::load_recorded;
+use crate::recorder_output;
 use crate::recorder_websocket::ReadyFrames;
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use monte_venues::hellotrade::HelloTradeNetwork;
@@ -402,13 +403,7 @@ impl Recording {
     /// Publishes every market's gathered live envelope, then queues the
     /// archive rows held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-        }
-        for market in self.markets.values_mut() {
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_all(&mut self.markets, |m| (&mut m.live, &mut m.writer))
     }
     fn close_expired(&mut self, now: i64) -> Result<()> {
         for market in self.markets.values_mut() {

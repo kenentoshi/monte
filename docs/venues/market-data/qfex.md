@@ -6,11 +6,11 @@ Live-only 500 ms pulsed L2 order book and real-time public trade stream for QFEX
 | --- | --- |
 | **Products & IDs** | Perpetuals (`QFEX.AAPLUSDP`, `QFEX.NVDAUSDP`, `QFEX.US100USDP`, `QFEX.GOLDUSDP`, `QFEX.BRKBUSDP`) |
 | **Book** | 500 ms pulsed full 20-level L2 snapshots (`level2`), displayed liquidity only (private resting orders excluded by QFEX); shallow image (`caps_book_depth = false`) |
-| **Trades vs. book** | **Local cleaning** (`trades_lead_the_book = true`): real-time `trade` prints arrive 167–497 ms before the next 500 ms `level2` snapshot that reflects them |
+| **Trades vs. book** | **Local cleaning** (`trades_lead_the_book = true`): real-time `trade` prints arrive 167–497 ms before the next 500 ms `level2` snapshot that reflects them. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none in the venue's API docs on 2026-12-27. Hidden (`dark`) orders can fill ordinary takers, and those trades are not flagged |
 | **Per-event updates** | **No** for book (`level2` pulses conflated top-20 snapshots every 500 ms); **Yes** for trades (`trade` emits per-match prints in real time; private-on-private matches are omitted). |
 | **Same-event correlation** | **No** — `sourceSequence` (`sequence`) is a per-connection monotonic counter across all subscribed channels and symbols, and `trade` archives `tradeId` (`trade_id`, UUID) and `executionType`, but no order or match ID groups fills from one sweep or links them to the `level2` snapshot reflecting them. |
 | **Venue time ⇒ distinct event** | **No** — `trade` stamps real-time match `time` while `level2` stamps the 500 ms snapshot `time` (~45 ms higher publish latency than `trade`), so a trade and the subsequent `level2` snapshot reflecting it carry different `timestampNs` values. |
-| **Clock** | Replay on `receivedTimestampNs`; both `level2` and `trade` preserve nanosecond RFC3339 `time` in `timestampNs` (`venue_timestamp_ns`); `supports_venue_time`: **no** |
+| **Clock** | Replay on `receivedTimestampNs`; both `level2` and `trade` preserve nanosecond RFC3339 `time` in `timestampNs` (`venue_timestamp_ns`); `supports_venue_time`: **yes** |
 | **Seeding & backfill** | Seeds on the first 500 ms `level2` snapshot (`feed_waits_for_a_snapshot = true`); **live-only** (no backfill) |
 | **Simulation & trading** | **Simulatable** (`QueueModel::Levels`, `images = true`, `book_lead_ns = 0`) · [QFEX Order Entry](../order-entry/qfex.md) |
 | **Units** | Base units (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
@@ -18,7 +18,7 @@ Live-only 500 ms pulsed L2 order book and real-time public trade stream for QFEX
 
 ::: warning Watch out
 - **Displayed liquidity only:** QFEX omits private (`dark: true`) hidden resting orders — undisplayed liquidity that can still fill incoming orders without appearing on the public book — from public `level2` snapshots and omits private-on-private executions from the public `trade` tape, so public depth can understate true executable liquidity.
-- **500 ms pulsed book vs. real-time trades:** `level2` refreshes every 500 ms (and has ~45 ms higher publish latency than `trade`), while `trade` prints in real time. `trades_lead_the_book` is `true` so the Feed reflects fills immediately between snapshots, and `supports_venue_time` stays `false` until multi-hour clock stability is characterized.
+- **500 ms pulsed book vs. real-time trades:** `level2` refreshes every 500 ms (and has ~45 ms higher publish latency than `trade`), while `trade` prints in real time. `trades_lead_the_book` is `true` so the Feed reflects fills immediately between snapshots, and venue time can clamp late snapshots to the preceding trade’s time.
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
 
@@ -44,7 +44,7 @@ Live-only 500 ms pulsed L2 order book and real-time public trade stream for QFEX
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Both `level2` and `trade` archive QFEX's nanosecond RFC3339 `time` in `timestampNs` (exposed as `venue_timestamp_ns`).
-- **Venue time:** `supports_venue_time` is `false`: live measurements showed `level2` snapshots carry ~45 ms higher publish latency than `trade` prints (median `recv - venue` 119 ms for `level2` vs. 74 ms for `trade`), so trades can arrive before an L2 snapshot with an earlier venue timestamp; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **Venue time:** `supports_venue_time` is `true`. Live measurements showed `level2` snapshots carry ~45 ms higher publish latency than `trade` prints (median `recv - venue` 119 ms for `level2` vs. 74 ms for `trade`), so trades can arrive before an L2 snapshot with an earlier venue timestamp; see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 
@@ -52,6 +52,18 @@ Live-only 500 ms pulsed L2 order book and real-time public trade stream for QFEX
 - **Seeding:** `feed_waits_for_a_snapshot` is `true`; consumers seed on the first `level2` snapshot.
 - **Heartbeats & disconnects:** sends WebSocket pings every 20 s and exits with an error on close, read error, or silence beyond the default limit so systemd restarts it.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 0 ms. A resting order joins behind displayed size. Trades at its
+price consume that estimate first. The model expects trades first and treats
+unexplained book reductions as cancels, estimating how much canceled size was ahead.
+
+The model sees 20 levels per side every 500 ms. Real-time prints can advance the
+queue hundreds of milliseconds before the next image shows the change.
 
 ## Recording and Development
 

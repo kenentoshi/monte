@@ -175,19 +175,16 @@ fn reloading_config_does_not_reclaim_the_archive() {
         &["MON-USD", "BTC-USD"],
         &[],
         |_| {
-            let config = runtime
-                .block_on(Config::from_env())
-                .expect("startup config");
+            let (config, _) = crate::test_env::startup_and_reload(
+                || runtime.block_on(Config::from_env()),
+                |config| &config.data_dir,
+            );
             let symbols: Vec<&str> = config
                 .markets
                 .iter()
                 .map(|market| market.symbol.as_str())
                 .collect();
             assert_eq!(symbols, ["MONUSD", "BTCUSD"]);
-            crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-            runtime
-                .block_on(Config::from_env())
-                .expect("a config reload while this process holds the archive");
         },
     );
 }
@@ -200,26 +197,8 @@ fn sample_events() -> Vec<CoinbaseEvent> {
             product_id: "MON-USD".to_string(),
             source_sequence: Some(42),
             payload: CoinbasePayload::Snapshot {
-                bids: vec![
-                    Level {
-                        price: 100.0,
-                        size: 2.0,
-                    },
-                    Level {
-                        price: 99.5,
-                        size: 0.25,
-                    },
-                ],
-                asks: vec![
-                    Level {
-                        price: 100.0,
-                        size: 2.0,
-                    },
-                    Level {
-                        price: 99.5,
-                        size: 0.25,
-                    },
-                ],
+                bids: crate::test_env::sample_levels(),
+                asks: crate::test_env::sample_levels(),
             },
         },
         CoinbaseEvent {
@@ -228,18 +207,7 @@ fn sample_events() -> Vec<CoinbaseEvent> {
             product_id: "MON-USD".to_string(),
             source_sequence: Some(42),
             payload: CoinbasePayload::L2Update {
-                changes: vec![
-                    LevelChange {
-                        side: Side::Buy,
-                        price: 100.0,
-                        size: 0.0,
-                    },
-                    LevelChange {
-                        side: Side::Sell,
-                        price: 101.0,
-                        size: 3.5,
-                    },
-                ],
+                changes: crate::test_env::sample_level_changes(),
             },
         },
         CoinbaseEvent {
@@ -279,11 +247,11 @@ fn sample_events() -> Vec<CoinbaseEvent> {
 
 #[test]
 fn recorded_events_match_the_schema() {
-    let schema = Schema::parse_str(include_str!("../schemas/coinbase_market_event.avsc")).unwrap();
-    for (sequence_number, event) in sample_events().into_iter().enumerate() {
-        let value = event.to_avro(sequence_number as i64);
-        assert!(value.validate(&schema), "{value:?}");
-    }
+    crate::test_env::assert_event_schema(
+        include_str!("../schemas/coinbase_market_event.avsc"),
+        sample_events(),
+        CoinbaseEvent::to_avro,
+    );
 }
 
 /// Book snapshots and updates older than `min_event_timestamp_ns` must not be
@@ -397,21 +365,7 @@ fn book_messages_older_than_lookback_are_not_dropped() {
             record_one_snapshot(&runtime, root);
             let files = segment_files(&root.join("market_data/coinbase/events/AAVE-USD"));
             assert_eq!(files.len(), 1, "{files:?}");
-            let reader =
-                apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
-            let mut event_types: Vec<String> = reader
-                .map(|row| match row.unwrap() {
-                    apache_avro::types::Value::Record(fields) => fields
-                        .into_iter()
-                        .find(|(name, _)| name == "eventType")
-                        .and_then(|(_, value)| match value {
-                            apache_avro::types::Value::Enum(_, label) => Some(label),
-                            _ => None,
-                        })
-                        .expect("eventType enum"),
-                    other => panic!("expected record, got {other:?}"),
-                })
-                .collect();
+            let mut event_types = crate::test_env::segment_event_types(&files[0]);
             event_types.sort();
             assert_eq!(
                 event_types,

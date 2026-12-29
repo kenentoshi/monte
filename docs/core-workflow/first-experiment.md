@@ -45,9 +45,9 @@ prints both tables:
 Case                        PnL ($)   Fills     Pass Vol    End Pos
 -------------------------------------------------------------------
 local_midpoint                -0.71      22       60,192    -16,599
-cex_midpoints                -13.40      13        5,425   -104,031
+cex_midpoints                -13.48      17       15,425   -104,031
 cex_microprice_depth         -10.16      20       15,425   -101,488
-spread_guarded                -9.06      20       15,425   -101,488
+spread_guarded                -9.26      20       15,425   -101,488
 anchored_blend                -2.35      17       55,468    -49,985
 
 === Part 2: Edge Sweep on anchored_blend (with skew) ===
@@ -78,7 +78,7 @@ skew_edge_8bps                -0.67       8       16,035    -10,897
   your blended CEX fair value sits persistently below the local book, the
   Quoter posts its asks too cheaply (below the local market) and its bids too
   far below the touch — so takers repeatedly lift its asks while its bids
-  rarely fill, piling up `-104,031` short inventory and losing `$13.40`.
+  rarely fill, piling up `-104,031` short inventory and losing `$13.48`.
   Blending raw cross-venue prices without adjusting for basis skews your
   resting orders to one side — which is why real valuations either anchor/fit
   weights (as in `examples/local_quickstart.py`) or use ratio-adjusted recipes
@@ -110,7 +110,7 @@ cex_microprice_depth = LinearCombination(
     weights=[0.5, 0.3, 0.2],
     signals=[
         Microprice("COINBASE.MONUSD"),
-        PriceForSize("BINANCE.MONUSDTP", target_qty=25_000),
+        PriceForSize("BINANCE.MONUSDTP", target_qty=25_000, max_depth_bps=200),
         Midpoint("BYBIT.MONUSDTP"),
     ],
 )
@@ -137,10 +137,14 @@ Each case writes its own directory under `/tmp/my_first_experiment/<case>/`:
   resulting position.
 - `actions.csv` — every order submit/cancel decision and the fair-value signal
   that produced it.
-- `summary.json` — summary PnL, volumes, and order counts.
+- `summary.json` — summary PnL, `max_drawdown`, volumes, and order counts
+  (plus per-horizon fill `markouts` when `include_markouts=True`).
 
-To evaluate whether your fills were profitable *after* the fill (markout
-analysis) and see which files answer which debugging questions, see
+To evaluate whether your fills were profitable *after* the fill (pass
+`include_markouts=True` on `StrategySimulation` or `StrategySimulationBatch`,
+as described in
+[Fill markouts in simulations](build-a-strategy.md#fill-markouts-in-simulations))
+and see which files answer which debugging questions, see
 [Post-Trade Analysis](post-trade-analysis.md).
 
 ## 4. Ideas to try next

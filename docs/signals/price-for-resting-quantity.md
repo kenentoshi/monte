@@ -24,6 +24,7 @@ without hardcoding a fixed clip size.
 | `metric` | `str` | `"mean"` | `"bid"`, `"ask"`, or `"mean"` |
 | `levels` | `int` | `1` | Must be a positive integer |
 | `max_size` | `int \| float \| None` | `None` | Optional; when present, must be positive |
+| `exclude_own_orders` | `bool` | `false` | If `true`, prices the book without this strategy's own resting orders |
 
 ## Behavior And Validity
 
@@ -46,8 +47,25 @@ without hardcoding a fixed clip size.
   - If the opposite-side walk reaches a price beyond `max_depth_bps`, or runs
     out of displayed levels, any remaining quantity is filled at the capped
     price.
-- **AMM pool levels:** levels drawn from an AMM pool (UNIV3, UNIV4, SLIPSTREAM) are priced
-  along their curve range rather than at their far-edge price.
+  - It can't be deeper than the book the feed keeps
+    ([`max_book_depth_bps`](../concepts/strategies/config.md#max_book_depth_bps),
+    200 bps by default on many venues), or the config fails to load.
+- **AMM pool levels:** levels whose feed carries a curve range (UNIV3, UNIV4, SLIPSTREAM) are
+  priced along their curve range rather than at their far-edge price. Flat AMM levels without
+  curve metadata, such as PENDLE AMM's telescoping slices, are priced at their level price.
+- **Excluding own orders (`exclude_own_orders=true`):** our quantity is taken
+  off each level first, and a level holding only ours is skipped, as in
+  [`Microprice`](microprice.md#behavior-and-validity). Both the quantity resting
+  and the levels walked leave ours out. Set it when an Actor is valued with the
+  book it quotes: live, our own quote moves the price, which moves the quote
+  again. However many levels hold only our orders, the walk goes on to the
+  liquidity behind them. `max_depth_bps` starting deeper can, rarely, reach past
+  the levels a trimmed feed keeps
+  ([`max_book_depth_bps`](../concepts/strategies/config.md#max_book_depth_bps),
+  200 bps from the midpoint by default). With `max_depth_bps=25`, the best price
+  that is not ours would have to be about 175 bps from the midpoint; the rest of
+  the quantity is then priced at the depth cap. Recorded books never show our
+  orders, so offline both settings give the same value.
 - **Invalid when:** the resting side required by `metric` has fewer than
   `levels` levels.
 

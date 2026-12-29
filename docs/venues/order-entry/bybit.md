@@ -50,6 +50,7 @@ Venue-neutral steps: [Running Live Strategies](../../operations/live-strategies.
 - **Fees:**
   - **Linear:** `execFee` in settlement/quote currency (negative for maker rebates), recorded directly as `fee_quote`.
   - **Spot:** Buy fees are charged in base currency, Sell fees in quote. Base-coin fees convert via `fee_quote = execFee * execPrice` and are accounted for in recovery balance reconciliation.
+- **Funding (linear):** an `execType: Funding` execution counts in the strategy's PnL (`execFee`, positive when we pay) and is logged. One that settles while disconnected is read from `/v5/execution/list` on recovery.
 - **No fee overrides:** `maker_fee_bps` and `taker_fee_bps` are refused (`fills_report_fees: true`).
 
 ## Position and Margin
@@ -84,7 +85,7 @@ Shutdown:
 | Condition | Severity | Behavior |
 | --- | --- | --- |
 | **Rate limits** (`10006`, `10018`, `10403`, `10429`) | Backoff | `RejectReason::RateLimited` → strategy rate-limit backoff |
-| **Lost/silent WS or Trade WS `10019` restart** | Recoverable | Rejects unsent queued requests as `NotSent`, reconnects Private WS and Trade WS with backoff, sends REST `POST /v5/order/cancel-all`, settles open orders from `/v5/execution/list` + `/v5/order/realtime` + `/v5/order/history`, and confirms linear position or spot base balance matches `initial + fills` |
+| **Lost/silent WS or Trade WS `10019` restart** | Recoverable | Rejects unsent queued requests as `NotSent`, reconnects Private WS and Trade WS with backoff, sends REST `POST /v5/order/cancel-all`, settles open orders from `/v5/execution/list` + `/v5/order/realtime` + `/v5/order/history` (asked a second time for `Cancelled`, `Rejected` and `Deactivated`, which Bybit [leaves out by default](https://bybit-exchange.github.io/docs/v5/order/order-list) since 2026-12-03), and confirms linear position or spot base balance matches `initial + fills` |
 | **Unknown order or fill** | Fatal | REST `cancel-all` sweep and stop |
 | **Liquidation, ADL, or delivery** (Auto-Deleveraging forced unwind or contract expiry settlement: `BustTrade`, `AdlTrade`, `Delivery`, `CancelAllBeforeLiq`, `CancelAllBeforeAdl`) | Fatal | REST `cancel-all` sweep and stop |
 | **Unsettled acknowledged order** | Fatal | REST `cancel-all` sweep and stop |

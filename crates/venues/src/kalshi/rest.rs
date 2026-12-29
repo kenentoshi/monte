@@ -9,7 +9,7 @@
 use super::signing::{
     HEADER_ACCESS_KEY, HEADER_ACCESS_SIGNATURE, HEADER_ACCESS_TIMESTAMP, KalshiSigner,
 };
-use super::units::{KalshiMarketRules, parse_price_ticks, parse_qty_lots};
+use super::units::{KalshiMarketRules, parse_price_ticks};
 use super::{
     KalshiCategory, MarketDefinition, PriceRange, SCHEMA_VERSION, canonical_instrument_id,
     canonical_perp_instrument_and_quote,
@@ -20,11 +20,12 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Resolved market metadata plus parsed price/size rules.
 #[derive(Clone, Debug)]
 pub struct KalshiMarketInfo {
+    pub asset_class: Option<String>,
     pub definition: MarketDefinition,
     pub rules: KalshiMarketRules,
     pub status: String,
@@ -323,6 +324,7 @@ impl KalshiRestClient {
         };
         let rules = KalshiMarketRules::from_definition(&definition)?;
         Ok(KalshiMarketInfo {
+            asset_class: None,
             definition,
             rules,
             status: m.status.unwrap_or_default(),
@@ -382,6 +384,7 @@ impl KalshiRestClient {
         };
         let rules = KalshiMarketRules::from_definition(&definition)?;
         Ok(KalshiMarketInfo {
+            asset_class: m.asset_class,
             definition,
             rules,
             status: m.status.unwrap_or_default(),
@@ -396,6 +399,18 @@ impl KalshiRestClient {
         params: &KalshiCreateOrderParams<'_>,
         now_ns: fn() -> u64,
     ) -> (Option<(u64, Option<u64>)>, Result<KalshiCreateOrderResponse, KalshiHttpError>) {
+        if params.post_only && params.time_in_force.eq_ignore_ascii_case("immediate_or_cancel") {
+            return (
+                None,
+                Err(KalshiHttpError {
+                    status: 0,
+                    code: "invalid_parameters".to_owned(),
+                    message: "Kalshi IOC order cannot be post_only".to_owned(),
+                    details: String::new(),
+                    transport_error: None,
+                }),
+            );
+        }
         let rel_path = match category {
             KalshiCategory::Event => "/portfolio/events/orders",
             KalshiCategory::Perp => "/margin/orders",
@@ -927,6 +942,8 @@ pub fn classify_kalshi_error(err: &KalshiHttpError) -> RejectReason {
             RejectReason::InvalidOrder(summary)
         }
         "too_many_open_orders" => RejectReason::NoFreeSlot(summary),
+        // These 404s say nothing about whether an order is live.
+        "insufficient_shard_balance" | "market_not_found" => RejectReason::VenueError(summary),
         _ if err.status == 404 => RejectReason::OrderNotLive(summary),
         _ => RejectReason::VenueError(summary),
     }
@@ -1011,10 +1028,6 @@ fn derive_finest_tick(ranges: &[PriceRange], fallback: Option<&str>) -> String {
         .filter(|s| parse_price_ticks(s).is_ok_and(|t| t > 0))
         .unwrap_or("0.0100")
         .to_owned()
-}
-
-pub fn parse_count_or_zero(raw: Option<&str>) -> u64 {
-    raw.and_then(|s| parse_qty_lots(s).ok()).unwrap_or(0)
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -1323,6 +1336,38 @@ struct MarginSubaccountBalance {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn post_only_ioc_is_refused_before_signing() {
+        let client = KalshiRestClient::new("http://localhost", None).unwrap();
+        let params = KalshiCreateOrderParams {
+            ticker: "KXTEST",
+            client_order_id: "test",
+            side: Side::Buy,
+            count: "1.00".into(),
+            price: "0.5000".into(),
+            time_in_force: "immediate_or_cancel",
+            self_trade_prevention: SelfTradePrevention::default(),
+            post_only: true,
+            cancel_order_on_pause: false,
+            reduce_only: false,
+            subaccount: None,
+            exchange_index: None,
+            market_version: None,
+        };
+        for category in [KalshiCategory::Event, KalshiCategory::Perp] {
+            let (timing, result) = client
+                .create_order_timed(category, &params, || panic!("unexpected send"))
+                .await;
+            let error = result.unwrap_err();
+            assert_eq!(timing, None);
+            assert!(!error.is_ambiguous());
+            assert!(matches!(
+                classify_kalshi_error(&error),
+                RejectReason::InvalidOrder(_)
+            ));
+        }
+    }
+
     #[test]
     fn classifies_kalshi_reject_codes() {
         let make = |status: u16, code: &str, details: &str| KalshiHttpError {
@@ -1352,6 +1397,12 @@ mod tests {
             classify_kalshi_error(&make(404, "not_found", "")),
             RejectReason::OrderNotLive(_)
         ));
+        for code in ["insufficient_shard_balance", "market_not_found"] {
+            assert!(matches!(
+                classify_kalshi_error(&make(404, code, "")),
+                RejectReason::VenueError(_)
+            ));
+        }
         assert!(matches!(
             classify_kalshi_error(&make(429, "too_many_requests", "")),
             RejectReason::RateLimited(_)

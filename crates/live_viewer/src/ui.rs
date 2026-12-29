@@ -1,6 +1,5 @@
-//! The viewer page, assembled from the files in `ui/` and the shared market
-//! filters. The binary embeds them at compile time; `--ui-from-source` reads
-//! them from the source tree on every page load instead.
+//! The binary embeds the viewer page from `ui/` at compile time. With
+//! `--ui-from-source`, it reads those files from disk on every page load.
 
 use anyhow::{Context, Result};
 use std::borrow::Cow;
@@ -40,7 +39,6 @@ try {
     ),
     file_part!("ui/fonts.css"),
     file_part!("ui/viewer.css"),
-    file_part!("../../../apps/live-viewer/market-filters.css"),
     Part::Markup(
         r#"
 </style>
@@ -49,8 +47,6 @@ try {
     ),
     file_part!("ui/body.html"),
     Part::Markup("<script>\n"),
-    file_part!("../../../apps/live-viewer/market-filters.js"),
-    Part::Markup("\n\n"),
     file_part!("ui/strategy_chart.js"),
     Part::Markup("\n\n"),
     file_part!("ui/strategy_filters.js"),

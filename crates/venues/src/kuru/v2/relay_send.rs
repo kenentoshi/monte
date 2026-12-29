@@ -57,6 +57,7 @@ pub(crate) struct Kuru2Relay {
     chain_id: u64,
     account_id: u64,
     market: [u8; 20],
+    account_core: String,
     /// The account root's authorization epoch every intent binds. A signer
     /// grant or revocation advances it, after which intents revert with
     /// `StaleAuthorizationEpoch` until the venue restarts.
@@ -132,6 +133,7 @@ impl Kuru2Relay {
             chain_id: tx_client.chain_id,
             account_id: context.account_id,
             market: parse_evm_address("market", &context.market_address)?,
+            account_core: core.account_core,
             auth_nonce,
             last_nonce: u64::try_from(last_nonce).unwrap_or(u64::MAX),
             deadline,
@@ -148,14 +150,25 @@ impl Kuru2Relay {
     }
 
     /// This key's session for the shutdown sweep, on a gate of its own, with
-    /// nonces after `after_nonce`, the last the send workers signed.
-    pub(super) fn for_sweep(&self, after_nonce: u64) -> Self {
+    /// nonces after `after_nonce`, the last the send workers signed, and the
+    /// authorization epoch read again: a grant or revocation may be what
+    /// stopped the run.
+    pub(super) fn for_sweep(
+        &self,
+        rpc: &JsonRpc,
+        after_nonce: u64,
+    ) -> Result<Self, KuruClientError> {
+        let core = AccountCoreReader {
+            rpc,
+            account_core: self.account_core.clone(),
+        };
         let mut relay = self.clone();
+        relay.auth_nonce = core.authorization_epoch(relay.account_id)?;
         relay.gate = SigningGate::default();
         relay.last_nonce = relay.last_nonce.max(after_nonce);
         relay.signed = None;
         relay.superseded.clear();
-        relay
+        Ok(relay)
     }
 
     pub(crate) fn wallet(&self) -> String {
@@ -184,6 +197,15 @@ impl Kuru2Relay {
         intent: &WalletIntent,
         client_order_id: [u8; 32],
     ) -> Result<Submitted, RelayError> {
+        self.submit_with_fees(intent, client_order_id, Default::default())
+    }
+
+    fn submit_with_fees(
+        &mut self,
+        intent: &WalletIntent,
+        client_order_id: [u8; 32],
+        fees: crate::kuru::KuruRelayFees,
+    ) -> Result<Submitted, RelayError> {
         self.signed = None;
         self.superseded.clear();
         let mut renewed = false;
@@ -205,7 +227,10 @@ impl Kuru2Relay {
             }
             let payload = intent.signed_payload(self.client.signer(), self.chain_id, &header)?;
             self.signed = Some(header);
-            match self.client.submit(intent.relay_method(), &payload) {
+            match self
+                .client
+                .submit_with_fees(intent.relay_method(), &payload, fees)
+            {
                 Ok(submitted) => return Ok(submitted),
                 Err(error) => {
                     if let Some(submitted) = error.unknown_broadcast() {
@@ -734,7 +759,7 @@ fn run_worker(
             continue;
         };
         let send_start_ts = now_timestamp_ns();
-        let result = relay.submit(intent, *client_order_id);
+        let result = relay.submit_with_fees(intent, *client_order_id, request.relay_fees);
         let sent_intent = relay.sent_intent();
         for superseded in relay.take_superseded_intents() {
             if verify_tx
@@ -955,6 +980,7 @@ impl Kuru2Relay {
             // The KURU2 tests' market.
             market: parse_evm_address("market", "0xc9de998e272d59a19cea3783c8dd44f87a86405d")
                 .unwrap(),
+            account_core: "0x264123a9b96cc1193944cc25c188f1bd3dfa670e".to_owned(),
             auth_nonce,
             last_nonce,
             deadline: DEFAULT_DEADLINE,
@@ -1028,12 +1054,20 @@ mod tests {
         let (url, server) = mock_relay(script);
         let mut relay = Kuru2Relay::for_test(url, 3, 0);
 
-        let submitted = relay.submit(&intent(), [0xab; 32]).unwrap();
+        let fees = crate::kuru::KuruRelayFees {
+            prio_fee_wei: std::num::NonZeroU128::new(45_000_000_000),
+            fastlane_bid_wei: std::num::NonZeroU128::new(50_000_000_000_000_000),
+        };
+        let submitted = relay.submit_with_fees(&intent(), [0xab; 32], fees).unwrap();
 
         assert_eq!(submitted.tx_hash(), hash("aa"));
         let received = server.join().unwrap();
         let (first, second) = (&received[2].body, &received[3].body);
         assert_ne!(first["id"], second["id"]);
+        for body in [first, second] {
+            assert_eq!(body["prioFeeWei"], "45000000000");
+            assert_eq!(body["fastlaneBidWei"], "50000000000000000");
+        }
         // Relay refuses a nonce on a socket that is not above the last.
         let nonce = |body: &serde_json::Value| -> u64 {
             body["payload"]["header"]["nonce"]

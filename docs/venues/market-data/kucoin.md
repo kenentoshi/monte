@@ -6,20 +6,20 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
 | --- | --- |
 | **Products & IDs** | Spot (`KUCOIN.BTCUSDT`) and USDT-/USDC-settled linear perpetuals (`KUCOIN.BTCUSDTP`, `KUCOIN.BTCUSDCP`) |
 | **Book** | Multi-depth merged UTA OBU book: real-time `obu` `depth: "1"` (BBO snapshot) arbitrated over `increment@10ms` (500 levels/side at 10 ms cadence, `O`/`C`-sequenced, `rpiFilter: 0`) by shared `C`, plus 1-minute full book images; capped at `max_book_depth_bps` (200 bps default) |
-| **Trades vs. book** | **Spot leads; futures mixed & inside non-RPI touch** — local trade book-cleaning is **off** |
+| **Trades vs. book** | **Spot leads; futures mixed & inside non-RPI touch** — local trade book-cleaning is **off**. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): futures trades are flagged and leave the book alone, and the recorded book leaves RPI orders out. Spot trades carry no flag, so whether spot has them is unknown |
 | **Per-event updates** | **No** for full book (UTA `obu` `depth: "1"` is near real-time for non-RPI BBO changes only, while `increment@10ms` conflates deeper non-RPI deltas over 10 ms windows and `MergedBook` suppresses no-op catch-ups); **Yes** for trades (`trade` pushes one fill per message in real time, including futures `rpi: true` fills omitted from the `rpiFilter: 0` book). |
-| **Same-event correlation** | **Partial (book vs. book only)** — `depth: "1"` and `increment@10ms` share `d.C` in `sourceSequence` (`d.O` is not archived, and `increment@10ms` batches `[O..C]`); **No** for trade vs. trade or trade vs. book (trade `sourceSequence = d.E` is a disjoint sequence space, with no order/match ID). |
+| **Same-event correlation** | **Partial (book vs. book only)** — `depth: "1"` and `increment@10ms` share `d.C` in `sourceSequence` (new rows retain `d.O` in `firstUpdateId`, and `increment@10ms` batches `[O..C]`); **No** for trade vs. trade or trade vs. book (trade `sourceSequence = d.E` is a disjoint sequence space, with no order/match ID). |
 | **Venue time ⇒ distinct event** | **No** — 10 ms `increment@10ms` diffs carry a single `d.M` (synthetic minute images use `receivedTimestampNs`, and `eventTimestampNs` is publish `P`), so a trade or `depth: "1"` BBO routinely has a different `d.M` than the `increment@10ms` diff reflecting it. |
-| **Clock** | Replay on `receivedTimestampNs`; nanosecond matching-engine `d.M` in `timestampNs` and publish `P` in `eventTimestampNs` (`supports_venue_time`: **no**) |
+| **Clock** | Replay on `receivedTimestampNs`; nanosecond matching-engine `d.M` in `timestampNs` and publish `P` in `eventTimestampNs` (`supports_venue_time`: **yes**) |
 | **Seeding & backfill** | Seeds from subscribe snapshot and 1-minute book images (live waits for a snapshot, ≤ 60 s); **live-only** (no backfill) |
-| **Simulation & trading** | Market-data-only (`QueueModel` is `None` pending full level-queue measurements) |
+| **Simulation & trading** | [Level queue](../../concepts/simulator-fill-model/level-venue-measurements.md#kucoin) (10 ms book lead on futures only) |
 | **Units** | Spot in base units; **perpetuals in contracts** scaled via `instrument-metadata.json` (`unitSize`) |
 | **Config hot-reload** | Yes — adding instruments to `MARKET_DATA_RECORDED_INSTRUMENTS` takes effect within 60 s |
 | **Tardis support** | [Yes](tardis.md) |
 
 ::: warning Watch out
 - **Perpetual sizes are contracts:** replay and live scale `KUCOIN.*P` sizes exclusively via `instrument-metadata.json` (`unitSize`). The recorder refuses to start if a perpetual's multiplier is missing or mismatched.
-- **RPI fills print inside the recorded non-RPI touch on futures:** `rpiFilter: 0` excludes Retail Price Improvement orders from the book, yet ~45.3% of futures trades print inside the non-RPI BBO (and 7 of 314 sampled trades carried `rpi: true`). Replay currently replays all trades as order-book trades, and `SourceExchange::trades_lead_the_book` is off.
+- **RPI fills print inside the recorded non-RPI touch on futures:** `rpiFilter: 0` excludes Retail Price Improvement orders from the book, yet ~45.3% of futures trades print inside the non-RPI BBO (and 7 of 314 sampled trades carried `rpi: true`). A flagged trade reaches trade signals in live trading and replay, but never changes passive-flow signals. In simulation it [fills only orders priced better than it](../../concepts/simulator-fill-model/level-venues.md#off-book-trades) and clears the queue ahead of them. `SourceExchange::trades_lead_the_book` is off.
 - **Legacy `XBT` symbol mapping:** KuCoin names Bitcoin perpetuals `XBTUSDTM` / `XBTUSDCM`; exact `baseCurrency == "XBT"` maps to `BTC` (`KUCOIN.BTCUSDTP`), while tokens like `AIXBT` keep their spelling (`KUCOIN.AIXBTUSDTP`).
 - **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
 :::
@@ -47,24 +47,23 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
 ### Trades and book alignment
 
 - **Public trades (`trade.SPOT` / `trade.FUTURES`):** pushes one trade object per message in real time with explicit `"buy"` / `"sell"` aggressor side, price `p`, size `q` (base units on spot, contracts on futures), matching-engine time `M`, and trade ID `ti` (falling back to event sequence `E`).
-- **Retail Price Improvement (RPI) fills:** RPI orders are retail-UI-only maker quotes that API orders cannot hit, so KuCoin's `rpiFilter: 0` book omits them — which is why RPI executions print inside the recorded non-RPI touch and would mislead a naive trade book-cleaner. Futures trades carry an `rpi` flag archived on the trade payload (`null` on spot, which does not send it). On 30 seconds of live `XBTUSDTM` and `ETHUSDTM` trades on 2026-12-07, 7 of 314 had `rpi: true`. Replay does not read the flag yet: it replays every trade as an order-book trade.
+- **Retail Price Improvement (RPI) fills:** RPI orders are retail-UI-only maker quotes that API orders cannot hit, so KuCoin's `rpiFilter: 0` book omits them — which is why RPI executions print inside the recorded non-RPI touch and would mislead a naive trade book-cleaner. Futures trades carry an `rpi` flag archived on the trade payload (`null` on spot, which does not send it). On 30 seconds of live `XBTUSDTM` and `ETHUSDTM` trades on 2026-12-07, 7 of 314 had `rpi: true`. The share varies widely: in 150 seconds across five futures markets on 2026-12-27, 194 of 286 did. Live trading and replay both read the flag and treat these as off-book trades (`PublicTradeUpdate::Rpi`). The recorder has archived the flag since its first version (2026-12-07). Recordings without it, such as [Tardis backfills](tardis.md#trades-and-book-alignment), replay every trade as an order-book trade.
 - **Non-positive prints:** trades without a positive price and size are dropped by the normalizer (`level_events::is_print`), so replay and the live stream agree.
 - **Spot trades lead; futures trades are mixed and print inside the non-RPI touch:** measured on 20 seconds of live data on 2026-12-07 on `BTC-USDT` (`n=158`) and `XBTUSDTM` (`n=203`):
   - **Spot:** `trade` arrives ~5 ms ahead of the 10 ms-aggregated `obu` update (0.0% of trades arrived with `book_M > trade_M`; `trade` p50 `rx - M` 66.28 ms vs `obu` 71.22 ms).
   - **Futures:** 9.9% (20/203) arrived after an `obu` update carrying a newer matching-engine timestamp (`book_M > trade_M`), and 45.3% (92/203) printed inside the `rpiFilter: 0` BBO touch.
 - **No local trade book-cleaning:** `SourceExchange::trades_lead_the_book` is `false` so late-arriving or inside-touch futures trades do not erroneously consume resting non-RPI liquidity; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Simulation:** KuCoin is currently market-data-only (`QueueModel::for_instrument` returns `None` until full level-queue measurements are established).
 
 ### Clock and latency
 
 - **Replay clock:** `receivedTimestampNs` (recorder socket-read time). Live runs on the strategy's receive time.
-- **Nanosecond venue timestamps:** UTA pushes both the matching-engine timestamp (`d.M`, archived in `timestampNs` and exposed as `venue_timestamp_ns` during replay) and the outer publish timestamp (`P`, preserved in `eventTimestampNs`, `null` on synthetic minute book images) in Unix epoch nanoseconds.
+- **Nanosecond venue timestamps:** UTA pushes both the matching-engine timestamp (`d.M`, archived in `timestampNs` and exposed as `venue_timestamp_ns` during replay, and on live trades) and the outer publish timestamp (`P`, preserved in `eventTimestampNs`, `null` on synthetic minute book images) in Unix epoch nanoseconds.
 - **Observed publish lag (`P - M` on live data, 2026-12-07):**
   - Spot `obu`: p50 7.01 ms / p99 17.30 ms
   - Spot `trade`: p50 1.86 ms / p99 3.76 ms
   - Futures `obu`: p50 4.18 ms / p99 24.07 ms
   - Futures `trade`: p50 1.84 ms / p99 20.59 ms
-- **`supports_venue_time`:** `false` (~9.9% of futures trades arrive after an `obu` book message carrying a newer `d.M`, so monotonic clamping pushes late trades forward to the book message before them, matching as on receive time, and KuCoin is not yet a simulation venue); see [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+- **`supports_venue_time`:** `true`. About 9.9% of futures trades arrive after an `obu` book message carrying a newer `d.M`, so monotonic clamping pushes late trades forward to the book message before them, matching as on receive time. See [Venue Time](../../concepts/execution-and-simulator-semantics.md#venue-time).
 
 ## Gaps and Validity
 
@@ -73,6 +72,22 @@ Live-only incremental UTA OBU level-book and trade feed for KuCoin spot and USDT
 - **Heartbeats, connection loss, & silence:** the recorder sends application-level pings (`{"id": "...", "type": "ping"}`) every 18 s (matching KuCoin's `welcome` `pingInterval: 18000`). Any WebSocket error, EOF, `Close` frame, or 60 s of silence loses the connection, and the recorder [reconnects in process](../../operations/recorder-setup/README.md#reconnects): it unseeds every book with an empty `Snapshot`, resubscribes every market, and re-seeds from the new snapshots, writing on into the open segments.
 - **Disconnects & backfill:** KuCoin is live-only with no backfill.
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md).
+
+## Simulation
+
+The simulator can match on receive time and on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time).
+
+The [`Levels`](../../concepts/simulator-fill-model/level-venues.md) queue model uses
+a book lead of 10 ms for futures and 0 ms for spot. A resting order joins behind
+displayed size. Trades at its price consume that estimate first. The model treats
+unexplained reductions as cancels and estimates how much was ahead. A matching print
+within the lead replaces that estimate to avoid counting the reduction twice.
+
+Futures trades can follow depth updates. A trade flagged as RPI leaves
+visible depth alone, because the recorded book never showed the order it filled. It
+[fills only orders priced better than it](../../concepts/simulator-fill-model/level-venues.md#off-book-trades)
+and clears the queue ahead of them, since its taker would have met those first. In
+recordings without the flag, RPI prints replay as ordinary trades.
 
 ## Recording and Development
 
@@ -97,7 +112,7 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
   }
   ```
 
-  For spot, use `"name": "kucoin-spot"`, `"KUCOIN_CATEGORY": "spot"`, and `"category": "spot"` entries (for example `{"category": "spot", "symbol": "BTC-USDT"}`). For manual/smoke-test runs, pass the same `{"instruments": [...]}` object via `MARKET_DATA_RECORDED_INSTRUMENTS`. Adding instruments hot-reloads within 60 s without a restart.
+  For spot, use `"name": "kucoin-spot"`, `"KUCOIN_CATEGORY": "spot"`, and `"category": "spot"` entries (for example `{"category": "spot", "symbol": "BTC-USDT"}`). For manual/smoke-test runs, put the same `{"instruments": [...]}` object in a file and set `MARKET_DATA_RECORDED_INSTRUMENTS` to its path. Adding instruments hot-reloads within 60 s without a restart.
 
 - **`instrument-metadata.json` (required for perpetuals):** every `KUCOIN.*P` instrument must have its `unitSize` registered in `crates/market_data/config/instrument-metadata.json` (spot markets need no entry):
 

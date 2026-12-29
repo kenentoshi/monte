@@ -6,7 +6,7 @@ use super::Category;
 use crate::worker::WorkerVenue;
 use monte_core::{ActorId, InstrumentId, InternalOrderId, OrderType, Side, TimeInForce};
 use monte_execution::{
-    CancelOrderRequest, ExecutionVenue, FillLiquidity, OrderEvent, RejectReason,
+    CancelOrderRequest, ExecutionVenue, FillLiquidity, FundingPayment, OrderEvent, RejectReason,
     ReplaceOrderRequest, SubmitOrderRequest,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -43,10 +43,19 @@ struct FakeBybitState {
     /// Recorded calls.
     cancel_all_calls: usize,
     set_leverage_calls: Vec<String>,
+    balance_calls: usize,
     /// Scripted order history by `orderLinkId` for recovery.
     rest_orders: HashMap<String, Value>,
+    /// After a restart `/v5/order/realtime` no longer has closed orders.
+    restarted: bool,
     /// Scripted executions for recovery `/v5/execution/list`.
     rest_executions: Vec<Value>,
+    /// `startTime` of the last `/v5/execution/list` call.
+    executions_start_ms: Option<u64>,
+    /// Fail the next `/v5/execution/list` call.
+    fail_next_executions: bool,
+    /// Exchange time at startup, before which recovery reads nothing.
+    server_time_ms: Option<u64>,
     /// Scripted Trade WS next error code for `order.create` or `order.cancel`.
     next_create_error: Option<(i64, String)>,
     next_cancel_error: Option<(i64, String)>,
@@ -85,8 +94,13 @@ impl FakeBybitState {
             set_leverage_code: 0,
             cancel_all_calls: 0,
             set_leverage_calls: Vec::new(),
+            balance_calls: 0,
             rest_orders: HashMap::new(),
+            restarted: false,
             rest_executions: Vec::new(),
+            executions_start_ms: None,
+            fail_next_executions: false,
+            server_time_ms: None,
             next_create_error: None,
             next_cancel_error: None,
             auto_accept: true,
@@ -243,7 +257,8 @@ async fn handle_rest_conn(mut stream: tokio::net::TcpStream, state: Arc<Mutex<Fa
             ("GET", "/v5/user/query-api") => json!({
                 "retCode": 0,
                 "retMsg": "OK",
-                "result": { "userID": 424242 }
+                "result": { "userID": 424242 },
+                "time": st.server_time_ms
             }),
             ("GET", "/v5/market/instruments-info") => {
                 let item = match st.category {
@@ -287,7 +302,8 @@ async fn handle_rest_conn(mut stream: tokio::net::TcpStream, state: Arc<Mutex<Fa
             }
             ("GET", "/v5/order/realtime") => {
                 if let Some(link) = query_param(query, "orderLinkId") {
-                    let list = st.rest_orders.get(link).cloned().into_iter().collect::<Vec<_>>();
+                    let order = st.rest_orders.get(link).filter(|_| !st.restarted);
+                    let list = order.cloned().into_iter().collect::<Vec<_>>();
                     json!({ "retCode": 0, "retMsg": "OK", "result": { "list": list } })
                 } else {
                     let req_cat = query_param(query, "category").unwrap_or("");
@@ -313,14 +329,28 @@ async fn handle_rest_conn(mut stream: tokio::net::TcpStream, state: Arc<Mutex<Fa
                 }
             }
             ("GET", "/v5/order/history") => {
+                let asked = query_param(query, "orderStatus");
                 let list = query_param(query, "orderLinkId")
                     .and_then(|link| st.rest_orders.get(link).cloned())
+                    .filter(|order| {
+                        let status = order["orderStatus"].as_str().unwrap();
+                        match asked {
+                            Some(asked) => asked.split(',').any(|asked| asked == status),
+                            None => !["Cancelled", "Rejected", "Deactivated"].contains(&status),
+                        }
+                    })
                     .into_iter()
                     .collect::<Vec<_>>();
                 json!({ "retCode": 0, "retMsg": "OK", "result": { "list": list } })
             }
             ("GET", "/v5/execution/list") => {
-                json!({ "retCode": 0, "retMsg": "OK", "result": { "list": st.rest_executions } })
+                st.executions_start_ms =
+                    query_param(query, "startTime").and_then(|start| start.parse().ok());
+                if std::mem::take(&mut st.fail_next_executions) {
+                    json!({ "retCode": 10016, "retMsg": "Internal error" })
+                } else {
+                    json!({ "retCode": 0, "retMsg": "OK", "result": { "list": st.rest_executions } })
+                }
             }
             ("POST", "/v5/order/cancel-all") => {
                 st.cancel_all_calls += 1;
@@ -378,6 +408,7 @@ async fn handle_rest_conn(mut stream: tokio::net::TcpStream, state: Arc<Mutex<Fa
                 })
             }
             ("GET", "/v5/account/wallet-balance") => {
+                st.balance_calls += 1;
                 json!({
                     "retCode": 0,
                     "retMsg": "OK",
@@ -925,7 +956,12 @@ fn spot_buy_base_fee_and_reconnect_recovery_reconciles_balance() {
 
     // Spot Buy: 0.01 BTC at 80,000, fee = 0.00001 BTC -> fee_quote = 0.8 USDT,
     // net BTC added to wallet = 0.01 - 0.00001 = 0.00999 -> total BTC = 1.00999.
-    server.state.lock().unwrap().spot_base_balance = "1.00999".to_owned();
+    {
+        let mut state = server.state.lock().unwrap();
+        // The full execution removes this order before the reconnect sweep.
+        assert!(state.live_orders.remove(&link_id).is_some());
+        state.spot_base_balance = "1.00999".to_owned();
+    }
     server.push_private(json!({
         "topic": "execution.spot",
         "data": [{
@@ -958,6 +994,44 @@ fn spot_buy_base_fee_and_reconnect_recovery_reconciles_balance() {
     server.push_trade(json!({ "retCode": 10019, "retMsg": "ws trade restarting" }));
     std::thread::sleep(Duration::from_millis(200));
     venue.check_health().expect("recovery should succeed");
+}
+
+#[test]
+fn reconnect_recovery_accepts_a_large_spot_balance() {
+    let mut state = FakeBybitState::spot();
+    state.spot_base_balance = "100000000".to_owned();
+    let server = FakeBybitServer::start(state);
+    let (mut venue, _) = spawn_live_venue_with(server.config(), fast_limits()).unwrap();
+    let balance_calls = || server.state.lock().unwrap().balance_calls;
+    let at_startup = balance_calls();
+
+    server.push_trade(json!({ "retCode": 10019, "retMsg": "ws trade restarting" }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while balance_calls() == at_startup
+        && venue.check_health().is_ok()
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    venue.check_health().expect("recovery should succeed");
+    assert!(balance_calls() > at_startup, "recovery never read the balance");
+
+    // Orders are rejected until recovery has finished.
+    let accepted = (0..).take_while(|_| Instant::now() < deadline).any(|n| {
+        std::thread::sleep(Duration::from_millis(10));
+        venue.check_health().expect("recovery should succeed");
+        let _ = venue.submit(submit_req(
+            "BYBIT.BTCUSDT",
+            &format!("after-{n}"),
+            Side::Buy,
+            80_000.0,
+            0.01,
+            TimeInForce::Gtc,
+            true,
+        ));
+        matches!(wait_events(&mut venue, 1).as_slice(), [OrderEvent::Accepted { .. }])
+    });
+    assert!(accepted, "recovery should succeed");
 }
 
 #[test]
@@ -1224,10 +1298,9 @@ fn individual_cancel_resting_pre_ack_retry_and_stale_flag_cleared() {
     );
 }
 
-#[test]
-fn batch_create_partial_failure_handles_ret_ext_info() {
+fn linear_orders() -> super::orders::BybitOrders {
     use super::MarketDefinition;
-    use super::orders::{BybitOrders, TradeReplyOutcome};
+    use super::orders::BybitOrders;
     use super::units::OrderUnits;
 
     let def = MarketDefinition {
@@ -1243,7 +1316,196 @@ fn batch_create_partial_failure_handles_ret_ext_info() {
         min_notional: Some("5".to_owned()),
     };
     let units = OrderUnits::from_definition(&def).unwrap();
-    let mut orders = BybitOrders::new(InstrumentId::from("BYBIT.BTCUSDTP"), units, 1_000_000_000);
+    BybitOrders::new(InstrumentId::from("BYBIT.BTCUSDTP"), units, 1_000_000_000)
+}
+
+#[test]
+fn cancel_all_retry_not_found_waits_for_private_cancel_report() {
+    use super::orders::TradeReplyOutcome;
+
+    for individual in [false, true] {
+        let mut orders = linear_orders();
+        let instrument = "BYBIT.BTCUSDTP";
+        let request = submit_req(
+            instrument,
+            "early",
+            Side::Buy,
+            80_000.0,
+            0.001,
+            TimeInForce::Gtc,
+            true,
+        );
+        assert!(orders.queue_submit(request, 10).is_empty());
+        orders.next_outbound_frame(1_795_000_000_000).unwrap();
+        let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+
+        let update = |status: &str| {
+            json!({
+                "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid-1",
+                "orderStatus": status, "cumExecQty": "0"
+            })
+        };
+        let mut events = Vec::new();
+        if !individual {
+            let (_, remote) =
+                orders.prepare_cancel_all(&[cancel_req(instrument, "early", Side::Buy)], 11);
+            assert_eq!(remote, [InternalOrderId::from("early")]);
+            orders.confirm_cancel_all();
+        }
+        orders
+            .apply_order_update(&update("New"), 12, &mut events)
+            .unwrap();
+        if individual {
+            // The original cancel is queued when a second order triggers REST.
+            let other = submit_req(
+                instrument,
+                "other",
+                Side::Sell,
+                81000.0,
+                0.001,
+                TimeInForce::Gtc,
+                true,
+            );
+            assert!(orders.queue_submit(other, 12).is_empty());
+            orders.next_outbound_frame(1_795_000_000_001).unwrap();
+            assert!(
+                orders
+                    .queue_cancel(cancel_req(instrument, "early", Side::Buy), 12)
+                    .is_empty()
+            );
+            let (_, remote) =
+                orders.prepare_cancel_all(&[cancel_req(instrument, "other", Side::Sell)], 12);
+            assert_eq!(remote, [InternalOrderId::from("other")]);
+            orders.confirm_cancel_all();
+        }
+        let retry = orders.next_outbound_frame(1_795_000_000_001).unwrap();
+        let frame: Value = serde_json::from_str(&retry.text).unwrap();
+        let reply = json!({
+            "reqId": frame["reqId"], "op": "order.cancel",
+            "retCode": 110001, "retMsg": "order does not exist"
+        });
+        assert!(matches!(orders.on_trade_message(&reply, 13).unwrap(),
+        TradeReplyOutcome::Events(ref rejected) if rejected.is_empty()));
+        orders
+            .apply_order_update(&update("Cancelled"), 14, &mut events)
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+        assert!(matches!(events[1].event, OrderEvent::CancelAccepted { .. }));
+    }
+}
+
+/// Fills arrive on another socket, so the refusal can come first. The order
+/// must wait for its fill: three `OrderNotLive` stop the strategy.
+#[test]
+fn a_cancel_refused_after_a_fill_waits_for_the_fill() {
+    use super::orders::TradeReplyOutcome;
+    let mut orders = linear_orders();
+    let instrument = "BYBIT.BTCUSDTP";
+    let submit = submit_req(
+        instrument,
+        "c1",
+        Side::Buy,
+        80_000.0,
+        0.001,
+        TimeInForce::Gtc,
+        true,
+    );
+    assert!(orders.queue_submit(submit, 10).is_empty());
+    orders.next_outbound_frame(1_795_000_000_000).unwrap();
+    let (_, link, _) = orders.open_order_link_ids().into_iter().next().unwrap();
+    let mut events = Vec::new();
+    let update = json!({
+        "category": "linear", "symbol": "BTCUSDT", "orderId": "oid-1", "orderLinkId": link,
+        "orderStatus": "New", "rejectReason": "EC_NoError", "cumExecQty": "0",
+        "updatedTime": "1795000000001"
+    });
+    orders.apply_order_update(&update, 11, &mut events).unwrap();
+    assert!(
+        orders
+            .queue_cancel(cancel_req(instrument, "c1", Side::Buy), 12)
+            .is_empty()
+    );
+    let sent = orders.next_outbound_frame(1_795_000_000_002).unwrap();
+    let sent: Value = serde_json::from_str(&sent.text).unwrap();
+    let missing = json!({
+        "reqId": sent["reqId"], "op": "order.cancel",
+        "retCode": 110001, "retMsg": "order not exists or too late to cancel"
+    });
+    let TradeReplyOutcome::Events(events) = orders.on_trade_message(&missing, 13).unwrap() else {
+        panic!("expected a refused cancel");
+    };
+    assert!(
+        matches!(
+            &events[0].event,
+            OrderEvent::CancelRejected {
+                reason: RejectReason::OrderAlreadyFilled,
+                ..
+            }
+        ),
+        "{:?}",
+        events[0].event
+    );
+}
+
+#[test]
+fn shutdown_does_not_acknowledge_cancels_for_iocs() {
+    let mut orders = linear_orders();
+    let instrument = "BYBIT.BTCUSDTP";
+    for (id, tif) in [("rest", TimeInForce::Gtc), ("sent", TimeInForce::Ioc)] {
+        assert!(
+            orders
+                .queue_submit(
+                    submit_req(instrument, id, Side::Buy, 80_000.0, 0.001, tif, false),
+                    10,
+                )
+                .is_empty()
+        );
+    }
+    orders.next_outbound_frame(1_795_000_000_000).unwrap();
+    let (_, link, _) = orders
+        .open_order_link_ids()
+        .into_iter()
+        .find(|(id, _, _)| id.as_str() == "sent")
+        .unwrap();
+    assert!(
+        orders
+            .queue_submit(
+                submit_req(
+                    instrument,
+                    "queued",
+                    Side::Buy,
+                    80_000.0,
+                    0.001,
+                    TimeInForce::Ioc,
+                    false
+                ),
+                11,
+            )
+            .is_empty()
+    );
+    let (events, remote) =
+        orders.prepare_cancel_all(&[cancel_req(instrument, "rest", Side::Buy)], 12);
+    assert_eq!(remote, [InternalOrderId::from("rest")]);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(&events[0].event, OrderEvent::Rejected {
+        internal_order_id, reason: RejectReason::NotSent(_), ..
+    } if internal_order_id.as_str() == "queued"));
+    let mut reports = Vec::new();
+    orders.apply_order_update(&json!({
+        "symbol": "BTCUSDT", "orderLinkId": link, "orderStatus": "Cancelled", "cumExecQty": "0"
+    }), 13, &mut reports).unwrap();
+    assert!(
+        matches!(&reports[0].event, OrderEvent::Expired { internal_order_id, .. }
+        if internal_order_id.as_str() == "sent")
+    );
+    assert!(orders.next_outbound_frame(1_795_000_000_010).is_none());
+}
+
+#[test]
+fn batch_create_partial_failure_handles_ret_ext_info() {
+    use super::orders::TradeReplyOutcome;
+    let mut orders = linear_orders();
 
     assert!(orders
         .queue_submit(
@@ -1317,9 +1579,9 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
             false,
         ))
         .unwrap();
-    let link1 = loop {
-        if let Some(k) = server.state.lock().unwrap().live_orders.keys().next().cloned() {
-            break k;
+    let (link1, oid1) = loop {
+        if let Some((link, (oid, ..))) = server.state.lock().unwrap().live_orders.iter().next() {
+            break (link.clone(), oid.clone());
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -1329,7 +1591,7 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
             "category": "linear",
             "symbol": "BTCUSDT",
             "execId": "ioc-exec-1",
-            "orderId": "oid-ioc1",
+            "orderId": oid1,
             "orderLinkId": link1,
             "side": "Buy",
             "execPrice": "80000.0",
@@ -1346,7 +1608,7 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
         "data": [{
             "category": "linear",
             "symbol": "BTCUSDT",
-            "orderId": "oid-ioc1",
+            "orderId": oid1,
             "orderLinkId": link1,
             "orderStatus": "PartiallyFilledCanceled",
             "cancelType": "CancelByUser",
@@ -1369,7 +1631,7 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
     );
     server.state.lock().unwrap().live_orders.clear();
 
-    // 2. IOC zero fill -> Cancelled with EC_NoImmediateQtyToFill -> Accepted then Expired.
+    // 2. IOC zero fill with no prior acknowledgment expires immediately.
     venue
         .submit(submit_req(
             "BYBIT.BTCUSDTP",
@@ -1381,9 +1643,9 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
             false,
         ))
         .unwrap();
-    let link2 = loop {
-        if let Some(k) = server.state.lock().unwrap().live_orders.keys().next().cloned() {
-            break k;
+    let (link2, oid2) = loop {
+        if let Some((link, (oid, ..))) = server.state.lock().unwrap().live_orders.iter().next() {
+            break (link.clone(), oid.clone());
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -1392,7 +1654,7 @@ fn ioc_partial_fill_and_zero_fill_expire_cleanly() {
         "data": [{
             "category": "linear",
             "symbol": "BTCUSDT",
-            "orderId": "oid-ioc2",
+            "orderId": oid2,
             "orderLinkId": link2,
             "orderStatus": "Cancelled",
             "cancelType": "CancelByUser",
@@ -1505,6 +1767,56 @@ fn reconnect_recovery_settles_open_orders_and_detects_position_mismatch() {
 }
 
 #[test]
+fn recovery_settles_an_order_cancelled_before_a_bybit_restart() {
+    let mut state = FakeBybitState::linear();
+    state.auto_cancel_all_updates = false;
+    let server = FakeBybitServer::start(state);
+    let (mut venue, _) = spawn_live_venue_with(server.config(), fast_limits()).unwrap();
+    venue
+        .submit(submit_req(
+            "BYBIT.BTCUSDTP",
+            "gone",
+            Side::Buy,
+            80_000.0,
+            0.002,
+            TimeInForce::Gtc,
+            true,
+        ))
+        .unwrap();
+    let accepted = wait_events(&mut venue, 1);
+    assert!(matches!(accepted.as_slice(), [OrderEvent::Accepted { .. }]));
+    {
+        let mut st = server.state.lock().unwrap();
+        let link_id = st.live_orders.keys().next().unwrap().clone();
+        let order = json!({
+            "category": "linear",
+            "symbol": "BTCUSDT",
+            "orderId": "oid-1001",
+            "orderLinkId": link_id,
+            "orderStatus": "Cancelled",
+            "cancelType": "CancelByUser",
+            "rejectReason": "EC_NoError",
+            "cumExecQty": "0",
+            "updatedTime": "1795000000501"
+        });
+        st.rest_orders.insert(link_id, order);
+        st.restarted = true;
+    }
+    server.drop_trade_ws();
+    let settled = wait_events(&mut venue, 1);
+    assert!(
+        matches!(settled.as_slice(), [OrderEvent::Expired { internal_order_id, .. }]
+            if internal_order_id.as_str() == "gone"),
+        "{settled:?} {:?}",
+        venue.check_health()
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    venue
+        .check_health()
+        .expect("the order was cancelled, not lost");
+}
+
+#[test]
 fn startup_refuses_hedge_mode_and_cross_category_resting_orders() {
     // Hedge mode (positionIdx != 0) refused at startup.
     let mut hedge = FakeBybitState::linear();
@@ -1531,38 +1843,96 @@ fn startup_refuses_hedge_mode_and_cross_category_resting_orders() {
     assert!(err.message().contains("spot"), "{}", err.message());
 }
 
+/// A linear funding execution. A positive `fee` is funding we pay.
+fn funding(exec_id: &str, fee: &str) -> Value {
+    json!({
+        "category": "linear",
+        "symbol": "BTCUSDT",
+        "execId": exec_id,
+        "orderId": "",
+        "orderLinkId": "",
+        "side": "Buy",
+        "execPrice": "80000.0",
+        "execQty": "0.001",
+        "execFee": fee,
+        "feeCurrency": "USDT",
+        "isMaker": false,
+        "execType": "Funding",
+        "execTime": "1795000000300"
+    })
+}
+
+fn wait_funding(venue: &mut WorkerVenue) -> FundingPayment {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        venue.check_health().unwrap();
+        let mut payments = venue.poll_funding();
+        if let Some(payment) = payments.pop() {
+            assert!(payments.is_empty(), "counted twice: {payments:?}");
+            return payment;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("no funding reported");
+}
+
+/// With no order open, recovery still reads the funding settled since the
+/// last message of the lost stream, and repeats a read that fails.
 #[test]
-fn liquidation_is_fatal_and_funding_execution_is_ignored() {
+fn recovery_counts_funding_settled_while_disconnected() {
+    let server = FakeBybitServer::start(FakeBybitState {
+        server_time_ms: Some(1),
+        ..FakeBybitState::linear()
+    });
+    let limits = RecoveryLimits {
+        settle: Duration::from_secs(5),
+        ..fast_limits()
+    };
+    let (mut venue, _) = spawn_live_venue_with(server.config(), limits).unwrap();
+    server.push_private(json!({
+        "topic": "execution.linear",
+        "data": [funding("funding-1", "0.01")]
+    }));
+    assert_eq!(wait_funding(&mut venue).quote, -0.01);
+
+    std::thread::sleep(Duration::from_millis(20));
+    let connected_ms = super::signing::now_unix_ms();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.rest_executions = vec![funding("funding-2", "-0.02"), funding("funding-1", "0.01")];
+        state.fail_next_executions = true;
+    }
+    server.drop_trade_ws();
+
+    assert_eq!(wait_funding(&mut venue).quote, 0.02);
+    let start_ms = server.state.lock().unwrap().executions_start_ms.unwrap();
+    assert!(start_ms + 5_000 <= connected_ms, "{start_ms} {connected_ms}");
+}
+
+#[test]
+fn liquidation_is_fatal_and_funding_is_counted_once() {
     let server = FakeBybitServer::start(FakeBybitState::linear());
     let (mut venue, _) = spawn_live_venue_with(server.config(), fast_limits()).unwrap();
 
-    // Funding execution is ignored cleanly.
+    // Bybit repeats an execution; one without an amount is not counted.
     server.push_private(json!({
         "topic": "execution.linear",
-        "data": [{
-            "category": "linear",
-            "symbol": "BTCUSDT",
-            "execId": "funding-1",
-            "orderId": "",
-            "orderLinkId": "",
-            "side": "Buy",
-            "execPrice": "80000.0",
-            "execQty": "0.001",
-            "execFee": "0.01",
-            "feeCurrency": "USDT",
-            "isMaker": false,
-            "execType": "Funding",
-            "execTime": "1795000000300"
-        }]
+        "data": [funding("funding-0", ""), funding("funding-1", "0.01"), funding("funding-1", "0.01")]
     }));
-    std::thread::sleep(Duration::from_millis(100));
-    venue.check_health().expect("Funding execution must be ignored");
+    assert_eq!(
+        wait_funding(&mut venue),
+        FundingPayment {
+            instrument: InstrumentId::from("BYBIT.BTCUSDTP"),
+            quote: -0.01,
+            timestamp: 1_795_000_000_300_000_000,
+        }
+    );
     assert!(venue.poll().is_empty());
 
-    // BustTrade / liquidation is fatal.
+    // BustTrade / liquidation is fatal, but funding beside it is counted.
     server.push_private(json!({
         "topic": "execution.linear",
-        "data": [{
+        "data": [funding("funding-2", "0.03"), {
             "category": "linear",
             "symbol": "BTCUSDT",
             "execId": "liq-1",
@@ -1586,6 +1956,8 @@ fn liquidation_is_fatal_and_funding_execution_is_ignored() {
         venue.check_health().is_err(),
         "BustTrade liquidation must be fatal"
     );
+    let payments = venue.poll_funding();
+    assert_eq!(payments.iter().map(|payment| payment.quote).collect::<Vec<_>>(), [-0.03]);
 }
 
 #[test]
@@ -1723,4 +2095,243 @@ fn ambiguous_trade_ws_error_triggers_recovery_and_live_rejected_order_is_fatal()
     let (venue, _) = spawn_live_venue_with(ethbtc_server.config(), fast_limits())
         .expect("non-USDT/USDC spot pair must start up cleanly");
     drop(venue);
+}
+
+#[test]
+fn cancel_all_waits_for_partial_execution_despite_late_retry_error() {
+    use super::orders::TradeReplyOutcome;
+
+    // The terminal report can itself be the first acknowledgment, or it
+    // can arrive after New caused a targeted retry to go out.
+    for new_first in [false, true] {
+        let mut orders = linear_orders();
+        let instrument = "BYBIT.BTCUSDTP";
+        let request = submit_req(
+            instrument,
+            "a",
+            Side::Buy,
+            80_000.0,
+            0.010,
+            TimeInForce::Gtc,
+            true,
+        );
+        assert!(orders.queue_submit(request, 10).is_empty());
+        orders.next_outbound_frame(1_795_000_000_000).unwrap();
+        let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+        orders.prepare_cancel_all(&[cancel_req(instrument, "a", Side::Buy)], 11);
+        orders.confirm_cancel_all();
+
+        let mut events = Vec::new();
+        let update = |status: &str, filled: &str| {
+            json!({
+                "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid",
+                "orderStatus": status, "cumExecQty": filled
+            })
+        };
+        let retry = if new_first {
+            orders
+                .apply_order_update(&update("New", "0"), 12, &mut events)
+                .unwrap();
+            Some(orders.next_outbound_frame(1_795_000_000_001).unwrap())
+        } else {
+            None
+        };
+        orders
+            .apply_order_update(&update("Cancelled", "0.003"), 13, &mut events)
+            .unwrap();
+        assert!(orders.next_outbound_frame(1_795_000_000_002).is_none());
+        if let Some(retry) = retry {
+            let frame: Value = serde_json::from_str(&retry.text).unwrap();
+            let reply = json!({
+                "reqId": frame["reqId"], "op": "order.cancel",
+                "retCode": 10006, "retMsg": "rate limit"
+            });
+            assert!(matches!(orders.on_trade_message(&reply, 14).unwrap(),
+                TradeReplyOutcome::Events(rejected) if rejected.is_empty()));
+        }
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0].event, OrderEvent::Accepted { .. }));
+        let execution = json!({
+            "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid", "execId": "one",
+            "execQty": "0.003", "execPrice": "80000.0", "side": "Buy"
+        });
+        orders.apply_execution(&execution, 15, &mut events).unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            events[1].event,
+            OrderEvent::Filled {
+                left_book: false,
+                ..
+            }
+        ));
+        assert!(matches!(events[2].event, OrderEvent::CancelAccepted { .. }));
+        assert!(!orders.has_open_orders());
+    }
+}
+
+#[test]
+fn cancel_all_full_execution_as_first_ack_drops_queued_retry() {
+    let mut orders = linear_orders();
+    let instrument = "BYBIT.BTCUSDTP";
+    let request = submit_req(
+        instrument,
+        "a",
+        Side::Buy,
+        80_000.0,
+        0.010,
+        TimeInForce::Gtc,
+        true,
+    );
+    assert!(orders.queue_submit(request, 10).is_empty());
+    orders.next_outbound_frame(1_795_000_000_000).unwrap();
+    let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+    orders.prepare_cancel_all(&[cancel_req(instrument, "a", Side::Buy)], 11);
+    orders.confirm_cancel_all();
+
+    let mut events = Vec::new();
+    let execution = json!({
+        "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid", "execId": "one",
+        "execQty": "0.010", "execPrice": "80000.0", "side": "Buy"
+    });
+
+    orders.apply_execution(&execution, 15, &mut events).unwrap();
+    assert!(!orders.has_open_orders());
+    assert!(orders.next_outbound_frame(1_795_000_000_002).is_none());
+}
+
+#[test]
+fn generated_native_recovery_history() {
+    use crate::recovery::{generated, native::Recovery};
+    for schedule in generated::schedules() {
+        let mut orders = linear_orders();
+        let request = submit_req(
+            "BYBIT.BTCUSDTP",
+            "test",
+            Side::Buy,
+            80000.,
+            0.003,
+            TimeInForce::Gtc,
+            true,
+        );
+        assert!(orders.queue_submit(request, 10).is_empty());
+        orders.next_outbound_frame(1_795_000_000_000).unwrap();
+        let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+        let mut recovery = Recovery::new(
+            "Bybit",
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            false,
+        )
+        .unwrap();
+
+        schedule.replay("test", 0.001, false, |page| {
+            if page.reconnect {
+                recovery.interrupt(page);
+                assert!(!recovery.live_orders_ready(&orders.ledger).unwrap());
+            }
+            let mut events = vec![];
+            for _ in page.cancellations() {
+                let row = json!({
+                    "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid",
+                    "orderStatus": "Cancelled", "cumExecQty": "0.002"
+                });
+                orders.apply_order_update(&row, 1, &mut events).unwrap();
+            }
+            for id in page.trades() {
+                let fill = json!({
+                    "symbol": "BTCUSDT", "orderLinkId": link, "orderId": "oid",
+                    "execId": id.to_string(), "execQty": "0.001", "execPrice": "80000",
+                    "side": "Buy"
+                });
+                orders.apply_execution(&fill, 1, &mut events).unwrap();
+            }
+            let ready = recovery.live_orders_ready(&orders.ledger).unwrap();
+            (events.into_iter().map(|e| e.event).collect(), ready)
+        });
+        let projected = crate::recovery::driver::units(orders.expected_position(), 0.001).unwrap();
+        assert!(
+            recovery
+                .position(Default::default(), Ok(2), projected, false, |n| n
+                    .to_string())
+                .unwrap()
+        );
+        recovery.drained().unwrap();
+    }
+}
+
+#[test]
+fn terminal_total_bounds_execution_before_position_or_publication() {
+    let mut orders = linear_orders();
+    let request = submit_req(
+        "BYBIT.BTCUSDTP",
+        "test",
+        Side::Buy,
+        80000.,
+        0.003,
+        TimeInForce::Gtc,
+        true,
+    );
+    assert!(orders.queue_submit(request, 10).is_empty());
+    orders.next_outbound_frame(1_795_000_000_000).unwrap();
+    let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+    let mut events = vec![];
+    let mut row = json!({"symbol":"BTCUSDT","orderLinkId":link,"orderStatus":"Cancelled"});
+    assert!(orders.apply_order_update(&row, 1, &mut events).is_err());
+    assert!(events.is_empty());
+    row["cumExecQty"] = json!("0.002");
+    orders.apply_order_update(&row, 2, &mut events).unwrap();
+    events.clear();
+    row["cumExecQty"] = json!("0");
+    assert!(orders.apply_order_update(&row, 3, &mut events).is_err());
+    let mut fill = json!({"symbol":"BTCUSDT","orderLinkId":link,"execId":"f","execQty":"0.003","execPrice":"80000","side":"Buy"});
+    assert!(orders.apply_execution(&fill, 4, &mut events).is_err());
+    assert!(events.is_empty());
+    assert_eq!(orders.expected_position(), 0.);
+    assert!(!orders.ledger.settled());
+    fill["execQty"] = json!("0.002");
+    orders.apply_execution(&fill, 5, &mut events).unwrap();
+    assert_eq!(orders.expected_position(), 0.002);
+    assert!(orders.ledger.settled());
+}
+
+#[test]
+fn late_reports_check_the_closed_total_and_exchange_time() {
+    let mut orders = linear_orders();
+    let request = submit_req(
+        "BYBIT.BTCUSDTP",
+        "late",
+        Side::Buy,
+        80000.,
+        0.003,
+        TimeInForce::Gtc,
+        true,
+    );
+    assert!(orders.queue_submit(request, 10).is_empty());
+    orders.next_outbound_frame(1_795_000_000_000).unwrap();
+    let (_, link, _) = orders.open_order_link_ids().pop().unwrap();
+    let update = |status: &str, qty: &str, time: &str| {
+        json!({"symbol":"BTCUSDT","orderLinkId":link,
+        "orderId":"oid","orderStatus":status,"cumExecQty":qty,"updatedTime":time})
+    };
+    let mut events = vec![];
+    orders
+        .apply_order_update(&update("Cancelled", "0", "20"), 1, &mut events)
+        .unwrap();
+    events.clear();
+    orders
+        .apply_order_update(&update("New", "0", "10"), 2, &mut events)
+        .unwrap();
+    orders
+        .apply_order_update(&update("Cancelled", "0", "30"), 3, &mut events)
+        .unwrap();
+    assert!(
+        orders
+            .apply_order_update(&update("Cancelled", "0.001", "30"), 4, &mut events)
+            .is_err()
+    );
+    assert!(
+        orders
+            .apply_order_update(&update("New", "0", "31"), 5, &mut events)
+            .is_err()
+    );
+    assert!(events.is_empty());
 }

@@ -7,13 +7,13 @@ Retired on-chain order-by-order spot feed for Kuru's first protocol on Monad (`K
 | **Products & IDs** | Retired Monad spot pairs (archived as `KURU.MONUSDC`, `KURU.XAUT0USDC`; read as `KURU1.*`) |
 | **Chain & finality** | Monad mainnet (chain 143) · **retired** (no live recording; historical backfills still possible) |
 | **Book** | Full **order-by-order** book; two streams (`incremental` events + 1-minute `snapshot`s) built from the same in-memory book |
-| **Trades vs. book** | **Atomic** — `Trade` carries `remainingSizeRaw` for the maker order; payload `side` is the **taker's** side |
+| **Trades vs. book** | **Atomic** — `Trade` carries `remainingSizeRaw` for the maker order; payload `side` is the **taker's** side. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none. Every fill comes from the on-chain book |
 | **Per-event updates** | Yes — every `OrderCreated` / `FlipOrderCreated` / `FlippedOrderCreated`, `OrderCanceled`, and `Trade` log maps 1:1 to an archived row and normalized update. |
 | **Same-event correlation** | Yes — `(blockNumber, transactionIndex)` / `transactionHash` and `logIndex` identify the same transaction/log in both Avro and normalized `BlockchainAttrs`. |
 | **Venue time ⇒ distinct event** | Yes on archived block `timestampNs` (different whole-second block times ⇒ different blocks and transactions; `venue_timestamp_ns` is `None` downstream). |
-| **Clock** | Replays on `receivedTimestampNs` when set, else block time (`timestampNs`); snapshots on `snapshotTimestampNs`; `supports_venue_time`: **no** |
+| **Clock** | Replays on `receivedTimestampNs` when set, else block time (`timestampNs`, or `snapshotTimestampNs` for snapshots); `supports_venue_time`: **no** |
 | **Seeding & backfill** | Seeds from archive snapshots only; missed historical ranges can still be backfilled with `kuru_recorder` |
-| **Simulation & trading** | **Refused for trading** (runtime configs reject `Kuru1` and `Kuru`); archived data replays for research/backtesting |
+| **Simulation & trading** | Order-by-order queue model (no book lead) · **Refused for live trading** (runtime configs reject `Kuru1` and `Kuru`); archived data replays for research/backtesting |
 | **Units** | Base units (no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | Yes — `kuru_recorder` re-reads market views whenever `MARKET_DATA_RECORDED_INSTRUMENTS` changes |
 
@@ -56,7 +56,7 @@ Book-maintenance and consumer rules:
 
 ### Clock and latency
 
-- **Replay timestamps:** rows replay on `receivedTimestampNs` where set, otherwise on `timestampNs` (whole-second block time); snapshots replay on `snapshotTimestampNs`. See [Timestamp Basis](../../reference/market-data-spec/README.md#timestamp-basis).
+- **Replay timestamps:** rows replay on `receivedTimestampNs` where set, otherwise on block time: `timestampNs` (whole seconds), or `snapshotTimestampNs` for snapshots. See [Timestamp Basis](../../reference/market-data-spec/README.md#timestamp-basis).
 
 ## Gaps and Validity
 
@@ -66,6 +66,20 @@ Book-maintenance and consumer rules:
 ### Seeding
 
 - **Archive only:** `kuru_recorder` seeds from archived snapshots only; see [Resume](../../reference/market-data-spec/onchain-engine.md#resume).
+
+## Simulation
+
+The simulator matches on receive time only. Block time serves as a replay clock for
+backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The [`OrderByOrder` queue model](../../concepts/simulator-fill-model/README.md#queue-model) needs no book
+lead. A resting order joins behind the last named order at its price. Book updates
+maintain that FIFO queue. A maker fill walks the queue up to the named order,
+filling simulated orders it reaches along the way.
+
+Historical `Trade` logs supply the maker’s remaining size. Archived data can still
+drive simulated fills even though live trading is retired.
 
 ## Recording and Development
 
@@ -186,6 +200,7 @@ The full order-by-order book once per minute.
 | Field | Type | Notes |
 | --- | --- | --- |
 | `snapshotTimestampNs` | `long` | The minute boundary, Unix epoch nanoseconds. |
+| `receivedTimestampNs` | `["null","long"]` | When the recorder received the last block in the book. See [Snapshots](../../reference/market-data-spec/onchain-engine.md#snapshots). |
 | `snapshotBlockNumber` | `["null","long"]` | Block the snapshot is valid as of. Null in files written before the field existed. |
 | `lastBlockNumber` | `["null","long"]` | Last included block. |
 | `lastTransactionHash` | `["null", fixed(32)]` | Last included transaction hash. |

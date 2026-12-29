@@ -342,12 +342,8 @@ impl Session {
             }
             WorkerCommand::CancelAll(requests) => {
                 let (message, rejected) = self.orders.cancel_all_of(requests, now);
-                if let Some(message) = message {
-                    let covered = requests
-                        .iter()
-                        .map(|request| request.internal_order_id.clone())
-                        .collect();
-                    self.outbox.push_back((message, None, covered));
+                if let Some(batch) = message {
+                    self.outbox.push_back((batch.message, None, batch.covered));
                 }
                 self.output.emit_all(rejected);
             }

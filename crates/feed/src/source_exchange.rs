@@ -10,15 +10,22 @@ pub enum SourceExchange {
     Based,
     Binance,
     Bitget,
+    /// Bullet perpetual futures: top-100 sequenced depth updates (`@depth100`) and trades (`@aggTrade`).
+    Bullet,
     Bybit,
     Cdc,
     Coinbase,
     Extended,
+    EdgeX,
     Gate,
+    /// Gum Perps: a whole aggregate book image on every change, and trades.
+    Gum,
     Hyperliquid,
     Kalshi,
     Kraken,
+    KrakenFutures,
     Kucoin,
+    Ondo,
     Kuru,
     /// Kuru's second-generation spot protocol (AccountCore custody, packed
     /// book and trade events). Separate from [`Self::Kuru`]: different
@@ -26,6 +33,9 @@ pub enum SourceExchange {
     Kuru2,
     Lighter,
     Okx,
+    /// Phoenix Eternal on Solana: top-50 unified (FIFO + Spline) end-of-slot
+    /// L2 book images and per-fill trades.
+    Phoenix,
     Polymarket,
     Qfex,
     Crystal,
@@ -47,6 +57,7 @@ pub enum SourceExchange {
     /// venue prefix.
     DatabentoMbo(String),
     Other(String),
+    Aster,
 }
 
 fn is_databento_mbo_instrument(venue: &str, rest: &str) -> bool {
@@ -71,23 +82,30 @@ impl SourceExchange {
     pub fn from_instrument(instrument: &InstrumentId) -> Self {
         match instrument.as_str().split_once('.') {
             Some(("AFPERPS", _)) => Self::AftermathPerps,
+            Some(("ASTER", _)) => Self::Aster,
             Some(("ATLAS", _)) => Self::Atlas,
             Some(("BASED", _)) => Self::Based,
             Some(("BINANCE", _)) => Self::Binance,
             Some(("BITGET", _)) => Self::Bitget,
+            Some(("BULLET", _)) => Self::Bullet,
             Some(("BYBIT", _)) => Self::Bybit,
             Some(("CDC", _)) => Self::Cdc,
             Some(("COINBASE", _)) => Self::Coinbase,
             Some(("EXTENDED", _)) => Self::Extended,
+            Some(("EDGEX", _)) => Self::EdgeX,
             Some(("GATE", _)) => Self::Gate,
+            Some(("GUM", _)) => Self::Gum,
             Some(("HYPERLIQUID", _)) => Self::Hyperliquid,
             Some(("KALSHI", _)) => Self::Kalshi,
+            Some(("KRAKEN", symbol)) if monte_core::is_perp_symbol(symbol) => Self::KrakenFutures,
             Some(("KRAKEN", _)) => Self::Kraken,
+            Some(("ONDO", _)) => Self::Ondo,
             Some(("KUCOIN", _)) => Self::Kucoin,
             Some(("KURU1", _)) => Self::Kuru,
             Some(("KURU2", _)) => Self::Kuru2,
             Some(("LIGHTER", _)) => Self::Lighter,
             Some(("OKX", _)) => Self::Okx,
+            Some(("PHOENIX", _)) => Self::Phoenix,
             Some(("POLYMARKET", _)) => Self::Polymarket,
             Some(("QFEX", _)) => Self::Qfex,
             Some(("CRYSTAL", _)) => Self::Crystal,
@@ -121,22 +139,29 @@ impl SourceExchange {
             | Self::Univ4
             | Self::Slipstream
             | Self::Pendle => true,
-            Self::Atlas
+            Self::Aster
+            | Self::Atlas
             | Self::Based
             | Self::Binance
             | Self::Bitget
+            | Self::Bullet
             | Self::Bybit
             | Self::Cdc
             | Self::Coinbase
             | Self::Extended
+            | Self::EdgeX
             | Self::Gate
+            | Self::Gum
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kraken
+            | Self::KrakenFutures
             | Self::Kucoin
+            | Self::Ondo
             | Self::Lighter
             | Self::Okx
             | Self::PendleLob
+            | Self::Phoenix
             | Self::Polymarket
             | Self::Qfex
             | Self::HelloTrade
@@ -158,21 +183,28 @@ impl SourceExchange {
             | Self::Kuru2
             | Self::Crystal
             | Self::DatabentoMbo(_) => true,
-            Self::Atlas
+            Self::Aster
+            | Self::Atlas
             | Self::Based
             | Self::Binance
             | Self::Bitget
+            | Self::Bullet
             | Self::Bybit
             | Self::Cdc
             | Self::Coinbase
             | Self::Extended
+            | Self::EdgeX
             | Self::Gate
+            | Self::Gum
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kraken
+            | Self::KrakenFutures
             | Self::Kucoin
+            | Self::Ondo
             | Self::Lighter
             | Self::Okx
+            | Self::Phoenix
             | Self::Polymarket
             | Self::Qfex
             | Self::HelloTrade
@@ -207,22 +239,31 @@ impl SourceExchange {
             | Self::Cdc
             | Self::Coinbase
             | Self::Extended
+            | Self::EdgeX
             | Self::Gate
             | Self::Kraken
+            | Self::KrakenFutures
             | Self::Kucoin
+            | Self::Ondo
             | Self::Lighter
             | Self::Okx
             | Self::Travix
             | Self::Univ3
             | Self::Univ4
             | Self::Slipstream => true,
-            Self::AftermathPerps
+            // Aster consumers skip periodic images. A trimmed level can
+            // move back inside the cap without receiving another delta.
+            Self::Aster
+            | Self::AftermathPerps
+            | Self::Bullet
+            | Self::Gum
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kuru
             | Self::Kuru2
             | Self::Pendle
             | Self::PendleLob
+            | Self::Phoenix
             | Self::Polymarket
             | Self::Qfex
             | Self::Crystal
@@ -244,19 +285,19 @@ impl SourceExchange {
     /// comes.
     ///
     /// This asks what the feed can count on arriving, not who sends it or how
-    /// it is tagged: Hyperliquid, HelloTrade, PENDLELOB, QFEX, and Upbit send a whole book as
+    /// it is tagged: Gum, Hyperliquid, HelloTrade, Ondo, PENDLELOB, QFEX, and Upbit send a whole book as
     /// every book message, Binance's diff-depth recorder, Bitget's recorder,
     /// CDC's book recorder, Extended's recorder (1-minute merged-book snapshots),
-    /// Gate's OBU recorder, Kalshi's recorder, KuCoin's OBU recorder, the Kraken
+    /// Gate's OBU recorder, KuCoin's OBU recorder, the Kraken
     /// recorder, Polymarket's recorder, and the Travix recorder archive an image
     /// of their own book every minute and publish it as a venue snapshot (Bitget's,
-    /// CDC's, Extended's, Gate's, Kalshi's, KuCoin's, Kraken's, Polymarket's, and
-    /// Travix's from their first recording), and the order-keyed recorders and
+    /// CDC's, Extended's, Gate's, KuCoin's, Kraken's, Polymarket's, and
+    /// Travix's from their first recording). Kalshi, the order-keyed recorders and
     /// the PENDLE, UNIV3, UNIV4, and SLIPSTREAM recorders publish one a minute as a recorder
     /// snapshot (`MarketDataUpdate::is_recorder_book_snapshot`). All three
     /// wait. See `Feed::is_valid` and `docs/architecture/feed-validity.md`.
     ///
-    /// Only Binance, Bitget, CDC, Extended, Gate, Kalshi, KuCoin, Kraken,
+    /// Only Aster, Binance, Bitget, CDC, Extended, Gate, Kalshi, KuCoin, Kraken,
     /// Polymarket, and Travix are held back by this. Every other venue answering true
     /// publishes no level update for the seeding count to reach: the four
     /// above send whole books alone, and an order-keyed venue's updates go
@@ -269,21 +310,28 @@ impl SourceExchange {
     pub fn feed_waits_for_a_snapshot(&self) -> bool {
         match self {
             Self::AftermathPerps
+            | Self::Aster
             | Self::Based
             | Self::Binance
             | Self::Bitget
+            | Self::Bullet
             | Self::Cdc
             | Self::Extended
+            | Self::EdgeX
             | Self::Gate
+            | Self::Gum
             | Self::Hyperliquid
             | Self::HelloTrade
             | Self::Kalshi
             | Self::Kraken
+            | Self::KrakenFutures
             | Self::Kucoin
+            | Self::Ondo
             | Self::Kuru
             | Self::Kuru2
             | Self::Pendle
             | Self::PendleLob
+            | Self::Phoenix
             | Self::Polymarket
             | Self::Qfex
             | Self::Crystal
@@ -308,30 +356,36 @@ impl SourceExchange {
     /// already carry the book change.
     pub fn trades_lead_the_book(&self) -> bool {
         match self {
-            Self::Binance
-            | Self::Bitget
+            Self::Bullet
             | Self::Bybit
+            | Self::EdgeX
             | Self::Cdc
             | Self::HelloTrade
             | Self::Kraken
-            | Self::Lighter
             | Self::Okx
+            | Self::Ondo
             | Self::Qfex => true,
             // ATLAS uses sequence-gated cleaning (`trades_lead_the_book_by_sequence`);
             // Based and Kalshi are not measured yet.
             Self::AftermathPerps
+            | Self::Aster
             | Self::Atlas
             | Self::Based
+            | Self::Binance
+            | Self::Bitget
             | Self::Coinbase
             | Self::Extended
             | Self::Gate
+            | Self::Gum
             | Self::Hyperliquid
             | Self::Kalshi
             | Self::Kucoin
             | Self::Kuru
             | Self::Kuru2
+            | Self::Lighter
             | Self::Pendle
             | Self::PendleLob
+            | Self::Phoenix
             | Self::Polymarket
             | Self::Crystal
             | Self::Travix
@@ -340,6 +394,7 @@ impl SourceExchange {
             | Self::Slipstream
             | Self::Upbit
             | Self::DatabentoMbo(_)
+            | Self::KrakenFutures
             | Self::Other(_) => false,
         }
     }

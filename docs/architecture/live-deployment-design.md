@@ -168,7 +168,12 @@ Update types:
 - `MarketDataUpdate`: a whole normalized update in its serde form. Every
   on-chain venue, HelloTrade, Hyperliquid, Pyth Pro, Upbit, and Databento MBO send
   these, so the consumer rebuilds exactly the update replay builds, with no
-  per-venue code on either side.
+  per-venue code on either side. Most level-venue recorders also send a trade
+  this way when it has a venue time, which
+  [`AggressorTradeImpulse`](../signals/aggressor-trade-impulse.md) groups by.
+  Crypto.com and Extended send a flat `Trade` with the venue time in
+  `trade_ts_ns`, because the consumer also orders their trades by it and by
+  trade ID.
 - `BookSnapshot`, `BookDelta`, `Trade`, `Scalar`, and `Status`: normalized
   typed updates accepted by `live_consume`.
   - Legacy level-venue recorders still emit `BookSnapshot`, `BookDelta`,
@@ -266,7 +271,8 @@ and fetch examples.
   day-based jobs and launches them only with `--execute`. Start from
   [deploy/historical-dispatch.json.example](../../deploy/historical-dispatch.json.example).
 - Separate day shards do not share signal state. Use an explicit warmup
-  interval for stateful signals.
+  interval for stateful signals. A lookahead that reaches past midnight
+  stays empty, and `EndSampler` works only in a job within one day.
 - Backfills use isolated staging and checkpoint paths; finalize and inspect
   their files before promotion. See
   [Data backfill](../operations/data-backfill/README.md).

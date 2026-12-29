@@ -48,6 +48,10 @@ pub enum BalanceSource {
         info_url: String,
         coin: String,
     },
+    KrakenFutures {
+        symbol: String,
+        creds: crate::kraken::KrakenCredentials,
+    },
     /// Spot balances read from Kraken's private `Balance` endpoint (`assetVersion=1`).
     Kraken {
         rest_url: String,
@@ -102,6 +106,7 @@ pub enum BalanceSource {
         api_key: String,
         api_secret: String,
     },
+    EdgeX(std::sync::Arc<crate::edgex::BalanceSession>),
     /// Extended Exchange perpetual or spot sub-account (authenticated via `X-Api-Key`).
     Extended(crate::extended::ExtendedBalanceParams),
     /// Coinbase Advanced Trade spot account (authenticated via CDP JWT).
@@ -120,9 +125,14 @@ pub enum BalanceSource {
     },
     /// Polymarket CLOB account (authenticated via L2 HMAC-SHA256).
     Polymarket(crate::polymarket::PolymarketBalanceParams),
+    Ondo(crate::ondo::Account),
     /// QFEX perpetual account (authenticated via HMAC-SHA256 headers).
     Qfex(crate::qfex::QfexBalanceParams),
     Kalshi(crate::kalshi::KalshiBalanceParams),
+    /// Phoenix Eternal trader account: its USDC collateral and position over
+    /// REST, and the signing wallet's SOL (for fees) over Solana RPC. The
+    /// owner is the wallet, base58.
+    Phoenix(crate::phoenix::order_entry::PhoenixBalanceParams),
 }
 
 /// Reads use a separate client and a bounded timeout.
@@ -142,7 +152,7 @@ impl BalanceReader {
                     .parse::<i64>()
                     .map_err(|_| EvmError::new("Lighter account index invalid"))?;
             }
-            BalanceSource::Kraken { .. } => {
+            BalanceSource::KrakenFutures { .. } | BalanceSource::Kraken { .. } => {
                 if owner.trim().is_empty() {
                     return Err(EvmError::new("Kraken account identifier is empty"));
                 }
@@ -156,12 +166,16 @@ impl BalanceReader {
             BalanceSource::Based(_)
             | BalanceSource::Binance { .. }
             | BalanceSource::Bybit { .. } => {}
-            BalanceSource::Extended(_)
+            BalanceSource::AftermathPerps(_)
+            | BalanceSource::EdgeX(_)
+            | BalanceSource::Extended(_)
             | BalanceSource::Bitget { .. }
             | BalanceSource::Coinbase { .. }
             | BalanceSource::Polymarket(_)
+            | BalanceSource::Ondo(_)
             | BalanceSource::Qfex(_)
             | BalanceSource::Kalshi(_)
+            | BalanceSource::Phoenix(_)
             | BalanceSource::Travix { .. } => {
                 if owner.trim().is_empty() {
                     return Err(EvmError::new("account identifier is empty"));
@@ -182,23 +196,32 @@ impl BalanceReader {
             BalanceSource::AftermathPerps(source) => {
                 crate::aftermath_perps::balances::read_aftermath_perps_balances(source)
             }
+            BalanceSource::EdgeX(account) => account.balances().map_err(EvmError::new),
             BalanceSource::Extended(params) => {
                 crate::extended::read_extended_wallet_balances(params).map_err(EvmError::new)
             }
             BalanceSource::Polymarket(params) => {
                 crate::polymarket::read_polymarket_wallet_balances(params).map_err(EvmError::new)
             }
+            BalanceSource::Ondo(account) => account.balances().map_err(EvmError::new),
             BalanceSource::Qfex(params) => {
                 crate::qfex::rest::read_wallet_balances_blocking(params)
             }
             BalanceSource::Kalshi(params) => {
                 crate::kalshi::fetch_kalshi_balances(params).map_err(EvmError::new)
             }
+            BalanceSource::Phoenix(params) => {
+                crate::phoenix::order_entry::read_wallet_balances_blocking(params)
+                    .map_err(EvmError::new)
+            }
             BalanceSource::HelloTrade { api_url, native_id } => {
                 hellotrade::read_hellotrade_balances(api_url, &self.owner, native_id)
             }
             BalanceSource::Hyperliquid { info_url, coin } => {
                 hyperliquid::read_hyperliquid_balances(info_url, &self.owner, coin)
+            }
+            BalanceSource::KrakenFutures { symbol, creds } => {
+                crate::kraken_futures::balances(symbol, creds.clone()).map_err(EvmError::new)
             }
             BalanceSource::Kraken {
                 rest_url,

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from monte.market_data.venue_names import canonicalize_payload
 from monte.signal_sampling._spec import JsonObject, find_instruments, json_value, sampler_id
 from monte.signals import Constant, Signal
 
@@ -13,6 +14,9 @@ class Sampler:
 
     type: str
     params: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "params", canonicalize_payload(dict(self.params)))
 
     @property
     def id(self) -> str:
@@ -128,7 +132,7 @@ class TradeSampler(Sampler):
 
 @dataclass(frozen=True)
 class ClockSampler(Sampler):
-    """Emit sample rows on a fixed millisecond interval."""
+    """Emit sample rows on a fixed millisecond interval, from `start_ts` to before `end_ts`."""
 
     def __init__(self, interval_ms: int) -> None:
         if interval_ms <= 0:

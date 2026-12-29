@@ -169,33 +169,6 @@ pub struct SymbolInfo {
     pub filters: Vec<serde_json::Value>,
 }
 
-impl SymbolInfo {
-    fn filter(&self, filter_type: &str, field: &str) -> Result<String, String> {
-        self.optional_filter(filter_type, field)
-            .ok_or_else(|| format!("Based {} has no {filter_type} {field}", self.symbol))
-    }
-
-    fn optional_filter(&self, filter_type: &str, field: &str) -> Option<String> {
-        self.filters
-            .iter()
-            .find(|filter| filter["filterType"] == filter_type)
-            .and_then(|filter| filter[field].as_str())
-            .map(str::to_owned)
-    }
-
-    fn min_notional(&self, category: Category) -> Option<String> {
-        match category {
-            Category::Spot => self
-                .optional_filter("NOTIONAL", "minNotional")
-                .or_else(|| self.optional_filter("MIN_NOTIONAL", "minNotional"))
-                .or_else(|| self.optional_filter("MIN_NOTIONAL", "notional")),
-            Category::Perp => self
-                .optional_filter("MIN_NOTIONAL", "notional")
-                .or_else(|| self.optional_filter("MIN_NOTIONAL", "minNotional")),
-        }
-    }
-}
-
 /// The definitions of `markets`, in order, from the spot and perpetual
 /// `exchangeInfo` responses. Refuses a market the venue does not list, a
 /// perpetual symbol that is not a quote-margined `PERPETUAL`, and duplicate
@@ -242,6 +215,12 @@ pub fn resolve(
                 }
             }
             names.insert(&instrument, format!("{market:?}"))?;
+            use crate::binance_compat::{Listing, trading_filters};
+            let listing = match market.category {
+                Category::Spot => Listing::BasedSpot,
+                Category::Perp => Listing::Perp,
+            };
+            let filters = trading_filters("Based", &info.symbol, &info.filters, listing)?;
             Ok(MarketDefinition {
                 schema_version: DEFINITION_SCHEMA_VERSION,
                 instrument,
@@ -249,10 +228,10 @@ pub fn resolve(
                 symbol: market.symbol.clone(),
                 base: info.base_asset.clone(),
                 quote: info.quote_asset.clone(),
-                tick_size: info.filter("PRICE_FILTER", "tickSize")?,
-                step_size: info.filter("LOT_SIZE", "stepSize")?,
-                min_qty: info.optional_filter("LOT_SIZE", "minQty"),
-                min_notional: info.min_notional(market.category),
+                tick_size: filters.tick_size,
+                step_size: filters.step_size,
+                min_qty: filters.min_qty,
+                min_notional: filters.min_notional,
                 atlas_symbol: info.atlas_symbol.clone(),
                 atlas_market_id: info.atlas_market_id,
             })

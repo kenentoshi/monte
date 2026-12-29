@@ -1,13 +1,14 @@
-//! The Kraken recorder: spot books and trades from Kraken's websocket v2.
+//! Spot and linear perpetual books and trades on Kraken WebSocket v2.
 //!
 //! The book channel sends a snapshot on subscribe, then the levels that
 //! changed, each message carrying a CRC32 checksum of the top of the book.
-//! Snapshots and crossed diffs are applied to the local book ([`book`]) and
+//! Spot snapshots and crossed diffs are applied to the local book ([`book`]) and
 //! checksum-verified before publishing. Non-crossed incremental diffs for a
 //! synced book are published live to NATS immediately before local `BTreeMap`
 //! mutation and CRC32 verification; on the rare checksum mismatch, the
 //! recorder immediately emits an empty-snapshot unseed marker and resubscribes
-//! the pair for a fresh snapshot. It also writes an image of the verified book
+//! the pair for a fresh snapshot. Futures verifies every delta before publishing.
+//! The recorder also writes an image of the verified book
 //! every minute, which replay seeds from, and a removal for every level the
 //! book drops for falling outside the subscribed depth.
 //!
@@ -23,6 +24,7 @@ use crate::level_events::{ArchivedTradeSide, LevelPayload, TradeExtra};
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
+use crate::recorder_output;
 use crate::recorder_common::{
     AvroCodecChoice, IMAGE_TICK, ShutdownSignal, next_image_ns, now_timestamp_ns,
     optional_long_value, periodic_images_enabled,
@@ -60,25 +62,52 @@ const TRADE_SIDE: ArchivedTradeSide = ArchivedTradeSide::Aggressor;
 const MAX_CONSECUTIVE_MISMATCHES: u32 = 3;
 
 pub async fn run_from_env() -> Result<()> {
+    run(false).await
+}
+
+pub async fn run_futures_from_env() -> Result<()> {
+    run(true).await
+}
+
+async fn run(futures: bool) -> Result<()> {
     dotenv().ok();
 
-    let config = Config::from_env().await?;
-    // One writer per venue tree; a backfill uses its own staging root. Claimed
+    // Baseline the file before REST discovery so a concurrent addition
+    // is picked up even if discovery takes longer than the refresh interval.
+    let config_refresh = spawn_config_watcher(
+        &[crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV],
+        move || Config::load(futures),
+    )?;
+    let config = Config::load(futures).await?;
+    // One writer per product category; a backfill uses its own staging root. Claimed
     // here rather than in `Config::from_env`, which the config watcher re-runs:
     // a second claim opens a second descriptor and conflicts with our own lock.
-    crate::archive_lock::claim(&config.data_dir)?;
+    let category = if futures { "perp" } else { "spot" };
+    crate::archive_lock::claim_category(&config.data_dir, category)?;
     let schema = Box::leak(Box::new(
         Schema::parse_str(include_str!("../../schemas/kraken_market_event.avsc"))
             .context("failed to parse Kraken Avro schema")?,
     ));
     let mut app = App::new(config, schema)?;
-    let result = app.run_loop().await;
+    let mut shutdown = ShutdownSignal::new()?;
+    let stop_at = app.run_seconds.map(|duration| Instant::now() + duration);
+    let result = tokio::select! {
+        result = app.run_loop(config_refresh) => result,
+        _ = shutdown.recv() => Ok(()),
+        _ = async {
+            match stop_at {
+                Some(at) => sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        } => Ok(()),
+    };
     let flush_result = app.flush_live();
     let close_result = app.close_writers();
     result.and(flush_result).and(close_result)
 }
 
 struct App {
+    futures: bool,
     ws_url: String,
     run_seconds: Option<Duration>,
     schema: &'static Schema,
@@ -97,6 +126,7 @@ struct App {
 impl App {
     fn new(config: Config, schema: &'static Schema) -> Result<Self> {
         let mut app = Self {
+            futures: config.futures,
             ws_url: config.ws_url.clone(),
             run_seconds: config.run_seconds,
             schema,
@@ -105,7 +135,11 @@ impl App {
             data_dir: config.data_dir.clone(),
             segment_duration: config.segment_duration,
             markets: HashMap::new(),
-            publisher: BestEffortNatsPublisher::from_env("kraken-market-data-writer"),
+            publisher: BestEffortNatsPublisher::from_env(if config.futures {
+                "kraken-futures-market-data-writer"
+            } else {
+                "kraken-market-data-writer"
+            }),
             publisher_session_id: new_publisher_session_id("kraken"),
             resubscribe: Vec::new(),
         };
@@ -115,15 +149,18 @@ impl App {
         Ok(app)
     }
 
-    async fn run_loop(&mut self) -> Result<()> {
-        let mut shutdown = ShutdownSignal::new()?;
-        let (mut ws, receive_clock) = connect_websocket(&self.ws_url)
-            .await
-            .with_context(|| format!("failed to connect {}", self.ws_url))?;
+    async fn run_loop(
+        &mut self,
+        mut config_refresh: crate::config_refresh::ConfigRefresh<Config>,
+    ) -> Result<()> {
+        let (mut ws, receive_clock) =
+            tokio::time::timeout(SILENCE_LIMIT, connect_websocket(&self.ws_url))
+                .await
+                .context("Kraken websocket connection timed out")?
+                .with_context(|| format!("failed to connect {}", self.ws_url))?;
         let pairs = self.markets.keys().cloned().collect::<Vec<_>>();
         self.subscribe(&mut ws, &pairs).await?;
 
-        let stop_at = self.run_seconds.map(|duration| Instant::now() + duration);
         #[cfg(not(test))]
         let mut rotate_tick = interval(Duration::from_secs(1));
         #[cfg(test)]
@@ -131,11 +168,6 @@ impl App {
         rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut image_tick = interval(IMAGE_TICK);
         image_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Editing the recorded instruments file adds its new pairs.
-        let mut config_refresh = spawn_config_watcher(
-            &[crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV],
-            Config::from_env,
-        )?;
         let mut last_message = Instant::now();
         loop {
             tokio::select! {
@@ -145,6 +177,9 @@ impl App {
                             "Kraken websocket sent nothing for {}s, not even a heartbeat",
                             SILENCE_LIMIT.as_secs()
                         );
+                    }
+                    for (pair, market) in &self.markets {
+                        market.check_subscription(pair)?;
                     }
                     self.close_expired_writers(now_timestamp_ns()?)?;
                 }
@@ -158,14 +193,6 @@ impl App {
                         config_refresh = None;
                     }
                 }
-                _ = shutdown.recv() => break,
-                _ = async {
-                    if let Some(stop_at) = stop_at {
-                        sleep_until(stop_at).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => break,
                 message = ws.next() => {
                     // Take every frame that is ready before publishing, so the
                     // frames of one socket read go out as one envelope per market.
@@ -185,7 +212,7 @@ impl App {
                                 self.handle_text(text, received_timestamp_ns)?;
                             }
                             Message::Ping(payload) => {
-                                ws.send(Message::Pong(payload)).await.context("failed to send Kraken pong")?;
+                                tokio::time::timeout(SILENCE_LIMIT, ws.send(Message::Pong(payload))).await.context("Kraken pong timed out")?.context("failed to send Kraken pong")?;
                             }
                             Message::Close(frame) => {
                                 bail!("Kraken websocket closed by the venue: {frame:?}")
@@ -203,14 +230,19 @@ impl App {
             // Publish what the frames, timers and snapshots just handled gathered.
             self.flush_live()?;
         }
-
-        Ok(())
     }
 
-    async fn subscribe<S>(&self, ws: &mut S, pairs: &[String]) -> Result<()>
+    async fn subscribe<S>(&mut self, ws: &mut S, pairs: &[String]) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
+        if self.futures {
+            for pair in pairs {
+                let market = self.markets.get_mut(pair).unwrap();
+                market.book_requested = Some(Instant::now());
+                market.trade_requested = market.book_requested;
+            }
+        }
         self.send(ws, book_request("subscribe", pairs, self.book_depth))
             .await?;
         self.send(
@@ -223,13 +255,20 @@ impl App {
         .await
     }
 
-    async fn send<S>(&self, ws: &mut S, request: serde_json::Value) -> Result<()>
+    async fn send<S>(&self, ws: &mut S, mut request: serde_json::Value) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
-        ws.send(Message::Text(request.to_string().into()))
-            .await
-            .with_context(|| format!("failed to send Kraken request {request}"))
+        if self.futures {
+            request["params"]["asset_class"] = json!("derivatives");
+        }
+        tokio::time::timeout(
+            SILENCE_LIMIT,
+            ws.send(Message::Text(request.to_string().into())),
+        )
+        .await
+        .context("Kraken request timed out")?
+        .with_context(|| format!("failed to send Kraken request {request}"))
     }
 
     /// Resubscribe the books that failed their checksum. Kraken answers the
@@ -241,6 +280,8 @@ impl App {
         if self.resubscribe.is_empty() {
             return Ok(());
         }
+        // Publish invalidations before a recovery write can block.
+        self.flush_live()?;
         let pairs = std::mem::take(&mut self.resubscribe);
         self.send(ws, book_request("unsubscribe", &pairs, self.book_depth))
             .await?;
@@ -285,14 +326,16 @@ impl App {
                 live: LiveBatcher::new(
                     self.publisher.clone(),
                     LiveEnvelopeHeader::for_market(
-                        "KRAKEN",
+                        monte_venues::kraken::VENUE,
                         &market.symbol,
-                        Some("spot"),
+                        Some(if market.futures { "perp" } else { "spot" }),
                         &self.publisher_session_id,
                     ),
                 ),
                 book: Book::new(market.precision, self.book_depth),
-                synced: false,
+                state: BookState::AwaitingSnapshot,
+                book_requested: None,
+                trade_requested: None,
                 consecutive_mismatches: 0,
                 next_image_ns: None,
                 last_book_received_ns: None,
@@ -306,7 +349,9 @@ impl App {
     /// Write the book of each market whose minute image is due.
     fn write_due_images(&mut self, now_ns: i64) -> Result<()> {
         for market in self.markets.values_mut() {
-            if !market.synced || market.next_image_ns.is_none_or(|due_ns| now_ns < due_ns) {
+            if market.state != BookState::Verified
+                || market.next_image_ns.is_none_or(|due_ns| now_ns < due_ns)
+            {
                 continue;
             }
             let Some(last_received_ns) = market.last_book_received_ns else {
@@ -325,27 +370,21 @@ impl App {
     }
 
     fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close_expired(now_ns)?;
-        }
-        Ok(())
+        recorder_output::close_expired(self.markets.values_mut().map(|m| &mut m.writer), now_ns)
     }
 
     /// Publishes every market's gathered live envelope, then queues the
     /// archive rows held for it.
     fn flush_live(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.live.flush();
-            market.writer.release()?;
-        }
-        Ok(())
+        recorder_output::flush_each(
+            self.markets
+                .values_mut()
+                .map(|m| (&mut m.live, &mut m.writer)),
+        )
     }
 
     fn close_writers(&mut self) -> Result<()> {
-        for market in self.markets.values_mut() {
-            market.writer.close()?;
-        }
-        Ok(())
+        recorder_output::close(self.markets.values_mut().map(|m| &mut m.writer))
     }
 
     fn handle_text(&mut self, text: &str, received_timestamp_ns: i64) -> Result<()> {
@@ -354,6 +393,15 @@ impl App {
         if envelope.method.is_some() {
             if envelope.success == Some(false) {
                 bail!("Kraken websocket request failed: {text}");
+            }
+            if envelope.method.as_deref() == Some("subscribe")
+                && envelope.success == Some(true)
+                && let Some(result) = envelope.result
+                && result["channel"] == "trade"
+                && let Some(pair) = result["symbol"].as_str()
+                && let Some(market) = self.markets.get_mut(pair)
+            {
+                market.trade_requested = None;
             }
             return Ok(());
         }
@@ -373,12 +421,12 @@ impl App {
             let Some(market) = self.markets.get_mut(&data.symbol) else {
                 continue;
             };
-            if !message.snapshot && !market.synced {
+            if !message.snapshot && !market.state.synced() {
                 // Lost its checksum; waiting for the snapshot that resets it.
                 continue;
             }
             let parsed = data.parsed_levels(market.book.precision())?;
-            if !message.snapshot && parsed.is_empty() {
+            if !market.config.futures && !message.snapshot && parsed.is_empty() {
                 continue;
             }
             let timestamp_ns = match data.timestamp.as_deref() {
@@ -386,12 +434,17 @@ impl App {
                 None => received_timestamp_ns,
             };
 
-            // Fast path: publish non-crossed incremental diffs for a synced
+            // Spot fast path: publish non-crossed incremental diffs for a synced
             // book immediately before BTreeMap mutation, checksum-digit
             // formatting, and CRC32 verification. On the rare checksum
             // mismatch, immediately emit an empty-snapshot unseed marker and
             // resubscribe.
-            if !message.snapshot && market.book.is_non_crossed_update(&parsed) {
+            // Futures batches the entire read, including trades and depth
+            // truncations, and never exposes a delta before CRC verification.
+            if !market.config.futures
+                && !message.snapshot
+                && market.book.is_non_crossed_update(&parsed)
+            {
                 let venue_changes = parsed
                     .iter()
                     .map(|level| market.book.parsed_level_change(*level))
@@ -406,7 +459,7 @@ impl App {
                 let dropped = market.book.apply(&scaled);
                 let checksum = market.book.checksum();
                 if checksum != data.checksum {
-                    market.emit_unseed_snapshot(timestamp_ns, received_timestamp_ns);
+                    market.emit_unseed_snapshot(timestamp_ns, received_timestamp_ns)?;
                     Self::record_checksum_mismatch(
                         market,
                         &mut self.resubscribe,
@@ -453,8 +506,10 @@ impl App {
             };
             let checksum = market.book.checksum();
             if checksum != data.checksum {
-                if market.synced {
-                    market.emit_unseed_snapshot(timestamp_ns, received_timestamp_ns);
+                if market.state.synced()
+                    || (market.config.futures && market.state == BookState::AwaitingSnapshot)
+                {
+                    market.emit_unseed_snapshot(timestamp_ns, received_timestamp_ns)?;
                 }
                 Self::record_checksum_mismatch(
                     market,
@@ -469,12 +524,20 @@ impl App {
                 market.consecutive_mismatches = 0;
             }
             market.last_book_received_ns = Some(received_timestamp_ns);
-            let payload = if message.snapshot {
-                market.synced = true;
+            let payload = if message.snapshot
+                || market.state == BookState::Empty
+                || (market.config.futures && market.book.is_empty())
+            {
+                market.book_requested = None;
                 if market.next_image_ns.is_none() {
                     market.next_image_ns = Some(next_image_ns(received_timestamp_ns));
                 }
                 let (bids, asks) = market.book.image();
+                market.state = if market.config.futures && bids.is_empty() && asks.is_empty() {
+                    BookState::Empty
+                } else {
+                    BookState::Verified
+                };
                 KrakenPayload::Snapshot { bids, asks }
             } else {
                 let changes = scaled
@@ -500,7 +563,10 @@ impl App {
         expected: u32,
     ) -> Result<()> {
         market.consecutive_mismatches += 1;
-        market.synced = false;
+        market.state = BookState::Invalidated;
+        if market.config.futures {
+            market.book_requested.get_or_insert_with(Instant::now);
+        }
         market.last_book_received_ns = None;
         if market.consecutive_mismatches >= MAX_CONSECUTIVE_MISMATCHES {
             bail!(
@@ -531,6 +597,10 @@ impl App {
             let Some(market) = self.markets.get_mut(&trade.symbol) else {
                 continue;
             };
+            market.trade_requested = None;
+            if market.config.futures && market.state == BookState::AwaitingSnapshot {
+                market.emit_unseed_snapshot(received_timestamp_ns, received_timestamp_ns)?;
+            }
             let precision = market.book.precision();
             let price = precision.price_f64(precision.price(trade.price.get())?);
             let size = precision.qty_f64(precision.qty(trade.qty.get())?);
@@ -554,11 +624,30 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BookState {
+    AwaitingSnapshot,
+    // Consumers have been told to discard the previous book.
+    Invalidated,
+    // A verified empty image can accept deltas locally. Publish the first
+    // nonempty result as a full image so downstream books can seed.
+    Empty,
+    Verified,
+}
+
+impl BookState {
+    fn synced(self) -> bool {
+        matches!(self, Self::Verified | Self::Empty)
+    }
+}
+
 struct MarketRuntime {
     config: MarketConfig,
     book: Book,
     /// Whether the book matched Kraken's checksum at its last message.
-    synced: bool,
+    state: BookState,
+    book_requested: Option<Instant>,
+    trade_requested: Option<Instant>,
     /// Checksum mismatches since the last verified update. A snapshot does
     /// not reset it: one can verify while every update after it fails.
     consecutive_mismatches: u32,
@@ -572,6 +661,18 @@ struct MarketRuntime {
 }
 
 impl MarketRuntime {
+    fn check_subscription(&self, pair: &str) -> Result<()> {
+        for (name, requested) in [
+            ("book snapshot", self.book_requested),
+            ("trade subscription", self.trade_requested),
+        ] {
+            if requested.is_some_and(|start| start.elapsed() > SILENCE_LIMIT) {
+                bail!("Kraken Futures {pair} missing {name}");
+            }
+        }
+        Ok(())
+    }
+
     fn append_event(
         &mut self,
         timestamp_ns: i64,
@@ -647,11 +748,19 @@ impl MarketRuntime {
 
     /// Emit an empty book snapshot so live and replay consumers immediately
     /// unseed the book until the resubscribe snapshot arrives.
-    fn emit_unseed_snapshot(&mut self, timestamp_ns: i64, received_timestamp_ns: i64) {
+    fn emit_unseed_snapshot(
+        &mut self,
+        timestamp_ns: i64,
+        received_timestamp_ns: i64,
+    ) -> Result<()> {
         let payload = KrakenPayload::Snapshot {
             bids: Vec::new(),
             asks: Vec::new(),
         };
+        if self.config.futures {
+            self.state = BookState::Invalidated;
+            return self.append_event(received_timestamp_ns, received_timestamp_ns, None, payload);
+        }
         let sequence_number =
             self.publish_live_now(timestamp_ns, received_timestamp_ns, None, &payload);
         self.hold_archive(
@@ -661,6 +770,7 @@ impl MarketRuntime {
             None,
             payload,
         );
+        Ok(())
     }
 
     fn append_event_with_live_time(
@@ -672,7 +782,49 @@ impl MarketRuntime {
         source_sequence: Option<i64>,
         payload: KrakenPayload,
     ) -> Result<()> {
-        let updates = payload.live_updates(TRADE_SIDE);
+        // Each Futures row can have a different venue time even within
+        // one socket read. Flat updates only carry the envelope's clock.
+        let updates = if self.config.futures {
+            use crate::replay::level_archive::{LevelEvent, LevelEventKind};
+            let kind = match &payload {
+                KrakenPayload::Snapshot { bids, asks } => LevelEventKind::Snapshot {
+                    snapshot_kind: 0,
+                    bids: bids.clone(),
+                    asks: asks.clone(),
+                },
+                KrakenPayload::L2Update { changes } => LevelEventKind::L2Update {
+                    changes: changes.clone(),
+                },
+                KrakenPayload::Trade {
+                    side, price, size, ..
+                } => LevelEventKind::Trade {
+                    side: TRADE_SIDE.aggressor_side(*side),
+                    price: *price,
+                    size: *size,
+                    book_trade: true,
+                    extra: Default::default(),
+                },
+            };
+            let event = LevelEvent {
+                timestamp_ns: live_received_timestamp_ns,
+                venue_timestamp_ns: crate::replay::venue_time(
+                    live_timestamp_ns,
+                    live_received_timestamp_ns,
+                ),
+                source_sequence: source_sequence.and_then(|seq| u64::try_from(seq).ok()),
+                kind,
+            };
+            crate::live_publish::live_updates_from_market_data_updates(
+                event.into_updates(self.live.instrument_id().clone())?,
+            )
+        } else {
+            payload.live_updates_for(
+                TRADE_SIDE,
+                self.live.instrument_id(),
+                live_received_timestamp_ns,
+                crate::replay::venue_time(live_timestamp_ns, live_received_timestamp_ns),
+            )
+        };
         // Batch for the live stream first: it should not wait on the archive
         // row. Every row of one envelope records its sequence number.
         let sequence_number = self.live.add(
@@ -752,6 +904,7 @@ impl KrakenEvent {
 struct Envelope {
     #[serde(default)]
     method: Option<String>,
+    result: Option<serde_json::Value>,
     #[serde(default)]
     success: Option<bool>,
     #[serde(default)]

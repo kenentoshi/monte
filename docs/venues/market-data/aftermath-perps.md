@@ -7,13 +7,13 @@ On-chain order-by-order perpetuals feed for Aftermath Perpetuals on Sui mainnet,
 | **Products & IDs** | Sui perpetuals (`AFPERPS.BTCUSDCP`, `AFPERPS.ETHUSDCP`, `AFPERPS.SUIUSDCP`, etc. — `AFPERPS.<BASE><COLLATERAL>P`) |
 | **Chain & finality** | Sui mainnet · `default` records **finalized** checkpoints (~225 ms Mysticeti cadence) over gRPC v2; pre-checkpoint `executed` streaming (`AftermathExecutedFeed`) is **coming soon** |
 | **Book** | Full **order-by-order** book keyed by priority-encoded `u128` order IDs; three streams (`order_events`, 1-minute `orderbook_snapshots`, and `funding`); not depth-capped |
-| **Trades vs. book** | **Atomic** — each `FilledMakerOrders` entry arrives as a combined `TradeOrderUpdate::AftermathPerps` with its maker order's remaining size |
+| **Trades vs. book** | **Atomic** — each `FilledMakerOrders` entry arrives as a combined `TradeOrderUpdate::AftermathPerps` with its maker order's remaining size. [RPI trades](../../checklists/new-market-data-source.md#rpi-trades): none. Every fill names its resting order |
 | **Per-event updates** | Yes — each `PostedOrder`, `CanceledOrder`, and `FilledMakerOrders` entry becomes an archived row and normalized update (expired orders emit no log until touched by a match, where they appear as a zero-size removal). |
 | **Same-event correlation** | Yes — `(checkpoint, transactionIndex)` / `transactionDigest` group one transaction and `(checkpoint, eventIndex)` groups all maker fills of one taker match (`eventSubIndex` / `fill_index` orders fills), preserved in both Avro and normalized `BlockchainAttrs`. |
 | **Venue time ⇒ distinct event** | Yes on archived checkpoint `timestampNs` (different checkpoint timestamps ⇒ different checkpoints and transactions; `venue_timestamp_ns` is `None` downstream). |
 | **Clock** | Following runs on `receivedTimestampNs`; backfills run on checkpoint millisecond time (`timestampNs`); UTC; `supports_venue_time`: **no** |
 | **Seeding & backfill** | Walks the on-chain B+ tree over Sui GraphQL by default (`AFPERPS_SEED_FROM_CHAIN=true`), falling back to archived snapshots; **backfillable** via `START_CHECKPOINT` / `END_CHECKPOINT` |
-| **Simulation & trading** | Order-by-order queue model · [Aftermath Perps Order Entry](../order-entry/aftermath-perps.md) |
+| **Simulation & trading** | Order-by-order queue model (no book lead) · [Aftermath Perps Order Entry](../order-entry/aftermath-perps.md) |
 | **Units** | Base units (no `instrument-metadata.json` entry needed); raw prices and sizes are `1e9`-scaled integers |
 | **Config hot-reload** | No — restart `monte-recorder-aftermath-perps` after editing `instruments` |
 
@@ -107,6 +107,21 @@ Zero-size `FilledMakerOrders` removals (`filled_size == 0`, `remaining_size == 0
 | `6` | Resting order belongs to taker's own account (not expired) |
 | `7` | Maker fill restored due to bad debt |
 :::
+
+## Simulation
+
+The simulator matches on receive time only. Checkpoint time serves as a replay clock
+for backfills. Matching on [venue time](../../concepts/execution-and-simulator-semantics.md#venue-time) is
+unavailable.
+
+The [`OrderByOrder` queue model](../../concepts/simulator-fill-model/README.md#queue-model) needs no book
+lead. A resting order joins behind the last named order at its price. Book updates
+maintain that FIFO queue. A maker fill walks the queue up to the named order,
+filling simulated orders it reaches along the way.
+
+Each maker fill includes the remaining size. Expired orders can appear to stay ahead
+until a match emits a zero-size removal. Backfills give every event in a checkpoint
+the same time.
 
 ## Recording and Development
 

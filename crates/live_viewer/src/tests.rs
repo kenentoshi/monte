@@ -411,6 +411,26 @@ fn parses_read_only_env_var() {
 }
 
 #[test]
+fn the_docker_sandbox_starts_the_viewer() {
+    let compose = include_str!("../../../docker/docker-compose.yml");
+    let viewer = compose.split_once("\n  live-viewer:\n").unwrap().1;
+    let environment = viewer.split_once("    environment:\n").unwrap().1;
+    let variables: Vec<(&str, &str)> = environment
+        .lines()
+        .map_while(|line| line.strip_prefix("      ")?.split_once(": "))
+        .collect();
+    assert!(variables.contains(&("LIVE_VIEWER_BIND", "0.0.0.0:8787")));
+    ViewerConfig::from_lookup_and_args(
+        |name| {
+            let (_, value) = variables.iter().find(|(key, _)| *key == name)?;
+            Some(value.trim_matches('"').to_owned())
+        },
+        Vec::<String>::new(),
+    )
+    .unwrap();
+}
+
+#[test]
 fn refuses_non_loopback_bind_without_read_only_or_control_token() {
     for bind in ["0.0.0.0:8787", "[::]:8787", "10.0.0.5:8787"] {
         let error = ViewerConfig::from_lookup_and_args(
@@ -2317,4 +2337,23 @@ fn http_handler_allows_resolved_non_unspecified_bound_ip() {
         rejected.starts_with("HTTP/1.1 421 Misdirected Request\r\n"),
         "{rejected}"
     );
+}
+
+#[test]
+fn empty_snapshot_removes_the_cached_ladder_until_reseeded() {
+    let graph = SignalGraph::from_configs(&[], &SignalRegistry::with_builtins()).unwrap();
+    let mut engine = MarketDataEngine::new(graph, Vec::<InstrumentId>::new());
+    let shared = SharedState::new(test_config());
+    let seed = trade_envelope(json!([]));
+    let mut reset = seed.clone();
+    reset["updates"] = json!([{"type":"BookSnapshot","bids":[],"asks":[]}]);
+    let mut empty = seed.clone();
+    empty["updates"] = json!([]);
+    for (payload, expected) in [(&seed, 1), (&empty, 1), (&reset, 0), (&seed, 1)] {
+        let envelope = parse_market_data_envelope(payload.to_string().as_bytes())
+            .unwrap()
+            .unwrap();
+        shared.apply_books(apply_envelope(envelope, &mut engine, 10).unwrap().unwrap());
+        assert_eq!(shared.snapshot().books.len(), expected);
+    }
 }
