@@ -350,9 +350,11 @@ fn extract_trade_only(event: &MarketDataUpdate) -> Option<TradeUpdate> {
 }
 
 fn extract_aggressor_trade(event: &MarketDataUpdate) -> Option<(u64, TradeUpdate)> {
+    // A flat live trade has the venue's time in the trade, not in its header.
     let fallback_ts = event
         .header
         .venue_timestamp_ns
+        .or_else(|| event.as_trade_update()?.venue_timestamp_ns)
         .unwrap_or(event.header.timestamp_ns);
     match &event.payload {
         MarketDataUpdatePayload::PublicTrade(public_trade) => {
@@ -692,6 +694,29 @@ mod tests {
         assert_eq!(graph.signal_value(&SignalId::from("qty")), Some(SignalValue::Number(5.0)));
         assert_eq!(graph.signal_value(&SignalId::from("buy_not")), Some(SignalValue::Number(0.0)));
         assert_eq!(graph.signal_value(&SignalId::from("sell_not")), Some(SignalValue::Number(10.0)));
+    }
+
+    /// Bitget's live trades say their time in the trade, an RPI one and any
+    /// replayed one in its header. They are the same order all the same.
+    #[test]
+    fn combines_fills_whichever_place_says_their_venue_time() {
+        let inst = "BITGET.BTCUSDTP";
+        let configs = vec![cfg("cnt", inst, "count")];
+        let mut graph = SignalGraph::from_configs(&configs, &SignalRegistry::with_builtins())
+            .expect("graph");
+        let count = |graph: &SignalGraph| graph.signal_value(&SignalId::from("cnt"));
+        let trade = |received, venue| {
+            TradeUpdate::new(received, Side::Sell, 50_010.0, 0.5).with_venue_time(venue)
+        };
+        let mut rpi =
+            MarketDataUpdate::public_trade_update(inst, PublicTradeUpdate::Rpi(trade(10, None)));
+        rpi.header.venue_timestamp_ns = Some(9);
+        graph.on_market_data_update(&rpi);
+        // Received in a later message than the first fill.
+        graph.on_market_data_update(&MarketDataUpdate::trade_update(inst, trade(11, Some(9))));
+        assert_eq!(count(&graph), Some(SignalValue::Number(2.0)));
+        graph.on_market_data_update(&MarketDataUpdate::trade_update(inst, trade(11, Some(8))));
+        assert_eq!(count(&graph), Some(SignalValue::Number(1.0)));
     }
 
     /// A KuCoin taker order can fill ordinary orders, then RPI ones.
