@@ -703,6 +703,50 @@ impl StrategyRuntime {
         Some(value)
     }
 
+    /// The slot of the Actor and instrument `intent` is for.
+    fn slot_named_by(&self, intent: &OrderIntent) -> Option<&ActorSlot> {
+        let (OrderIntent::SubmitLimit {
+            actor_id,
+            instrument,
+            ..
+        }
+        | OrderIntent::SubmitIoc {
+            actor_id,
+            instrument,
+            ..
+        }
+        | OrderIntent::ModifyLimit {
+            actor_id,
+            instrument,
+            ..
+        }
+        | OrderIntent::ModifyOrder {
+            actor_id,
+            instrument,
+            ..
+        }
+        | OrderIntent::Cancel {
+            actor_id,
+            instrument,
+            ..
+        }
+        | OrderIntent::CancelAllForSide {
+            actor_id,
+            instrument,
+            ..
+        }
+        | OrderIntent::CancelOrder {
+            actor_id,
+            instrument,
+            ..
+        }
+        | OrderIntent::CancelAllForActor {
+            actor_id,
+            instrument,
+        }) = intent;
+        self.actor_slot(actor_id, instrument)
+    }
+
     pub fn actor_slot(&self, actor_id: &ActorId, instrument: &InstrumentId) -> Option<&ActorSlot> {
         self.actors
             .iter()
@@ -1209,13 +1253,20 @@ impl StrategyRuntime {
                 continue;
             }
             let gated = proposed.into_iter().filter_map(|intent| {
-                let intent = self.gate_intent_with_reference(
-                    intent,
-                    Some(&ctx.book),
-                    reference,
-                    net_exposure.as_ref(),
-                )?;
-                self.gate_short_capacity(intent, slot, &mut projected_sell_quantities)
+                let owner = self.slot_named_by(&intent).unwrap_or(slot);
+                let intent = if std::ptr::eq(owner, slot) {
+                    self.gate_intent_with_reference(
+                        intent,
+                        Some(&ctx.book),
+                        reference,
+                        net_exposure.as_ref(),
+                    )?
+                } else {
+                    // Asked for in another Actor's name: this Actor's book and
+                    // reference say nothing about that one's instrument.
+                    self.gate_intent(intent, books.get(&owner.instrument))?
+                };
+                self.gate_short_capacity(intent, owner, &mut projected_sell_quantities)
             });
             // Collecting an owning iterator lets Vec reuse the Actor's buffer.
             // Subsequent Actors append in order, sharing the same reservations.

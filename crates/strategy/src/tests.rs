@@ -2077,6 +2077,62 @@ fn runtime_blocks_sell_intents_that_would_exceed_max_short_position() {
     );
 }
 
+/// One Actor may ask for an order in another's name. The order is held to the
+/// position, the book and the price reference of the instrument it is on.
+#[test]
+fn an_order_in_another_actors_name_is_gated_by_its_own_instrument() {
+    let (relay, owner) = ("KURU2.MONUSDC", "KURU1.MONUSDC");
+    let ioc = |limit_price| OrderIntent::SubmitIoc {
+        actor_id: "Actor:owner".into(),
+        instrument: owner.into(),
+        side: Side::Sell,
+        limit_price,
+        quantity: 100.0,
+        reduce_only: false,
+    };
+    let book = |instrument: &str, mid: f64| {
+        let level = |price| vec![BookLevel::new(price, 10.0)];
+        let book = BookEvent::new(instrument, level(mid - 1.0), level(mid + 1.0));
+        (InstrumentId::from(instrument), book)
+    };
+    let asked = |position: f64, intent: &OrderIntent, books, reference: Option<&str>| {
+        let state = flat_state(DrawdownParams::new(500.0, 1500.0)).with_max_short_position(1000.0);
+        let mut runtime = StrategyRuntime::new(state)
+            .with_max_order_price_deviation_bps(owner, 200.0);
+        // The relaying Actor's own position leaves room for any sell.
+        runtime.set_position_for_instrument(&relay.into(), 5000.0);
+        runtime.set_position_for_instrument(&owner.into(), position);
+        for (id, instrument, intents) in [
+            ("Actor:owner", owner, Vec::new()),
+            ("Actor:relay", relay, vec![intent.clone()]),
+        ] {
+            let actor = Box::new(StaticIntentActor::new(id, intents));
+            let mut slot = ActorSlot::new(actor, "Midpoint:fair", instrument, 0.01);
+            if instrument == owner {
+                slot.order_reference_price = reference.map(SignalId::from);
+            }
+            runtime.add_actor(slot);
+        }
+        runtime.collect_actor_intents(fair_value(200.0, true), &books)
+    };
+    let both = BTreeMap::from([book(relay, 200.0), book(owner, 100.0)]);
+    assert_eq!(asked(-900.0, &ioc(100.0), both.clone(), None), [ioc(100.0)]);
+    assert_eq!(asked(-901.0, &ioc(100.0), both.clone(), None), []);
+    // At the relaying Actor's price, which is far from the order's market.
+    assert_eq!(asked(0.0, &ioc(200.0), both.clone(), None), []);
+    let relay_only = BTreeMap::from([book(relay, 100.0)]);
+    assert_eq!(asked(0.0, &ioc(100.0), relay_only.clone(), None), []);
+    assert_eq!(asked(0.0, &ioc(100.0), both, Some("Midpoint:ref")), []);
+    let cancel = OrderIntent::CancelAllForActor {
+        actor_id: "Actor:owner".into(),
+        instrument: owner.into(),
+    };
+    assert_eq!(
+        asked(0.0, &cancel, relay_only, Some("Midpoint:ref")),
+        std::slice::from_ref(&cancel)
+    );
+}
+
 #[test]
 fn blocked_submit_then_cancel_reprice_cancels_all_stale_sells() {
     let instrument = InstrumentId::from("KURU1.MONUSDC");
