@@ -92,6 +92,38 @@ pub(crate) struct Now {
     pub(crate) mono_ms: u64,
 }
 
+/// Bitget's self-trade prevention (`stpMode`). It works among the orders of one
+/// main account and its sub-accounts, and only where both orders state a mode;
+/// the taking order's says which are cancelled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BitgetStpMode {
+    /// Placements leave `stpMode` out.
+    #[default]
+    None,
+    CancelTaker,
+    CancelMaker,
+    CancelBoth,
+}
+
+impl BitgetStpMode {
+    /// What goes at the end of a placement's JSON.
+    fn placement_field(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::CancelTaker => r#","stpMode":"cancel_taker""#,
+            Self::CancelMaker => r#","stpMode":"cancel_maker""#,
+            Self::CancelBoth => r#","stpMode":"cancel_both""#,
+        }
+    }
+}
+
+/// The mode of a placement that may take liquidity, and of a post-only one.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StpModes {
+    pub(crate) taking: BitgetStpMode,
+    pub(crate) post_only: BitgetStpMode,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tif {
     Gtc,
@@ -286,6 +318,7 @@ pub(crate) struct Frame {
 
 pub(crate) struct BitgetOrders {
     instrument: InstrumentId,
+    stp: StpModes,
     pub(crate) units: OrderUnits,
     /// The time of the input at hand.
     now: Now,
@@ -320,9 +353,15 @@ pub(crate) struct BitgetOrders {
 }
 
 impl BitgetOrders {
-    pub(crate) fn new(instrument: InstrumentId, units: OrderUnits, run_id: u64) -> Self {
+    pub(crate) fn new(
+        instrument: InstrumentId,
+        units: OrderUnits,
+        run_id: u64,
+        stp: StpModes,
+    ) -> Self {
         Self {
             instrument,
+            stp,
             units,
             now: Now::default(),
             run_id,
@@ -482,9 +521,14 @@ impl BitgetOrders {
             Tif::Ioc => "ioc",
         };
         let reduce_only = if request.reduce_only { "yes" } else { "no" };
+        let stp = match tif {
+            Tif::PostOnly => self.stp.post_only,
+            Tif::Gtc | Tif::Ioc => self.stp.taking,
+        };
+        let stp = stp.placement_field();
         // Like every value Bitget is sent, plain ASCII with nothing to escape.
         let placement = format!(
-            r#"{{"symbol":"{}","side":"{side}","orderType":"limit","qty":"{qty}","price":"{price}","timeInForce":"{time_in_force}","reduceOnly":"{reduce_only}","clientOid":"{cloid}"}}"#,
+            r#"{{"symbol":"{}","side":"{side}","orderType":"limit","qty":"{qty}","price":"{price}","timeInForce":"{time_in_force}","reduceOnly":"{reduce_only}","clientOid":"{cloid}"{stp}}}"#,
             self.units.symbol
         );
         self.next_sequence += 1;

@@ -34,7 +34,7 @@ pub use binance::{
 };
 pub use bitget::{
     BitgetClassReserveConfig, BitgetDeadManSwitchConfig, BitgetPrivateWsModeConfig,
-    BitgetVenueConfig, PassivePacerPolicy,
+    BitgetStpModeConfig, BitgetVenueConfig, PassivePacerPolicy,
 };
 pub use bybit::{
     BybitCategoryConfig, BybitNetworkConfig, BybitVenueConfig, DEFAULT_BYBIT_API_KEY_ENV,

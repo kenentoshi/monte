@@ -9,7 +9,8 @@ use super::order_tests::{INSTRUMENT, SYMBOL, T, answer, brief, definition, fill,
 use super::orders::CodeKind;
 use super::units::OrderUnits;
 use super::{
-    BitgetCredentials, BitgetNetwork, DcpLease, OrderSnapshot, OrderSnapshotHandle, block_on,
+    BitgetCredentials, BitgetNetwork, BitgetStpMode, DcpLease, OrderSnapshot, OrderSnapshotHandle,
+    block_on,
 };
 use crate::live_session::RecoveryLimits;
 use crate::worker::WorkerVenue;
@@ -469,6 +470,8 @@ impl Live {
             class_reserve: None,
             open_max_wait: None,
             fail_fast_passives: false,
+            stp_mode: BitgetStpMode::None,
+            post_only_stp_mode: BitgetStpMode::None,
             private_ws_mode: BitgetPrivateWsMode::Single,
             dcp_lease: None,
             order_snapshot: None,
@@ -1352,6 +1355,31 @@ fn a_single_connection_carries_exactly_these_frames() {
         cancel(7, "cancel-order", &["4"]),
     ];
     assert_eq!(sent, want);
+}
+
+/// The configured self-trade prevention modes reach the frames of the session,
+/// each those of its kind.
+#[test]
+fn a_session_states_its_self_trade_prevention_modes() {
+    let fake = Fake::start(|_| {});
+    let stating = |config: &mut Config, _: &mut Timing| {
+        config.stp_mode = BitgetStpMode::CancelMaker;
+        config.post_only_stp_mode = BitgetStpMode::CancelTaker;
+    };
+    let mut live = Live::start(&fake, stating).unwrap();
+    live.place("a");
+    let taking = SubmitOrderRequest {
+        post_only: false,
+        ..submit_request("b", 1000.0)
+    };
+    live.venue.submit(taking).unwrap();
+    live.wait("b accepted");
+    drop(live);
+    let state = fake.state();
+    let sent = state.frames.iter().map(|(_, _, frame)| frame);
+    let placed = sent.filter(|frame| frame["topic"] == "place-order");
+    let stated = placed.map(|frame| frame["args"][0]["stpMode"].clone());
+    assert_eq!(stated.collect::<Vec<_>>(), ["cancel_taker", "cancel_maker"]);
 }
 
 #[test]

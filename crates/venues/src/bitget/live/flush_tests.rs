@@ -165,6 +165,8 @@ where
         class_reserve: None,
         open_max_wait: None,
         fail_fast_passives: false,
+        stp_mode: BitgetStpMode::None,
+        post_only_stp_mode: BitgetStpMode::None,
         private_ws_mode: BitgetPrivateWsMode::Single,
         dcp_lease: None,
         order_snapshot: None,

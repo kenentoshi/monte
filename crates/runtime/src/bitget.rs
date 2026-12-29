@@ -4,12 +4,13 @@
 use crate::RuntimeBuildError;
 use crate::worker_venue::{LiveVenueHandles, WorkerLiveExecutionVenue, guard};
 use monte_config::{
-    BitgetDeadManSwitchConfig, BitgetPrivateWsModeConfig, BitgetVenueConfig, PassivePacerPolicy,
+    BitgetDeadManSwitchConfig, BitgetPrivateWsModeConfig, BitgetStpModeConfig, BitgetVenueConfig,
+    PassivePacerPolicy,
 };
 use monte_strategy::OrderSizeRules;
 use monte_venues::bitget::{
-    BitgetCredentials, BitgetLiveConfig, BitgetNetwork, BitgetPrivateWsMode, ClassReserve,
-    DEFAULT_BATCH_CANCEL_PER_SEC, api_key_fingerprint, connect_bitget_live_venue,
+    BitgetCredentials, BitgetLiveConfig, BitgetNetwork, BitgetPrivateWsMode, BitgetStpMode,
+    ClassReserve, DEFAULT_BATCH_CANCEL_PER_SEC, api_key_fingerprint, connect_bitget_live_venue,
     fetch_bitget_account_uid,
 };
 use monte_venues::strategy_key::from_env_named;
@@ -70,6 +71,8 @@ pub fn bitget_live_config(
         }),
         open_max_wait: venue.open_max_wait_ms.map(Duration::from_millis),
         fail_fast_passives: venue.passive_pacer_policy == PassivePacerPolicy::FailFast,
+        stp_mode: stp_mode(venue.stp_mode),
+        post_only_stp_mode: stp_mode(venue.post_only_stp_mode),
         private_ws_mode: match venue.private_ws_mode {
             BitgetPrivateWsModeConfig::Single => BitgetPrivateWsMode::Single,
             BitgetPrivateWsModeConfig::SplitThreeLane => BitgetPrivateWsMode::SplitThreeLane,
@@ -77,6 +80,15 @@ pub fn bitget_live_config(
         dcp_lease: None,
         order_snapshot: None,
     })
+}
+
+fn stp_mode(mode: BitgetStpModeConfig) -> BitgetStpMode {
+    match mode {
+        BitgetStpModeConfig::None => BitgetStpMode::None,
+        BitgetStpModeConfig::CancelTaker => BitgetStpMode::CancelTaker,
+        BitgetStpModeConfig::CancelMaker => BitgetStpMode::CancelMaker,
+        BitgetStpModeConfig::CancelBoth => BitgetStpMode::CancelBoth,
+    }
 }
 
 /// Claims the API key, then the account it reads without changing anything,
@@ -125,7 +137,9 @@ mod tests {
                 "api_secret_env": key, "api_passphrase_env": key, "dead_man_switch": set["dms"],
                 "set_leverage_at_startup": set["set"], "orders_per_second": set["cap"],
                 "class_reserve": set["reserve"], "open_max_wait_ms": set["wait"],
-                "passive_pacer_policy": set["policy"].as_str().unwrap_or("queue")});
+                "passive_pacer_policy": set["policy"].as_str().unwrap_or("queue"),
+                "stp_mode": set["stp"].as_str().unwrap_or("none"),
+                "post_only_stp_mode": set["post_only_stp"].as_str().unwrap_or("none")});
             let VenueConfig::Bitget(venue) = serde_json::from_value(venue).unwrap() else {
                 panic!("expected a Bitget venue");
             };
@@ -144,6 +158,8 @@ mod tests {
             assert_eq!(config.network, BitgetNetwork::new(None, None).unwrap());
             assert!(config.class_reserve.is_none() && config.open_max_wait.is_none());
             assert!(!config.fail_fast_passives);
+            assert_eq!(config.stp_mode, BitgetStpMode::None);
+            assert_eq!(config.post_only_stp_mode, BitgetStpMode::None);
         }
         let reserve = json!({"cancel": 18, "hedge": 1, "reduce": 10});
         let tiered = json!({"dms": "off", "set": false, "cap": 50, "reserve": reserve, "wait": 75});
@@ -157,6 +173,20 @@ mod tests {
                 .unwrap()
                 .fail_fast_passives
         );
+        for (stp, mode) in [
+            ("cancel_taker", BitgetStpMode::CancelTaker),
+            ("cancel_maker", BitgetStpMode::CancelMaker),
+            ("cancel_both", BitgetStpMode::CancelBoth),
+        ] {
+            let one = json!({"dms": "off", "set": false, "stp": stp});
+            let config = live("BITGET_RUNTIME_TEST", one).unwrap();
+            assert_eq!(config.stp_mode, mode);
+            assert_eq!(config.post_only_stp_mode, BitgetStpMode::None);
+            let other = json!({"dms": "off", "set": false, "post_only_stp": stp});
+            let config = live("BITGET_RUNTIME_TEST", other).unwrap();
+            assert_eq!(config.stp_mode, BitgetStpMode::None);
+            assert_eq!(config.post_only_stp_mode, mode);
+        }
         let unset = live("BITGET_UNSET", json!({"dms": "off", "set": false}));
         assert!(unset.unwrap_err().to_string().contains("BITGET_UNSET"));
     }

@@ -48,6 +48,15 @@ pub struct BitgetVenueConfig {
     /// it at once, never sent. A cancel or an IOC waits either way. `fail_fast`
     /// needs `private_ws_mode` `single`.
     pub passive_pacer_policy: PassivePacerPolicy,
+    /// Bitget's self-trade prevention, the `stpMode` of every placement that
+    /// may take liquidity (an IOC, or a GTC that is not post-only): `none` (the
+    /// default) leaves the field out. It works among the orders of one main
+    /// account and its sub-accounts, and only where both orders state one; the
+    /// taking order's says which are cancelled. So this and
+    /// `post_only_stp_mode` are set together or not at all.
+    pub stp_mode: BitgetStpModeConfig,
+    /// The same of every post-only placement.
+    pub post_only_stp_mode: BitgetStpModeConfig,
     /// `single` (the default) trades over one private websocket;
     /// `split_three_lane` over three: one for the `order` and `fill` pushes,
     /// one for placements that are not reduce-only, and one for cancels and
@@ -127,6 +136,17 @@ pub enum PassivePacerPolicy {
     FailFast,
 }
 
+/// See [`BitgetVenueConfig::stp_mode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BitgetStpModeConfig {
+    #[default]
+    None,
+    CancelTaker,
+    CancelMaker,
+    CancelBoth,
+}
+
 impl BitgetVenueConfig {
     pub fn api_key_env(&self) -> &str {
         self.api_key_env.as_deref().unwrap_or("BITGET_API_KEY")
@@ -196,6 +216,12 @@ pub(crate) fn validate_bitget_venue(venue: &BitgetVenueConfig, errors: &mut Vec<
     {
         let message = "fail_fast needs venue.private_ws_mode single, not split_three_lane";
         refuse("venue.passive_pacer_policy", message);
+    }
+    let none = BitgetStpModeConfig::None;
+    if (venue.stp_mode == none) != (venue.post_only_stp_mode == none) {
+        let message = "stp_mode and post_only_stp_mode are both none or neither: Bitget prevents \
+                       no trade with an order that states none";
+        refuse("venue.post_only_stp_mode", message);
     }
     let http = (&venue.rest_url, "venue.rest_url", EndpointTransport::Http);
     let ws = EndpointTransport::WebSocket;
@@ -273,6 +299,8 @@ mod tests {
         assert!(!venue.set_leverage_at_startup && venue.orders_per_second.is_none());
         assert!(venue.class_reserve.is_none() && venue.open_max_wait_ms.is_none());
         assert_eq!(venue.passive_pacer_policy, PassivePacerPolicy::Queue);
+        assert_eq!(venue.stp_mode, BitgetStpModeConfig::None);
+        assert_eq!(venue.post_only_stp_mode, BitgetStpModeConfig::None);
         assert_eq!(venue.api_key_env(), "BITGET_API_KEY");
         let config = VenueConfig::Bitget(venue);
         assert_eq!(config.venue_type(), "Bitget");
@@ -292,8 +320,24 @@ mod tests {
         let split = BitgetPrivateWsModeConfig::SplitThreeLane;
         assert_eq!(venue.private_ws_mode, split);
         assert_eq!(venue.api_passphrase_env(), "BG_PASS");
+        for (spelled, mode) in [
+            ("none", BitgetStpModeConfig::None),
+            ("cancel_taker", BitgetStpModeConfig::CancelTaker),
+            ("cancel_maker", BitgetStpModeConfig::CancelMaker),
+            ("cancel_both", BitgetStpModeConfig::CancelBoth),
+        ] {
+            let (venue, errors) =
+                bitget(json!({"stp_mode": spelled, "post_only_stp_mode": spelled}));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!((venue.stp_mode, venue.post_only_stp_mode), (mode, mode));
+        }
+        for half in ["stp_mode", "post_only_stp_mode"] {
+            let (_, errors) = bitget(json!({half: "cancel_maker"}));
+            assert_eq!(errors, ["venue.post_only_stp_mode"]);
+        }
         for unknown in [
             r#"{"type": "Bitget", "colour": 1}"#,
+            r#"{"type": "Bitget", "stp_mode": "cancel_old"}"#,
             r#"{"type": "Bitget", "private_ws_mode": "split"}"#,
             r#"{"type": "Bitget", "passive_pacer_policy": "drop"}"#,
             r#"{"type": "Bitget", "class_reserve": {"cancel": 1, "hedge": 0}}"#,

@@ -62,6 +62,12 @@ A modify is one `modify-order` request by `clientOid`, with the new price and `q
 - A modify our own rate cap holds back for [`open_max_wait_ms`](#class-reserves), counted from when it was asked for, is dropped: the old order rests on at its price and size, and the new one is refused as `LocalPacerDropped`. One on the side that brings the position to zero is never dropped for waiting. [Failing fast](#failing-fast) drops either at once.
 - A cancel does not wait for the modify's outcome. The order's last price and `qty` tell whether the new order ever rested; a last row without them is read over REST.
 
+## Self-Trade Prevention
+
+`stp_mode` goes on every placement that may take liquidity (an IOC, or a GTC that is not post-only) as [`stpMode`](https://www.bitget.com/docs/uta/websocket/private/Place-Order-Channel), and `post_only_stp_mode` on every post-only one; with `"none"` the field is left out. Bitget applies it among the orders of one main account and its sub-accounts, and only where both orders state a mode, so the two are set together or not at all. The mode of the order that takes liquidity then says which of the two are cancelled: with `stp_mode: "cancel_maker"` an IOC goes on filling and our own resting order in its way is cancelled. A modify cannot change the mode, and the order keeps the one it was placed with.
+
+An order Bitget cancels for it (`cancelReason` `stp_cancel` or `self_trade_cancel`) ends as `Expired`, or answers a cancel already on its way; it is never `Rejected`.
+
 ## Fills and Fees
 
 - An order ends once Bitget reports it `filled` or `cancelled` on the `order` channel **and** the fills counted on the `fill` channel, in either order, add up to its `cumExecQty` exactly; more fills than that are fatal.
@@ -214,6 +220,7 @@ Example `runtime.json` for an ETH perpetual
 | `class_reserve` | *(none)* | `{"cancel": 18, "hedge": 0, "reduce": 10}`: orders a second kept for each [class](#class-reserves); needs `orders_per_second`, and sums to less |
 | `open_max_wait_ms` | *(none)* | At least `50`; needs `orders_per_second` and `class_reserve`. Unset, an opening waits as long as it takes |
 | `passive_pacer_policy` | `"queue"` | `"queue"`, or `"fail_fast"` to [refuse at once](#failing-fast) what the cap holds back; not with `split_three_lane` |
+| `stp_mode`, `post_only_stp_mode` | `"none"` | `"none"`, `"cancel_taker"`, `"cancel_maker"`, or `"cancel_both"`, of placements that may take liquidity and of post-only ones: [self-trade prevention](#self-trade-prevention); both `"none"` or neither |
 | `private_ws_mode` | `"single"` | `"single"`, or `"split_three_lane"` for [three connections](#three-connections) |
 | `rest_url`, `websocket_url` | mainnet | HTTPS and WSS (plain only to a loopback host), never with user info |
 | `api_key_env`, `api_secret_env`, `api_passphrase_env` | `BITGET_API_KEY`, `BITGET_API_SECRET`, `BITGET_API_PASSPHRASE` | Env vars in `--secrets-env`; the key needs trade permission |

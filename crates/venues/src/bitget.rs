@@ -41,8 +41,8 @@ pub use live::{
     fetch_bitget_account_uid,
 };
 pub use order_snapshot::{OrderSnapshot, OrderSnapshotHandle, TrackedOrder};
-pub use orders::is_order_not_found_code;
 pub(crate) use orders::scalar;
+pub use orders::{BitgetStpMode, is_order_not_found_code};
 pub use signing::{BitgetCredentials, api_key_fingerprint};
 
 use crate::market_rest::{

@@ -2,7 +2,9 @@
 //! `monte_execution::OrderManager`: every event must be a valid transition.
 
 use super::MarketDefinition;
-use super::orders::{BitgetOrders, MAX_IN_FLIGHT, NOT_FOUND_GRACE_MS, Now, OrderRead};
+use super::orders::{
+    BitgetOrders, BitgetStpMode, MAX_IN_FLIGHT, NOT_FOUND_GRACE_MS, Now, OrderRead, StpModes,
+};
 use super::units::OrderUnits;
 use crate::worker::VenueEvent;
 use monte_actors::OrderIntent;
@@ -134,9 +136,13 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::stating(StpModes::default())
+    }
+
+    fn stating(stp: StpModes) -> Self {
         let units = OrderUnits::from_definition(&definition()).unwrap();
         Self {
-            orders: BitgetOrders::new(InstrumentId::from(INSTRUMENT), units, 0xabc),
+            orders: BitgetOrders::new(InstrumentId::from(INSTRUMENT), units, 0xabc, stp),
             manager: OrderManager::new("Strategy:test"),
             mono_ms: 1_000,
             events: Vec::new(),
@@ -381,6 +387,26 @@ scenarios! {
         post_only; send
         order cancelled 0 0 {"cancelReason": "post_only_fill_cancel"} = rejected PostOnlyWouldCross
         ack; is Rejected; ended"#;
+
+    /// Self-trade prevention ends an order as an IOC's end does, whichever of
+    /// its two reasons Bitget gives: never as a refusal, nor as an unknown
+    /// state to recover from. A cancel on its way is answered by it.
+    a_self_trade_cancel_expires_the_order_or_answers_its_cancel: r#"
+        post_only; ack; order live 0 1 = accepted
+        order cancelled 0 2 {"cancelReason": "stp_cancel"} = expired; is Expired; ended
+        gtc; ack = accepted
+        order cancelled 0 2 {"cancelReason": "self_trade_cancel"} = expired; is Expired; ended
+        post_only; send
+        order cancelled 0 0 {"cancelReason": "stp_cancel"} = accepted, expired
+        ack; is Expired; ended
+        ioc; ack; order cancelled 0 0 {"cancelReason": "stp_cancel"} = accepted, expired
+        gtc; ack = accepted; fill e1 0.01 0.006 = Buy 0.01 at 1000 fee 0.006 Passive part
+        order cancelled 0.01 2 {"cancelReason": "stp_cancel"} = expired; is Expired; ended
+        gtc; ack = accepted; cancel; send
+        order cancelled 0 2 {"cancelReason": "stp_cancel"} = cancelled
+        refuse 25204; is Canceled; ended; idle
+        gtc; ack = accepted; cancel; refuse 25204 = uncancelled OrderAlreadyFilled
+        order cancelled 0 2 {"cancelReason": "stp_cancel"} = cancelled; is Canceled; ended; idle"#;
 
     an_ioc_expires_unfilled_or_once_its_fill_arrives: "
         ioc; ack; order cancelled 0 0 = accepted, expired
@@ -762,6 +788,60 @@ fn a_reduce_only_order_is_sent_as_one_and_ahead_of_openings() {
         sent,
         want.map(|(r, id, wire)| (r, id.to_owned(), json!(wire)))
     );
+}
+
+/// Every placement states the self-trade prevention mode of its kind, last and
+/// in Bitget's spelling: a post-only one its own, any other the taking one's.
+/// Without modes the frame is what it was before the option.
+#[test]
+fn a_placement_states_the_self_trade_prevention_mode_or_nothing() {
+    let none = (BitgetStpMode::None, "");
+    let taker = (BitgetStpMode::CancelTaker, r#","stpMode":"cancel_taker""#);
+    let maker = (BitgetStpMode::CancelMaker, r#","stpMode":"cancel_maker""#);
+    let both = (BitgetStpMode::CancelBoth, r#","stpMode":"cancel_both""#);
+    for (taking, post_only) in [(none, none), (maker, taker), (taker, maker), (both, both)] {
+        let mut h = Harness::stating(StpModes {
+            taking: taking.0,
+            post_only: post_only.0,
+        });
+        let now = h.now();
+        for (n, (tif, reduce_only)) in [
+            ("post_only", false),
+            ("post_only", true),
+            ("gtc", false),
+            ("ioc", false),
+            ("ioc", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = n + 1;
+            let placing = SubmitOrderRequest {
+                time_in_force: match tif {
+                    "ioc" => TimeInForce::Ioc,
+                    _ => TimeInForce::Gtc,
+                },
+                post_only: tif == "post_only",
+                reduce_only,
+                ..request(&format!("o{n}"))
+            };
+            h.orders.submit(placing, now);
+            let field = if tif == "post_only" {
+                post_only.1
+            } else {
+                taking.1
+            };
+            let reduces = if reduce_only { "yes" } else { "no" };
+            let want = format!(
+                "{{\"op\":\"trade\",\"id\":\"{n}\",\"topic\":\"place-order\",\
+                 \"category\":\"usdt-futures\",\"args\":[{{\"symbol\":\"ETHUSDT\",\"side\":\"buy\",\
+                 \"orderType\":\"limit\",\"qty\":\"0.02\",\"price\":\"1000\",\
+                 \"timeInForce\":\"{tif}\",\"reduceOnly\":\"{reduces}\",\
+                 \"clientOid\":\"bg_0000000000000abc_{n}\"{field}}}]}}"
+            );
+            assert_eq!(h.orders.build_submit(true, now).unwrap().text, want);
+        }
+    }
 }
 
 /// A request stored before the fields existed reads as an ordinary order.

@@ -43,7 +43,9 @@ use self::rest::{BitgetRest, CATEGORY, RestingBitgetOrders};
 use self::split::{LANE_TIMING, LaneTiming, SplitTransport};
 use super::dcp_lease::{ArmedTerm, DcpLease};
 use super::order_snapshot::OrderSnapshotHandle;
-use super::orders::{BitgetOrders, Frame, MAX_IN_FLIGHT, Now, OrderRead, scalar};
+use super::orders::{
+    BitgetOrders, BitgetStpMode, Frame, MAX_IN_FLIGHT, Now, OrderRead, StpModes, scalar,
+};
 use super::signing::BitgetCredentials;
 use super::units::OrderUnits;
 use super::{BitgetNetwork, MarketDefinition, MarketId, block_on, fetch_definitions};
@@ -146,6 +148,10 @@ pub struct BitgetLiveConfig {
     /// Refuse at once a resting placement or a modify the cap holds back.
     /// Only a [`BitgetPrivateWsMode::Single`] session does.
     pub fail_fast_passives: bool,
+    /// The self-trade prevention a placement that may take liquidity states,
+    /// and a post-only one.
+    pub stp_mode: BitgetStpMode,
+    pub post_only_stp_mode: BitgetStpMode,
     pub private_ws_mode: BitgetPrivateWsMode,
     /// The engine's lease on the dead-man switch. Without one the switch is
     /// refreshed as long as the worker runs, and disarmed once its closing
@@ -276,7 +282,11 @@ fn start<T: Transport>(
 
     let units = OrderUnits::from_definition(&definition)?;
     let instrument = config.instrument.clone();
-    let mut orders = BitgetOrders::new(instrument, units, now_timestamp_ns());
+    let stp = StpModes {
+        taking: config.stp_mode,
+        post_only: config.post_only_stp_mode,
+    };
+    let mut orders = BitgetOrders::new(instrument, units, now_timestamp_ns(), stp);
     let ((transport, backlog), term) = runtime.block_on(async {
         orders.position_steps = rest.position_steps(&orders.units).await?;
         let opened = T::open(&config, timing).await?;
