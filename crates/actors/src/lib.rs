@@ -429,6 +429,15 @@ pub trait Actor {
         false
     }
 
+    /// Whether every update of the Actor's valuations wakes it, even one that
+    /// leaves the values it last saw as they were. A strategy otherwise wakes
+    /// it only for a net change of one over a batch of events. An Actor that
+    /// acts on more than the values, such as one that keeps timers, asks for
+    /// it, so that a market that is quoted but does not move still calls it.
+    fn wakes_without_change(&self) -> bool {
+        false
+    }
+
     /// A conservative range around `fair` where valid valuations in Normal
     /// mode produce no intents for this position and these resting orders.
     /// Any bid value in its range must hold with any ask value in its own.

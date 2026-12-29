@@ -25,6 +25,9 @@ pub struct ValuationBatch {
 struct Valuation {
     index: usize,
     before: SignalSnapshot,
+    /// An Actor valued by it asks for updates that change nothing
+    /// ([`monte_actors::Actor::wakes_without_change`]).
+    wakes_without_change: bool,
 }
 
 impl ValuationBatch {
@@ -40,6 +43,7 @@ impl ValuationBatch {
                         .signal_snapshot_by_index(index)
                         .expect("valuation index")
                         .clone(),
+                    wakes_without_change: false,
                 });
             }
         }
@@ -61,6 +65,15 @@ impl ValuationBatch {
             actors.clone().filter_map(|actor| actor.edge_signal.as_ref()),
         )
         .values;
+        for id in actors
+            .clone()
+            .filter(|slot| slot.actor.wakes_without_change())
+            .flat_map(ActorSlot::valuations)
+        {
+            if let Some(index) = data.signal_index(id) {
+                batch.values[batch.slots[index]].wakes_without_change = true;
+            }
+        }
         for id in actors.filter_map(|actor| actor.order_reference_price.as_ref()) {
             if let Some(index) = data.signal_index(id) {
                 batch.order_references.push(batch.slots[index]);
@@ -128,6 +141,8 @@ impl ValuationBatch {
 
     /// Keep the original notifications for PnL marks and cycle reporting.
     /// Even a single impulse can be dirty without changing the valuation.
+    /// A valuation of an Actor that asks for every update keeps its own too,
+    /// also for the other Actors it values.
     pub fn actor_notifications<'a>(
         &self,
         data: &MarketDataEngine,
@@ -145,6 +160,9 @@ impl ValuationBatch {
             let Some(value) = self.values.get(self.slots[index]) else {
                 continue;
             };
+            if value.wakes_without_change {
+                continue;
+            }
             let after = data
                 .signal_snapshot_by_index(index)
                 .expect("valuation index");

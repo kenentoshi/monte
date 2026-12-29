@@ -1172,6 +1172,125 @@ fn previous_packet_reference_cancels_and_recovers_on_quiet_decisions() {
         matches!(request, OrderRequest::Submit(submit) if submit.reference_price == Some(101.0))));
 }
 
+/// Always worth 100 and dirty at the end of every packet.
+struct Nudge(SignalId);
+
+impl monte_signals::Signal for Nudge {
+    fn id(&self) -> &SignalId {
+        &self.0
+    }
+
+    fn dependencies(&self) -> &[SignalId] {
+        &[]
+    }
+
+    fn before_end_of_packet_subscribed(&self) -> bool {
+        true
+    }
+
+    fn on_before_end_of_packet(
+        &mut self,
+        _ctx: &monte_signals::SignalContext,
+    ) -> monte_signals::SignalUpdate {
+        monte_signals::SignalUpdate {
+            value_dirty: true,
+            validity_changed: false,
+        }
+    }
+
+    fn value(&self) -> monte_signals::SignalValue {
+        monte_signals::SignalValue::Number(100.0)
+    }
+
+    fn is_valid(&self) -> bool {
+        true
+    }
+}
+
+/// Counts its calls; `every_update` is what it asks to be woken for.
+struct WakeCounter {
+    id: ActorId,
+    calls: std::rc::Rc<std::cell::Cell<usize>>,
+    every_update: bool,
+}
+
+impl WakeCounter {
+    fn called(&self) -> Vec<OrderIntent> {
+        self.calls.set(self.calls.get() + 1);
+        Vec::new()
+    }
+}
+
+impl Actor for WakeCounter {
+    fn id(&self) -> &ActorId {
+        &self.id
+    }
+
+    fn wakes_without_change(&self) -> bool {
+        self.every_update
+    }
+
+    fn on_signal_update(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
+        self.called()
+    }
+
+    fn on_signal_valid_update(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+
+    fn on_end_of_packet_signal_changed(&self, _ctx: &ActorContext) -> Vec<OrderIntent> {
+        self.called()
+    }
+}
+
+#[test]
+fn only_an_actor_that_asks_for_it_wakes_without_a_change() {
+    let config = serde_json::from_str::<StrategyConfig>(
+        r#"{
+        "actors": [{"type":"Quoter","id":"Quoter:q","instrument":"KURU2.MONUSDC",
+            "valuation":"Midpoint:fair","bid_valuation":"Nudge:bid","quantity":10,
+            "baseline_edge_bps":100,"prop_skew_entry":0,"prop_skew_exit":0,"iterations_widen":1,
+            "iterations_max":2,"prop_maintain":0.5,"post_only":true}],
+        "signals": [
+            {"type":"Midpoint","id":"Midpoint:fair","instrument":"COINBASE.MONUSD"},
+            {"type":"Nudge","id":"Nudge:bid"}
+        ],
+        "feeds":[{"instrument":"KURU2.MONUSDC"},{"instrument":"COINBASE.MONUSD"}],
+        "pnl_monitor_params":{"drawdown_reduce":500,"drawdown_shutdown":1500,"pnl_mark_resume_delay_seconds":0}
+    }"#,
+    )
+    .unwrap();
+    let mut registry = SignalRegistry::with_builtins();
+    registry.register("Nudge", |config| {
+        Ok(Box::new(Nudge(monte_signals::required_id(config)?)))
+    });
+    for every_update in [false, true] {
+        let mut engine =
+            StrategyEngine::from_config(&config, &RuntimeBuildOptions::new(0.01), &registry)
+                .unwrap();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        engine.strategy.actors_mut()[0].actor = Box::new(WakeCounter {
+            id: "Quoter:q".into(),
+            calls: calls.clone(),
+            every_update,
+        });
+        let mut quote = |ts, instrument: &str| {
+            let level = |price| vec![FeedBookLevel::aggregate(price, 10.0)];
+            let book = BookSnapshot::new(ts, instrument, level(99.0), level(101.0));
+            engine
+                .on_market_data_packet(MarketDataPacket::book_snapshot(book))
+                .unwrap();
+        };
+        quote(1, "KURU2.MONUSDC");
+        quote(2, "COINBASE.MONUSD");
+        calls.set(0);
+        for ts in 3..6 {
+            quote(ts, "COINBASE.MONUSD");
+        }
+        assert_eq!(calls.get(), if every_update { 3 } else { 0 });
+    }
+}
+
 #[test]
 fn shared_cleanup_checks_each_reference_once_and_only_wakes_its_users() {
     let mut engine = order_reference_engine(Some(serde_json::json!({
