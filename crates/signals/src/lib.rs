@@ -217,6 +217,18 @@ pub trait Signal {
         MarketDataUpdateFilter::ALL
     }
 
+    /// Instruments whose lost continuity this signal hears of, through
+    /// [`Self::on_feed_gap`]. For a signal that keeps state across updates which
+    /// is wrong once some are missing. A live strategy also holds these
+    /// instruments' feeds, with every order canceled, until a whole book
+    /// replaces the one from before the gap.
+    ///
+    /// This asks for no market data: a signal lists its instruments in its
+    /// other subscriptions too.
+    fn feed_gap_subscriptions(&self) -> &[InstrumentId] {
+        &[]
+    }
+
     fn after_packet_subscribed(&self) -> bool {
         false
     }
@@ -406,6 +418,15 @@ pub trait Signal {
         self.on_own_resting_orders_update(ctx, instrument)
     }
 
+    /// Updates of `instrument` were lost, or its publisher restarted, so what
+    /// follows does not continue what came before. The graph calls this only
+    /// for an instrument in [`Self::feed_gap_subscriptions`], before any update
+    /// from after the gap, and passes a change on to dependents at once. It may
+    /// call it more than once for one gap.
+    fn on_feed_gap(&mut self, _ctx: &SignalContext, _instrument: &InstrumentId) -> SignalUpdate {
+        SignalUpdate::none()
+    }
+
     fn value(&self) -> SignalValue;
     fn is_valid(&self) -> bool;
 }
@@ -586,6 +607,8 @@ pub struct SignalGraph {
     event_scopes: Option<event_scope::EventScopes>,
     candle_subscribers: Vec<usize>,
     own_resting_order_subscribers: Vec<usize>,
+    /// Signals with any `feed_gap_subscriptions`, in topological order.
+    feed_gap_subscribers: Vec<usize>,
     feed_subscriptions: BTreeMap<InstrumentId, FeedSubscriptions>,
     /// Union of [`MarketDataUpdateFilter`] bits across all subscribers in the
     /// graph, enabling an O(1) bitmask skip before any map lookup.
@@ -690,6 +713,12 @@ impl SignalGraph {
             .enumerate()
             .filter_map(|(index, signal)| signal.candle_instrument().map(|_| index))
             .collect();
+        let feed_gap_subscribers = signals
+            .iter()
+            .enumerate()
+            .filter(|(_, signal)| !signal.feed_gap_subscriptions().is_empty())
+            .map(|(index, _)| index)
+            .collect();
         let mut runtime = Self {
             packet_plan: None,
             batching: false,
@@ -709,6 +738,7 @@ impl SignalGraph {
             event_scopes: None,
             candle_subscribers,
             own_resting_order_subscribers,
+            feed_gap_subscribers,
             feed_subscriptions,
             market_data_update_mask,
             market_data_update_subscribers,
@@ -1363,6 +1393,35 @@ impl SignalGraph {
                     .contains(instrument)
                 {
                     signal.on_own_resting_orders_update_with_feed(ctx, instrument, feed)
+                } else {
+                    SignalUpdate::none()
+                }
+            },
+        )
+    }
+
+    /// Whether any signal lists `instrument` in its
+    /// [`Signal::feed_gap_subscriptions`].
+    pub fn has_feed_gap_subscriber(&self, instrument: &InstrumentId) -> bool {
+        self.feed_gap_subscribers.iter().any(|index| {
+            self.signals[*index]
+                .feed_gap_subscriptions()
+                .contains(instrument)
+        })
+    }
+
+    /// Tells the signals that listen for it that `instrument`'s updates lost
+    /// their continuity, and brings everything that depends on them up to date
+    /// before returning. Does nothing when no signal listens.
+    pub fn on_feed_gap(&mut self, instrument: &InstrumentId) -> Vec<SignalNotification> {
+        if !self.has_feed_gap_subscriber(instrument) {
+            return Vec::new();
+        }
+        self.process_subscriber_callbacks(
+            |graph| &graph.feed_gap_subscribers,
+            |signal, ctx| {
+                if signal.feed_gap_subscriptions().contains(instrument) {
+                    signal.on_feed_gap(ctx, instrument)
                 } else {
                     SignalUpdate::none()
                 }

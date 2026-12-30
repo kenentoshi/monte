@@ -7792,6 +7792,86 @@ fn book_rows_bound_the_queue_ahead_of_resting_orders() {
     assert_eq!(queues(&engine), [None, None]);
     engine.on_market_data_packet(row(5, &bids, &asks)).unwrap();
     assert_eq!(queues(&engine), [Some(500.0), Some(500.0)]);
+
+    engine.on_feed_gap(&InstrumentId::from("REF.MONUSDC"));
+    assert_eq!(queues(&engine), [Some(500.0), Some(500.0)]);
+    engine.on_feed_gap(&instrument);
+    assert_eq!(queues(&engine), [None, None]);
+}
+
+/// A lost stretch of any feed, even one nothing trades, reaches the signals
+/// that listen for it and what depends on them. A book the queue trackers
+/// alone lost is no such stretch.
+#[test]
+fn a_feed_gap_reaches_signals_on_a_feed_nothing_trades() {
+    struct GapCounter {
+        id: monte_core::SignalId,
+        gaps: [InstrumentId; 2],
+        count: f64,
+    }
+    impl monte_signals::Signal for GapCounter {
+        fn id(&self) -> &monte_core::SignalId {
+            &self.id
+        }
+        fn dependencies(&self) -> &[monte_core::SignalId] {
+            &[]
+        }
+        fn feed_gap_subscriptions(&self) -> &[InstrumentId] {
+            &self.gaps
+        }
+        fn on_feed_gap(
+            &mut self,
+            _: &monte_signals::SignalContext,
+            _: &InstrumentId,
+        ) -> SignalUpdate {
+            self.count += 1.0;
+            SignalUpdate {
+                value_dirty: true,
+                validity_changed: false,
+            }
+        }
+        fn value(&self) -> SignalValue {
+            SignalValue::Number(self.count)
+        }
+        fn is_valid(&self) -> bool {
+            true
+        }
+    }
+
+    let mut config = quoter_with_reference_feed_config("");
+    let signals = serde_json::json!([
+        {"id": "GapCounter:gaps", "type": "GapCounter"},
+        {"id": "LinearCombination:tenfold", "type": "LinearCombination",
+         "signals": ["GapCounter:gaps"], "weights": [10.0]}
+    ]);
+    let signals: Vec<SignalConfig> = serde_json::from_value(signals).unwrap();
+    config.signals.extend(signals);
+    let mut registry = SignalRegistry::with_builtins();
+    registry.register("GapCounter", |config| {
+        Ok(Box::new(GapCounter {
+            id: monte_signals::required_id(config)?,
+            gaps: ["KURU1.MONUSDC", "REF.MONUSDC"].map(InstrumentId::from),
+            count: 0.0,
+        }))
+    });
+    let options = RuntimeBuildOptions::new(0.01).with_strategy_id("Strategy:gap");
+    let mut engine = StrategyEngine::from_config(&config, &options, &registry).unwrap();
+    let tenfold = |engine: &StrategyEngine| {
+        let id = monte_core::SignalId::from("LinearCombination:tenfold");
+        engine.market_data.signal_snapshot(&id).unwrap().value
+    };
+    let [traded, reference] = ["KURU1.MONUSDC", "REF.MONUSDC"].map(InstrumentId::from);
+
+    assert_eq!(tenfold(&engine), SignalValue::Number(0.0));
+    engine.on_feed_gap(&reference);
+    assert_eq!(tenfold(&engine), SignalValue::Number(10.0));
+    engine.on_feed_gap(&traded);
+    assert_eq!(tenfold(&engine), SignalValue::Number(20.0));
+    engine.on_book_gap(&reference);
+    engine.on_book_gap(&traded);
+    assert_eq!(tenfold(&engine), SignalValue::Number(20.0));
+    engine.on_feed_gap(&InstrumentId::from("OTHER.MONUSDC"));
+    assert_eq!(tenfold(&engine), SignalValue::Number(20.0));
 }
 
 /// A runner whose Quoter is on a traded feed whose book the strategy needs

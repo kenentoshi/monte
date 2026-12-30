@@ -174,6 +174,15 @@ impl FeedSilence {
     }
 }
 
+/// How messages were lost outside a feed's sequence numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FeedLoss {
+    /// This process fell behind its ring.
+    Overrun,
+    /// A message on the feed's own subject could not be decoded.
+    Undecodable,
+}
+
 /// Thin bot adapter over [`live_feed_health::FeedSequences`].
 #[derive(Debug, Default)]
 pub(super) struct FeedSequences {
@@ -189,6 +198,9 @@ pub(super) struct FeedSequences {
 }
 
 impl FeedSequences {
+    /// Account for `envelope` on its own feed. Where a signal asked to hear of
+    /// the feed's gaps, a skipped sequence or a new publisher session holds the
+    /// feed until a whole book arrives, which this envelope may carry.
     pub(super) fn observe(
         &mut self,
         market_data: &mut MarketDataEngine,
@@ -201,7 +213,33 @@ impl FeedSequences {
             now_ns,
             FEED_GAP_HOLD_NS,
         )?;
+        let requires_reseed_hold = market_data.has_feed_gap_subscriber(&envelope.instrument);
+        if requires_reseed_hold {
+            self.inner.mark_reseed_hold(
+                market_data,
+                &envelope.instrument,
+                now_ns,
+                FEED_GAP_HOLD_NS,
+                true,
+            );
+        }
         Some(match event {
+            SequenceEvent::SessionChanged {
+                instrument,
+                previous_session,
+                session,
+            } if requires_reseed_hold => FeedHold {
+                message: format!(
+                    "feed {instrument} publisher session changed from {} to {} (a \
+                     recorder restart or resync); cancelling open orders and holding for at \
+                     least {}s, until a whole book arrives",
+                    previous_session.as_deref().unwrap_or("none"),
+                    session.as_deref().unwrap_or("none"),
+                    FEED_GAP_HOLD_NS / 1_000_000_000
+                ),
+                holds: true,
+                trigger: ActionTriggerType::FeedGap,
+            },
             SequenceEvent::SessionChanged {
                 instrument,
                 previous_session,
@@ -227,14 +265,24 @@ impl FeedSequences {
             } => FeedHold {
                 message: format!(
                     "feed {instrument} lost {missing} message{}: publisher_sequence {} \
-                     {sequence}{}; cancelling open orders and holding for {}s",
+                     {sequence}{}; cancelling open orders and holding for {}{}s{}",
                     if missing == 1 { "" } else { "s" },
                     match from_sequence {
                         Some(last) => format!("went from {last} to"),
                         None => "began a new session at".to_owned(),
                     },
                     session_clause(session.as_deref()),
-                    hold_ns / 1_000_000_000
+                    if requires_reseed_hold {
+                        "at least "
+                    } else {
+                        ""
+                    },
+                    hold_ns / 1_000_000_000,
+                    if requires_reseed_hold {
+                        ", until a whole book arrives"
+                    } else {
+                        ""
+                    },
                 ),
                 holds: true,
                 trigger: ActionTriggerType::FeedGap,
@@ -242,19 +290,25 @@ impl FeedSequences {
         })
     }
 
-    /// Hold `instrument` because this process fell behind its ring.
-    pub(super) fn mark_overrun(
+    /// Hold `instrument` because messages for it were lost or could not be
+    /// read, as `loss` says.
+    pub(super) fn mark_lost_messages(
         &mut self,
         market_data: &mut MarketDataEngine,
         instrument: &InstrumentId,
         now_ns: u64,
+        loss: FeedLoss,
     ) -> FeedHold {
         self.inner
-            .mark_overrun(market_data, instrument, now_ns, FEED_GAP_HOLD_NS);
+            .mark_reseed_hold(market_data, instrument, now_ns, FEED_GAP_HOLD_NS, false);
         FeedHold {
             message: format!(
-                "feed {instrument} fell behind its ring and lost messages; cancelling open \
+                "feed {instrument} {}; cancelling open \
                  orders and holding for at least {}s, until a whole book arrives",
+                match loss {
+                    FeedLoss::Overrun => "fell behind its ring and lost messages",
+                    FeedLoss::Undecodable => "sent a message that could not be decoded",
+                },
                 FEED_GAP_HOLD_NS / 1_000_000_000
             ),
             holds: true,

@@ -17,6 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 mod prepare;
 pub use prepare::*;
 
+#[cfg(test)]
+mod gap_hold_tests;
+
 /// Standard age threshold after which arriving data marks a feed stale (30 s).
 pub const DEFAULT_STALE_FEED_AGE_NS: u64 =
     (DEFAULT_STALE_FEED_AGE_SECONDS as u64) * 1_000_000_000;
@@ -399,6 +402,23 @@ impl FeedSequences {
         now_ns: u64,
         gap_hold_ns: u64,
     ) -> bool {
+        self.mark_reseed_hold(market_data, instrument, now_ns, gap_hold_ns, false)
+    }
+
+    /// Hold `instrument` invalid for at least `gap_hold_ns`, and a feed that
+    /// needs a book until a whole one arrives, however long that takes.
+    /// `current_envelope_eligible` says whether the envelope being handled may
+    /// carry that book: it may when it is what revealed the gap, after
+    /// [`Self::observe`], and there is none when messages were lost or could
+    /// not be read. Returns whether the feed's validity changed.
+    pub fn mark_reseed_hold(
+        &mut self,
+        market_data: &mut MarketDataEngine,
+        instrument: &InstrumentId,
+        now_ns: u64,
+        gap_hold_ns: u64,
+        current_envelope_eligible: bool,
+    ) -> bool {
         let needs_book = !market_data
             .feeds
             .get(instrument)
@@ -417,7 +437,11 @@ impl FeedSequences {
         tracked.hold_until_ns = Some(now_ns.saturating_add(gap_hold_ns));
         tracked.awaiting_book = needs_book;
         tracked.requires_full_snapshot = needs_book;
-        tracked.recovery = BookRecovery::Ineligible;
+        tracked.recovery = if current_envelope_eligible {
+            BookRecovery::SnapshotOnly
+        } else {
+            BookRecovery::Ineligible
+        };
         self.reseeding.insert(instrument.clone());
         market_data.set_feed_gapped(instrument, true)
     }
@@ -480,14 +504,20 @@ impl FeedSequences {
         }
         let qualifies = match tracked.recovery {
             BookRecovery::Ineligible => false,
-            BookRecovery::SnapshotOnly => packet.updates().iter().any(|update| {
-                update.instrument() == instrument
-                    && update
-                        .as_book_snapshot()
-                        .is_some_and(|s| !s.bids.is_empty() || !s.asks.is_empty())
-                    && (!tracked.requires_full_snapshot || is_whole_book(update))
-            }),
-            BookRecovery::AnyBookUpdate => packet.updates_book_for(instrument),
+            BookRecovery::AnyBookUpdate if !tracked.requires_full_snapshot => {
+                packet.updates_book_for(instrument)
+            }
+            // A feed that needs a whole book takes nothing less, whatever its
+            // sequence allows.
+            BookRecovery::SnapshotOnly | BookRecovery::AnyBookUpdate => {
+                packet.updates().iter().any(|update| {
+                    update.instrument() == instrument
+                        && update
+                            .as_book_snapshot()
+                            .is_some_and(|s| !s.bids.is_empty() || !s.asks.is_empty())
+                        && (!tracked.requires_full_snapshot || is_whole_book(update))
+                })
+            }
         };
         if qualifies {
             tracked.awaiting_book = false;
@@ -566,7 +596,7 @@ impl FeedSequences {
 /// Whether a book snapshot is all of its recorder's book. A row says so in its
 /// `BookContent`; without one the snapshot is whole. A recorder still syncing
 /// its depths sends snapshots of what it has so far, with no flag set.
-fn is_whole_book(update: &MarketDataUpdate) -> bool {
+pub fn is_whole_book(update: &MarketDataUpdate) -> bool {
     update.header.book_content.as_ref().is_none_or(|content| {
         (content.is_full_snapshot || content.is_synthetic_image) && !content.is_depth_invalidation
     })

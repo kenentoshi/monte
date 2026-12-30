@@ -58,6 +58,21 @@ fn delivery_is_stale(published_ns: u64, received_ns: u64, max_age_seconds: f64) 
 }
 
 impl<V: LiveVenue> LiveRuntime<V> {
+    /// Where a signal asked to hear of `instrument`'s gaps and an episode holds
+    /// the feed, drop the timed hold just taken on it: the episode alone
+    /// decides when the feed is valid again.
+    pub(in crate::bot) fn leave_hold_to_backlog_recovery(&mut self, instrument: &InstrumentId) {
+        if self.backlog_recovery.gapped.contains(instrument)
+            && self
+                .runner
+                .engine
+                .market_data
+                .has_feed_gap_subscriber(instrument)
+        {
+            self.feed_sequences.clear_hold(instrument);
+        }
+    }
+
     /// Gate an incoming envelope when backlog recovery is enabled for the venue.
     ///
     /// Returns `Ok(Some(cycles))` when the envelope was discarded (carrying any
@@ -104,10 +119,15 @@ impl<V: LiveVenue> LiveRuntime<V> {
                     .gapped
                     .iter()
                     .filter(|instrument| {
-                        self.runner
-                            .engine
-                            .market_data
-                            .feed_waits_for_snapshot(instrument)
+                        let market_data = &self.runner.engine.market_data;
+                        // A signal that hears of the feed's gaps starts over
+                        // from a whole book, whatever the venue seeds from.
+                        market_data.feed_waits_for_snapshot(instrument)
+                            || (market_data.has_feed_gap_subscriber(instrument)
+                                && !market_data
+                                    .feeds
+                                    .get(instrument)
+                                    .is_some_and(monte_feed::Feed::seed_on_scalar))
                     })
                     .cloned()
                     .collect();
@@ -117,6 +137,14 @@ impl<V: LiveVenue> LiveRuntime<V> {
                         .market_data
                         .set_feed_gapped(instrument, true);
                     self.feed_sequences.clear_hold(instrument);
+                    if self
+                        .runner
+                        .engine
+                        .market_data
+                        .has_feed_gap_subscriber(instrument)
+                    {
+                        self.runner.engine.on_feed_gap(instrument);
+                    }
                 }
                 let message = format!(
                     "live-sim delivery backlog exceeds {max_age}s; source={} sequence={:?} \
@@ -182,7 +210,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             .cloned()
             .collect();
         for instrument in incremental_ready {
-            self.runner.engine.on_book_gap(&instrument);
+            self.runner.engine.on_feed_gap(&instrument);
             self.feed_sequences.reset_instrument(&instrument);
             self.feed_silence.reset_packet_ts(&instrument);
             self.runner
@@ -215,8 +243,15 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 // Reject empty BookSnapshot unseed markers emitted when a
                 // recorder loses its book.
                 let non_empty = !snapshot.bids.is_empty() || !snapshot.asks.is_empty();
+                let whole_enough = !self
+                    .runner
+                    .engine
+                    .market_data
+                    .has_feed_gap_subscriber(instrument)
+                    || crate::live_feed_health::is_whole_book(update);
                 (age_ok
                     && non_empty
+                    && whole_enough
                     && !is_unexpected_snapshot(packet, &self.runner.engine.market_data))
                 .then_some(update)
             });
@@ -229,7 +264,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             // Deliberate, validated full-book replacement after discarded
             // deltas. Restart sequence tracking and packet-timestamp watermark
             // here rather than releasing on a timer.
-            self.runner.engine.on_book_gap(instrument);
+            self.runner.engine.on_feed_gap(instrument);
             self.feed_sequences.reset_instrument(instrument);
             self.feed_silence.reset_packet_ts(instrument);
             if update.is_recorder_book_snapshot() {

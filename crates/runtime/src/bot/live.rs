@@ -118,8 +118,12 @@ pub(super) fn run_live<V: LiveVenue>(
 ) -> Result<String, CliError> {
     install_shutdown_signal_handlers();
     let sink = open_post_trade_sink(config, &output)?;
-    let subjects = shadow_subjects(config, &settings.subjects)?;
+    let ResolvedSubjects {
+        subscribe: subjects,
+        expected_by_instrument,
+    } = feed_subjects(config, &settings.subjects)?;
     let mut runtime = build(sink)?;
+    runtime.feed_subjects = expected_by_instrument;
     runtime.apply_initial_mode(settings.initial_strategy_mode);
 
     // Only a check that everything assembles: nothing was traded, so there is
@@ -448,6 +452,19 @@ fn live_loop<V: LiveVenue>(
                             message.subject()
                         ),
                     ));
+                }
+                let cycles = match runtime
+                    .on_undecodable_message(message.subject(), packet_receive_ts)
+                {
+                    Ok(cycles) => cycles,
+                    Err(error) => {
+                        return Err(stop_after_fault(runtime, stats, "market_data_error", error));
+                    }
+                };
+                if !cycles.is_empty()
+                    && let Some(summary) = after_strategy_cycles(runtime, comms, stats, &cycles)?
+                {
+                    return Ok(summary);
                 }
             }
         }
@@ -1064,6 +1081,9 @@ pub(super) struct LiveRuntime<V: LiveVenue> {
     pub(super) strategy_log: strategy_control::StrategyLog,
     feed_sequences: FeedSequences,
     feed_silence: FeedSilence,
+    /// The subject each feed's messages arrive on, to tell whose message could
+    /// not be decoded.
+    pub(super) feed_subjects: BTreeMap<InstrumentId, String>,
     packet_order_event_cycles: Vec<StrategyEngineOrderEventCycle>,
     pub(super) backlog_recovery: BacklogRecovery,
     /// An application's hooks, which then also decide how the run ends.
@@ -1121,6 +1141,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             strategy_log: strategy_control::StrategyLog::disabled(),
             feed_sequences: FeedSequences::default(),
             feed_silence: FeedSilence::from_config(config),
+            feed_subjects: BTreeMap::new(),
             packet_order_event_cycles: Vec::new(),
             backlog_recovery: BacklogRecovery::default(),
             extension: None,
@@ -1462,11 +1483,53 @@ impl<V: LiveVenue> LiveRuntime<V> {
         instrument: &InstrumentId,
         now: u64,
     ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        self.on_lost_messages(instrument, now, FeedLoss::Overrun)
+    }
+
+    /// Take the news that a message on `subject` could not be decoded. Where a
+    /// signal asked to hear of that feed's gaps, this holds the feed as an
+    /// overrun does; every other feed waits for its next sequence number to
+    /// show the loss.
+    pub(super) fn on_undecodable_message(
+        &mut self,
+        subject: &str,
+        now: u64,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        let instruments: Vec<InstrumentId> = self
+            .feed_subjects
+            .iter()
+            .filter(|(_, expected)| expected.as_str() == subject)
+            .map(|(instrument, _)| instrument)
+            .filter(|instrument| {
+                self.runner
+                    .engine
+                    .market_data
+                    .has_feed_gap_subscriber(instrument)
+            })
+            .cloned()
+            .collect();
+        let mut cycles = Vec::new();
+        for instrument in &instruments {
+            cycles.extend(self.on_lost_messages(instrument, now, FeedLoss::Undecodable)?);
+        }
+        Ok(cycles)
+    }
+
+    fn on_lost_messages(
+        &mut self,
+        instrument: &InstrumentId,
+        now: u64,
+        loss: FeedLoss,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
         let now = self.runner.engine.market_data.set_live_now_ns(now);
-        self.runner.engine.on_book_gap(instrument);
-        let hold =
-            self.feed_sequences
-                .mark_overrun(&mut self.runner.engine.market_data, instrument, now);
+        let hold = self.feed_sequences.mark_lost_messages(
+            &mut self.runner.engine.market_data,
+            instrument,
+            now,
+            loss,
+        );
+        self.leave_hold_to_backlog_recovery(instrument);
+        self.runner.engine.on_feed_gap(instrument);
         let Some(trigger) = report_feed_hold(
             &hold,
             "live",
@@ -1518,8 +1581,8 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 .observe(&mut self.runner.engine.market_data, &envelope.meta, now);
         if sequence_change.is_some() {
             // Before this envelope's packet is applied, and also for a new
-            // session, which holds no feed.
-            self.runner.engine.on_book_gap(&envelope.meta.instrument);
+            // session, even one that holds no feed.
+            self.runner.engine.on_feed_gap(&envelope.meta.instrument);
         }
         if let Some(hold) = sequence_change
             && let Some(trigger) = report_feed_hold(

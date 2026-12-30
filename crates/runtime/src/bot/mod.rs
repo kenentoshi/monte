@@ -36,6 +36,7 @@ use crate::{
     open_post_trade_sink,
     process_kuru_market_data_order_fills,
 };
+use crate::live_feed_health::ResolvedSubjects;
 use monte_config::ValidationRegistry;
 use monte_signals::SignalRegistry;
 use monte_strategy::{
@@ -82,8 +83,8 @@ use feed_silence::{
     without_seeded_recorder_snapshots,
 };
 use feed_silence::{
-    FeedSequences, FeedSilence, STALE_FEED_AGE_NS, feed_age_change_to_hold, is_unexpected_snapshot,
-    out_of_order_drop_message, unexpected_snapshot_message,
+    FeedLoss, FeedSequences, FeedSilence, STALE_FEED_AGE_NS, feed_age_change_to_hold,
+    is_unexpected_snapshot, out_of_order_drop_message, unexpected_snapshot_message,
 };
 #[cfg(test)]
 use crate::build_strategy_engine_with_prod_strategy_id;
@@ -137,7 +138,7 @@ pub fn shutdown_requested() -> bool {
 /// `registry.validation_registry()`, so any custom signal types registered on
 /// `registry` are accepted alongside the built-in signals.
 pub fn run_cli(args: impl IntoIterator<Item = String>, registry: &SignalRegistry) -> ExitCode {
-    print_cli_result(run_with_registry(args, registry, None, None))
+    print_cli_result(run_with_registry(args, registry, None, None, None))
 }
 
 /// Run the `monte_bot` CLI with downstream extension build metadata, included
@@ -147,7 +148,13 @@ pub fn run_cli_with_extension(
     registry: &SignalRegistry,
     extension: ExtensionBuildInfo<'_>,
 ) -> ExitCode {
-    print_cli_result(run_with_registry(args, registry, Some(extension), None))
+    print_cli_result(run_with_registry(
+        args,
+        registry,
+        Some(extension),
+        None,
+        None,
+    ))
 }
 
 /// Run the `monte_bot` CLI with an application's [`LiveExtensionHooks`]. They
@@ -160,8 +167,51 @@ pub fn run_cli_with_hooks(
     extension: Option<ExtensionBuildInfo<'_>>,
     hooks: Box<dyn LiveExtensionHooks>,
 ) -> ExitCode {
+    run_hosted(args, registry, extension, hooks, None)
+}
+
+/// [`run_cli_with_hooks`] on a config the application has already loaded, so
+/// that what it checked is what runs even if the files change meanwhile. The
+/// arguments still name `--config` and `--strategy`, but only as labels:
+/// neither file is read. The config is validated against `registry` as a
+/// loaded one is.
+pub fn run_cli_with_hooks_and_config(
+    args: Vec<String>,
+    registry: &SignalRegistry,
+    extension: Option<ExtensionBuildInfo<'_>>,
+    hooks: Box<dyn LiveExtensionHooks>,
+    preloaded_config: RuntimeConfig,
+) -> ExitCode {
+    run_hosted(args, registry, extension, hooks, Some(preloaded_config))
+}
+
+/// The strategy engine a run on `config` with `hooks` would start from, for an
+/// application to inspect before it starts one. It starts flat and with no
+/// venue's order rules, and building it connects to nothing and reads no
+/// credentials, unless the hooks do.
+pub fn build_engine_from_preloaded(
+    config: &RuntimeConfig,
+    registry: &SignalRegistry,
+    prod_strategy_id: u64,
+    hooks: Option<Box<dyn LiveExtensionHooks>>,
+) -> Result<StrategyEngine, String> {
+    config
+        .validate_with_registry(&registry.validation_registry())
+        .map_err(|error| error.to_string())?;
+    let host = hooks.map(HookHost::new);
+    build_engine(config, registry, prod_strategy_id, host.as_ref())
+        .map_err(|error| error.to_string())
+}
+
+fn run_hosted(
+    args: impl IntoIterator<Item = String>,
+    registry: &SignalRegistry,
+    extension: Option<ExtensionBuildInfo<'_>>,
+    hooks: Box<dyn LiveExtensionHooks>,
+    preloaded_config: Option<RuntimeConfig>,
+) -> ExitCode {
     let host = HookHost::new(hooks);
-    let result = run_with_registry(args, registry, extension, Some(&host));
+    let result = run_with_registry(args, registry, extension, Some(&host), preloaded_config);
     let ended = result.as_ref().map(|_| ()).map_err(ToString::to_string);
     let printed = print_cli_result(result);
     host.exit_code(&ended).unwrap_or(printed)
@@ -182,7 +232,7 @@ fn print_cli_result(result: Result<String, CliError>) -> ExitCode {
 
 #[cfg(test)]
 fn run(args: impl IntoIterator<Item = String>) -> Result<String, CliError> {
-    run_with_registry(args, &SignalRegistry::with_builtins(), None, None)
+    run_with_registry(args, &SignalRegistry::with_builtins(), None, None, None)
 }
 
 fn run_with_registry(
@@ -190,13 +240,20 @@ fn run_with_registry(
     registry: &SignalRegistry,
     extension: Option<ExtensionBuildInfo<'_>>,
     hooks: Option<&SharedHooks>,
+    preloaded_config: Option<RuntimeConfig>,
 ) -> Result<String, CliError> {
     let args = CliArgs::parse(args)?;
     if let Some(path) = &args.secrets_env_path {
         load_secrets_env(path)?;
     }
     let validation = registry.validation_registry();
-    let config = read_config(&args.config_path, &args.strategy_path, &validation)?;
+    let config = match preloaded_config {
+        Some(config) => {
+            config.validate_with_registry(&validation)?;
+            config
+        }
+        None => read_config(&args.config_path, &args.strategy_path, &validation)?,
+    };
     if config.strategy.names_removed_starting_position() {
         eprintln!(
             "warning: the strategy config still names starting_position or starting_positions; \
@@ -414,9 +471,13 @@ fn run_shadow_live(
     hooks: Option<&SharedHooks>,
 ) -> Result<String, CliError> {
     let sink = open_post_trade_sink(config, &output)?;
-    let subjects = shadow_subjects(config, &settings.subjects)?;
+    let ResolvedSubjects {
+        subscribe: subjects,
+        expected_by_instrument,
+    } = feed_subjects(config, &settings.subjects)?;
     let mut runtime =
         ShadowRuntime::from_config_with_registry(config, sink, prod_strategy_id, registry, hooks)?;
+    runtime.feed_subjects = expected_by_instrument;
     runtime.apply_initial_mode(settings.initial_strategy_mode);
 
     if settings.max_messages == Some(0) {
@@ -557,6 +618,13 @@ fn run_shadow_live_loop(
                     "failed to parse market data envelope on {}: {error:#}",
                     message.subject()
                 );
+                let cycles =
+                    runtime.on_undecodable_message(message.subject(), packet_receive_ts)?;
+                if !cycles.is_empty() {
+                    stats.record_market_cycles(&cycles);
+                    drain_shadow_venue(runtime, stats)?;
+                    runtime.publish_status_if_due(comms, now_timestamp_ns());
+                }
             }
         }
 
@@ -1128,6 +1196,9 @@ struct ShadowRuntime {
     strategy_log: strategy_control::StrategyLog,
     feed_sequences: FeedSequences,
     feed_silence: FeedSilence,
+    /// The subject each feed's messages arrive on, to tell whose message could
+    /// not be decoded.
+    feed_subjects: BTreeMap<InstrumentId, String>,
 }
 
 impl ShadowRuntime {
@@ -1177,6 +1248,7 @@ impl ShadowRuntime {
             strategy_log: strategy_control::StrategyLog::disabled(),
             feed_sequences: FeedSequences::default(),
             feed_silence: FeedSilence::from_config(config),
+            feed_subjects: BTreeMap::new(),
         })
     }
 
@@ -1242,11 +1314,52 @@ impl ShadowRuntime {
         instrument: &InstrumentId,
         now: u64,
     ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        self.on_lost_messages(instrument, now, FeedLoss::Overrun)
+    }
+
+    /// Take the news that a message on `subject` could not be decoded. Where a
+    /// signal asked to hear of that feed's gaps, this holds the feed as an
+    /// overrun does; every other feed waits for its next sequence number to
+    /// show the loss.
+    fn on_undecodable_message(
+        &mut self,
+        subject: &str,
+        now: u64,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
+        let instruments: Vec<InstrumentId> = self
+            .feed_subjects
+            .iter()
+            .filter(|(_, expected)| expected.as_str() == subject)
+            .map(|(instrument, _)| instrument)
+            .filter(|instrument| {
+                self.runner
+                    .engine
+                    .market_data
+                    .has_feed_gap_subscriber(instrument)
+            })
+            .cloned()
+            .collect();
+        let mut cycles = Vec::new();
+        for instrument in &instruments {
+            cycles.extend(self.on_lost_messages(instrument, now, FeedLoss::Undecodable)?);
+        }
+        Ok(cycles)
+    }
+
+    fn on_lost_messages(
+        &mut self,
+        instrument: &InstrumentId,
+        now: u64,
+        loss: FeedLoss,
+    ) -> Result<Vec<StrategyEngineCycle>, CliError> {
         let now = self.runner.engine.market_data.set_live_now_ns(now);
-        self.runner.engine.on_book_gap(instrument);
-        let hold =
-            self.feed_sequences
-                .mark_overrun(&mut self.runner.engine.market_data, instrument, now);
+        let hold = self.feed_sequences.mark_lost_messages(
+            &mut self.runner.engine.market_data,
+            instrument,
+            now,
+            loss,
+        );
+        self.runner.engine.on_feed_gap(instrument);
         let Some(trigger) = report_feed_hold(
             &hold,
             "shadow-live",
@@ -1288,8 +1401,8 @@ impl ShadowRuntime {
                 .observe(&mut self.runner.engine.market_data, &envelope.meta, now);
         if sequence_change.is_some() {
             // Before this envelope's packet is applied, and also for a new
-            // session, which holds no feed.
-            self.runner.engine.on_book_gap(&envelope.meta.instrument);
+            // session, even one that holds no feed.
+            self.runner.engine.on_feed_gap(&envelope.meta.instrument);
         }
         if let Some(hold) = sequence_change
             && let Some(trigger) = report_feed_hold(
@@ -1901,10 +2014,19 @@ fn report_snapshot_drops(
     }
 }
 
+#[cfg(test)]
 fn shadow_subjects(
     config: &RuntimeConfig,
     configured_subjects: &[String],
 ) -> Result<Vec<String>, CliError> {
+    feed_subjects(config, configured_subjects).map(|resolved| resolved.subscribe)
+}
+
+/// The subjects to subscribe to, and the one each feed's messages arrive on.
+fn feed_subjects(
+    config: &RuntimeConfig,
+    configured_subjects: &[String],
+) -> Result<ResolvedSubjects, CliError> {
     let mut instruments = Vec::with_capacity(config.strategy.feeds.len());
     for feed in &config.strategy.feeds {
         let Some(instrument) = feed.params.get("instrument").and_then(Value::as_str) else {
@@ -1925,7 +2047,6 @@ fn shadow_subjects(
         crate::live_feed_health::SubjectCheckPolicy::bot(),
         "shadow-live requires at least one strategy feed or --subject",
     )
-    .map(|resolved| resolved.subscribe)
     .map_err(CliError::Shadow)
 }
 

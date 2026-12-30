@@ -53,6 +53,15 @@ impl StrategyEngine {
         tracker.on_gap(tracker.conn_epoch().wrapping_add(1));
         self.strategy.refresh_queue_estimates(&self.order_manager);
     }
+
+    /// Updates of `instrument` were lost, or its publisher restarted. Tells
+    /// the signals that listen for it, on any feed whether traded or not, and
+    /// then does what [`Self::on_book_gap`] does. Call before applying the
+    /// packet that revealed it.
+    pub fn on_feed_gap(&mut self, instrument: &InstrumentId) {
+        self.market_data.on_feed_gap(instrument);
+        self.on_book_gap(instrument);
+    }
 }
 
 impl StrategyRuntime {

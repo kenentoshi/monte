@@ -1,10 +1,11 @@
 use super::*;
+use crate::bot::live::tests::feed_gap::{gap_registry, gaps_heard, next_hold_expiry_ns};
 use crate::bot::live::{LiveFeed, between_messages, drive_live};
 use crate::bot::tests::{runtime_config_json, test_output};
 use monte_core::Side;
 use monte_core::clock::SimulatedClock;
 use monte_engine::{BookSnapshot, MarketDataUpdate};
-use monte_feed::{FeedBookLevel, TradeUpdate};
+use monte_feed::{BookUpdate, FeedBookLevel, TradeUpdate};
 
 const MS: u64 = 1_000_000;
 const BASE_NS: u64 = 1_750_000_000_000_000_000;
@@ -74,7 +75,17 @@ fn build_sim_runtime(
     config_json: &str,
     sim_config_json: Option<&str>,
 ) -> LiveRuntime<LiveSimVenue> {
-    let mut config = RuntimeConfig::from_json(config_json).unwrap();
+    let registry = SignalRegistry::with_builtins();
+    build_sim_runtime_with_registry(config_json, sim_config_json, &registry)
+}
+
+fn build_sim_runtime_with_registry(
+    config_json: &str,
+    sim_config_json: Option<&str>,
+    registry: &SignalRegistry,
+) -> LiveRuntime<LiveSimVenue> {
+    let validation = registry.validation_registry();
+    let mut config = RuntimeConfig::from_json_with_registry(config_json, &validation).unwrap();
     config
         .strategy
         .pnl_monitor_params
@@ -82,14 +93,7 @@ fn build_sim_runtime(
     let config = isolate_live_sim_config(&config).unwrap();
     let sim_path = sim_config_json.map(|body| write_temp_sim_config("cfg", body));
     let sink = open_post_trade_sink(&config, &test_output()).unwrap();
-    let mut runtime = live_sim_runtime(
-        &config,
-        sink,
-        sim_path.as_deref(),
-        &SignalRegistry::with_builtins(),
-        None,
-    )
-    .unwrap();
+    let mut runtime = live_sim_runtime(&config, sink, sim_path.as_deref(), registry, None).unwrap();
     if let Some(path) = sim_path
         && let Some(dir) = path.parent()
     {
@@ -1312,6 +1316,176 @@ fn backlog_recovery_incremental_venue_resumes_without_snapshot_and_handles_bound
     assert_eq!(runtime.backlog_recovery.episodes(), 2);
     assert_eq!(runtime.backlog_recovery.gapped_count(), 1);
     assert!(!runtime.runner.engine.feeds_valid());
+}
+
+/// Where a signal hears of the feed's gaps, only a whole book ends an episode,
+/// even on a venue that otherwise resumes with any envelope.
+#[test]
+fn backlog_recovery_holds_a_listening_feed_until_a_whole_book() {
+    let clock = SimulatedClock::install(BASE_NS);
+    let json = lighter_runtime_config_json().replace("Microprice", "GapMid");
+    let sim = r#"{
+        "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10,
+        "default_cancel_latency_ms": 10, "max_feed_age_seconds": 2.0
+    }"#;
+    let mut runtime = build_sim_runtime_with_registry(&json, Some(sim), &gap_registry());
+    let comms = strategy_control::StrategyComms::offline("Strategy:backlog_gap_test");
+    let mut stats = ShadowLiveStats::default();
+    let instrument = InstrumentId::from("LIGHTER.ETHUSDCP");
+    let envelope = |ts: u64, sequence: u64, update: MarketDataUpdate| ParsedEnvelope {
+        meta: EnvelopeMeta {
+            feed_id: "lighter".to_owned(),
+            exchange: "LIGHTER".to_owned(),
+            instrument: instrument.clone(),
+            channel: "book".to_owned(),
+            market_type: None,
+            source_sequence: None,
+            publisher_sequence: Some(sequence),
+            publisher_session_id: Some("sess-1".to_owned()),
+            event_ts_ns: Some(ts),
+            received_ts_ns: Some(ts),
+            normalized_ts_ns: Some(ts),
+            published_ts_ns: Some(ts),
+        },
+        packet: Some(MarketDataPacket::single(update)),
+    };
+    let book = |ts: u64| {
+        MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            ts,
+            "LIGHTER.ETHUSDCP",
+            vec![FeedBookLevel::aggregate(2000.0, 5.0)],
+            vec![FeedBookLevel::aggregate(2001.0, 5.0)],
+        ))
+    };
+    let trade = |ts: u64| {
+        let trade = TradeUpdate::new(ts, Side::Buy, 2000.5, 0.1);
+        MarketDataUpdate::trade_update("LIGHTER.ETHUSDCP", trade)
+    };
+    let level = |ts: u64| {
+        let level = BookUpdate::new(ts, Side::Buy, 1990.0, 0.0, 5.0);
+        MarketDataUpdate::book_update("LIGHTER.ETHUSDCP", level)
+    };
+
+    let heard = gaps_heard();
+    let first = envelope(BASE_NS, 1, book(BASE_NS));
+    runtime.on_envelope(first, BASE_NS).unwrap();
+    clock.advance_to(BASE_NS + 10 * MS);
+    between_messages(&mut runtime, &comms, &mut stats).unwrap();
+    assert!(runtime.open_order_count() > 0);
+
+    let stale = BASE_NS + 3_500 * MS;
+    clock.advance_to(stale);
+    let late = envelope(BASE_NS + 100 * MS, 2, trade(BASE_NS + 100 * MS));
+    let cycles = runtime.backlog_delivery_gate(&late, stale).unwrap();
+    assert!(!cycles.unwrap()[0].order_requests.is_empty());
+    assert_eq!(runtime.backlog_recovery.waiting_count(), 1);
+    assert_eq!(gaps_heard(), heard + 1);
+
+    // A lost stretch during the episode reaches the signals too.
+    clock.advance_to(stale + 20 * MS);
+    runtime
+        .on_feed_overrun(&instrument, stale + 20 * MS)
+        .unwrap();
+    assert_eq!(gaps_heard(), heard + 2);
+    between_messages(&mut runtime, &comms, &mut stats).unwrap();
+    assert_eq!(runtime.open_order_count(), 0);
+
+    // Long after any timed hold would have ended it is still held, whatever
+    // short of a whole book arrives.
+    for (offset_ms, sequence, update) in [
+        (2_000, 3, trade as fn(u64) -> MarketDataUpdate),
+        (11_000, 4, level),
+        (20_000, 5, trade),
+    ] {
+        let now = stale + offset_ms * MS;
+        clock.advance_to(now);
+        let held = envelope(now, sequence, update(now));
+        assert!(runtime.backlog_delivery_gate(&held, now).unwrap().is_some());
+        between_messages(&mut runtime, &comms, &mut stats).unwrap();
+        assert!(!runtime.runner.engine.feeds_valid(), "at {offset_ms}ms");
+        assert_eq!(runtime.backlog_recovery.gapped_count(), 1);
+        assert_eq!(runtime.open_order_count(), 0);
+    }
+
+    let now = stale + 21_000 * MS;
+    clock.advance_to(now);
+    let whole = envelope(now, 6, book(now));
+    assert!(
+        runtime
+            .backlog_delivery_gate(&whole, now)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(runtime.backlog_recovery.gapped_count(), 0);
+    assert_eq!(gaps_heard(), heard + 3, "told again before the new book");
+    runtime.on_envelope(whole, now).unwrap();
+    assert!(runtime.runner.engine.feeds_valid());
+    assert_eq!(next_hold_expiry_ns(&runtime), None);
+    clock.advance_to(now + 10 * MS);
+    between_messages(&mut runtime, &comms, &mut stats).unwrap();
+    assert!(runtime.open_order_count() > 0, "quotes again");
+}
+
+/// A feed that needs no book is held for a lost stretch by time alone. During
+/// an episode no such hold is left to run out and let the feed go early.
+#[test]
+fn a_timed_hold_does_not_end_a_backlog_episode() {
+    let clock = SimulatedClock::install(BASE_NS);
+    let json = lighter_runtime_config_json().replace("Microprice", "GapMid");
+    let sim = r#"{
+        "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10,
+        "default_cancel_latency_ms": 10, "max_feed_age_seconds": 2.0
+    }"#;
+    let mut runtime = build_sim_runtime_with_registry(&json, Some(sim), &gap_registry());
+    let comms = strategy_control::StrategyComms::offline("Strategy:backlog_timer_test");
+    let mut stats = ShadowLiveStats::default();
+    let instrument = InstrumentId::from("LIGHTER.ETHUSDCP");
+    feed_snapshot(
+        &mut runtime,
+        "LIGHTER.ETHUSDCP",
+        BASE_NS,
+        BASE_NS,
+        2000.0,
+        2001.0,
+    );
+    runtime
+        .runner
+        .engine
+        .market_data
+        .set_feed_seed_on_scalar(&instrument, true);
+    assert!(runtime.runner.engine.feeds_valid());
+
+    // Every message is late, so the episode outlasts the hold an overrun takes.
+    for second in 4..=20 {
+        let now = BASE_NS + second * 1_000 * MS;
+        clock.advance_to(now);
+        let late = ParsedEnvelope {
+            meta: EnvelopeMeta {
+                feed_id: "lighter".to_owned(),
+                exchange: "LIGHTER".to_owned(),
+                instrument: instrument.clone(),
+                channel: "book".to_owned(),
+                market_type: None,
+                source_sequence: None,
+                publisher_sequence: Some(second),
+                publisher_session_id: Some("sess-1".to_owned()),
+                event_ts_ns: None,
+                received_ts_ns: None,
+                normalized_ts_ns: None,
+                published_ts_ns: Some(now - 3_000 * MS),
+            },
+            packet: None,
+        };
+        assert!(runtime.backlog_delivery_gate(&late, now).unwrap().is_some());
+        if second == 4 {
+            assert_eq!(runtime.backlog_recovery.waiting_count(), 0);
+            runtime.on_feed_overrun(&instrument, now).unwrap();
+        }
+        between_messages(&mut runtime, &comms, &mut stats).unwrap();
+        assert!(!runtime.runner.engine.feeds_valid(), "at {second}s");
+        assert_eq!(runtime.backlog_recovery.gapped_count(), 1);
+    }
+    assert_eq!(runtime.backlog_recovery.episodes(), 1);
 }
 
 #[test]

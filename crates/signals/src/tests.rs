@@ -1249,3 +1249,123 @@ fn signals_declare_the_type_they_publish_and_pass_through_inputs_types() {
         assert_eq!(graph.signal_value_type_by_index(index), Some(expected), "{id}");
     }
 }
+
+/// Counts the gaps it hears of on the instruments in its `gaps` param, as its
+/// value, or on none when it has no such param.
+struct GapCounter {
+    id: SignalId,
+    gaps: Vec<InstrumentId>,
+    count: f64,
+}
+
+impl Signal for GapCounter {
+    fn id(&self) -> &SignalId {
+        &self.id
+    }
+    fn dependencies(&self) -> &[SignalId] {
+        &[]
+    }
+    fn feed_gap_subscriptions(&self) -> &[InstrumentId] {
+        &self.gaps
+    }
+    fn on_feed_gap(&mut self, _: &SignalContext, instrument: &InstrumentId) -> SignalUpdate {
+        assert!(
+            self.gaps.contains(instrument),
+            "{instrument} was not asked for"
+        );
+        self.count += 1.0;
+        SignalUpdate {
+            value_dirty: true,
+            validity_changed: self.count == 1.0,
+        }
+    }
+    fn value(&self) -> SignalValue {
+        SignalValue::Number(self.count)
+    }
+    fn is_valid(&self) -> bool {
+        self.count > 0.0
+    }
+}
+
+fn gap_registry() -> SignalRegistry {
+    let mut registry = SignalRegistry::with_builtins();
+    registry.register("GapCounter", |config| {
+        let gaps = config.params.get("gaps").and_then(Value::as_array);
+        Ok(Box::new(GapCounter {
+            id: required_id(config)?,
+            gaps: (gaps.into_iter().flatten())
+                .filter_map(Value::as_str)
+                .map(InstrumentId::from)
+                .collect(),
+            count: 0.0,
+        }))
+    });
+    registry
+}
+
+/// No signal hears of a gap unless it asks to.
+#[test]
+fn a_signal_hears_of_no_feed_gap_by_default() {
+    let mut graph = sample_runtime();
+    apply_book(&mut graph, "EX.A", 99.0, 101.0);
+    apply_book(&mut graph, "EX.B", 199.0, 201.0);
+    let fair = SignalId::from("LinearCombination:fair");
+    let before = graph.signal_value(&fair);
+    assert!(before.is_some());
+    for instrument in ["EX.A", "EX.B", "EX.C"].map(InstrumentId::from) {
+        assert!(!graph.has_feed_gap_subscriber(&instrument));
+        assert!(graph.on_feed_gap(&instrument).is_empty());
+    }
+    assert_eq!(graph.signal_value(&fair), before);
+    assert!(graph.is_valid(&fair));
+}
+
+/// A gap reaches only the signals that listen for that instrument, and what
+/// depends on them is up to date when the call returns.
+#[test]
+fn a_feed_gap_reaches_its_subscribers_and_then_their_dependents() {
+    let sum = |id: &str, of: &[&str]| {
+        signal_config(
+            id,
+            "LinearCombination",
+            vec![
+                ("signals", serde_json::json!(of)),
+                ("weights", serde_json::json!(vec![10.0; of.len()])),
+            ],
+        )
+    };
+    let gaps = |id: &str, on: &[&str]| {
+        signal_config(id, "GapCounter", vec![("gaps", serde_json::json!(on))])
+    };
+    let configs = [
+        gaps("GapCounter:a", &["EX.A"]),
+        gaps("GapCounter:b", &["EX.B"]),
+        gaps("GapCounter:none", &[]),
+        sum("LinearCombination:near", &["GapCounter:a"]),
+        sum("LinearCombination:far", &["LinearCombination:near"]),
+        sum("LinearCombination:other", &["GapCounter:b"]),
+    ];
+    let mut graph = SignalGraph::from_configs(&configs, &gap_registry()).unwrap();
+    let a = InstrumentId::from("EX.A");
+    assert!(graph.has_feed_gap_subscriber(&a));
+    assert!(!graph.has_feed_gap_subscriber(&InstrumentId::from("EX.C")));
+
+    let notified = graph.on_feed_gap(&a);
+    assert_eq!(
+        notified.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+        [
+            "GapCounter:a",
+            "LinearCombination:near",
+            "LinearCombination:far"
+        ]
+    );
+    assert_notification(&notified, "LinearCombination:far", true, true);
+    test_support::assert_signal_number_close(&graph, "LinearCombination:far", 100.0);
+    for untouched in ["GapCounter:b", "GapCounter:none", "LinearCombination:other"] {
+        assert!(!graph.is_valid(&SignalId::from(untouched)), "{untouched}");
+    }
+
+    assert_notification(&graph.on_feed_gap(&a), "LinearCombination:far", true, false);
+    test_support::assert_signal_number_close(&graph, "LinearCombination:far", 200.0);
+    assert!(graph.on_feed_gap(&InstrumentId::from("EX.C")).is_empty());
+}

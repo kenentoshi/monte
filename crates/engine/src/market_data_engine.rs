@@ -1736,6 +1736,18 @@ impl MarketDataEngine {
         self.signal_graph.own_resting_order_instruments()
     }
 
+    /// Whether some signal listens for lost continuity on `instrument`.
+    pub fn has_feed_gap_subscriber(&self, instrument: &InstrumentId) -> bool {
+        self.signal_graph.has_feed_gap_subscriber(instrument)
+    }
+
+    /// Tells the signals that listen for it that `instrument`'s updates lost
+    /// their continuity; see `SignalGraph::on_feed_gap`. The feed's own
+    /// validity is separate: see [`Self::set_feed_gapped`].
+    pub fn on_feed_gap(&mut self, instrument: &InstrumentId) -> Vec<SignalNotification> {
+        self.signal_graph.on_feed_gap(instrument)
+    }
+
     /// Sets this strategy's orders the venue's book shows on `instrument`;
     /// see `SignalGraph::set_own_resting_orders`.
     pub fn set_own_resting_orders(

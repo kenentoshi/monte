@@ -922,7 +922,13 @@ fn the_hooks_build_the_engine_of_a_dry_run() {
             strategy_path.to_string_lossy().into_owned(),
             "--dry-run".to_owned(),
         ];
-        run_with_registry(args, &SignalRegistry::with_builtins(), None, Some(host))
+        run_with_registry(
+            args,
+            &SignalRegistry::with_builtins(),
+            None,
+            Some(host),
+            None,
+        )
     };
     let calls = Arc::new(Mutex::new(Vec::new()));
     let host = HookHost::new(Box::new(Builds(Arc::clone(&calls), false)));
@@ -936,6 +942,97 @@ fn the_hooks_build_the_engine_of_a_dry_run() {
     let host = HookHost::new(Box::new(Builds(calls, true)));
     let error = dry_run(&host).unwrap_err().to_string();
     assert!(error.contains("no such Actor"), "{error}");
+}
+
+/// A config the application loaded itself is the one that runs, whatever the
+/// files it names have become since, or whether they are there at all.
+#[test]
+fn a_preloaded_config_runs_whatever_its_files_say_now() {
+    struct Sees(Arc<Mutex<Vec<f64>>>);
+    impl LiveExtensionHooks for Sees {
+        fn build_strategy_engine(
+            &mut self,
+            config: &monte_config::StrategyConfig,
+            options: &monte_strategy::RuntimeBuildOptions,
+            registry: &SignalRegistry,
+        ) -> Result<StrategyEngine, String> {
+            let drawdown = config.pnl_monitor_params.drawdown_shutdown;
+            self.0.lock().unwrap().push(drawdown.unwrap());
+            StrategyEngine::from_config(config, options, registry)
+                .map_err(|error| format!("{error:?}"))
+        }
+        fn on_takeover_flatten(
+            &mut self,
+            _: &mut dyn ExecutionVenue,
+            _: &TakeoverContext,
+        ) -> TakeoverOutcome {
+            unreachable!("a dry run trades nothing")
+        }
+    }
+    let with_drawdown = |drawdown: f64| {
+        let mut json: Value = serde_json::from_str(runtime_config_json()).unwrap();
+        json["strategy"]["pnl_monitor_params"]["drawdown_shutdown"] = drawdown.into();
+        json
+    };
+    let dir = test_dir("hooks-preloaded");
+    let paths = [dir.join("runtime.json"), dir.join("strategy.json")];
+    let write = |mut json: Value| {
+        let strategy = json.as_object_mut().unwrap().remove("strategy").unwrap();
+        fs::write(&paths[0], json.to_string()).unwrap();
+        fs::write(&paths[1], strategy.to_string()).unwrap();
+    };
+    let args = || -> Vec<String> {
+        let [config, strategy] = paths.each_ref().map(|path| path.display().to_string());
+        ["--config", &config, "--strategy", &strategy, "--dry-run"]
+            .map(str::to_owned)
+            .to_vec()
+    };
+    let registry = SignalRegistry::with_builtins();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hooks = || Box::new(Sees(Arc::clone(&seen)));
+    let loaded = RuntimeConfig::from_json(&with_drawdown(98_765.0).to_string()).unwrap();
+
+    write(with_drawdown(43_210.0));
+    assert_eq!(
+        run_cli_with_hooks(args(), &registry, None, hooks()),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [43_210.0]);
+
+    let changes: [&dyn Fn(); 3] = [
+        &|| {},
+        &|| {
+            for path in &paths {
+                fs::write(path, "not json").unwrap();
+            }
+        },
+        &|| {
+            for path in &paths {
+                fs::remove_file(path).unwrap();
+            }
+        },
+    ];
+    for change in changes {
+        change();
+        let code = run_cli_with_hooks_and_config(args(), &registry, None, hooks(), loaded.clone());
+        assert_eq!(code, ExitCode::SUCCESS);
+        let engine = build_engine_from_preloaded(&loaded, &registry, 7, Some(hooks())).unwrap();
+        assert!(engine.order_manager.orders().is_empty());
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [98_765.0; 2]);
+    }
+    assert_eq!(
+        run_cli_with_hooks(args(), &registry, None, hooks()),
+        ExitCode::FAILURE,
+        "the files themselves no longer load"
+    );
+
+    // One with a signal the registry does not have is refused, as on loading.
+    let mut unknown = loaded;
+    unknown.strategy.signals[0].signal_type = Some("NoSuchSignal".to_owned());
+    assert!(build_engine_from_preloaded(&unknown, &registry, 0, None).is_err());
+    let code = run_cli_with_hooks_and_config(args(), &registry, None, hooks(), unknown);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 /// Without hooks nothing changes: the run ends through its graceful shutdown.

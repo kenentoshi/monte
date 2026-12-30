@@ -3,6 +3,9 @@ use crate::bot::tests::runtime_config_json;
 use monte_execution::OrderStatus;
 use std::sync::{Arc, Mutex};
 
+#[path = "feed_gap_tests.rs"]
+pub(in crate::bot) mod feed_gap;
+
 /// A venue whose events and failures arrive from outside the loop, as a
 /// worker thread's do: the test hands them over between messages.
 #[derive(Clone, Default)]
