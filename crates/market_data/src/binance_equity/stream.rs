@@ -22,7 +22,8 @@ pub(super) struct Timing {
     /// connection that sends it more than five messages a second.
     pub(super) request_gap: Duration,
     pub(super) ping_every: Duration,
-    /// Silence, without a data frame or a Pong, that ends a connection.
+    /// Silence, without a data frame or a Pong, that ends a connection. Also
+    /// how long Binance has to accept all of its subscriptions.
     pub(super) silence: Duration,
     /// How long a working connection must last before the next failure is
     /// retried at once again.
@@ -93,7 +94,6 @@ pub(super) struct Link {
     unanswered: HashSet<u64>,
     /// Binance refused a request, so part of the recording is missing.
     refused: bool,
-    reported_unconfirmed: bool,
 }
 
 /// Why a connection cannot be used any more.
@@ -123,17 +123,28 @@ impl Link {
             send_at: now,
             unanswered: HashSet::new(),
             refused: false,
-            reported_unconfirmed: false,
         })
     }
 
-    /// Send what is due, and check that Binance still answers.
+    /// Send what is due, and check that Binance still answers and has accepted
+    /// every subscription. A connection short of one is given up however much
+    /// it does send: nothing else would ever make it whole.
     pub(super) async fn tick(&mut self, timing: &Timing) -> Result<(), Lost> {
         let now = Instant::now();
         if now.duration_since(self.heard_at) >= timing.silence {
             return Err(format!(
                 "sent no data and answered no ping for {:?}",
                 timing.silence
+            ));
+        }
+        if self.refused {
+            return Err("was refused a subscription".to_owned());
+        }
+        if !self.confirmed() && now.duration_since(self.opened_at) >= timing.silence {
+            return Err(format!(
+                "was not fully subscribed within {:?}: {} requests unanswered",
+                timing.silence,
+                self.unanswered.len()
             ));
         }
         if now >= self.send_at
@@ -145,19 +156,6 @@ impl Link {
         } else if now >= self.ping_at {
             self.send(Message::Ping(Vec::new().into())).await?;
             self.ping_at = now + timing.ping_every;
-        }
-        if !self.confirmed()
-            && !self.reported_unconfirmed
-            && now.duration_since(self.opened_at) >= timing.silence
-        {
-            self.reported_unconfirmed = true;
-            log_ws(&format!(
-                "connection {} is open but its subscriptions are not all accepted: {} unanswered, \
-                 refused={}",
-                self.id,
-                self.unanswered.len(),
-                self.refused
-            ));
         }
         Ok(())
     }
@@ -200,7 +198,7 @@ impl Link {
 
     /// Whether it has worked for long enough to forget earlier failures.
     pub(super) fn healthy(&self, timing: &Timing) -> bool {
-        self.heard && self.opened_at.elapsed() >= timing.healthy_after
+        self.confirmed() && self.opened_at.elapsed() >= timing.healthy_after
     }
 
     /// Say goodbye without holding the recorder up.

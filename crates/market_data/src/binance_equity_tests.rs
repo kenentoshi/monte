@@ -1228,33 +1228,180 @@ fn a_connection_lost_during_the_overlap_leaves_no_gap() {
     });
 }
 
-/// A subscription Binance refuses leaves the connection unproven: it is read,
-/// but not reported as working.
+/// What is wrong with a connection that opens, sends data, and answers pings.
+#[derive(Clone, Copy, Debug)]
+enum Unsubscribed {
+    Refused,
+    Unanswered,
+}
+
+impl Unsubscribed {
+    fn answer(self, request: &JsonValue) -> Option<JsonValue> {
+        match self {
+            Self::Refused => {
+                Some(json!({"code": 2, "msg": "Invalid request", "id": request["id"]}))
+            }
+            Self::Unanswered => None,
+        }
+    }
+}
+
+/// A connection whose subscriptions Binance refuses, or never answers, may
+/// miss any stream, however much it does send. It is recorded, but never
+/// reported as working, and it is given up and retried ever more slowly.
 #[test]
 fn a_refused_subscription_is_not_a_working_connection() {
     let runtime = runtime();
     with_root("binance_equity_unsubscribed", None, |root| {
         runtime.block_on(async {
-            let mut venue = PlayedVenue::open(|request| {
-                vec![json!({"code": 2, "msg": "Invalid request", "id": request["id"]})]
-            })
-            .await;
-            let base = Utc::now().timestamp_millis();
-            let mut app = app(config(root, &["SPY"], &venue.url), FAST);
-            while_running(&mut app, async {
-                let connection = venue.connection(|_| true).await;
-                connection.send(frames([quote_frame("SPY", base, "1", "2")]));
-                until("a quote", || health(root)["last_quote_epoch"].is_number()).await;
-                tokio::time::sleep(Duration::from_millis(400)).await;
-            })
-            .await;
-            assert_eq!(health(root)["ws_connected"], false);
-            app.finish().unwrap();
+            let mut runs = Vec::new();
+            for wrong in [Unsubscribed::Refused, Unsubscribed::Unanswered] {
+                let base = Utc::now().timestamp_millis();
+                let venue = PlayedVenue::open(move |request| {
+                    let quote = quote_frame("SPY", base, "1", "2");
+                    std::iter::once(quote)
+                        .chain(wrong.answer(request))
+                        .collect()
+                })
+                .await;
+                let root = root.join(format!("{wrong:?}"));
+                let mut app = app(config(&root, &["SPY"], &venue.url), scaled_production());
+                runs.push(tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    while_running(&mut app, async {
+                        for _ in 0..60 {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            seen.push(health(&root));
+                        }
+                    })
+                    .await;
+                    let (lost, retries) = (app.health.ws_reconnects_total, app.retries);
+                    app.finish().unwrap();
+                    let connections = venue.connections.load(Ordering::SeqCst);
+                    (
+                        wrong,
+                        connections,
+                        lost,
+                        retries,
+                        seen,
+                        on_disk(&root, "SPY"),
+                    )
+                }));
+            }
+            for run in runs {
+                let (wrong, connections, lost, retries, seen, mut rows) = run.await.unwrap();
+                eprintln!("{wrong:?}: {connections} connections in five scaled minutes");
+                assert!((3..=10).contains(&connections), "{wrong:?}: {connections}");
+                for health in &seen {
+                    assert_eq!(health["ws_connected"], false, "{wrong:?}");
+                    assert_eq!(
+                        health["ws_disconnected_since_epoch"], health["started_epoch"],
+                        "{wrong:?}: the outage is one"
+                    );
+                }
+                assert!(lost >= 2, "{wrong:?}: {lost} connections given up");
+                assert_eq!(
+                    retries as u64, lost,
+                    "{wrong:?}: none worked, so the waits never start over"
+                );
+                assert!(seen[seen.len() - 1]["last_quote_epoch"].is_number());
+                rows.retain(|row| row["isMinuteImage"] != true);
+                let (first, rest) = rows.split_first().unwrap();
+                assert_eq!(first["eventType"], "ConnectionLost");
+                assert!(rest.len() >= 2 * lost as usize, "{wrong:?}: {rest:?}");
+                for pair in rest.chunks(2) {
+                    assert_eq!(
+                        kinds(pair),
+                        ["Quote", "ConnectionLost"],
+                        "{wrong:?}: what does arrive is recorded, and cleared once lost"
+                    );
+                }
+            }
         });
-        assert_eq!(
-            kinds(&on_disk(root, "SPY")),
-            ["ConnectionLost", "Quote", "ConnectionLost"],
-            "what does arrive is recorded"
-        );
+    });
+}
+
+/// If Binance refuses the subscriptions of the connection meant to take over,
+/// or never answers them, the working one stays, and the change is tried
+/// again until it succeeds.
+#[test]
+fn a_failed_change_of_connection_keeps_the_old_one_and_is_tried_again() {
+    let runtime = runtime();
+    with_root("binance_equity_failed_rotation", None, |root| {
+        for wrong in [Unsubscribed::Refused, Unsubscribed::Unanswered] {
+            let root = root.join(format!("{wrong:?}"));
+            runtime.block_on(async {
+                // One equity needs one request, so this counts connections.
+                let subscribed = AtomicUsize::new(0);
+                let mut venue = PlayedVenue::open(move |request| {
+                    match subscribed.fetch_add(1, Ordering::SeqCst) {
+                        1 => wrong.answer(request).into_iter().collect(),
+                        _ => vec![json!({"result": null, "id": request["id"]})],
+                    }
+                })
+                .await;
+                let base = Utc::now().timestamp_millis();
+                let quote =
+                    |offset: i64, bid: &str| frames([quote_frame("SPY", base + offset, bid, "9")]);
+                let mut config = config(&root, &["SPY"], &venue.url);
+                config.rotate_after = Duration::from_secs(2);
+                let timing = Timing {
+                    silence: Duration::from_secs(1),
+                    overlap: Duration::from_millis(100),
+                    ..FAST
+                };
+                let mut app = app(config, timing);
+                while_running(&mut app, async {
+                    let old = venue.connection(|_| true).await;
+                    until("a connection", || health(&root)["ws_connected"] == true).await;
+                    old.send(quote(0, "1"));
+                    until("a quote", || health(&root)["last_quote_epoch"].is_number()).await;
+                    let undisturbed = async {
+                        loop {
+                            let health = health(&root);
+                            assert_eq!(health["ws_connected"], true, "{wrong:?}");
+                            assert_eq!(health["ws_reconnects_total"], 0, "{wrong:?}");
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    };
+                    let change = async {
+                        let failed = venue.connection(|_| true).await;
+                        failed.send(frames([price_frame(&["SPY"])]));
+                        old.send(quote(1, "2"));
+                        let new = venue.connection(|_| true).await;
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        let before = health(&root)["last_quote_epoch"].clone();
+                        new.send(quote(2, "3"));
+                        until("a quote", || health(&root)["last_quote_epoch"] != before).await;
+                    };
+                    tokio::select! {
+                        () = undisturbed => {}
+                        () = change => {}
+                    }
+                })
+                .await;
+                assert_eq!(
+                    app.current.as_ref().unwrap().id,
+                    3,
+                    "{wrong:?}: it took over"
+                );
+                assert!(app.next.is_none(), "{wrong:?}");
+                assert_eq!(app.health.ws_reconnects_total, 0, "{wrong:?}");
+                app.finish().unwrap();
+            });
+            let mut rows = on_disk(&root, "SPY");
+            rows.retain(|row| row["isMinuteImage"] != true);
+            assert_eq!(
+                kinds(&rows),
+                [
+                    "ConnectionLost",
+                    "Quote",
+                    "Quote",
+                    "Quote",
+                    "ConnectionLost"
+                ],
+                "{wrong:?}: no book is cleared"
+            );
+        }
     });
 }
