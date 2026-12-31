@@ -349,6 +349,11 @@ impl App {
             // The next quote seeds the book even if it is the last one again.
             market.quoted_to_ns = None;
         }
+        if let Some(taken_over) = &mut self.current {
+            // The quotes it has kept are from before the gap, and would bring
+            // back the books just cleared.
+            taken_over.early.clear();
+        }
         // Before waiting: a slow disk must not hide that the connection is gone.
         self.write_health()?;
         wait_for(flushed)

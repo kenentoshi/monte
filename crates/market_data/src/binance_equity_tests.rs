@@ -389,6 +389,11 @@ fn an_image_is_its_quotes_age_live_and_its_own_in_replay() {
             expected_ns as u64
         );
         assert_eq!(updates[0].header.venue_timestamp_ns, None);
+        // Replay still says how old the quote is. Live, that is the time itself.
+        assert_eq!(
+            updates[0].header.source_received_timestamp_ns,
+            (expected_ns != T0).then_some(T0 as u64)
+        );
         assert!(book.seeded, "a consumer can start from an image");
     }
     assert_eq!(quote.published(), quote.archived(0));
@@ -1025,8 +1030,14 @@ fn a_frame_without_the_data_of_its_stream_is_unknown() {
         r#"{"stream":"SPY@quote","data":null}"#,
         r#"{"stream":"SPY@quote","data":[]}"#,
         r#"{"stream":"SPY@quote"}"#,
-        r#"{"stream":"SPY@trade","data":{}}"#,
-        r#"{"stream":"SPY","data":{}}"#,
+        r#"{"stream":"SPY@quote","data":{}}"#,
+        r#"{"stream":"SPY@quote","data":{"x":1,"BP":"1"}}"#,
+        r#"{"stream":"SPY@tradingStatus","data":{}}"#,
+        r#"{"stream":"SPY@tradingStatus","data":{"x":1}}"#,
+        r#"{"stream":"SPY@tradability","data":{}}"#,
+        r#"{"stream":"SPY@tradability","data":{"bp":"1"}}"#,
+        r#"{"stream":"SPY@trade","data":{"s":"SPY"}}"#,
+        r#"{"stream":"SPY","data":{"s":"SPY"}}"#,
         "{}",
         "not JSON",
         "",
@@ -1036,12 +1047,19 @@ fn a_frame_without_the_data_of_its_stream_is_unknown() {
     with_root("binance_equity_frames", None, |root| {
         let mut app = app_from(config(root, &["SPY"], "ws://unused"), T0);
         for (text, counts) in [
-            (r#"{"stream":"NVDA@quote","data":{}}"#, false),
-            (r#"{"stream":"NVDA@tradingStatus","data":{}}"#, false),
-            (r#"{"stream":"NVDA@tradability","data":{}}"#, false),
-            (r#"{"stream":"SPY@quote","data":{}}"#, true),
-            (r#"{"stream":"SPY@tradingStatus","data":{}}"#, true),
-            (r#"{"stream":"SPY@tradability","data":{}}"#, true),
+            (r#"{"stream":"NVDA@quote","data":{"s":"NVDA"}}"#, false),
+            (
+                r#"{"stream":"NVDA@tradability","data":{"s":"NVDA"}}"#,
+                false,
+            ),
+            (r#"{"stream":"SPY@quote","data":{}}"#, false),
+            (r#"{"stream":"SPY@tradingStatus","data":{}}"#, false),
+            (r#"{"stream":"SPY@tradability","data":{}}"#, false),
+            (
+                r#"{"stream":"SPY@tradingStatus","data":{"status":null}}"#,
+                true,
+            ),
+            (r#"{"stream":"SPY@tradability","data":{"E":1}}"#, true),
             // The stream carries every equity, recorded or not.
             (
                 r#"{"stream":"price","data":{"rates":[{"s":"NVDA"}]}}"#,
@@ -1053,6 +1071,171 @@ fn a_frame_without_the_data_of_its_stream_is_unknown() {
             assert_eq!(took, counts, "{text}");
         }
         app.finish().unwrap();
+    });
+}
+
+/// One known field is enough for a quote, even one that says a side is gone.
+/// Such a quote clears the book and is archived whole, while an object that says
+/// nothing changes nothing.
+#[test]
+fn a_quote_that_lacks_a_side_clears_the_book_and_an_empty_one_does_not() {
+    for (data, clears) in [
+        (r#"{}"#, false),
+        (r#"{"x":1}"#, false),
+        (r#"{"bp":"1"}"#, true),
+        (r#"{"ap":null}"#, true),
+        (r#"{"bs":0}"#, true),
+        (r#"{"as":0}"#, true),
+        (r#"{"T":1}"#, true),
+        (r#"{"E":9999999999999}"#, true),
+        (r#"{"src":"BBO"}"#, true),
+        (r#"{"s":"SPY"}"#, true),
+        (r#"{"e":"quote"}"#, true),
+        (r#"{"bp":"0","ap":"2","bs":1,"as":1}"#, true),
+        (r#"{"bp":"2","ap":"2","bs":1,"as":1}"#, true),
+        (r#"{"bp":"3","ap":"2","bs":1,"as":1}"#, true),
+    ] {
+        with_root("binance_equity_one_field", None, |root| {
+            let mut app = app_from(config(root, &["SPY"], "ws://unused"), T0);
+            quote_at(&mut app, "SPY", T0 + SECOND, "1", "2");
+            let text = format!(r#"{{"stream":"SPY@quote","data":{data}}}"#);
+            let took = app.event(Slot::Current, None, Frame::parse(&text), T0 + 2 * SECOND);
+            assert_eq!(took, clears, "{data}");
+            assert_eq!(app.markets[0].book.seeded, !clears, "{data}");
+            app.finish().unwrap();
+            let archived = on_disk(root, "SPY")
+                .iter()
+                .any(|row| row["rawPayload"] == data);
+            assert_eq!(archived, clears, "{data}");
+        });
+    }
+}
+
+/// How each connection of [`mute_venue`] behaves, after it has accepted its one
+/// request.
+#[derive(Clone, Copy, PartialEq)]
+enum Mute {
+    /// Sends a `price` event regularly.
+    Working,
+    /// Sends only events that hold nothing.
+    Empty,
+}
+
+/// A venue that never answers a ping, because it reads nothing after the first
+/// request. Its connections, counted by the second value, behave as `plays`
+/// says, and as the last of `plays` from then on.
+async fn mute_venue(plays: &'static [Mute]) -> (String, Arc<AtomicUsize>) {
+    use futures_util::{SinkExt, StreamExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let connections = accepted.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let nth = accepted.fetch_add(1, Ordering::SeqCst);
+            let play = plays[nth.min(plays.len() - 1)];
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let request = socket.next().await.unwrap().unwrap();
+                let request: JsonValue = serde_json::from_str(request.to_text().unwrap()).unwrap();
+                let mut messages = vec![json!({"result": null, "id": request["id"]})];
+                loop {
+                    for message in frames(messages) {
+                        if socket.send(message).await.is_err() {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    messages = match play {
+                        Mute::Working => vec![json!({"stream": "price", "data": {"rates": []}})],
+                        Mute::Empty => ["quote", "tradingStatus", "tradability"]
+                            .map(|channel| json!({"stream": format!("SPY@{channel}"), "data": {}}))
+                            .into(),
+                    };
+                }
+            });
+        }
+    });
+    (url, connections)
+}
+
+/// An empty object is no more a sign of life than `null`. A connection that
+/// sends only those, and answers no ping, is never reported as working and is
+/// replaced once its time is up.
+#[test]
+fn a_connection_that_sends_only_empty_objects_is_given_up() {
+    let runtime = runtime();
+    with_root("binance_equity_empty_objects", None, |root| {
+        runtime.block_on(async {
+            let (url, connections) = mute_venue(&[Mute::Empty]).await;
+            let timing = Timing {
+                silence: Duration::from_millis(500),
+                ..FAST
+            };
+            let mut app = app(config(root, &["SPY"], &url), timing);
+            while_running(&mut app, async {
+                until("another connection", || {
+                    if let Ok(health) = std::fs::read(root.join("health.json")) {
+                        let health: JsonValue = serde_json::from_slice(&health).unwrap();
+                        assert_eq!(health["ws_connected"], false);
+                        assert_eq!(health["last_frame_epoch"], JsonValue::Null);
+                    }
+                    connections.load(Ordering::SeqCst) >= 3
+                })
+                .await;
+            })
+            .await;
+            assert_eq!(app.health.last_frame_epoch, None);
+            assert!(app.health.ws_reconnects_total >= 2);
+            assert!(app.unknown >= 10, "{}", app.unknown);
+            app.finish().unwrap();
+        });
+        assert!(
+            kinds(&on_disk(root, "SPY"))
+                .iter()
+                .all(|&kind| kind == "ConnectionLost"),
+            "nothing it sent is archived"
+        );
+    });
+}
+
+/// Nor does a connection that sends only empty objects take over from one that
+/// works.
+#[test]
+fn a_connection_that_sends_only_empty_objects_does_not_take_over() {
+    let runtime = runtime();
+    with_root("binance_equity_empty_candidate", None, |root| {
+        runtime.block_on(async {
+            let (url, _) = mute_venue(&[Mute::Working, Mute::Empty, Mute::Working]).await;
+            let mut config = config(root, &["SPY"], &url);
+            config.rotate_after = Duration::from_millis(500);
+            let timing = Timing {
+                silence: Duration::from_millis(800),
+                overlap: Duration::from_millis(100),
+                ..FAST
+            };
+            let mut app = app(config, timing);
+            while_running(&mut app, async {
+                until("a connection", || {
+                    root.join("health.json").exists() && health(root)["ws_connected"] == true
+                })
+                .await;
+                // 0.5 s to the change, 0.8 s for it to fail, 0.3 s to the next.
+                for _ in 0..200 {
+                    assert_eq!(health(root)["ws_connected"], true);
+                    assert_eq!(health(root)["ws_reconnects_total"], 0);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(app.unknown >= 10, "{}", app.unknown);
+            assert!(
+                app.current.as_ref().unwrap().id >= 3,
+                "the empty one never took over, and the one after it did"
+            );
+            app.finish().unwrap();
+        });
     });
 }
 
@@ -2184,6 +2367,131 @@ fn a_connection_lost_during_the_overlap_leaves_no_gap() {
             kinds(&on_disk(root, "SPY")),
             ["ConnectionLost", "Quote", "Quote", "ConnectionLost"]
         );
+    });
+}
+
+/// If the old connection breaks while the new one is still subscribing, quotes
+/// may have been missed, so the books are cleared, and what the new one had sent
+/// by then must not bring them back once its subscriptions are accepted. The
+/// next quote does, even one that had been sent before.
+#[test]
+fn a_connection_lost_before_the_next_is_accepted_forgets_what_that_had_sent() {
+    // Four streams more than one request holds.
+    let symbols: Vec<String> = (0..18).map(|index| format!("S{index}")).collect();
+    let symbols: Vec<&str> = symbols.iter().map(String::as_str).collect();
+    // Of the new connection's first quote to the old one's: older, the same,
+    // newer; and an equity that only the new connection quoted.
+    let early = [("S0", -1), ("S1", 0), ("S2", 1), ("S3", 1)];
+    let runtime = runtime();
+    let (nats, payloads) = capturing_nats();
+    with_root("binance_equity_lost_early", Some(&nats), |root| {
+        let base = Utc::now().timestamp_millis();
+        let lost_ns = runtime.block_on(async {
+            let requests = AtomicUsize::new(0);
+            let mut venue = PlayedVenue::open(move |request| {
+                match requests.fetch_add(1, Ordering::SeqCst) {
+                    // The new connection's second and last.
+                    3 => Vec::new(),
+                    _ => vec![json!({"result": null, "id": request["id"]})],
+                }
+            })
+            .await;
+            let mut config = config(root, &symbols, &venue.url);
+            config.rotate_after = Duration::from_millis(500);
+            let timing = Timing {
+                silence: Duration::from_secs(10),
+                // No Pong but the one each connection is asked for.
+                ping_every: Duration::from_secs(3_600),
+                ..FAST
+            };
+            let mut app = app(config, timing);
+            let early_quotes = || {
+                frames(early.map(|(symbol, offset)| quote_frame(symbol, base + offset, "3", "9")))
+            };
+            let books = |symbol: &str| {
+                let packets = live(&payloads, symbol);
+                let last = packets.last().is_some_and(|packet| !is_empty_book(packet));
+                (packets.len(), last)
+            };
+            let new = while_running(&mut app, async {
+                let old = venue.connection(|_| true).await;
+                until("a connection", || {
+                    root.join("health.json").exists() && health(root)["ws_connected"] == true
+                })
+                .await;
+                old.send(frames(
+                    ["S0", "S1", "S2"].map(|symbol| quote_frame(symbol, base, "1", "9")),
+                ));
+                until("the old one's quotes", || books("S2") == (2, true)).await;
+                let mut new = venue.connection(|_| true).await;
+                let last = new.request().await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let before = health(root)["last_frame_epoch"].clone();
+                new.send(early_quotes());
+                until("the new one's quotes", || {
+                    health(root)["last_frame_epoch"] != before
+                })
+                .await;
+                assert_eq!(books("S2"), (2, true), "it is not accepted yet");
+                old.reset();
+                until("the loss", || books("S2") == (3, false)).await;
+                until("the loss", || health(root)["ws_connected"] == false).await;
+                let quoted = health(root)["last_quote_epoch"].clone();
+                new.send(frames([
+                    json!({"result": null, "id": last["id"]}),
+                    json!({"op": "pong"}),
+                ]));
+                until("a connection", || health(root)["ws_connected"] == true).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(health(root)["last_quote_epoch"], quoted);
+                for symbol in ["S0", "S1", "S2"] {
+                    assert_eq!(books(symbol), (3, false), "{symbol}");
+                }
+                assert_eq!(books("S3"), (1, false));
+                new
+            })
+            .await;
+            assert_eq!(app.health.ws_reconnects_total, 1);
+            app.write_images(now_timestamp_ns().unwrap()).unwrap();
+            assert_eq!(books("S2"), (3, false), "no book to repeat");
+            let lost_ns = app.stamp(now_timestamp_ns().unwrap());
+            while_running(&mut app, async {
+                // The same quotes, sent after the gap, twice over.
+                new.send(early_quotes());
+                until("the quotes", || books("S2") == (4, true)).await;
+                new.send(early_quotes());
+                new.send(frames([quote_frame("S17", base, "1", "9")]));
+                until("the last quote", || books("S17") == (2, true)).await;
+            })
+            .await;
+            assert_eq!(app.repeats, 4);
+            app.finish().unwrap();
+            lost_ns
+        });
+        for (symbol, offset) in early {
+            let rows = on_disk(root, symbol);
+            assert_eq!(event_ms(&rows).last(), Some(&(base + offset)));
+            let kinds = kinds(&rows);
+            match symbol {
+                "S3" => assert_eq!(kinds, ["ConnectionLost", "Quote", "ConnectionLost"]),
+                _ => assert_eq!(
+                    kinds,
+                    [
+                        "ConnectionLost",
+                        "Quote",
+                        "ConnectionLost",
+                        "Quote",
+                        "ConnectionLost"
+                    ]
+                ),
+            }
+            let start_ns = rows[0]["receivedTimestampNs"].as_i64().unwrap();
+            let replayed = replay(root, symbol, start_ns);
+            assert_eq!(replayed, live(&payloads, symbol), "{symbol}");
+            // Empty from the loss until the quote after it.
+            let until_then = replay_until(root, symbol, start_ns, lost_ns);
+            assert!(is_empty_book(until_then.last().unwrap()), "{symbol}");
+        }
     });
 }
 

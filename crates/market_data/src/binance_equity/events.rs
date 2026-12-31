@@ -14,9 +14,11 @@ use apache_avro::types::Value;
 use monte_core::{InstrumentId, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataUpdate};
 use monte_feed::FeedBookLevel;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 /// What an archived row is. The numbers are the schema's enum codes.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -302,6 +304,18 @@ raw_fields!(FrameData {
 });
 raw_fields!(PriceData { rates = "rates" });
 
+/// The fields known of a `@quote` event. One without any of them says nothing
+/// of the quote, while one that only lacks a side says that side is gone.
+const QUOTE_FIELDS: &[&str] = &["bp", "ap", "bs", "as", "T", "E", "src", "s", "e"];
+/// The same for `@tradingStatus` and `@tradability`.
+const STATUS_FIELDS: &[&str] = &["tradingStatus", "tradability", "status", "T", "E", "s", "e"];
+
+/// Whether `data` is an object with any of the `known` fields, `null` or not.
+fn has_any(data: &RawValue, known: &[&str]) -> bool {
+    serde_json::from_str::<BTreeMap<Cow<str>, IgnoredAny>>(data.get())
+        .is_ok_and(|fields| known.iter().any(|&name| fields.contains_key(name)))
+}
+
 /// Which equity an entry of a `price` event's `rates` is for. It is read on
 /// its own, and borrowed: the stream carries every equity Binance lists, over
 /// 1,000 a frame, and most are not recorded.
@@ -363,25 +377,21 @@ impl<'a> Frame<'a> {
         let Some((symbol, channel)) = stream.split_once('@') else {
             return Self::Unknown;
         };
-        // `null`, for one, says nothing of the equity, not even that its quote
-        // is gone.
-        if !data.get().starts_with('{') {
+        let (kind, known) = match channel {
+            "quote" => (EventKind::Quote, QUOTE_FIELDS),
+            "tradingStatus" => (EventKind::TradingStatus, STATUS_FIELDS),
+            "tradability" => (EventKind::Tradability, STATUS_FIELDS),
+            _ => return Self::Unknown,
+        };
+        // `null` or `{}`, for one, says nothing of the equity, not even that
+        // its quote is gone.
+        if !has_any(data, known) {
             return Self::Unknown;
         }
         let symbol = symbol.to_owned();
-        match channel {
-            "quote" => Self::Quote { symbol, data },
-            "tradingStatus" => Self::Status {
-                kind: EventKind::TradingStatus,
-                symbol,
-                data,
-            },
-            "tradability" => Self::Status {
-                kind: EventKind::Tradability,
-                symbol,
-                data,
-            },
-            _ => Self::Unknown,
+        match kind {
+            EventKind::Quote => Self::Quote { symbol, data },
+            _ => Self::Status { kind, symbol, data },
         }
     }
 }
@@ -477,12 +487,18 @@ impl BinanceEquityNormalizer {
             self.seeded = true;
             // Without a venue time, which is how a simulation tells an image
             // from a quote (see `feed_silence`). Replay keeps the time it was
-            // written, because that is the time replay windows are cut by.
-            return vec![MarketDataUpdate::recorder_book_snapshot(book(
+            // written, because that is the time replay windows are cut by, and
+            // passes the quote's along for the silence timer.
+            let mut image = MarketDataUpdate::recorder_book_snapshot(book(
                 event.received_timestamp_ns,
                 instrument,
                 quote,
-            ))];
+            ));
+            image.header.source_received_timestamp_ns = event
+                .quote_received_timestamp_ns
+                .filter(|&quoted_ns| quoted_ns != event.received_timestamp_ns)
+                .and_then(|quoted_ns| Timestamp::try_from(quoted_ns).ok());
+            return vec![image];
         }
         self.seeded = quote.is_some();
         if quote.is_none() {

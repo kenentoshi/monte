@@ -296,6 +296,11 @@ cancels its orders at 10:00:30 and quotes again on the next Binance update.
   updates have one. It cannot recognize the images of Travix, whose book never
   has a venue time, or those before a feed's first book update. Those
   reset the timer and end a hold.
+- A [Binance equity](../venues/market-data/binance-equity.md) image is
+  recognized even before the feed's first quote, because its archived row also
+  has the time that quote was received. When a replay starts from an image, the
+  timer counts from the quote. If the quote is already past the limit, the feed
+  is held from the start, as in a replay that began before the quote.
 - A run can end while a feed is held. The hold counts up to the end of the run.
 - `summary.json` lists each feed that was held under `silent_feeds`, with the
   number of `holds` and `held_seconds`. The field is omitted when there were none.
