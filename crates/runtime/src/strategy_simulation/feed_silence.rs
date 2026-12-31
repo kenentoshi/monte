@@ -326,6 +326,7 @@ mod tests {
     const FAST: &str = "BINANCE.MONUSDTP";
     const SLOW: &str = "COINBASE.MONUSD";
     const ONCHAIN: &str = "KURU2.MONUSDC";
+    const EQUITY: &str = "BINANCE_EQUITY.SPY";
 
     fn setup(limits: &[(&str, f64)], start_ns: u64) -> (MarketDataEngine, ReplayFeedSilence) {
         setup_with_external(limits, &[], start_ns)
@@ -336,7 +337,7 @@ mod tests {
         external: &[&str],
         start_ns: u64,
     ) -> (MarketDataEngine, ReplayFeedSilence) {
-        let instruments = [FAST, SLOW, ONCHAIN].map(InstrumentId::from);
+        let instruments = [FAST, SLOW, ONCHAIN, EQUITY].map(InstrumentId::from);
         let limits: BTreeMap<_, _> = limits.iter().copied().collect();
         let limits_ns = instruments
             .iter()
@@ -449,6 +450,53 @@ mod tests {
         }
         assert!(silence.heard(&mut engine, &venue_timed(book(FAST, 250 * SECOND))));
         assert!(!engine.feed_is_stale(&fast));
+    }
+
+    /// The same for the minute images of a real `BINANCE_EQUITY` recording,
+    /// which replay at the time they were written, not at their quote's.
+    #[test]
+    fn a_replayed_equity_image_neither_resets_the_timer_nor_ends_a_hold() {
+        let archive = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/market_data"
+        );
+        // 2026-12-31T14:59:00Z and 15:02:00Z.
+        let packets = monte_market_data::replay::HistoricalReplayRun::from_paths(
+            Some(archive.into()),
+            vec![InstrumentId::from(EQUITY)],
+            1_798_729_140_000_000_000,
+            1_798_729_320_000_000_000,
+        )
+        .unwrap()
+        .load_packets()
+        .unwrap();
+        let equity = InstrumentId::from(EQUITY);
+        let (mut engine, mut silence) = setup(&[], 0);
+        let mut images = 0;
+        for packet in packets {
+            let has_book = packet
+                .updates()
+                .iter()
+                .filter_map(MarketDataUpdate::as_book_snapshot)
+                .any(|book| !book.bids.is_empty());
+            let venue_time = packet.updates()[0].header.venue_timestamp_ns;
+            if !has_book || venue_time.is_some() {
+                silence.heard(&mut engine, &packet);
+                continue;
+            }
+            images += 1;
+            // On time, it leaves the timer alone.
+            let check_ns = silence.next_check_ns();
+            assert!(check_ns.is_some_and(|check_ns| check_ns > packet.timestamp()));
+            assert!(!silence.heard(&mut engine, &packet));
+            assert_eq!(silence.next_check_ns(), check_ns);
+            // Repeated once the feed is silent, it does not end the hold.
+            let silent_ns = check_ns.unwrap();
+            assert_eq!(silence.hold_silent(&mut engine, silent_ns).len(), 1);
+            assert!(!silence.heard(&mut engine, &packet));
+            assert!(engine.feed_is_stale(&equity));
+        }
+        assert!(images >= 1, "the recording has no image");
     }
 
     /// Binance spot's partial depth is all snapshots without a venue time.

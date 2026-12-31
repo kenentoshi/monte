@@ -1,9 +1,11 @@
 //! One websocket connection to Binance's equity stream: what it subscribes,
 //! how it is kept alive, and how its failures are logged.
 
+use super::events::EventRow;
 use crate::recorder_websocket::{ReceiveClock, RecorderWebSocket, connect_websocket};
+use chrono::DateTime;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use tokio::time::{Duration, Instant, timeout};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
@@ -22,7 +24,7 @@ pub(super) struct Timing {
     /// connection that sends it more than five messages a second.
     pub(super) request_gap: Duration,
     pub(super) ping_every: Duration,
-    /// Silence, without a data frame or a Pong, that ends a connection. Also
+    /// Silence, without an event or a Pong, that ends a connection. Also
     /// how long Binance has to accept all of its subscriptions.
     pub(super) silence: Duration,
     /// How long a working connection must last before the next failure is
@@ -77,15 +79,19 @@ pub(super) fn subscribe_requests(symbols: &[&str]) -> VecDeque<(u64, String)> {
         .collect()
 }
 
+/// The newest quote of each market, by its index, from a connection that is to
+/// take over and is not confirmed yet.
+pub(super) type EarlyQuotes = BTreeMap<usize, EventRow>;
+
 pub(super) struct Link {
-    /// Tells this connection's quotes from another's.
+    /// Names this connection in the log.
     pub(super) id: u64,
     pub(super) ws: RecorderWebSocket,
     pub(super) clock: ReceiveClock,
     opened_at: Instant,
-    /// The last data frame or Pong, or the opening.
+    /// The last event or Pong, or the opening.
     heard_at: Instant,
-    /// Whether a data frame or Pong ever arrived.
+    /// Whether an event or Pong ever arrived.
     heard: bool,
     ping_at: Instant,
     unsent: VecDeque<(u64, String)>,
@@ -94,6 +100,8 @@ pub(super) struct Link {
     unanswered: HashSet<u64>,
     /// Binance refused a request, so part of the recording is missing.
     refused: bool,
+    /// Taken once the connection is confirmed, and lost with it if it never is.
+    pub(super) early: EarlyQuotes,
 }
 
 /// Why a connection cannot be used any more.
@@ -123,6 +131,7 @@ impl Link {
             send_at: now,
             unanswered: HashSet::new(),
             refused: false,
+            early: EarlyQuotes::new(),
         })
     }
 
@@ -167,7 +176,7 @@ impl Link {
             .map_err(|error| format!("took no message: {}", describe(&error)))
     }
 
-    /// A data frame or Pong arrived.
+    /// An event the recorder subscribed, or a Pong, arrived.
     pub(super) fn heard(&mut self) {
         self.heard = true;
         self.heard_at = Instant::now();
@@ -251,6 +260,16 @@ pub(super) fn sanitize_ws_log(message: &str) -> String {
         .replace("429", "ws_throttle=too_many_requests")
         .replace("418", "ws_throttle=banned");
     replace_ignoring_case(&line, "banned until", "ws_throttle_until")
+}
+
+/// `ns` as a UTC time for a websocket log line, its fraction in pairs of
+/// digits: `2026-12-31T16:00:00.12_34_56_78_9Z`. No three digits in a row
+/// besides the year's, so [`sanitize_ws_log`] never finds a limit in one.
+pub(super) fn log_time(ns: i64) -> String {
+    let at = DateTime::from_timestamp_nanos(ns);
+    let digits = format!("{:09}", at.timestamp_subsec_nanos());
+    let pairs = [0..2, 2..4, 4..6, 6..8, 8..9].map(|pair| &digits[pair]);
+    format!("{}.{}Z", at.format("%Y-%m-%dT%H:%M:%S"), pairs.join("_"))
 }
 
 fn replace_ignoring_case(text: &str, from: &str, to: &str) -> String {

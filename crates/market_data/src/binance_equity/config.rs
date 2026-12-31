@@ -7,7 +7,7 @@ use crate::live_publish::subject_token;
 use crate::recorded_instruments::load_recorded;
 use crate::recorder_common::{
     AvroCodecChoice, env_var_any, market_data_root_env, parse_env, parse_segment_duration_env,
-    rest_client, run_seconds_env,
+    run_seconds_env,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -210,8 +210,9 @@ async fn fetch(rest_url: &str, key: Option<ApiKey>) -> Result<(ExchangeInfo, Str
         .map_err(|_| anyhow!("the Binance API key is not a valid header"))?;
     header.set_sensitive(true);
     let url = format!("{rest_url}{EXCHANGE_INFO_PATH}");
+    check_key_may_go_to(&url)?;
     let failed = || format!("Binance equity exchangeInfo request {url} failed");
-    let response = rest_client("the Binance equity REST client")?
+    let response = key_client()?
         .get(&url)
         .header(reqwest::header::USER_AGENT, "monte-market-data")
         .header(API_KEY_HEADER, header)
@@ -219,14 +220,67 @@ async fn fetch(rest_url: &str, key: Option<ApiKey>) -> Result<(ExchangeInfo, Str
         .await
         .with_context(failed)?;
     let status = response.status();
-    let body = response.text().await.with_context(failed)?;
+    let body = response.text().await;
     if !status.is_success() {
-        let shown: String = body.chars().take(500).collect();
-        bail!("{}: {status}: {shown}", failed());
+        // The status comes first and whatever became of the body: a supervisor
+        // reads this line for a rate limit.
+        let limit = body.map(|body| limit_in(&body)).unwrap_or_default();
+        bail!("{}: HTTP status {status}{limit}", failed());
     }
-    let listed = serde_json::from_str(&body)
-        .with_context(|| format!("bad Binance equity exchangeInfo from {url}"))?;
+    let body = body.with_context(|| format!("{}: HTTP status {status}", failed()))?;
+    // Not serde's message, which quotes the body, nor its position, whose
+    // digits a supervisor could take for a status.
+    let listed = serde_json::from_str(&body).map_err(|error| {
+        let kind = error.classify();
+        anyhow!("bad Binance equity exchangeInfo from {url}: {kind:?} error")
+    })?;
     Ok((listed, body))
+}
+
+/// The client that sends the API key. It follows no redirect: only the
+/// standard credential headers are dropped on the way to another host, and
+/// Binance's is not one.
+fn key_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("failed to build the Binance equity REST client")
+}
+
+/// Refuse to send the key unencrypted, except to this machine, where tests
+/// serve `exchangeInfo`.
+pub(super) fn check_key_may_go_to(url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url).context("BINANCE_EQUITY_REST_URL is not a URL")?;
+    let local = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    ensure!(
+        parsed.scheme() == "https" || (local && parsed.scheme() == "http"),
+        "BINANCE_EQUITY_REST_URL must be https, because the API key is sent to it"
+    );
+    Ok(())
+}
+
+/// What a refusal says of a rate limit: Binance's error code, and when a ban
+/// ends. The rest of the body is not repeated, because nothing promises that it
+/// leaves out what the request held.
+fn limit_in(body: &str) -> String {
+    #[derive(Deserialize)]
+    struct Refusal {
+        code: i32,
+    }
+    const BANNED_UNTIL: &str = "banned until ";
+    let mut said = String::new();
+    if let Ok(Refusal { code }) = serde_json::from_str(body) {
+        said.push_str(&format!(", code {code}"));
+    }
+    if let Some((_, rest)) = body.split_once(BANNED_UNTIL) {
+        let until: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        // Unix milliseconds.
+        if (1..=13).contains(&until.len()) {
+            said.push_str(&format!(", {BANNED_UNTIL}{until}"));
+        }
+    }
+    said
 }
 
 fn keep(path: &Path, fetched_at_utc: &str, body: &str) -> Result<()> {

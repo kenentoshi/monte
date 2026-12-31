@@ -123,10 +123,10 @@ impl EventRow {
         row
     }
 
-    /// One entry of a `price` event's `rates`, with the symbol it is for.
-    pub(super) fn price(rate: &RawValue, received_ns: i64) -> Option<(Cow<'_, str>, Self)> {
+    /// One entry of a `price` event's `rates`.
+    pub(super) fn price(rate: &RawValue, received_ns: i64) -> Option<Self> {
         let fields: RateData = serde_json::from_str(rate.get()).ok()?;
-        let row = Self {
+        Some(Self {
             kind: EventKind::Price,
             received_ns,
             timestamp_ns: millis(fields.time),
@@ -137,8 +137,7 @@ impl EventRow {
             market_phase: token(fields.market_phase),
             asset_code: token(fields.asset_code),
             ..Self::default()
-        };
-        Some((raw_str(fields.symbol?)?, row))
+        })
     }
 
     /// One `@tradingStatus` or `@tradability` event's `data`. Binance does not
@@ -159,6 +158,20 @@ impl EventRow {
             row.tradability = token(fields.tradability.or(fields.status));
         }
         row
+    }
+
+    /// This row as the live stream carries it. A minute image goes out under
+    /// the time its quote was received, so that an old quote does not look
+    /// fresh to a consumer that has just joined; the archive has the time it was
+    /// written.
+    pub(super) fn published(&self) -> ArchivedEvent {
+        let event = self.archived(0);
+        ArchivedEvent {
+            received_timestamp_ns: event
+                .quote_received_timestamp_ns
+                .unwrap_or(event.received_timestamp_ns),
+            ..event
+        }
     }
 
     /// What replay reads of this row once it is archived under
@@ -262,8 +275,8 @@ raw_fields!(QuoteData {
     ask_size = "as",
     source = "src",
 });
+raw_fields!(RateSymbol { symbol = "s" });
 raw_fields!(RateData {
-    symbol = "s",
     time = "t",
     price = "p",
     prev_close = "pc",
@@ -289,6 +302,14 @@ raw_fields!(FrameData {
 });
 raw_fields!(PriceData { rates = "rates" });
 
+/// Which equity an entry of a `price` event's `rates` is for. It is read on
+/// its own, and borrowed: the stream carries every equity Binance lists, over
+/// 1,000 a frame, and most are not recorded.
+pub(super) fn rate_symbol(rate: &RawValue) -> Option<Cow<'_, str>> {
+    let fields: RateSymbol = serde_json::from_str(rate.get()).ok()?;
+    raw_str(fields.symbol?)
+}
+
 /// One text frame of the combined stream.
 #[derive(Debug)]
 pub(super) enum Frame<'a> {
@@ -308,7 +329,8 @@ pub(super) enum Frame<'a> {
         data: &'a RawValue,
     },
     Price(Vec<&'a RawValue>),
-    /// Not JSON, or not a stream the recorder subscribed.
+    /// Not JSON, not a stream the recorder subscribes, or without the data that
+    /// stream carries.
     Unknown,
 }
 
@@ -341,6 +363,11 @@ impl<'a> Frame<'a> {
         let Some((symbol, channel)) = stream.split_once('@') else {
             return Self::Unknown;
         };
+        // `null`, for one, says nothing of the equity, not even that its quote
+        // is gone.
+        if !data.get().starts_with('{') {
+            return Self::Unknown;
+        }
         let symbol = symbol.to_owned();
         match channel {
             "quote" => Self::Quote { symbol, data },
@@ -407,7 +434,8 @@ impl ArchivedEvent {
 /// The book an equity's rows build: each quote replaces it whole. Replay
 /// carries one per equity across windows (`ReplayContinuation`) and the
 /// recorder one per market. It reads no clock, so both turn the same rows into
-/// the same updates.
+/// the same updates, but for the time of a minute image
+/// (`EventRow::published`).
 #[derive(Debug, Default)]
 pub(crate) struct BinanceEquityNormalizer {
     /// Whether the last book published has a bid and an ask.
@@ -447,13 +475,13 @@ impl BinanceEquityNormalizer {
                 return Vec::new();
             }
             self.seeded = true;
-            // Stamped with the quote's own time: an image must not make an old
-            // quote look fresh.
-            let quoted_ns = event
-                .quote_received_timestamp_ns
-                .unwrap_or(event.received_timestamp_ns);
+            // Without a venue time, which is how a simulation tells an image
+            // from a quote (see `feed_silence`). Replay keeps the time it was
+            // written, because that is the time replay windows are cut by.
             return vec![MarketDataUpdate::recorder_book_snapshot(book(
-                quoted_ns, instrument, quote,
+                event.received_timestamp_ns,
+                instrument,
+                quote,
             ))];
         }
         self.seeded = quote.is_some();

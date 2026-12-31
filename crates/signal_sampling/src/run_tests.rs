@@ -99,6 +99,63 @@ fn chunks_preserve_books_signals_clocks_and_lookaheads_across_feeds() {
     }
 }
 
+/// Two equities of one recording, whose minute images share a time, sampled at
+/// every change of either book. Start before the recording, between quotes,
+/// just before and after an image, and in the second segment.
+#[test]
+fn chunks_preserve_equity_images_sampled_at_every_book() {
+    const BOUNDARY: i64 = 1_798_729_200_000_000_000; // 2026-12-31T15:00:00Z
+    const SECOND: i64 = 1_000_000_000;
+    let instruments = ["BINANCE_EQUITY.SPY", "BINANCE_EQUITY.QQQ"];
+    let mut signals = Vec::new();
+    let mut samplers =
+        vec![json!({"id": "ClockSampler:second", "type": "ClockSampler", "interval_ms": 1000})];
+    for (i, instrument) in instruments.iter().enumerate() {
+        for side in ["bid", "ask"] {
+            signals.push(
+                json!({"id": format!("BookField:{i}_{side}"), "type": "BookField",
+                "instrument": instrument, "side": side, "field": "price", "level": 0}),
+            );
+        }
+        samplers.push(
+            json!({"id": format!("BookSampler:{i}"), "type": "BookSampler",
+            "instrument": instrument}),
+        );
+    }
+    let outputs: Vec<_> = signals.iter().map(|signal| signal["id"].clone()).collect();
+    for init_ns in [
+        BOUNDARY - 60 * SECOND,
+        BOUNDARY - 10 * SECOND,
+        BOUNDARY - 1,
+        BOUNDARY + 1,
+        BOUNDARY + 20 * SECOND + 1,
+    ] {
+        let config = || {
+            SignalSamplingConfig::from_json(
+                &json!({
+                    "signals": signals, "output_signals": outputs, "samplers": samplers,
+                    "lookaheads": [],
+                    "feeds": instruments.map(|instrument| json!({"instrument": instrument})),
+                    "init_ts": init_ns, "start_ts": init_ns, "end_ts": BOUNDARY + 60 * SECOND
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let expected = unchunked_csv(config());
+        assert!(expected.lines().count() > 60, "from {init_ns}");
+        for chunk_ns in [7_000_000_000, 13_500_000_000, 60_000_000_000] {
+            let mut run = HistoricalSignalSamplingRun::new(config(), Some(fixture_root())).unwrap();
+            run.run_sampling_chunked(chunk_ns, None).unwrap();
+            assert_eq!(
+                run.signal_sampling.to_csv(),
+                expected,
+                "from {init_ns}, chunk {chunk_ns}"
+            );
+        }
+    }
+}
+
 #[test]
 fn only_signals_whose_notifications_are_read_notify_and_output_is_unchanged() {
     let plain = config(&["KURU1.MONUSDC"]);

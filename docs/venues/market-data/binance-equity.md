@@ -11,7 +11,7 @@ Live best bid and ask, reference prices, and trading status of the US stocks and
 | **Same-event correlation** | **No** — no message carries a sequence number or an order or match ID, and nothing links a quote to a `price` entry. |
 | **Venue time ⇒ distinct event** | **No** on `T`, which is in whole seconds and shared by many quotes. `E` rose with every quote of an equity on one connection in our captures, but Binance does not promise it. |
 | **Clock** | Replay on `receivedTimestampNs`; a quote's `E` is `venue_timestamp_ns`; `T` is archived; `supports_venue_time`: **no** |
-| **Seeding & backfill** | Seeds on the first usable quote, which Binance sends only once the quote changes; replay also seeds from minute images; **live-only** (no backfill) |
+| **Seeding & backfill** | Seeds on the first usable quote, which Binance sends only once the quote changes; replay can start at any time, from the last quote or minute image before it; **live-only** (no backfill) |
 | **Simulation & trading** | **Signals only** — no trades to fill resting orders with, and no order entry; simulation refuses orders on `BINANCE_EQUITY.*` |
 | **Units** | US dollars per share and shares (`BASE_UNIT_VENUES`; no `instrument-metadata.json` entry needed) |
 | **Config hot-reload** | No — restart the recorder after editing `instruments` |
@@ -39,13 +39,14 @@ Live best bid and ask, reference prices, and trading status of the US stocks and
 - **One usable quote → one `BookSnapshot`** with one bid and one ask. A quote is usable when both prices and both sizes are positive and the bid is below the ask.
 - **An unusable quote clears the book.** One with a missing side, with bid equal to ask (locked), or with bid above ask (crossed) is archived as received. If the book was seeded, it is emptied once, and the feed stays unseeded until the next usable quote. None of 705 pre-market quotes captured on 2026-12-31 was locked or crossed.
 - **Minute images:** every UTC minute the recorder repeats each seeded book, so that a replay or a late live listener need not wait for the next change. Live, it is a `RecorderBookSnapshot`.
-  - An image keeps the receive time of the quote it repeats (`quoteReceivedTimestampNs`). It never makes an old quote look fresh.
+  - An image never makes an old quote look fresh. Live, its time is the receive time of the quote it repeats. In the archive that time is `quoteReceivedTimestampNs`, and `receivedTimestampNs` is when the image was written, which is where replay puts it. Neither has a venue time, so an image does not reset the [silence timer](../../architecture/feed-validity.md) in live trading or in simulation.
   - Repeating stops when the quote is older than `BINANCE_EQUITY_MAX_CARRY_SECS` (15 minutes by default). The recorder then writes a `CarryExpired` row, which empties the book. The check runs with the images, so a book can last up to a minute longer.
+  - A replay that starts in the middle of a recording looks back up to 16 minutes for the last row that decides the book. A quote or an image becomes its first book. If that row is a `ConnectionLost`, a `CarryExpired`, or an unusable quote, the replay starts with no book.
 
 ### Trades and book alignment
 
 - **No trades:** Binance publishes none on this service.
-- **Reference prices (`price`):** about every 3 seconds Binance sends a last price, earlier closes, and the market phase (such as `PRE`) for the equities that changed: 65 to 203 of them per message in our capture. The recorder archives the entries of the equities it records.
+- **Reference prices (`price`):** about every 3 seconds Binance sends a last price, earlier closes, and the market phase (such as `PRE`) for the equities that changed: 65 to 203 of them per message in a pre-market capture, and 1,078 to 1,383 during regular trading hours. The recorder archives the entries of the equities it records and skips the rest.
 - **Status (`@tradingStatus`, `@tradability`):** whether an equity is trading or halted, and which sides Binance accepts. These are archived whole and do not change the book.
 
 ### Clock and latency
@@ -59,10 +60,10 @@ Live best bid and ask, reference prices, and trading status of the US stocks and
 ## Gaps and Validity
 
 - **Feed validity** (unseeded, stale, crossed, gapped) follows the shared rules in [Feed Validity](../../architecture/feed-validity.md). One usable quote seeds the feed.
-- **A lost connection empties the books.** Binance numbers nothing, so quotes missed while disconnected cannot be counted. The recorder instead writes a `ConnectionLost` row for each equity that had a book. It writes one for every equity when it starts, before it first connects, so a book that a crashed run left behind never outlives the restart. It writes them again on a clean stop. Replay empties the book on these rows exactly where the live stream did.
-- **Finding a gap:** it runs from a `ConnectionLost` row to that equity's next `Quote` row. The recorder's log has a matching line that starts with `[ws_nbstream]` and gives the time in nanoseconds.
-- **Reconnecting:** the recorder pings every 20 s and drops a connection that has sent neither data nor a Pong for 60 s. It also drops one on which Binance refuses a subscription, or has not accepted them all within 60 s, because some equities would be missing from it. It retries after 250 ms, 1 s, 5 s, 15 s, and then every 60 s. The waits start over once a connection has worked for 60 s. Reconnecting makes no REST request, and the recorder never exits because of the websocket.
-- **Planned change of connection:** Binance ends a connection after 24 hours, so every 23 hours the recorder opens a second one, reads both for 2 s, and then closes the first. A quote from one connection is dropped if the other already delivered one with the same or a later `E`. No book is emptied. If the second connection fails, the first is kept and the change is retried after 60 s.
+- **A lost connection empties the books.** Binance numbers nothing, so quotes missed while disconnected cannot be counted. The recorder instead writes a `ConnectionLost` row for each equity that had a book. It writes one for every equity when it starts, and does not connect until the operating system has them all, so a book that a crashed run left behind never outlives the restart. If one cannot be written, the recorder exits. It writes them again on a clean stop. Replay empties the book on these rows exactly where the live stream did.
+- **Finding a gap:** it runs from a `ConnectionLost` row to that equity's next `Quote` row. The recorder's log has a matching line that starts with `[ws_nbstream]` and gives the time in UTC. Its fraction of a second is split into pairs of digits (`2026-12-31T16:00:00.12_34_56_78_9Z`), so that it never contains a rate-limit code.
+- **Reconnecting:** the recorder pings every 20 s and drops a connection that has sent neither a Pong nor data it subscribed for 60 s. It also drops one on which Binance refuses a subscription, or has not accepted them all within 60 s, because some equities would be missing from it. It retries after 250 ms, 1 s, 5 s, 15 s, and then every 60 s. The waits start over once a connection has worked for 60 s. Reconnecting makes no REST request, and the recorder never exits because of the websocket.
+- **Planned change of connection:** Binance ends a connection after 24 hours, so every 23 hours the recorder opens a second one, reads both for 2 s, and then closes the first. A quote is dropped unless its `E` is later than that of the last one taken for the equity. Quotes from the second connection count only once Binance has accepted all its subscriptions; the newest one of each equity that arrives before that is kept until then. No book is emptied. If the second connection fails, the first is kept and the change is retried after 60 s.
 - **A killed process** (`kill -9`) loses the rows still in memory. Rows are written in blocks of 1 MB, which most equities do not fill in a 15-minute segment, so expect to lose the equity's whole current segment. What did reach the disk is recovered on restart. `ConnectionLost` rows are flushed at once, so they are not lost this way.
 - **An image just after a quote:** rows are ordered by when they were written. If a quote was received but not yet read when the minute's images were written, its row is stamped with the image's time rather than its own, a difference of at most a few milliseconds.
 
@@ -85,7 +86,9 @@ Shared recorder runtime settings, supervision, and spool rules: [Live Recording 
 
 ### API key
 
-Only `exchangeInfo` needs a key, once per start, and any Binance API key can read it. The recorder uses the first one set of `BINANCE_EQUITY_API_KEY`, `BINANCE_SBE_API_KEY`, and `BINANCE_API_KEY`. The key is sent only as a request header and is never logged.
+Only `exchangeInfo` needs a key, once per start, and any Binance API key can read it. The recorder uses the first one set of `BINANCE_EQUITY_API_KEY`, `BINANCE_SBE_API_KEY`, and `BINANCE_API_KEY`. The key is sent only as a request header and is never logged. `BINANCE_EQUITY_REST_URL` must be `https`, except for a server on the same machine (`localhost`, `127.0.0.1`, or `[::1]`), and the request follows no redirect, so the key goes nowhere else.
+
+When Binance refuses the request, the log gives the HTTP status, Binance's numeric error code, and the time a ban ends. It never repeats the rest of the answer.
 
 Set `BINANCE_EQUITY_DEF_CACHE` in production. The recorder keeps the last `exchangeInfo` there and can start from it for 24 hours, so a restart does not fail while Binance is limiting the host's IP address. It exits at startup if it has neither.
 
@@ -109,7 +112,7 @@ Set `BINANCE_EQUITY_DEF_CACHE` in production. The recorder keeps the last `excha
   }
   ```
 
-  For manual runs, pass the same `{"instruments": [...]}` object via `MARKET_DATA_RECORDED_INSTRUMENTS`. Restart the recorder after editing `instruments`.
+  For manual runs, save the same `{"instruments": [...]}` object as a JSON file and set `MARKET_DATA_RECORDED_INSTRUMENTS` to its path. Restart the recorder after editing `instruments`.
 
 - **Environment variables:**
 
@@ -135,7 +138,7 @@ A JSON object, replaced whole every 30 s and whenever `ws_connected` changes. Ti
 | `ws_disconnected_since_epoch` | When `ws_connected` last became false; failed retries do not move it |
 | `ws_reconnects_total` | Connections that opened and were then lost unexpectedly, even if they never worked. Refused attempts and planned changes do not count |
 | `started_epoch` | When the recorder started |
-| `last_frame_epoch` | Last data message or Pong |
+| `last_frame_epoch` | Last Pong or valid message of a subscribed stream. Other messages do not count |
 | `last_pong_epoch` | Last Pong |
 | `last_quote_epoch` | Last usable quote of any equity |
 | `quote_active_since_epoch` | Start of the current run of quotes; a pause of over 25 minutes starts a new one |

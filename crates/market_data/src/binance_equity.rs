@@ -10,7 +10,8 @@
 //! archive, or when it starts with neither `exchangeInfo` nor a recent copy.
 //! Its health file tells a supervisor what its being up no longer does.
 
-use crate::background_avro_writer::BackgroundAvroWriter;
+use crate::avro_files::live_segment_start_for;
+use crate::background_avro_writer::{BackgroundAvroWriter, FlushReceipt};
 use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader,
     live_updates_from_market_data_updates, new_publisher_session_id,
@@ -31,8 +32,9 @@ use futures_util::future::BoxFuture;
 use health::{Health, HealthFile};
 use monte_core::InstrumentId;
 use monte_venues::binance_equity::{self as definitions, MarketDefinition};
+use serde_json::value::RawValue;
 use std::{collections::HashMap, sync::Arc};
-use stream::{Link, Lost, Read, Timing, log_ws};
+use stream::{EarlyQuotes, Link, Lost, Read, Timing, log_time, log_ws};
 use tokio::time::{Instant, sleep_until};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -102,18 +104,31 @@ struct App {
     /// When the next connection takes over, once it is confirmed.
     swap_at: Option<Instant>,
 
-    /// Quotes the other connection delivered first during a change.
-    duplicates: u64,
+    /// Quotes no newer than one already taken, as from the slower connection
+    /// during a change.
+    repeats: u64,
     /// Frames, or parts of one, that are nothing the recorder knows.
     unknown: u64,
 }
 
 impl App {
     /// Opens every market's writer and stream, and archives that whatever book
-    /// an earlier run left behind is no longer current. That comes before any
-    /// connection, so it holds however long Binance refuses one.
+    /// an earlier run left behind is no longer current. Those rows are on disk
+    /// before this returns, and so before any connection: they hold however
+    /// long Binance refuses one, and a recorder that cannot write them never
+    /// connects.
     fn new(config: Config, schema: &'static AvroSchema, timing: Timing) -> Result<Self> {
-        let recording_start_ns = now_timestamp_ns()?;
+        let mut app = Self::build(config, schema, timing, now_timestamp_ns()?)?;
+        app.announce(now_timestamp_ns()?)?;
+        Ok(app)
+    }
+
+    fn build(
+        config: Config,
+        schema: &'static AvroSchema,
+        timing: Timing,
+        recording_start_ns: i64,
+    ) -> Result<Self> {
         let publisher = BestEffortNatsPublisher::from_env("binance-equity-market-data-writer");
         let session_id = new_publisher_session_id("binance_equity");
         let markets = config
@@ -138,7 +153,7 @@ impl App {
             .map(|(index, market)| (market.symbol.clone(), index))
             .collect();
         let now = Instant::now();
-        let mut app = Self {
+        Ok(Self {
             health: Health::new(epoch(recording_start_ns)),
             health_file: HealthFile::new(config.health_file.clone()),
             health_at: now,
@@ -153,16 +168,20 @@ impl App {
             retries: 0,
             rotate_at: now + config.rotate_after,
             swap_at: None,
-            duplicates: 0,
+            repeats: 0,
             unknown: 0,
             config,
             timing,
             markets,
             by_symbol,
-        };
-        app.write_health()?;
-        app.mark_connection_lost(recording_start_ns, |_| true)?;
-        Ok(app)
+        })
+    }
+
+    fn announce(&mut self, now_ns: i64) -> Result<()> {
+        self.write_health()?;
+        let recording_start_ns = self.floor_ns;
+        let at_ns = first_row_ns(now_ns, recording_start_ns, self.config.segment_duration);
+        wait_for(self.mark_connection_lost(at_ns, |_| true)?)
     }
 
     async fn run(mut self) -> Result<()> {
@@ -212,18 +231,19 @@ impl App {
     /// Every seeded book ends with the run: nothing will say when its last
     /// quote stops being current.
     fn finish(&mut self) -> Result<()> {
+        // Closing the writers flushes them, and waits.
         let marked = now_timestamp_ns()
-            .and_then(|now_ns| self.mark_connection_lost(now_ns, |market| market.book.seeded));
+            .and_then(|now_ns| self.mark_connection_lost(now_ns, |market| market.book.seeded))
+            .map(drop);
         let closed = recorder_output::close(self.markets.iter_mut().map(|m| &mut m.writer));
         if let Ok(now_ns) = now_timestamp_ns() {
             self.health.disconnected(epoch(now_ns));
         }
         let reported = self.write_health();
-        eprintln!(
-            "Binance equity: stopped; {} quotes another connection delivered first, {} unknown \
-             frames",
-            self.duplicates, self.unknown
-        );
+        log_ws(&format!(
+            "stopped; quotes no newer than the last: {}; unknown frames: {}",
+            self.repeats, self.unknown
+        ));
         marked.and(closed).and(reported)
     }
 
@@ -319,15 +339,19 @@ impl App {
             None => format!("trying again in {:?}", self.back_off()),
         };
         log_ws(&format!(
-            "connection {} {why}; quotes may be missing from {now_ns} until each equity's next \
-             one; {retry}",
-            link.id
+            "connection {} {why}; quotes may be missing from {} until each equity's next one; \
+             {retry}",
+            link.id,
+            log_time(now_ns)
         ));
-        self.mark_connection_lost(now_ns, |market| market.book.seeded)?;
+        let flushed = self.mark_connection_lost(now_ns, |market| market.book.seeded)?;
         for market in &mut self.markets {
-            market.quoted_by = None;
+            // The next quote seeds the book even if it is the last one again.
+            market.quoted_to_ns = None;
         }
-        self.write_health()
+        // Before waiting: a slow disk must not hide that the connection is gone.
+        self.write_health()?;
+        wait_for(flushed)
     }
 
     /// Hand over to the next connection once both have been read for long
@@ -444,12 +468,13 @@ impl App {
     }
 
     /// Clear the books of the markets `of` picks, in an envelope of its own,
-    /// and make sure the rows outlive this process.
+    /// and queue what makes the rows outlive this process: they do once the
+    /// receipts are waited for.
     fn mark_connection_lost(
         &mut self,
         now_ns: i64,
         of: impl Fn(&MarketRuntime) -> bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<FlushReceipt>> {
         self.flush()?;
         let at_ns = self.stamp(now_ns);
         let picked: Vec<usize> = (0..self.markets.len())
@@ -459,10 +484,10 @@ impl App {
             self.append(index, EventRow::marker(EventKind::ConnectionLost, at_ns));
         }
         self.flush()?;
-        for index in picked {
-            self.markets[index].writer.flush()?;
-        }
-        Ok(())
+        picked
+            .into_iter()
+            .map(|index| self.markets[index].writer.flush())
+            .collect()
     }
 
     /// The minute's copy of each book, or the end of one whose quote is too
@@ -511,6 +536,13 @@ impl App {
                 None => break Ok(()),
             }
         };
+        if handled.is_ok() && link.confirmed() {
+            // Those the current connection already delivered are dropped here.
+            for (index, mut quote) in std::mem::take(&mut link.early) {
+                quote.received_ns = self.stamp(received_ns);
+                self.quote(index, quote);
+            }
+        }
         self.flush()?;
         match handled {
             Ok(()) => {
@@ -546,77 +578,116 @@ impl App {
             Message::Ping(_) | Message::Frame(_) => return Ok(()),
         };
         let frame = Frame::parse(text);
-        match &frame {
-            Frame::Unknown => {
-                self.note_unknown(text);
-                return Ok(());
+        if let Frame::Reply { id, refused } = frame {
+            if refused {
+                log_ws(&format!(
+                    "connection {} was refused a subscription: {}",
+                    link.id,
+                    excerpt(text)
+                ));
             }
-            Frame::Reply { id, refused } => {
-                if *refused {
-                    log_ws(&format!(
-                        "connection {} was refused a subscription: {}",
-                        link.id,
-                        excerpt(text)
-                    ));
-                }
-                link.answered(*id, *refused);
-                return Ok(());
-            }
-            Frame::Quote { .. } | Frame::Status { .. } | Frame::Price(_) => {}
+            link.answered(id, refused);
+            return Ok(());
         }
-        link.heard();
-        self.health.frame(epoch(received_ns));
-        let at_ns = self.stamp(received_ns);
-        match frame {
-            Frame::Quote { symbol, data } => match self.by_symbol.get(symbol.as_str()) {
-                Some(&index) => self.quote(slot, link.id, index, EventRow::quote(data, at_ns)),
-                None => self.note_unknown(text),
-            },
-            // Both connections carry the rest while one takes over from the
-            // other; the current one's are the ones kept.
-            Frame::Status { kind, symbol, data } if slot == Slot::Current => {
-                match self.by_symbol.get(symbol.as_str()) {
-                    Some(&index) => self.append(index, EventRow::status(kind, data, at_ns)),
-                    None => self.note_unknown(text),
-                }
-            }
-            Frame::Price(rates) if slot == Slot::Current => {
-                for rate in rates {
-                    // The stream carries every equity Binance lists.
-                    match EventRow::price(rate, at_ns) {
-                        Some((symbol, row)) => {
-                            if let Some(&index) = self.by_symbol.get(&*symbol) {
-                                self.append(index, row);
-                            }
-                        }
-                        None => self.note_unknown(rate.get()),
-                    }
-                }
-            }
-            _ => {}
+        let early = (slot == Slot::Next && !link.confirmed()).then_some(&mut link.early);
+        if self.event(slot, early, frame, received_ns) {
+            link.heard();
+            self.health.frame(epoch(received_ns));
+        } else {
+            self.note_unknown(text);
         }
         Ok(())
     }
 
-    /// Archive a quote, unless the other connection already delivered it.
-    fn quote(&mut self, slot: Slot, link: u64, index: usize, row: EventRow) {
+    /// Take one event. False if it is not one the recorder subscribed, which
+    /// is no sign that the connection still does its work.
+    ///
+    /// `early` is where the quotes of a connection that may never be confirmed
+    /// wait until it is: if it fails, they must not have replaced the current
+    /// connection's.
+    fn event(
+        &mut self,
+        slot: Slot,
+        early: Option<&mut EarlyQuotes>,
+        frame: Frame,
+        received_ns: i64,
+    ) -> bool {
+        let at_ns = self.stamp(received_ns);
+        match frame {
+            Frame::Quote { symbol, data } => {
+                let Some(&index) = self.by_symbol.get(symbol.as_str()) else {
+                    return false;
+                };
+                let row = EventRow::quote(data, at_ns);
+                if row.event_timestamp_ns.is_none() && slot == Slot::Next {
+                    // Nothing says whether the current connection's is newer.
+                    return true;
+                }
+                match early {
+                    Some(early) => {
+                        let newest = early.entry(index).or_default();
+                        if row.event_timestamp_ns > newest.event_timestamp_ns {
+                            *newest = row;
+                        }
+                    }
+                    None => self.quote(index, row),
+                }
+            }
+            // Both connections carry the rest while one takes over from the
+            // other; the current one's are the ones kept.
+            Frame::Status { kind, symbol, data } => {
+                let Some(&index) = self.by_symbol.get(symbol.as_str()) else {
+                    return false;
+                };
+                if slot == Slot::Current {
+                    self.append(index, EventRow::status(kind, data, at_ns));
+                }
+            }
+            Frame::Price(rates) => {
+                if slot == Slot::Current {
+                    for rate in rates {
+                        self.price(rate, at_ns);
+                    }
+                }
+            }
+            Frame::Reply { .. } | Frame::Unknown => return false,
+        }
+        true
+    }
+
+    /// Archive a quote, unless it is no newer than the last. Binance raises
+    /// the event time with every quote of an equity, so such a quote is the
+    /// slower connection's copy, or one overtaken on the way.
+    fn quote(&mut self, index: usize, row: EventRow) {
         let market = &mut self.markets[index];
-        match (row.event_timestamp_ns, market.quoted_by) {
-            // One connection's quotes are kept whatever they say; only another
-            // connection's can be a repeat, and those are ordered by the event
-            // time, which Binance raises with every quote of an equity.
-            (Some(event_ns), Some((last_ns, by))) if by != link && event_ns <= last_ns => {
-                self.duplicates += 1;
+        if let Some(event_ns) = row.event_timestamp_ns {
+            if market
+                .quoted_to_ns
+                .is_some_and(|last_ns| event_ns <= last_ns)
+            {
+                self.repeats += 1;
                 return;
             }
-            (Some(event_ns), _) => market.quoted_by = Some((event_ns, link)),
-            (None, _) if slot == Slot::Next => return,
-            (None, _) => {}
+            market.quoted_to_ns = Some(event_ns);
         }
         if row.archived(0).quote().is_some() {
             self.health.quote(epoch(row.received_ns));
         }
         self.append(index, row);
+    }
+
+    /// Archive one entry of a `price` event if its equity is recorded.
+    fn price(&mut self, rate: &RawValue, at_ns: i64) {
+        let Some(symbol) = events::rate_symbol(rate) else {
+            return self.note_unknown(rate.get());
+        };
+        let Some(&index) = self.by_symbol.get(&*symbol) else {
+            return;
+        };
+        match EventRow::price(rate, at_ns) {
+            Some(row) => self.append(index, row),
+            None => self.note_unknown(rate.get()),
+        }
     }
 
     fn note_unknown(&mut self, text: &str) {
@@ -639,8 +710,8 @@ struct MarketRuntime {
     /// The last usable quote, which minute images repeat while `book` is
     /// seeded.
     last_quote: Option<EventRow>,
-    /// The last quote's event time, and the connection it came on.
-    quoted_by: Option<(i64, u64)>,
+    /// The event time of the newest quote taken since the last lost connection.
+    quoted_to_ns: Option<i64>,
 }
 
 impl MarketRuntime {
@@ -651,28 +722,9 @@ impl MarketRuntime {
         recording_start_ns: i64,
         live: LiveBatcher,
     ) -> Result<Self> {
-        let definition_json = serde_json::to_string(definition)
-            .context("failed to encode a Binance equity market definition")?;
         let writer = RotatingAvroWriter::spawn(
             "binance-equity-avro-writer",
-            RotatingWriterSpec {
-                schema,
-                codec: config.avro_codec.codec(),
-                dataset_dir: config.data_dir.join(definitions::EVENTS_STREAM),
-                market_dir: definition.symbol.clone(),
-                metadata: [
-                    ("dataset_kind", definitions::EVENTS_STREAM),
-                    ("exchange", definitions::ARCHIVE_DIR),
-                    ("market_symbol", &definition.symbol),
-                    ("market_definition", &definition_json),
-                    ("schema_version", "v1"),
-                ]
-                .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                .into(),
-                recording_start_ns,
-                segment_duration: config.segment_duration,
-                label: "Binance equity",
-            },
+            writer_spec(definition, config, schema, recording_start_ns)?,
         )?;
         Ok(Self {
             symbol: definition.symbol.as_str().into(),
@@ -681,18 +733,15 @@ impl MarketRuntime {
             writer,
             book: BinanceEquityNormalizer::default(),
             last_quote: None,
-            quoted_by: None,
+            quoted_to_ns: None,
         })
     }
 
     /// Normalize, publish, and archive one row. A row that changes no book
     /// still joins an envelope, so every sequence number is published.
     fn append(&mut self, row: EventRow) {
-        let event = row.archived(0);
+        let event = row.published();
         let updates = self.book.apply(&event, &self.instrument);
-        // An image is published as the quote it repeats, so that it does not
-        // look like news of the book.
-        let received_ns = row.image_of_ns.unwrap_or(row.received_ns);
         let event_ns = match row.image_of_ns {
             Some(quoted_ns) => quoted_ns,
             None => row
@@ -702,7 +751,7 @@ impl MarketRuntime {
         };
         let sequence = self.live.add(
             event_ns,
-            received_ns,
+            event.received_timestamp_ns,
             None,
             live_updates_from_market_data_updates(updates),
         );
@@ -713,6 +762,56 @@ impl MarketRuntime {
         self.writer
             .hold_with(row.received_ns, move || row.into_avro(sequence, &symbol));
     }
+}
+
+fn writer_spec(
+    definition: &MarketDefinition,
+    config: &Config,
+    schema: &'static AvroSchema,
+    recording_start_ns: i64,
+) -> Result<RotatingWriterSpec> {
+    let definition_json = serde_json::to_string(definition)
+        .context("failed to encode a Binance equity market definition")?;
+    Ok(RotatingWriterSpec {
+        schema,
+        codec: config.avro_codec.codec(),
+        dataset_dir: config.data_dir.join(definitions::EVENTS_STREAM),
+        market_dir: definition.symbol.clone(),
+        metadata: [
+            ("dataset_kind", definitions::EVENTS_STREAM),
+            ("exchange", definitions::ARCHIVE_DIR),
+            ("market_symbol", &definition.symbol),
+            ("market_definition", &definition_json),
+            ("schema_version", "v1"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .into(),
+        recording_start_ns,
+        segment_duration: config.segment_duration,
+        label: "Binance equity",
+    })
+}
+
+/// When to stamp the first row of a run that started at `recording_start_ns`:
+/// `now_ns`, but after the start of the segment the row opens. A segment
+/// recovered from a killed run is named up to its last row, so one with only
+/// this row would otherwise cover no time.
+fn first_row_ns(
+    now_ns: i64,
+    recording_start_ns: i64,
+    segment_duration: Option<std::time::Duration>,
+) -> i64 {
+    let segment_duration_ns =
+        segment_duration.map(|duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX));
+    let at_ns = now_ns.max(recording_start_ns.saturating_add(1));
+    // It can be the first nanosecond of a later segment.
+    let segment_start_ns = live_segment_start_for(at_ns, recording_start_ns, segment_duration_ns);
+    at_ns.max(segment_start_ns.saturating_add(1))
+}
+
+/// Wait until every flush is done, or return the first that failed.
+fn wait_for(flushed: Vec<FlushReceipt>) -> Result<()> {
+    flushed.into_iter().try_for_each(FlushReceipt::wait)
 }
 
 fn epoch(ns: i64) -> f64 {

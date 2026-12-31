@@ -15,8 +15,8 @@ const QUOTE_BREAK_SECONDS: f64 = 1_500.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(super) struct Health {
-    /// The handshake succeeded, Binance accepted every subscription, and a
-    /// data frame or Pong arrived since.
+    /// The handshake succeeded, Binance accepted every subscription, and
+    /// an event or Pong arrived since.
     pub(super) ws_connected: bool,
     /// When `ws_connected` last turned false. A failed attempt while it is
     /// already false leaves it alone, so it measures the whole outage.
@@ -26,9 +26,10 @@ pub(super) struct Health {
     /// planned daily change of connection, do not count.
     pub(super) ws_reconnects_total: u64,
     pub(super) started_epoch: f64,
-    /// The last data frame or Pong. A Close, a Ping, and the answer to a
-    /// subscription do not count: a server that accepts and then drops every
-    /// connection sends those.
+    /// The last event the recorder subscribed, or Pong. A Close, a Ping, and
+    /// the answer to a subscription do not count: a server that accepts and
+    /// then drops every connection sends those. Neither does an event of an
+    /// equity it did not subscribe, or one without its data.
     pub(super) last_frame_epoch: Option<f64>,
     pub(super) last_pong_epoch: Option<f64>,
     /// The last usable two-sided quote of any equity.

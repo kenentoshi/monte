@@ -33,7 +33,8 @@ pub(crate) trait BackgroundAvroWriterBackend: Send + 'static {
 /// stream, so nothing it calls while recording waits on the writer: appends
 /// and rotation are queued, and the writer runs them in order. A failure is
 /// kept in the queue, and the next append or rotation returns it. Only
-/// `close` and drop, at the end of a run, wait for the writer.
+/// `close` and drop, at the end of a run, wait for the writer, and a caller
+/// that waits for a [`FlushReceipt`].
 ///
 /// The one exception is a full queue, which holds up the queueing thread until
 /// the writer takes a command: a row waits rather than being dropped.
@@ -189,10 +190,31 @@ enum WriterCommand {
     CloseExpired {
         now_ns: i64,
     },
-    Flush,
+    Flush {
+        reply: mpsc::Sender<WriterReply<()>>,
+    },
     Shutdown {
         reply: mpsc::Sender<WriterReply<()>>,
     },
+}
+
+/// A queued flush, which [`Self::wait`] waits for. Dropping it leaves the
+/// flush queued.
+#[must_use = "a flush is only queued until its receipt is waited for"]
+pub(crate) struct FlushReceipt {
+    label: &'static str,
+    response: mpsc::Receiver<WriterReply<()>>,
+}
+
+impl FlushReceipt {
+    /// Wait until the operating system has every row appended before the
+    /// flush, or return why it does not.
+    pub(crate) fn wait(self) -> Result<()> {
+        self.response
+            .recv()
+            .with_context(|| format!("{} ended before it flushed", self.label))?
+            .map_err(|error| anyhow!("{} failed to flush: {error}", self.label))
+    }
 }
 
 impl BackgroundAvroWriter {
@@ -333,12 +355,19 @@ impl BackgroundAvroWriter {
     }
 
     /// Queue a flush of the rows appended so far, so they survive this process
-    /// being killed. Like rotation, it does not wait. It ends the Avro block
-    /// early, so it is for rare rows that must not be lost, not for every row.
-    pub(crate) fn flush(&mut self) -> Result<()> {
+    /// being killed. Like rotation, it does not wait; its receipt can, so a
+    /// caller with many writers queues every flush before waiting for any. It
+    /// ends the Avro block early, so it is for rare rows that must not be
+    /// lost, not for every row.
+    pub(crate) fn flush(&mut self) -> Result<FlushReceipt> {
         self.release()?;
         self.queue.check()?;
-        self.enqueue(WriterCommand::Flush, "a flush")
+        let (reply, response) = mpsc::channel();
+        self.enqueue(WriterCommand::Flush { reply }, "a flush")?;
+        Ok(FlushReceipt {
+            label: self.queue.label,
+            response,
+        })
     }
 
     fn request<T>(
@@ -405,8 +434,10 @@ fn background_writer_loop<W: BackgroundAvroWriterBackend>(
                     writer.close_expired(now_ns)
                 });
             }
-            WriterCommand::Flush => {
-                let _ = run_writer_command(&mut writer, &mut error, |writer| writer.flush());
+            WriterCommand::Flush { reply } => {
+                let _ = reply.send(run_writer_command(&mut writer, &mut error, |writer| {
+                    writer.flush()
+                }));
             }
             WriterCommand::Close { reply } => {
                 let _ = reply.send(run_writer_command(&mut writer, &mut error, |writer| {
@@ -586,6 +617,40 @@ mod tests {
         assert!(format!("{error:#}").contains("disk full"), "{error:#}");
         assert!(writer.close_expired(3).is_err());
         assert!(writer.close().is_err());
+    }
+
+    /// A flush is queued, not waited for, until its receipt is; and a receipt
+    /// says so when a row before the flush was lost.
+    #[test]
+    fn a_flush_receipt_waits_for_the_rows_before_it() {
+        let (release, stalled) = mpsc::channel::<()>();
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let backend = Gated {
+            stalled,
+            rows: Arc::clone(&rows),
+        };
+        let mut writer =
+            BackgroundAvroWriter::spawn("test-writer", "test-writer", backend).unwrap();
+        // Dropped before the writer, whose thread a failed assertion would
+        // otherwise join while it is stuck.
+        let release = release;
+        writer.hold(1, Value::Null);
+        let receipt = writer.flush().unwrap();
+        assert!(
+            receipt
+                .response
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "answered before the row was written"
+        );
+        drop(release);
+        receipt.wait().unwrap();
+        assert_eq!(*rows.lock().unwrap(), [1]);
+
+        let (mut writer, _log) = spawn(Duration::from_millis(50), 1);
+        writer.close_expired(1).unwrap();
+        let error = writer.flush().unwrap().wait().unwrap_err();
+        assert!(format!("{error:#}").contains("disk full"), "{error:#}");
     }
 
     /// A backend whose appends wait until `stalled` has no sender.
