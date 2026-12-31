@@ -15,6 +15,7 @@ mod background_avro_writer;
 mod bbo_overlay;
 pub mod based;
 pub mod binance;
+pub mod binance_equity;
 pub mod bitget;
 pub mod bullet;
 pub mod bybit;

@@ -730,6 +730,8 @@ def env_example(config: DeploymentConfig) -> str:
         "# DATABENTO_API_KEY=replace-me",
         "# Pyth Pro access token. Required only for Pyth recorders.",
         "# PYTH_PRO_API_KEY=replace-me",
+        "# Binance API key. Required only for Binance equity recorders.",
+        "# BINANCE_EQUITY_API_KEY=replace-me",
     ]
     if not config.segment_compaction.enabled:
         lines.append(f"MARKET_DATA_SEGMENT_SPOOL={config.segment_spool_root}")

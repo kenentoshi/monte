@@ -45,7 +45,7 @@ only level deltas, you don't see them until that level next changes.
 
 | A book image arrives | What a late listener does | Venues |
 | --- | --- | --- |
-| **With every book message** | Has the venue's image from the first one | [Databento](../venues/market-data/databento.md), [Gum](../venues/market-data/gum.md), [HelloTrade](../venues/market-data/hellotrade.md), [Hyperliquid](../venues/market-data/hyperliquid.md), [Ondo](../venues/market-data/ondo.md), [Pendle LOB](../venues/market-data/pendle-lob.md), [Phoenix](../venues/market-data/phoenix.md), [Pyth Pro](../venues/market-data/pyth.md), [QFEX](../venues/market-data/qfex.md), [Upbit](../venues/market-data/upbit.md) |
+| **With every book message** | Has the venue's image from the first one | [Binance Equities](../venues/market-data/binance-equity.md), [Databento](../venues/market-data/databento.md), [Gum](../venues/market-data/gum.md), [HelloTrade](../venues/market-data/hellotrade.md), [Hyperliquid](../venues/market-data/hyperliquid.md), [Ondo](../venues/market-data/ondo.md), [Pendle LOB](../venues/market-data/pendle-lob.md), [Phoenix](../venues/market-data/phoenix.md), [Pyth Pro](../venues/market-data/pyth.md), [QFEX](../venues/market-data/qfex.md), [Upbit](../venues/market-data/upbit.md) |
 | **Every minute**, and on start | Waits up to 60 seconds for the image | [Aster](../venues/market-data/aster.md), [Based](../venues/market-data/based.md), [Binance](../venues/market-data/binance.md), [Bitget](../venues/market-data/bitget.md), [Bullet](../venues/market-data/bullet.md), [Bybit](../venues/market-data/bybit.md), [CDC](../venues/market-data/cdc.md), [EdgeX](../venues/market-data/edgex.md), [Extended](../venues/market-data/extended.md), [Gate](../venues/market-data/gate.md), [Kalshi](../venues/market-data/kalshi.md), [Kraken](../venues/market-data/kraken.md), [Kraken Futures](../venues/market-data/kraken-futures.md), [KuCoin](../venues/market-data/kucoin.md), [Polymarket](../venues/market-data/polymarket.md), [Travix](../venues/market-data/travix.md) |
 | **Every minute, order by order** | Waits up to 60 seconds for an image that lists each order | [Aftermath Perps](../venues/market-data/aftermath-perps.md), [Crystal](../venues/market-data/crystal.md), [KURU2](../venues/market-data/kuru2.md), and Databento `MBO` |
 | **Every minute, drawn from a pool** | Waits up to 60 seconds for levels computed from the pool's liquidity curve | [PENDLE](../venues/market-data/pendle.md), [SLIPSTREAM](../venues/market-data/slipstream.md), [UNIV3](../venues/market-data/univ3.md), [UNIV4](../venues/market-data/univ4.md) |
@@ -87,6 +87,7 @@ Venues that need extra handling:
 | Venue | Exception |
 | --- | --- |
 | [Binance](../venues/market-data/binance.md) | Futures trades carry a type. Those not matched on the public book are dropped even with a price |
+| [Binance Equities](../venues/market-data/binance-equity.md) | Sends no trades |
 | [Coinbase](../venues/market-data/coinbase.md) | Reports the maker's side, so the parser flips it |
 | [Databento](../venues/market-data/databento.md) | Some trades have no side, so it is inferred from the best bid and ask |
 | [HelloTrade](../venues/market-data/hellotrade.md) | Trades have no side, so it is inferred. A negative quantity cancels an earlier trade |

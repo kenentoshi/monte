@@ -637,6 +637,7 @@ fn trace_source_exchange(exchange: &SourceExchange) -> String {
         SourceExchange::Atlas => "ATLAS".to_owned(),
         SourceExchange::Based => "BASED".to_owned(),
         SourceExchange::Binance => "BINANCE".to_owned(),
+        SourceExchange::BinanceEquity => "BINANCE_EQUITY".to_owned(),
         SourceExchange::Bitget => "BITGET".to_owned(),
         SourceExchange::Bybit => "BYBIT".to_owned(),
         SourceExchange::Cdc => "CDC".to_owned(),

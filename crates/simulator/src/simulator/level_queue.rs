@@ -189,6 +189,8 @@ impl QueueModel {
             SourceExchange::Slipstream
             | SourceExchange::DatabentoMbo(_)
             | SourceExchange::Other(_) => None,
+            // Quotes only: with no trades, nothing advances a queue.
+            SourceExchange::BinanceEquity => None,
         }
     }
 }

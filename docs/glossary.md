@@ -146,6 +146,9 @@ commit messages. Use these terms; do not introduce synonyms.
 - **Pyth Pro**: Pyth's aggregated price feed (formerly Pyth Lazer), venue
   `PYTH`. Not a venue we trade on: each instrument is one feed's aggregate of
   publisher prices, named by its dotted Pyth symbol (`PYTH.METAL.XAUUSD`).
+- **Binance Equities**: Binance's service for US stocks and funds, venue
+  `BINANCE_EQUITY`. Separate from the `BINANCE` crypto venue. We record its
+  quotes but do not trade on it.
 - **Databento**: the market data vendor we record US equities from. It is not
   a venue we trade on. Composite `EQUS.MINI` uses venue `DB` (`DB.EQUSM.ANT`);
   single-exchange feeds put the exchange ISO MIC first (`XNAS`, `ARCX`, `BATS`,

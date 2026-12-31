@@ -44,6 +44,8 @@ const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::hyperliquid::VENUE,
     monte_venues::based::VENUE,
     monte_venues::binance::VENUE,
+    // Quote sizes are in shares.
+    monte_venues::binance_equity::VENUE,
     monte_venues::bitget::VENUE,
     monte_venues::bullet::VENUE,
     monte_venues::bybit::VENUE,

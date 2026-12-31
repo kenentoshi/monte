@@ -20,6 +20,10 @@ pub(crate) trait BackgroundAvroWriterBackend: Send + 'static {
     fn append(&mut self, timestamp_ns: i64, value: Value) -> Result<()>;
     fn close(&mut self) -> Result<()>;
     fn close_expired(&mut self, now_ns: i64) -> Result<()>;
+    /// Hand the rows appended so far to the operating system.
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A handle to a writer thread. The backend type only matters at spawn, so
@@ -185,6 +189,7 @@ enum WriterCommand {
     CloseExpired {
         now_ns: i64,
     },
+    Flush,
     Shutdown {
         reply: mpsc::Sender<WriterReply<()>>,
     },
@@ -327,6 +332,15 @@ impl BackgroundAvroWriter {
         self.enqueue(WriterCommand::CloseExpired { now_ns }, "rotation")
     }
 
+    /// Queue a flush of the rows appended so far, so they survive this process
+    /// being killed. Like rotation, it does not wait. It ends the Avro block
+    /// early, so it is for rare rows that must not be lost, not for every row.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        self.release()?;
+        self.queue.check()?;
+        self.enqueue(WriterCommand::Flush, "a flush")
+    }
+
     fn request<T>(
         &mut self,
         build_command: impl FnOnce(mpsc::Sender<WriterReply<T>>) -> WriterCommand,
@@ -390,6 +404,9 @@ fn background_writer_loop<W: BackgroundAvroWriterBackend>(
                 let _ = run_writer_command(&mut writer, &mut error, |writer| {
                     writer.close_expired(now_ns)
                 });
+            }
+            WriterCommand::Flush => {
+                let _ = run_writer_command(&mut writer, &mut error, |writer| writer.flush());
             }
             WriterCommand::Close { reply } => {
                 let _ = reply.send(run_writer_command(&mut writer, &mut error, |writer| {

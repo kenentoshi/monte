@@ -9,6 +9,7 @@ use monte_core::Side;
 
 pub(super) enum Layout {
     Null,
+    Boolean,
     Int,
     Long,
     Double,
@@ -29,6 +30,7 @@ impl Layout {
     fn at(&self, plan: &[Node], index: usize) -> bool {
         match (self, &plan[index]) {
             (Self::Null, Node::Null)
+            | (Self::Boolean, Node::Boolean)
             | (Self::Int, Node::Int)
             | (Self::Long, Node::Long)
             | (Self::Double, Node::Double)

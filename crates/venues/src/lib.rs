@@ -5,6 +5,7 @@ pub mod atlas;
 pub mod based;
 pub mod binance;
 mod binance_compat;
+pub mod binance_equity;
 pub mod bitget;
 pub mod bullet;
 pub mod bybit;

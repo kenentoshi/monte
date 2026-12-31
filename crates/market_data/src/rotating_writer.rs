@@ -323,6 +323,16 @@ fn unfinalized_start_ns(path: &Path) -> Option<i64> {
 }
 
 impl BackgroundAvroWriterBackend for RotatingAvroWriter {
+    fn flush(&mut self) -> Result<()> {
+        if let Some(current) = &mut self.current {
+            current
+                .writer
+                .flush()
+                .with_context(|| format!("failed to flush {} Avro writer", self.spec.label))?;
+        }
+        Ok(())
+    }
+
     fn append(&mut self, timestamp_ns: i64, value: Value) -> Result<()> {
         RotatingAvroWriter::append(self, timestamp_ns, value)
     }
@@ -391,6 +401,29 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rotating-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         root
+    }
+
+    /// Without a flush, rows wait in memory for a whole Avro block and a
+    /// killed process takes them with it.
+    #[test]
+    fn a_flush_puts_the_rows_so_far_in_the_open_file() {
+        let root = temp_root("flush");
+        let mut writer = writer(&root, 0);
+        let path = root.join("TEST/1970/01/01/0.avro");
+        let on_disk = || {
+            let bytes = fs::read(&path).unwrap();
+            apache_avro::Reader::new(&bytes[..]).map_or(0, |rows| rows.count())
+        };
+        writer.append(1, row(1)).unwrap();
+        writer.append(2, row(2)).unwrap();
+        assert_eq!(on_disk(), 0);
+        BackgroundAvroWriterBackend::flush(&mut writer).unwrap();
+        assert_eq!(on_disk(), 2);
+        writer.append(3, row(3)).unwrap();
+        writer.close_at(4).unwrap();
+        let bytes = fs::read(root.join("TEST/1970/01/01/0_4.avro")).unwrap();
+        assert_eq!(apache_avro::Reader::new(&bytes[..]).unwrap().count(), 3);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A window the run covers end to end is named for the window, not for

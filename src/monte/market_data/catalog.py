@@ -223,6 +223,7 @@ MARKET_DIR_LAYOUTS: dict[str, tuple[frozenset[str], int, int]] = {
     "bats": (frozenset({"events", "snapshots"}), 2, 4),
     "based": (frozenset({"events", "funding"}), 2, 4),
     "binance": (frozenset({"events", "funding"}), 2, 4),
+    "binance_equity": (frozenset({"events"}), 1, 3),
     "bitget": (frozenset({"events", "funding"}), 2, 4),
     "db": (frozenset({"events", "snapshots"}), 2, 4),
     "edgx": (frozenset({"events", "snapshots"}), 2, 4),

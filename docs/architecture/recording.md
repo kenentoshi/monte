@@ -51,6 +51,7 @@ and OKX, and one per Databento `(dataset, schema)` subscription).
 | Websocket, level-based | HelloTrade | Its own archive writer | No |
 | Market-data API | Databento | `RotatingAvroWriter`; `databento_backfill` for history | Yes, through the historical API |
 | Market-data API, quotes only | [Pyth Pro](../venues/market-data/pyth.md) | `RotatingAvroWriter`; `pyth_backfill` for history | Yes, through the REST history API |
+| Websocket, quotes only | [Binance Equities](../venues/market-data/binance-equity.md) | `RotatingAvroWriter` | No: a stopped recorder leaves a gap |
 | On-chain, order-by-order | Crystal, KURU2 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
 | On-chain, levels drawn from a pool | PENDLE, SLIPSTREAM, UNIV3, UNIV4 | The shared on-chain engine (`OnchainVenue`) | Yes, from chain logs |
 
@@ -155,6 +156,9 @@ book.
 - **Pyth Pro** sends one quote (best bid and ask) per feed per channel tick;
   every fresh quote is a top-of-book image, and a carried-forward tick changes
   nothing.
+- **Binance Equities** sends one quote (best bid and ask) when it changes, so
+  every quote is a top-of-book image. The recorder repeats the last one every
+  minute, for a while.
 - **Coinbase, OKX, and Lighter** send one snapshot, on subscribe. Replay
   builds their books from level updates and holds them invalid until enough
   have arrived.

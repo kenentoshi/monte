@@ -15,6 +15,13 @@ test('families normalize quote currencies and wrapped assets', () => {
   }
 });
 
+test('a stock ticker is its own family', () => {
+  for (const ticker of ['NVDA', 'BRK.B', 'APP']) {
+    assert.equal(parts('BINANCE_EQUITY.' + ticker).family, ticker);
+    assert.equal(context.instrumentFamily(ticker, 'BINANCE_EQUITY'), ticker);
+  }
+});
+
 test('an old product link names no venue and keeps AUSD as the quote', () => {
   for (const product of ['MONAUSD', 'MONAUSDP', 'MONUSDC']) assert.equal(context.instrumentFamily(product), 'MON');
 });

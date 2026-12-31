@@ -91,7 +91,8 @@ dot. A rule must:
 - use only uppercase ASCII letters and digits, plus a dot where a venue has
   namespaces within it (a Hyperliquid builder dex: `HYPERLIQUID.XYZ.TSLAUSDCP`;
   a Databento subscription: `DB.EQUSM.SPY`, `XNAS.DBMBP10.SPY`; a Pyth Pro
-  feed keeps its symbol's asset class: `PYTH.METAL.XAUUSD`).
+  feed keeps its symbol's asset class: `PYTH.METAL.XAUUSD`). A US stock's
+  share class keeps its dot too: `BINANCE_EQUITY.BRK.B`.
 
 ## Where each piece lives
 
@@ -142,6 +143,7 @@ Venues that resolve their own markets, and the entry each lists:
 | Upbit | `{"market": "KRW-BTC"}` |
 | Databento | `{"raw_symbol": "SPY"}`, within `DATABENTO_DATASET` / `DATABENTO_SCHEMA`; named `DB.EQUSM.<symbol>` for `EQUS.MINI` and `<MIC>.<schema namespace>.<symbol>` (e.g. `XNAS.DBCMBP1.<symbol>`, `XNAS.DBMBP10.<symbol>`, `XNAS.DBMBO.<symbol>`) for single-exchange feeds |
 | Pyth Pro | `{"pyth_lazer_id": 346}`; named `PYTH.<dotted symbol>` from Pyth's `/v1/symbols` (`Metal.XAU/USD` is `PYTH.METAL.XAUUSD`) |
+| Binance Equities | `{"symbol": "BRK.B"}`; named `BINANCE_EQUITY.<symbol>`, as Binance spells it (`BINANCE_EQUITY.BRK.B`) |
 | Kuru | `{"market_address": "0x..."}` |
 
 Any entry may also carry a `comment` string naming its market for whoever

@@ -63,6 +63,7 @@ and process layout.
 | ATLAS | [✓](venues/market-data/atlas.md) | [✓](venues/order-entry/atlas.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | Based (Atlas) | [✓](venues/market-data/based.md) | [✓](venues/order-entry/based.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | Binance | [✓](venues/market-data/binance.md) | [✓](venues/order-entry/binance.md) | CEX | Spot, perpetual | Levels |
+| Binance Equities | [✓](venues/market-data/binance-equity.md) |  | Off-chain | US equities | Top of book |
 | Bitget | [✓](venues/market-data/bitget.md) | [✓](venues/order-entry/bitget.md) | CEX | Spot, perpetual | Levels |
 | Bullet | [✓](venues/market-data/bullet.md) |  | Bullet (Solana rollup) | Perpetual | Levels (top 100) |
 | Bybit | [✓](venues/market-data/bybit.md) | [✓](venues/order-entry/bybit.md) | CEX | Spot, perpetual | Levels |

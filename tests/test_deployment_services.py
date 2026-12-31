@@ -683,6 +683,7 @@ class DeploymentServicesTests(unittest.TestCase):
             ("databento_recorder", {"raw_symbol": "SPY"}, {"symbol": "SPY"}),
             ("hellotrade_recorder", {"native_id": "BTC"}, {"native_id": "BTC "}),
             ("pyth_recorder", {"pyth_lazer_id": 346}, {"pyth_lazer_id": "346"}),
+            ("binance_equity_recorder", {"symbol": "BRK.B"}, {"symbol": ""}),
         ):
             entry = {"name": "unit", "binary": binary}
             if binary == "databento_recorder":

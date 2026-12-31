@@ -39,6 +39,8 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
     match venue {
         // Market data only. No execution model or assumed fee tier.
         aster::VENUE => None,
+        // Market data only. Order entry for Binance US equities is not supported.
+        crate::binance_equity::VENUE => None,
         // docs.based.trade/concepts/fees (U0 base tier, 2026-12): 1.5 bps maker / 4.5 bps taker
         // on perpetuals (matches GET /fapi/v1/commissionRate). Spot is not yet live on Based API.
         based::VENUE if perp => bps(1.5, 4.5),
@@ -269,6 +271,8 @@ mod tests {
             "NOWHERE.BTCUSD",
             "BTCUSD",
             "ASTER.BTCUSDTP",
+            "BINANCE_EQUITY.AAPL",
+            "BINANCE_EQUITY.APP",
             "TRAVIX.BTCUSDCP",
             "UNIV3.143.MONUSDC_10000",
             // Slipstream suffixes tick spacing, not fee, and uses dynamic fees.
