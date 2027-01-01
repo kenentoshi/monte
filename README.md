@@ -66,6 +66,7 @@ See [System Overview](docs/architecture/overview.md) for the full packet lifecyc
 | **ATLAS** | [✓](docs/venues/market-data/atlas.md) | [✓](docs/venues/order-entry/atlas.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | **Based (Atlas)** | [✓](docs/venues/market-data/based.md) | [✓](docs/venues/order-entry/based.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | **Binance** | [✓](docs/venues/market-data/binance.md) | [✓](docs/venues/order-entry/binance.md) | Off-chain | Spot, perpetual | Levels |
+| **Binance Equities** | [✓](docs/venues/market-data/binance-equity.md) | | Off-chain | US equities | Top of book |
 | **Bitget** | [✓](docs/venues/market-data/bitget.md) | | Off-chain | Spot, perpetual | Levels |
 | **Bybit** | [✓](docs/venues/market-data/bybit.md) | [✓](docs/venues/order-entry/bybit.md) | Off-chain | Spot, perpetual | Levels |
 | **Coinbase** | [✓](docs/venues/market-data/coinbase.md) | [✓](docs/venues/order-entry/coinbase.md) | Off-chain | Spot | Levels |

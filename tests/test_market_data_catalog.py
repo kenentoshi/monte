@@ -403,6 +403,9 @@ class MarketDataCatalogTests(unittest.TestCase):
             (("hellotrade", "events", "DOGE"), "HELLOTRADE.DOGEUSDCP", "events"),
             (("phoenix", "events", "SOLUSDCP"), "PHOENIX.SOLUSDCP", "events"),
             (("upbit", "events", "KRW-BTC"), "UPBIT.BTCKRW", "events"),
+            (("binance_equity", "events", "AAPL"), "BINANCE_EQUITY.AAPL", "events"),
+            # A share class keeps its dot in the directory and the instrument.
+            (("binance_equity", "events", "BRK.B"), "BINANCE_EQUITY.BRK.B", "events"),
             # Pyth Pro's market directory is the feed id; the instrument
             # keeps every dotted part of the Pyth symbol.
             (("pyth", "events", "346"), "PYTH.METAL.XAUUSD", "events"),

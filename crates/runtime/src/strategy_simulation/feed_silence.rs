@@ -7,7 +7,7 @@ use crate::live_feed_health::{
     is_unexpected_snapshot, update_feed_age,
 };
 use monte_core::{InstrumentId, Timestamp};
-use monte_engine::{MarketDataEngine, MarketDataPacket, SourceExchange};
+use monte_engine::{MarketDataEngine, MarketDataPacket, MarketDataUpdate, SourceExchange};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,8 +52,9 @@ pub(crate) struct ReplayFeedSilence {
     /// message, with the live receive time, so nothing about it is inferred
     /// from what Monte's recorders write.
     external_feeds: BTreeSet<InstrumentId>,
-    /// Feeds whose book rows carry a venue time, so one without is a
-    /// recorder's minute image. See [`Self::is_minute_image`].
+    /// Feeds whose book has been heard and whose book rows carry a venue time,
+    /// so one without is a recorder's minute image. See
+    /// [`Self::is_minute_image`].
     venue_timed_books: BTreeSet<InstrumentId>,
     snapshot_feeds: BTreeMap<InstrumentId, SnapshotFeed>,
     /// The latest packet or check, which a deadline never precedes: a feed can
@@ -115,6 +116,12 @@ impl ReplayFeedSilence {
         if self.is_minute_image(packet) {
             return false;
         }
+        if let Some(quoted_ns) = self.first_equity_image(packet) {
+            let feed = FeedEnvelopeRef::direct(instrument);
+            self.silence
+                .heard_envelope(market_data, feed, None, quoted_ns);
+            return false;
+        }
         self.silence
             .heard_direct(market_data, instrument, packet, now_ns);
         if !self.snapshot_feeds.is_empty() {
@@ -141,6 +148,8 @@ impl ReplayFeedSilence {
     /// Some venues send no venue time on any book row, so a row without one is
     /// an image only once the feed's book has shown one. An empty snapshot
     /// drops the book, and the next snapshot is then news whoever wrote it.
+    /// Images of a Binance equity are marked as such, so its first can be told
+    /// apart too: see [`Self::first_equity_image`].
     fn is_minute_image(&mut self, packet: &MarketDataPacket) -> bool {
         let instrument = packet.instrument();
         if self.external_feeds.contains(instrument) {
@@ -152,7 +161,7 @@ impl ReplayFeedSilence {
             if snapshot.is_some_and(|book| book.bids.is_empty() && book.asks.is_empty()) {
                 self.venue_timed_books.remove(instrument);
                 only_images = false;
-            } else if update.header.venue_timestamp_ns.is_some() {
+            } else if update.header.venue_timestamp_ns.is_some() || is_equity_quote(update) {
                 if update.updates_book() && !self.venue_timed_books.contains(instrument) {
                     self.venue_timed_books.insert(instrument.clone());
                 }
@@ -162,6 +171,23 @@ impl ReplayFeedSilence {
             }
         }
         only_images && self.venue_timed_books.contains(instrument)
+    }
+
+    /// When the quote that `packet` repeats was received, if `packet` is the
+    /// minute image a Binance equity feed gets its book from: a replay that
+    /// starts among the images reads one first. The archive has that time, so
+    /// the timer counts from it, as in a replay that read the quote itself. The
+    /// feed's later images then repeat a book already heard.
+    fn first_equity_image(&mut self, packet: &MarketDataPacket) -> Option<Timestamp> {
+        let instrument = packet.instrument();
+        if self.external_feeds.contains(instrument) || !packet.updates().iter().all(is_equity_image)
+        {
+            return None;
+        }
+        self.venue_timed_books.insert(instrument.clone());
+        let written_ns = packet.timestamp();
+        let quoted_ns = packet.updates()[0].header.source_received_timestamp_ns;
+        Some(quoted_ns.map_or(written_ns, |quoted_ns| quoted_ns.min(written_ns)))
     }
 
     /// Reset an on-chain feed's timer at `at_ns`, when a packet or snapshot
@@ -310,6 +336,20 @@ impl ReplayFeedSilence {
     }
 }
 
+/// Whether `update` is a book the Binance equity recorder repeated.
+fn is_equity_image(update: &MarketDataUpdate) -> bool {
+    update.header.source_exchange == SourceExchange::BinanceEquity
+        && update.is_recorder_book_snapshot()
+}
+
+/// Whether `update` is a book Binance quoted for an equity. That recorder marks
+/// its images, so a quote is known as one even without a venue time.
+fn is_equity_quote(update: &MarketDataUpdate) -> bool {
+    update.header.source_exchange == SourceExchange::BinanceEquity
+        && update.as_book_snapshot().is_some()
+        && !update.is_recorder_book_snapshot()
+}
+
 /// The first snapshot after `at_ns`.
 fn next_snapshot_ns(at_ns: Timestamp) -> Timestamp {
     at_ns - at_ns % SNAPSHOT_NS + SNAPSHOT_NS
@@ -318,7 +358,6 @@ fn next_snapshot_ns(at_ns: Timestamp) -> Timestamp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use monte_engine::MarketDataUpdate;
     use monte_feed::{BookSnapshot, FeedBookLevel};
     use monte_signals::SignalRegistry;
 
@@ -326,6 +365,7 @@ mod tests {
     const FAST: &str = "BINANCE.MONUSDTP";
     const SLOW: &str = "COINBASE.MONUSD";
     const ONCHAIN: &str = "KURU2.MONUSDC";
+    const EQUITY: &str = "BINANCE_EQUITY.SPY";
 
     fn setup(limits: &[(&str, f64)], start_ns: u64) -> (MarketDataEngine, ReplayFeedSilence) {
         setup_with_external(limits, &[], start_ns)
@@ -336,7 +376,7 @@ mod tests {
         external: &[&str],
         start_ns: u64,
     ) -> (MarketDataEngine, ReplayFeedSilence) {
-        let instruments = [FAST, SLOW, ONCHAIN].map(InstrumentId::from);
+        let instruments = [FAST, SLOW, ONCHAIN, EQUITY].map(InstrumentId::from);
         let limits: BTreeMap<_, _> = limits.iter().copied().collect();
         let limits_ns = instruments
             .iter()
@@ -449,6 +489,171 @@ mod tests {
         }
         assert!(silence.heard(&mut engine, &venue_timed(book(FAST, 250 * SECOND))));
         assert!(!engine.feed_is_stale(&fast));
+    }
+
+    /// The same for the minute images of a real `BINANCE_EQUITY` recording,
+    /// which replay at the time they were written, not at their quote's.
+    #[test]
+    fn a_replayed_equity_image_neither_resets_the_timer_nor_ends_a_hold() {
+        let archive = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/market_data"
+        );
+        // 2026-12-31T14:59:00Z and 15:02:00Z.
+        let packets = monte_market_data::replay::HistoricalReplayRun::from_paths(
+            Some(archive.into()),
+            vec![InstrumentId::from(EQUITY)],
+            1_798_729_140_000_000_000,
+            1_798_729_320_000_000_000,
+        )
+        .unwrap()
+        .load_packets()
+        .unwrap();
+        let equity = InstrumentId::from(EQUITY);
+        let (mut engine, mut silence) = setup(&[], 0);
+        let mut images = 0;
+        for packet in packets {
+            let has_book = packet
+                .updates()
+                .iter()
+                .filter_map(MarketDataUpdate::as_book_snapshot)
+                .any(|book| !book.bids.is_empty());
+            let venue_time = packet.updates()[0].header.venue_timestamp_ns;
+            if !has_book || venue_time.is_some() {
+                silence.heard(&mut engine, &packet);
+                continue;
+            }
+            images += 1;
+            // On time, it leaves the timer alone.
+            let check_ns = silence.next_check_ns();
+            assert!(check_ns.is_some_and(|check_ns| check_ns > packet.timestamp()));
+            assert!(!silence.heard(&mut engine, &packet));
+            assert_eq!(silence.next_check_ns(), check_ns);
+            // Repeated once the feed is silent, it does not end the hold.
+            let silent_ns = check_ns.unwrap();
+            assert_eq!(silence.hold_silent(&mut engine, silent_ns).len(), 1);
+            assert!(!silence.heard(&mut engine, &packet));
+            assert!(engine.feed_is_stale(&equity));
+        }
+        assert!(images >= 1, "the recording has no image");
+    }
+
+    /// The minute image that a recorder wrote at `written_ns` of the equity
+    /// quote it received at `quoted_ns`.
+    fn equity_image(written_ns: u64, quoted_ns: u64) -> MarketDataPacket {
+        let quote = book(EQUITY, written_ns);
+        let mut image = MarketDataUpdate::recorder_book_snapshot(
+            quote.updates()[0].as_book_snapshot().unwrap().clone(),
+        );
+        image.header.source_received_timestamp_ns = Some(quoted_ns);
+        MarketDataPacket::new(vec![image])
+    }
+
+    /// What a replay of `packets` from `start_ns` makes of the feed: whether it
+    /// is held once the replay has reached `start_ns`, then each change after
+    /// that and when. As a replay does, it reads the last book before its start
+    /// first.
+    fn equity_holds(packets: &[MarketDataPacket], limit: f64, start_ns: u64) -> Vec<(u64, bool)> {
+        let equity = InstrumentId::from(EQUITY);
+        let (mut engine, mut silence) = setup(&[(EQUITY, limit)], start_ns);
+        let first = packets.partition_point(|packet| packet.timestamp() <= start_ns);
+        let mut stale = Vec::new();
+        let mut note = |at_ns: u64, engine: &MarketDataEngine| {
+            let held = engine.feed_is_stale(&equity);
+            if stale.last().is_none_or(|&(_, last)| last != held) {
+                stale.push((at_ns, held));
+            }
+        };
+        for packet in &packets[first.saturating_sub(1)..] {
+            while let Some(check_ns) = silence.next_check_ns()
+                && check_ns < packet.timestamp()
+            {
+                silence.hold_silent(&mut engine, check_ns);
+                note(check_ns, &engine);
+            }
+            silence.heard(&mut engine, packet);
+            note(packet.timestamp(), &engine);
+        }
+        let started = stale.partition_point(|&(at_ns, _)| at_ns <= start_ns);
+        let mut seen = stale.split_off(started.saturating_sub(1));
+        seen[0].0 = start_ns;
+        seen
+    }
+
+    /// Wherever a replay of an equity starts, it holds and releases the feed
+    /// when a replay of the whole recording does. One that starts among the
+    /// minute images first reads an image, whose quote can be past the limit.
+    #[test]
+    fn an_equity_replay_holds_alike_wherever_it_starts() {
+        for venue_time in [true, false] {
+            let quote = |second: u64| match venue_time {
+                true => venue_timed(book(EQUITY, second * SECOND)),
+                false => book(EQUITY, second * SECOND),
+            };
+            let image = |written: u64, quoted: u64| equity_image(written * SECOND, quoted * SECOND);
+            let mut packets: Vec<_> = (1..=50).map(quote).collect();
+            packets.extend([60, 120, 180].map(|minute| image(minute, 50)));
+            packets.extend((200..=230).map(quote));
+            packets.push(image(240, 230));
+            // The quote expired, and a new one came.
+            packets.push(empty_book(EQUITY, 300 * SECOND));
+            packets.extend([310, 320].map(quote));
+            packets.push(image(360, 320));
+            packets.push(quote(600));
+            for (limit, expected) in [
+                (
+                    30.0,
+                    vec![
+                        (1, false),
+                        (80, true),
+                        (200, false),
+                        (260, true),
+                        (300, false),
+                    ],
+                ),
+                (120.0, vec![(1, false), (170, true), (200, false)]),
+            ] {
+                let whole = equity_holds(&packets, limit, SECOND);
+                let at = |(second, held): (u64, bool)| (second * SECOND + u64::from(held), held);
+                let expected: Vec<_> = expected.into_iter().map(at).collect();
+                assert_eq!(whole[..expected.len()], expected, "{limit}");
+                for start_ns in [
+                    60 * SECOND + 1,
+                    90 * SECOND,
+                    120 * SECOND + 1,
+                    179 * SECOND,
+                    190 * SECOND,
+                    250 * SECOND,
+                    400 * SECOND,
+                ] {
+                    let before = whole.partition_point(|&(at_ns, _)| at_ns <= start_ns) - 1;
+                    let mut expected = whole[before..].to_vec();
+                    expected[0].0 = start_ns;
+                    assert_eq!(
+                        equity_holds(&packets, limit, start_ns),
+                        expected,
+                        "from {start_ns} with {limit} s, venue time {venue_time}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A first image never counts as heard after the time it replays at, and one
+    /// without its quote's time counts from its own.
+    #[test]
+    fn a_first_equity_image_is_never_newer_than_its_own_time() {
+        for (quoted_ns, heard_ns) in [
+            (Some(200 * SECOND), 100 * SECOND),
+            (None, 100 * SECOND),
+            (Some(95 * SECOND), 95 * SECOND),
+        ] {
+            let (mut engine, mut silence) = setup(&[], 0);
+            let packet = equity_image(100 * SECOND, 0)
+                .map_updates(|update| update.header.source_received_timestamp_ns = quoted_ns);
+            assert!(!silence.heard(&mut engine, &packet));
+            assert_eq!(silence.next_check_ns(), Some(heard_ns + 30 * SECOND + 1));
+        }
     }
 
     /// Binance spot's partial depth is all snapshots without a venue time.

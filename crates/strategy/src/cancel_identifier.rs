@@ -16,6 +16,7 @@ pub fn cancel_identifier_for_exchange(exchange: &SourceExchange) -> CancelOrderI
         SourceExchange::Atlas => "ATLAS",
         SourceExchange::Based => "BASED",
         SourceExchange::Binance => "BINANCE",
+        SourceExchange::BinanceEquity => "BINANCE_EQUITY",
         SourceExchange::Bitget => "BITGET",
         SourceExchange::Bybit => "BYBIT",
         SourceExchange::Cdc => "CDC",

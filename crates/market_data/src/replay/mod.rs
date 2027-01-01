@@ -9,6 +9,7 @@ mod avro_layout;
 pub(crate) mod based;
 pub(crate) mod binance;
 pub(crate) mod binance_book;
+mod binance_equity;
 mod bitget;
 mod bybit;
 pub mod candles;
@@ -60,6 +61,9 @@ pub(crate) use binance::load_test_packets as load_binance_test_packets;
 /// For the Binance recorder's own round-trip test.
 #[cfg(test)]
 pub(crate) use binance::replay_archive_file as replay_binance_archive_file;
+/// For the Binance equity recorder's own round-trip test.
+#[cfg(test)]
+pub(crate) use binance_equity::check_rows as check_binance_equity_rows;
 /// For the Bybit recorder's replay-seeding test.
 #[cfg(test)]
 pub(crate) use bybit::load_test_packets as load_bybit_test_packets;
@@ -87,6 +91,7 @@ use anyhow::{Result, anyhow, bail};
 use atlas::AtlasHistoricalSource;
 use based::BasedHistoricalSource;
 use binance::BinanceHistoricalSource;
+use binance_equity::BinanceEquityHistoricalSource;
 use bitget::BitgetHistoricalSource;
 use bybit::BybitHistoricalSource;
 use cdc::CdcHistoricalSource;
@@ -916,6 +921,16 @@ impl HistoricalMarketDataReader {
                 profile.as_deref_mut(),
             ),
             "COINBASE" => CoinbaseHistoricalSource.load_packets(
+                &self.market_data_root,
+                instrument,
+                start_ns,
+                end_ns,
+                require_end_coverage,
+                continuation.as_deref_mut(),
+                #[cfg(feature = "profiling")]
+                profile.as_deref_mut(),
+            ),
+            monte_venues::binance_equity::VENUE => BinanceEquityHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
                 start_ns,

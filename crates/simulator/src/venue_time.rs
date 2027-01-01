@@ -14,11 +14,16 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
     // Chain replay uses block or checkpoint time only as a replay clock.
     // HelloTrade has no venue clock. PENDLELOB uses block time only for
     // trade pricing because the book has no corresponding clock.
+    // BINANCE_EQUITY quotes carry a market time `T` in whole seconds
+    // (`T % 1000 == 0` on 705 of 705 quotes measured 2026-12-31), too coarse
+    // to order fills by.
     let source = SourceExchange::from_instrument(instrument);
     !source.is_onchain()
         && !matches!(
             source,
-            SourceExchange::HelloTrade | SourceExchange::PendleLob
+            SourceExchange::HelloTrade
+                | SourceExchange::PendleLob
+                | SourceExchange::BinanceEquity
         )
         && crate::OrderBookExchangeSimulator::simulates(instrument)
 }
@@ -169,6 +174,7 @@ mod tests {
         }
         for instrument in [
             "HELLOTRADE.BTCUSDCP",
+            "BINANCE_EQUITY.AAPL",
             "ASTER.BTCUSDTP",
             "GUM.BTCUSDCP",
             "AFPERPS.BTCUSDCP",

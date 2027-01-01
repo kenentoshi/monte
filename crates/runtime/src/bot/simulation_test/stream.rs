@@ -81,6 +81,7 @@ impl RecorderStream {
         } else if matches!(
             exchange,
             SourceExchange::Hyperliquid
+                | SourceExchange::BinanceEquity
                 | SourceExchange::HelloTrade
                 | SourceExchange::PendleLob
                 | SourceExchange::Ondo

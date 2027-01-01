@@ -9,6 +9,9 @@ pub enum SourceExchange {
     Atlas,
     Based,
     Binance,
+    /// Binance US equities: the best bid and ask of each stock, with no depth
+    /// and no trades.
+    BinanceEquity,
     Bitget,
     /// Bullet perpetual futures: top-100 sequenced depth updates (`@depth100`) and trades (`@aggTrade`).
     Bullet,
@@ -86,6 +89,7 @@ impl SourceExchange {
             Some(("ATLAS", _)) => Self::Atlas,
             Some(("BASED", _)) => Self::Based,
             Some(("BINANCE", _)) => Self::Binance,
+            Some(("BINANCE_EQUITY", _)) => Self::BinanceEquity,
             Some(("BITGET", _)) => Self::Bitget,
             Some(("BULLET", _)) => Self::Bullet,
             Some(("BYBIT", _)) => Self::Bybit,
@@ -143,6 +147,7 @@ impl SourceExchange {
             | Self::Atlas
             | Self::Based
             | Self::Binance
+            | Self::BinanceEquity
             | Self::Bitget
             | Self::Bullet
             | Self::Bybit
@@ -187,6 +192,7 @@ impl SourceExchange {
             | Self::Atlas
             | Self::Based
             | Self::Binance
+            | Self::BinanceEquity
             | Self::Bitget
             | Self::Bullet
             | Self::Bybit
@@ -255,6 +261,7 @@ impl SourceExchange {
             // move back inside the cap without receiving another delta.
             Self::Aster
             | Self::AftermathPerps
+            | Self::BinanceEquity
             | Self::Bullet
             | Self::Gum
             | Self::Hyperliquid
@@ -295,7 +302,8 @@ impl SourceExchange {
     /// Travix's from their first recording). Kalshi, the order-keyed recorders and
     /// the PENDLE, UNIV3, UNIV4, and SLIPSTREAM recorders publish one a minute as a recorder
     /// snapshot (`MarketDataUpdate::is_recorder_book_snapshot`). All three
-    /// wait. See `Feed::is_valid` and `docs/architecture/feed-validity.md`.
+    /// wait. A `BINANCE_EQUITY` quote is a whole one-level book, so its first quote
+    /// makes the feed valid. See `Feed::is_valid` and `docs/architecture/feed-validity.md`.
     ///
     /// Only Aster, Binance, Bitget, CDC, Extended, Gate, Kalshi, KuCoin, Kraken,
     /// Polymarket, and Travix are held back by this. Every other venue answering true
@@ -313,6 +321,7 @@ impl SourceExchange {
             | Self::Aster
             | Self::Based
             | Self::Binance
+            | Self::BinanceEquity
             | Self::Bitget
             | Self::Bullet
             | Self::Cdc
@@ -372,6 +381,7 @@ impl SourceExchange {
             | Self::Atlas
             | Self::Based
             | Self::Binance
+            | Self::BinanceEquity
             | Self::Bitget
             | Self::Coinbase
             | Self::Extended

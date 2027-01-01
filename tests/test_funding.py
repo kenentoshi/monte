@@ -137,6 +137,14 @@ class FundingTests(unittest.TestCase):
         self.segment([(self.time, -0.0000125, 46000.5)], instrument=instrument)
         self.assertAlmostEqual(self.simulate()["funding_quote"], 2 * 0.0000125 * 46000.5)
 
+    def test_a_stock_ticker_ending_in_p_pays_no_funding(self):
+        from monte.market_data.funding import funding_instruments
+
+        before = funding_instruments(self.config)
+        self.assertIn(ID, before)
+        self.config["starting_positions"].update({"BINANCE_EQUITY.APP": 1.0, "BINANCE_EQUITY.SHOP": 1.0})
+        self.assertEqual(funding_instruments(self.config), before)
+
     def test_unsupported_perpetual_fails_before_replay(self):
         from monte.market_data.funding import funding_instruments
 

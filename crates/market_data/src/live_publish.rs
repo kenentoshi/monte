@@ -821,7 +821,8 @@ fn market_data_envelope(meta: LiveEnvelopeMeta, updates: Vec<LiveMarketDataUpdat
     serde_json::from_slice(&encode_envelope(meta, updates)).unwrap()
 }
 
-fn subject_token(value: &str) -> String {
+/// The part of a NATS subject that names `value`, such as an instrument.
+pub(crate) fn subject_token(value: &str) -> String {
     let token = value
         .chars()
         .map(|ch| {

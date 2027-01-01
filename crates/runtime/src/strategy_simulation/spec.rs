@@ -1834,6 +1834,7 @@ mod tests {
             "NEWVENUE.MONUSD",
             "DB.EQUSM.SPY",
             "PYTH.METAL.XAUUSD",
+            "BINANCE_EQUITY.AAPL",
             "PENDLE.143.INVALID",
             "PENDLELOB.143.INVALID",
         ] {

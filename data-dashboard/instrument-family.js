@@ -4,6 +4,8 @@
 function instrumentFamily(rawId, exchange) {
   // A Hyperliquid builder-dex symbol includes a namespace (XYZ.GOLDUSDCP).
   const market = String(rawId).toUpperCase().split(".").pop();
+  // A stock ticker names no quote currency, and a share class has a dot (BRK.B).
+  if (exchange === "BINANCE_EQUITY") return String(rawId).toUpperCase().replace(/^BINANCE_EQUITY\./, "");
   if (exchange === "PENDLE" || exchange === "PENDLELOB") {
     // Group maturities and markets by token kind and yield-bearing asset.
     const match = market.match(/^(PT|YT)_(.+)_\d{2}[A-Z]{3}\d{4}_[0-9A-F]{6}$/);

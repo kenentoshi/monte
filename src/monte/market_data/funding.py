@@ -133,7 +133,7 @@ def funding_instruments(payload: dict[str, Any]) -> list[str]:
     perps = []
     for name in sorted(ids):
         venue, _, symbol = name.partition(".")
-        if venue in {"POLYMARKET", "PENDLE", "PENDLELOB"} or "OUTCOME" in symbol.split(".")[:2]:
+        if venue in {"POLYMARKET", "PENDLE", "PENDLELOB", "BINANCE_EQUITY"} or "OUTCOME" in symbol.split(".")[:2]:
             continue
         if venue == "KALSHI":
             if not symbol.startswith("PERP."):

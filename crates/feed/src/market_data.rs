@@ -126,6 +126,10 @@ pub struct MarketUpdateHeader {
     pub instrument: InstrumentId,
     pub source_exchange: SourceExchange,
     pub source_event_type: SourceEventType,
+    /// When the recorder received what this update holds, where that is not
+    /// `timestamp_ns`: set on on-chain updates, whose own time is the block's,
+    /// and on a replayed Binance equity minute image, whose own time is when
+    /// the image was written. `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_received_timestamp_ns: Option<Timestamp>,
     /// The venue's own time for the event, where it has one: set by replay

@@ -444,6 +444,7 @@ const config = withMermaid({
               { text: "ATLAS", link: "/venues/market-data/atlas" },
               { text: "Based (Atlas)", link: "/venues/market-data/based" },
               { text: "Binance", link: "/venues/market-data/binance" },
+              { text: "Binance Equities", link: "/venues/market-data/binance-equity" },
               { text: "Bitget", link: "/venues/market-data/bitget" },
               { text: "Bullet", link: "/venues/market-data/bullet" },
               { text: "Bybit", link: "/venues/market-data/bybit" },

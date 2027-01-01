@@ -1,0 +1,199 @@
+{
+  "type": "record",
+  "name": "MarketEvent",
+  "namespace": "com.binance.equity.marketdata.v1",
+  "doc": "One Binance US equity's top of book, reference price, or status, as Binance streamed it, or the recorder's note that its book stopped being current, stored in an Avro Object Container File. Prices and sizes are the characters Binance sent, never rounded through a float.",
+  "fields": [
+    {
+      "name": "eventType",
+      "type": {
+        "type": "enum",
+        "name": "EventType",
+        "symbols": [
+          "Reserved0",
+          "Quote",
+          "Price",
+          "TradingStatus",
+          "Tradability",
+          "CarryExpired",
+          "ConnectionLost"
+        ]
+      },
+      "doc": "Quote, Price, TradingStatus, and Tradability are what Binance sent, except that a Quote with isMinuteImage repeats an earlier one. CarryExpired and ConnectionLost are written by the recorder where the book it was building stopped being one to act on. Reserved0 is invalid."
+    },
+    {
+      "name": "sequenceNumber",
+      "type": "long",
+      "doc": "The publisher_sequence of the live envelope that carried the row. Monotonic within a run; breaks ties in receivedTimestampNs."
+    },
+    {
+      "name": "receivedTimestampNs",
+      "type": "long",
+      "doc": "When the recorder's socket read returned the event, or when it wrote a row of its own, as Unix epoch nanoseconds. The replay clock, and the clock that segments files."
+    },
+    {
+      "name": "timestampNs",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "The venue time Binance gives the data: T of a quote (whole seconds), t of a price. Unix epoch nanoseconds."
+    },
+    {
+      "name": "eventTimestampNs",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "When Binance published the event (E), as Unix epoch nanoseconds, in milliseconds. Exposed as venue_timestamp_ns for a quote."
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Binance's equity symbol, such as BRK.B."
+    },
+    {
+      "name": "isMinuteImage",
+      "type": "boolean",
+      "default": false,
+      "doc": "True on the copy of the last valid quote written each UTC minute, so a replay that starts mid-segment has a book."
+    },
+    {
+      "name": "quoteReceivedTimestampNs",
+      "type": [
+        "null",
+        "long"
+      ],
+      "default": null,
+      "doc": "On a minute image only: the receivedTimestampNs of the quote it repeats, which is the time its book is from."
+    },
+    {
+      "name": "bidPrice",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Quote bp, US dollars per share. As Binance sent it: a JSON string's text, or a JSON number's own characters. Null where absent or null."
+    },
+    {
+      "name": "askPrice",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Quote ap, US dollars per share. As Binance sent it: a JSON string's text, or a JSON number's own characters. Null where absent or null."
+    },
+    {
+      "name": "bidSize",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Quote bs, shares. As Binance sent it: a JSON string's text, or a JSON number's own characters. Null where absent or null."
+    },
+    {
+      "name": "askSize",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Quote as, shares. As Binance sent it: a JSON string's text, or a JSON number's own characters. Null where absent or null."
+    },
+    {
+      "name": "source",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Quote src, such as BBO."
+    },
+    {
+      "name": "lastPrice",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Price p. As Binance sent it: a JSON string's text, or a JSON number's own characters. Null where absent or null."
+    },
+    {
+      "name": "prevClose",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Price pc, which Binance leaves out for some equities. As Binance sent it: a JSON string's text, or a JSON number's own characters. Null where absent or null."
+    },
+    {
+      "name": "lastRegularClose",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Price lrc. As Binance sent it: a JSON string's text, or a JSON number's own characters. Null where absent or null."
+    },
+    {
+      "name": "preClose",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Price prc. As Binance sent it: a JSON string's text, or a JSON number's own characters. Null where absent or null."
+    },
+    {
+      "name": "marketPhase",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Price mp, such as PRE."
+    },
+    {
+      "name": "assetCode",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "Price ac, such as EQ_MULL."
+    },
+    {
+      "name": "tradingStatus",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "The trading status of a TradingStatus event, where it names one."
+    },
+    {
+      "name": "tradability",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "The tradability of a Tradability event, such as BUY_SELL, where it names one."
+    },
+    {
+      "name": "rawPayload",
+      "type": [
+        "null",
+        "string"
+      ],
+      "default": null,
+      "doc": "The event's data object verbatim. Kept for every TradingStatus and Tradability event, and for a Quote that is not a usable two-sided quote with both timestamps; null otherwise."
+    }
+  ]
+}

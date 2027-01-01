@@ -36,7 +36,7 @@ Related docs:
 
 | Venues | Missed data |
 | --- | --- |
-| ATLAS, Based, Binance, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
+| ATLAS, Based, Binance, Binance Equities, Bybit, CDC, Coinbase, EdgeX, Extended, Gate, HelloTrade, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit *(live-only)* | Any downtime leaves a permanent gap unless an independent recording covers it. Treat every restart as a data-gap event. |
 | Aftermath Perps, Crystal, KURU2, PENDLE, SLIPSTREAM, UNIV3, UNIV4 *(on-chain)* | Backfillable from chain RPC (blocks on EVM; checkpoints on Sui for Aftermath Perps); see [market data spec](../../reference/market-data-spec/README.md). |
 | Bitget | Books: as for the live-only venues. Trades: the recorder [backfills](../../venues/market-data/bitget.md#trade-backfill) those it missed by itself, into a dataset of their own that replay does not read. |
 | Databento | Backfillable from Databento's historical API. |
@@ -145,6 +145,7 @@ without a restart; see [Config refresh](#config-refresh).
 | [ATLAS](../../venues/market-data/atlas.md) | `atlas_recorder` | `market_id` | No |
 | [Based (Atlas)](../../venues/market-data/based.md) | `based_recorder` | `category`, `symbol` | Yes |
 | [Binance](../../venues/market-data/binance.md) | `binance_recorder` | `category`, `symbol` | Yes |
+| [Binance Equities](../../venues/market-data/binance-equity.md) | `binance_equity_recorder` | `symbol` | No |
 | [Bitget](../../venues/market-data/bitget.md) | `bitget_recorder` | `category`, `symbol` | Yes |
 | [Bullet](../../venues/market-data/bullet.md) | `bullet_recorder` | `symbol` | Yes |
 | [Bybit](../../venues/market-data/bybit.md) | `bybit_recorder` | `category`, `symbol` | Yes |

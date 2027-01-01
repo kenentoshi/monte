@@ -68,6 +68,7 @@ practice:
 | **AMM pool** | An Automated Market Maker: an on-chain pool that trades against anyone at prices set by a formula, with no resting orders. `monte` turns the formula into price levels, so a pool looks like an order book. | `VENUE.<chain_id>.<BASE><QUOTE>_<fee_or_tick>` | `UNIV4.143.MONUSDC_500`, `UNIV3.143.WETHUSDC_500`, `SLIPSTREAM.8453.ETHUSDC_100` |
 | **Pendle yield token** | Pendle splits an asset that earns interest into a Principal Token (`PT`), worth the asset at a maturity date, and a Yield Token (`YT`), which collects the interest until then. `PENDLE` is Pendle's AMM pools; `PENDLELOB` is its order book, quoted between 0 and 1. | `<VENUE>.<chain_id>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` | [`PENDLE.143.PT_SUSDE_28JAN2027_9BF15C`](../venues/market-data/pendle.md#instruments), [`PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C`](../venues/market-data/pendle-lob.md#instruments) |
 | **US equities (via Databento)** | Prices for US stocks, bought from the data vendor Databento. Market data only. The same stock from two feeds is two instruments. | `DB.EQUSM.<TICKER>` (all exchanges combined) or `<EXCHANGE>.<SCHEMA>.<TICKER>` | `DB.EQUSM.SPY`, `XNAS.DBMBP10.SPY`, `XNAS.DBMBO.SPY` |
+| **US equities (via Binance)** | The best bid and ask for US stocks and funds on Binance's equity service. Market data only. | `BINANCE_EQUITY.<TICKER>` | `BINANCE_EQUITY.SPY`, `BINANCE_EQUITY.BRK.B` |
 | **Prediction market** | A share that pays $1 if an event happens and $0 if not, so its price is roughly the market's probability of it. | `POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>` · `HYPERLIQUID.OUTCOME.<ID>_<SIDE>` · `KALSHI.<TICKER>` | `POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172`, `HYPERLIQUID.OUTCOME.71338_YES` |
 | **Aggregated price feed** | A reference price that Pyth combines from many publishers. It has no order sizes and can't be traded; use it as an input to Signals. | `PYTH.<ASSET_CLASS>.<SYMBOL>` | `PYTH.METAL.XAUUSD`, `PYTH.FX.EURUSD` |
 
@@ -96,8 +97,9 @@ Rules to remember when handling instrument IDs in code:
   `SPY` alone could be any of several markets.
 - **A final `P` means perpetual:** `BINANCE.BTCUSDT` is spot and
   `BINANCE.BTCUSDTP` is perpetual. Some instruments are never
-  perpetual, whatever their last letter: those of `PENDLE`, `PENDLELOB` and
-  `POLYMARKET`, and Hyperliquid's prediction markets, where a side's name can
+  perpetual, whatever their last letter: those of `BINANCE_EQUITY` (the stock
+  `BINANCE_EQUITY.SHOP`), `PENDLE`, `PENDLELOB` and `POLYMARKET`, and
+  Hyperliquid's prediction markets, where a side's name can
   end in `P`, as in `HYPERLIQUID.OUTCOME.70373_NOP`.
 - **Always write the instrument ID**, not the venue's own name for the market,
   such as `BTC/USD` or `BTC-USDT-SWAP`.
@@ -117,6 +119,7 @@ the venue directly. Everything else uses the instrument ID:
 | --- | --- | --- |
 | KURU2 | `{"market_address": "0x..."}` | `KURU2.MONUSDC` |
 | Binance | `{"category": "perp", "symbol": "BTCUSDT"}` | `BINANCE.BTCUSDTP` |
+| Binance Equities | `{"symbol": "BRK.B"}` | `BINANCE_EQUITY.BRK.B` |
 | Coinbase | `{"product_id": "MON-USD"}` | `COINBASE.MONUSD` |
 | Hyperliquid (perp) | `{"coin": "xyz:TSLA"}` | `HYPERLIQUID.XYZ.TSLAUSDCP` |
 | Hyperliquid (prediction market) | `{"coin": "#713380"}` | `HYPERLIQUID.OUTCOME.71338_YES` |

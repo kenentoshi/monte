@@ -52,7 +52,8 @@ const SPOT_QUOTES_ENDING_IN_P: &[&str] = &["GBP"];
 /// (`BTCUSDTP` in `BINANCE.BTCUSDTP`), names a perp. Naming rules end a
 /// perp's symbol in `P`, but on a venue that names spot by the raw pair
 /// (Binance, Bybit) a spot pair quoted in a currency ending in `P` does too;
-/// those are spot. `PENDLE.`, `PENDLELOB.`, and `POLYMARKET.` instruments and `OUTCOME.`
+/// those are spot. `PENDLE.`, `PENDLELOB.`, `POLYMARKET.`, and `BINANCE_EQUITY.` instruments
+/// (US stock tickers, some of which end in `P`: `APP`, `MP`, `SHOP`) and `OUTCOME.`
 /// symbols/instruments (such as Hyperliquid HIP-4 outcomes) always return
 /// `false`.
 /// Kalshi uses the `PERP.` namespace for perps, even when an event ticker ends in `P`.
@@ -61,6 +62,7 @@ pub fn is_perp_symbol(symbol: &str) -> bool {
         if first.eq_ignore_ascii_case("POLYMARKET")
             || first.eq_ignore_ascii_case("PENDLE")
             || first.eq_ignore_ascii_case("PENDLELOB")
+            || first.eq_ignore_ascii_case("BINANCE_EQUITY")
             || first.eq_ignore_ascii_case("OUTCOME")
             || tail
                 .split_once('.')
@@ -82,7 +84,8 @@ pub fn is_perp_symbol(symbol: &str) -> bool {
 }
 
 /// Whether a full `EXCHANGE.SYMBOL` instrument ID names a perpetual swap.
-/// Venues that never list perpetuals (such as `PENDLE`, `PENDLELOB`, and `POLYMARKET`)
+/// Venues that never list perpetuals (such as `PENDLE`, `PENDLELOB`, `POLYMARKET`, and
+/// `BINANCE_EQUITY`)
 /// always return `false` regardless of the symbol suffix.
 /// Kalshi perpetuals use the `KALSHI.PERP.` namespace.
 pub fn is_perp_instrument(instrument: &str) -> bool {
@@ -92,6 +95,7 @@ pub fn is_perp_instrument(instrument: &str) -> bool {
     if venue.eq_ignore_ascii_case("POLYMARKET")
         || venue.eq_ignore_ascii_case("PENDLE")
         || venue.eq_ignore_ascii_case("PENDLELOB")
+        || venue.eq_ignore_ascii_case("BINANCE_EQUITY")
     {
         return false;
     }
@@ -477,13 +481,17 @@ mod is_perp_symbol_tests {
             ("OUTCOME.53892_YES", false),
             ("OUTCOME.70373_NOP", false),
             ("HYPERLIQUID.OUTCOME.70373_NOP", false),
+            ("BINANCE_EQUITY.APP", false),
+            ("BINANCE_EQUITY.MP", false),
+            ("BINANCE_EQUITY.SHOP", false),
+            ("BINANCE_EQUITY.BRK.B", false),
         ] {
             assert_eq!(is_perp_symbol(symbol), perp, "{symbol}");
         }
     }
 
     #[test]
-    fn polymarket_and_pendle_instruments_are_never_perps() {
+    fn venues_without_perps_never_name_one() {
         for (instrument, perp) in [
             ("BINANCE.BTCUSDTP", true),
             ("BINANCE.BTCGBP", false),
@@ -500,6 +508,10 @@ mod is_perp_symbol_tests {
             ("PENDLE.143.YT_SUSDE_28JAN2027_9BF15P", false),
             ("PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C", false),
             ("PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15P", false),
+            ("BINANCE_EQUITY.APP", false),
+            ("BINANCE_EQUITY.MP", false),
+            ("BINANCE_EQUITY.SHOP", false),
+            ("BINANCE_EQUITY.BRK.B", false),
         ] {
             assert_eq!(is_perp_instrument(instrument), perp, "{instrument}");
         }
