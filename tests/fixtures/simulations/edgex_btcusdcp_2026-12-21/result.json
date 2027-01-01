@@ -1,11 +1,11 @@
 {
-  "closed_usd": -45.859635280000006,
+  "closed_usd": 45.403566919999946,
   "instr_stats": {
     "EDGEX.BTCUSDCP": {
       "aggr_volume": 0.0,
-      "book_cross_volume": 0.005,
+      "book_cross_volume": 0.013000000000000005,
       "ending_mark_price": 45730.83102291783,
-      "ending_position": 0.001,
+      "ending_position": -0.001,
       "fills_by_category": {
         "aggressive_gtc": {
           "num_fills": 0,
@@ -20,25 +20,25 @@
           "volume": 0.001
         },
         "passive_not_canceling": {
-          "num_fills": 4,
-          "volume": 0.004
+          "num_fills": 12,
+          "volume": 0.012000000000000004
         }
       },
       "max_position": 0.001,
-      "min_position": -0.002,
-      "num_book_cross_fills": 5,
-      "num_cancel_attempts": 31,
+      "min_position": -0.005,
+      "num_book_cross_fills": 13,
+      "num_cancel_attempts": 65,
       "num_cancel_rejects": 0,
-      "num_cancel_successes": 30,
-      "num_fills": 5,
-      "num_submit_attempts": 41,
-      "num_submit_rejects": 6,
-      "num_submit_successes": 35,
-      "pass_volume": 0.005,
-      "volume": 0.005
+      "num_cancel_successes": 64,
+      "num_fills": 13,
+      "num_submit_attempts": 91,
+      "num_submit_rejects": 12,
+      "num_submit_successes": 79,
+      "pass_volume": 0.013000000000000005,
+      "volume": 0.013000000000000005
     }
   },
-  "max_drawdown": 0.14907257751087144,
-  "num_actions": 72,
-  "pnl": -0.12880425708217302
+  "max_drawdown": 0.32830964917521044,
+  "num_actions": 156,
+  "pnl": -0.3272641029178871
 }

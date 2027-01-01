@@ -1,11 +1,11 @@
 {
-  "closed_usd": 95.01038876000001,
+  "closed_usd": -220.98611853600022,
   "instr_stats": {
     "BITGET.BTCUSDTP": {
       "aggr_volume": 0.0,
-      "book_cross_volume": 0.0076,
+      "book_cross_volume": 0.11580000000000008,
       "ending_mark_price": 47560.77486990029,
-      "ending_position": -0.002,
+      "ending_position": 0.004599999999999997,
       "fills_by_category": {
         "aggressive_gtc": {
           "num_fills": 0,
@@ -16,29 +16,29 @@
           "volume": 0.0
         },
         "passive_canceling": {
-          "num_fills": 16,
-          "volume": 0.006600000000000001
+          "num_fills": 182,
+          "volume": 0.08260000000000016
         },
         "passive_not_canceling": {
-          "num_fills": 14,
-          "volume": 0.0054
+          "num_fills": 184,
+          "volume": 0.09400000000000013
         }
       },
-      "max_position": 0.0,
-      "min_position": -0.0030000000000000005,
-      "num_book_cross_fills": 12,
-      "num_cancel_attempts": 52,
+      "max_position": 0.005599999999999997,
+      "min_position": -0.004800000000000002,
+      "num_book_cross_fills": 182,
+      "num_cancel_attempts": 839,
       "num_cancel_rejects": 0,
-      "num_cancel_successes": 33,
-      "num_fills": 30,
-      "num_submit_attempts": 57,
-      "num_submit_rejects": 12,
-      "num_submit_successes": 45,
-      "pass_volume": 0.012000000000000002,
-      "volume": 0.012000000000000002
+      "num_cancel_successes": 512,
+      "num_fills": 366,
+      "num_submit_attempts": 928,
+      "num_submit_rejects": 238,
+      "num_submit_successes": 690,
+      "pass_volume": 0.17660000000000034,
+      "volume": 0.17660000000000034
     }
   },
-  "max_drawdown": 0.2161360221791,
-  "num_actions": 109,
-  "pnl": -0.11116097980057305
+  "max_drawdown": 2.2326857419411965,
+  "num_actions": 1767,
+  "pnl": -2.2065541344589974
 }
