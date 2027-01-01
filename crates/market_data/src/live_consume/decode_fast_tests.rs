@@ -1,7 +1,7 @@
 //! Sizing the decoded lists ahead changes nothing they hold.
+use super::row_times::RowTimes;
 use super::scratch_fast_tests::random_update;
 use super::wire::{FlatUpdate, WireUpdate};
-use super::row_times::RowTimes;
 use super::{
     book_update_from_value, canonical, decode_fast, decode_wire_update_list, flat_levels,
     flush_pending_book_updates, parse_normalized_update, update_type,
@@ -46,7 +46,8 @@ unsafe impl GlobalAlloc for CountsReallocs {
 static ALLOCATOR: CountsReallocs = CountsReallocs;
 
 const D: &str = r#"{"price":1.5,"qty_after":2.0,"side":"buy","type":"BookDelta"}"#;
-const T: &str = r#"{"price":9.0,"quantity":1.0,"side":"sell","trade_id":"core:9:0","type":"Trade"}"#;
+const T: &str =
+    r#"{"price":9.0,"quantity":1.0,"side":"sell","trade_id":"core:9:0","type":"Trade"}"#;
 const B: &str = r#"{"asks":[{"price":2.0,"quantity":1.0}],"bids":[{"price":1.0,"quantity":3.5}],"type":"BookSnapshot"}"#;
 const V: &str = r#"{"key":"k","type":"Scalar","value":-1.5}"#;
 const S: &str = r#"{"message":"bbo","type":"Status"}"#;
@@ -251,7 +252,10 @@ fn what_ends_a_run_of_deltas_is_counted_as_decoding_takes_it() {
             assert_eq!(decoded_the_same(&json, venue), Some(len), "{venue} {json}");
         }
     }
-    assert_eq!(decode_fast::delta_run_len(&read(&format!("[{D},{D},{S},{D}]"))), 2);
+    assert_eq!(
+        decode_fast::delta_run_len(&read(&format!("[{D},{D},{S},{D}]"))),
+        2
+    );
     assert_eq!(decode_fast::delta_run_len(&read(&format!("[{R},{D}]"))), 0);
     assert_eq!(decode_fast::delta_run_len(&[]), 0);
 }
@@ -291,7 +295,10 @@ fn random_lists_decode_as_they_did_before_they_were_sized() {
         counted += usize::from(decode_fast::output_len(&read(&json)).is_some());
         refused += usize::from(decoded_the_same(&json, venue).is_none());
     }
-    assert!(counted > 1_000 && refused > 50, "{counted} counted, {refused} refused");
+    assert!(
+        counted > 1_000 && refused > 50,
+        "{counted} counted, {refused} refused"
+    );
 }
 
 /// Neither list is ever regrown, whatever more than asked for an allocator or
@@ -302,13 +309,21 @@ fn a_counted_list_is_decoded_without_regrowing_anything() {
     let instrument = InstrumentId::from("BINANCE.BTCUSDTP");
     for json in [
         format!("[{}]", deltas(300)),
-        format!("[{},{T},{},{R},{},{B},{V},{S},{}]", deltas(40), deltas(9), deltas(70), deltas(5)),
+        format!(
+            "[{},{T},{},{R},{},{B},{V},{S},{}]",
+            deltas(40),
+            deltas(9),
+            deltas(70),
+            deltas(5)
+        ),
         format!("[{}]", vec![T; 60].join(",")),
         format!("[{}]", vec![format!("{},{R}", deltas(6)); 30].join(",")),
     ] {
         let decode = |updates| {
             let mut times = RowTimes::default();
-            drop(decode_wire_update_list(updates, &instrument, 11, None, None, &mut times).unwrap());
+            drop(
+                decode_wire_update_list(updates, &instrument, 11, None, None, &mut times).unwrap(),
+            );
         };
         decode(read(&json));
         let updates = read(&json);

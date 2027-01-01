@@ -389,11 +389,7 @@ fn merging_only_what_moved_matches_rebuilding_the_whole_book() {
                 let before = owned_levels(&book);
                 let update = book.drop_depths(|depth| depth <= split);
                 let expected = rebuilt_reference(&book);
-                assert_eq!(
-                    owned_levels(&book),
-                    expected,
-                    "seed {seed}"
-                );
+                assert_eq!(owned_levels(&book), expected, "seed {seed}");
                 if let MergedUpdate::Changes(changes) = update {
                     assert_eq!(
                         changes,

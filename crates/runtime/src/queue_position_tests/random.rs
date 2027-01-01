@@ -159,7 +159,11 @@ impl Author<'_> {
 }
 
 fn write_story(rng: &mut Rng, first_seq: i64) -> Story {
-    let side = if rng.chance(50.0) { Side::Buy } else { Side::Sell };
+    let side = if rng.chance(50.0) {
+        Side::Buy
+    } else {
+        Side::Sell
+    };
     let report_delay_us = [3_000, 15_000, 60_000][rng.within(0, 2) as usize];
     // Few levels, or about as many as `books50` shows.
     let is_deep = rng.chance(8.0);
@@ -209,7 +213,11 @@ fn write_story(rng: &mut Rng, first_seq: i64) -> Story {
         if (ms - deep_phase) % DEEP_INTERVAL_MS == 0 && ms > 0 {
             steps.push(1);
         }
-        let arrived = author.arriving.iter().take_while(|sent| sent.0 <= ms).count();
+        let arrived = author
+            .arriving
+            .iter()
+            .take_while(|sent| sent.0 <= ms)
+            .count();
         steps.extend(std::iter::repeat_n(2, arrived));
         for last in (1..steps.len()).rev() {
             steps.swap(last, author.rng.within(0, last as i64) as usize);
@@ -318,8 +326,7 @@ impl Faults {
         let span_us = venue.now_ms * 1_000;
         let frames = venue.deep_frames.len() as i64;
         Self {
-            lost_deep: (frames > 2 && rng.chance(12.0))
-                .then(|| rng.within(1, frames - 2) as usize),
+            lost_deep: (frames > 2 && rng.chance(12.0)).then(|| rng.within(1, frames - 2) as usize),
             repeats_trades: rng.chance(8.0),
             repeats_best: rng.chance(8.0),
             disconnect_us: rng.chance(4.0).then(|| rng.within(30_000, span_us)),
@@ -365,7 +372,11 @@ fn record(
     let trade_delay_us = [2_000, 30_000][rng.within(0, 1) as usize];
     let best_us = arrivals(rng, venue.best_frames.iter().map(|frame| frame.ms), 3_000);
     let mut deep_us = arrivals(rng, venue.deep_frames.iter().map(|frame| frame.ms), 8_000);
-    let trade_us = arrivals(rng, venue.trades.iter().map(|trade| trade.ms), trade_delay_us);
+    let trade_us = arrivals(
+        rng,
+        venue.trades.iter().map(|trade| trade.ms),
+        trade_delay_us,
+    );
     let mut others: VecDeque<(i64, Frame)> = VecDeque::new();
     others.extend(faults.disconnect_us.map(|at| (at, Frame::Disconnect)));
     others.extend(faults.images_us.iter().map(|at| (*at, Frame::Image)));
@@ -406,7 +417,10 @@ fn record(
                     // A frame sent again, or overtaken by the next.
                     let again = faults.repeats_best && index > 0 && rng.chance(20.0);
                     let frames = &venue.best_frames;
-                    for frame in [Some(index), again.then(|| index - 1)].into_iter().flatten() {
+                    for frame in [Some(index), again.then(|| index - 1)]
+                        .into_iter()
+                        .flatten()
+                    {
                         let frame = &frames[frame];
                         let level = |(tick, steps)| (px(tick), qty(steps));
                         let (bid, ask) = (level(frame.bid), level(frame.ask));
@@ -584,7 +598,11 @@ impl Order {
     }
 
     fn floor(&self) -> f64 {
-        if self.canceling { 0.0 } else { self.remaining() }
+        if self.canceling {
+            0.0
+        } else {
+            self.remaining()
+        }
     }
 
     fn send(&mut self, tracker: &mut QueueTracker, side: Side, request: Request, now_ns: u64) {
@@ -711,7 +729,9 @@ impl Judge<'_> {
                     && owner.depth_id == 50
                     && owner.content_ts_ms <= entry_ms
                     && self.last_owner == Some(1)
-                    && content.depth(1).is_some_and(|best| best.content_ts_ms > entry_ms)
+                    && content
+                        .depth(1)
+                        .is_some_and(|best| best.content_ts_ms > entry_ms)
                 {
                     self.situations.0[2] = true;
                 }
@@ -893,8 +913,8 @@ fn sequences_that_failed_once_pass() {
 
 #[test]
 fn the_bound_is_never_below_what_is_ahead() {
-    let sequences = std::env::var("MONTE_QUEUE_SEQUENCES")
-        .map_or(SEQUENCES, |count| count.parse().unwrap());
+    let sequences =
+        std::env::var("MONTE_QUEUE_SEQUENCES").map_or(SEQUENCES, |count| count.parse().unwrap());
     let next = AtomicU64::new(0);
     let workers = std::thread::available_parallelism().unwrap().get();
     let mut total = Tally::default();
@@ -915,7 +935,10 @@ fn the_bound_is_never_below_what_is_ahead() {
             total.add(&worker.join().unwrap());
         }
     });
-    println!("{} sequences, {} estimates checked", total.sequences, total.checks);
+    println!(
+        "{} sequences, {} estimates checked",
+        total.sequences, total.checks
+    );
     for (name, count) in SITUATIONS.iter().zip(total.situations) {
         println!("{count:>8} sequences: {name}");
     }

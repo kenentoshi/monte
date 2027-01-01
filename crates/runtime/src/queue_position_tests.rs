@@ -36,11 +36,7 @@ impl Consumer {
             tracker: QueueTracker::new(STEP),
             market_data: MarketDataEngine::from_signal_configs(&[], [instrument], registry)
                 .unwrap(),
-            health: LiveFeedHealth::new(
-                FeedAgePolicy::default(),
-                &BTreeMap::new(),
-                1_000_000_000,
-            ),
+            health: LiveFeedHealth::new(FeedAgePolicy::default(), &BTreeMap::new(), 1_000_000_000),
         }
     }
 

@@ -192,7 +192,11 @@ impl FarLevels {
     /// Whether a level at `price` rests behind `level` in book order.
     #[inline(always)]
     fn behind(&self, level: &FeedBookLevel, price: f64) -> bool {
-        if self.buys { level.price > price } else { level.price < price }
+        if self.buys {
+            level.price > price
+        } else {
+            level.price < price
+        }
     }
 
     fn base_levels(&self) -> &[FeedBookLevel] {
@@ -242,7 +246,8 @@ impl FarLevels {
     /// Where the base holds a level at `price`, if it does and it is not gone.
     fn base_at(&self, price: f64, point: usize) -> Option<usize> {
         let levels = self.base_levels();
-        (point < levels.len() && levels[point].price == price && !self.is_gone(point)).then_some(point)
+        (point < levels.len() && levels[point].price == price && !self.is_gone(point))
+            .then_some(point)
     }
 
     /// Whether `price` lies within the base's first and last levels.
@@ -269,7 +274,9 @@ impl FarLevels {
         if !self.within_base(price) {
             return None;
         }
-        let point = self.base_levels().partition_point(|level| self.behind(level, price));
+        let point = self
+            .base_levels()
+            .partition_point(|level| self.behind(level, price));
         self.base_at(price, point)
     }
 
@@ -396,7 +403,9 @@ impl FarLevels {
         }
         let mut strays = std::mem::take(&mut self.strays);
         strays.retain(|(step, quantity)| {
-            let stays = cut.is_none_or(|(midpoint, max_bps)| within_depth(self.price(*step), midpoint, max_bps));
+            let stays = cut.is_none_or(|(midpoint, max_bps)| {
+                within_depth(self.price(*step), midpoint, max_bps)
+            });
             stays && !self.put(*step, *quantity)
         });
         self.strays = strays;
@@ -406,7 +415,10 @@ impl FarLevels {
     /// The strays still waiting, by price.
     pub(crate) fn take_strays(&mut self) -> Vec<(f64, f64)> {
         let strays = std::mem::take(&mut self.strays);
-        strays.into_iter().map(|(step, quantity)| (self.price(step), quantity)).collect()
+        strays
+            .into_iter()
+            .map(|(step, quantity)| (self.price(step), quantity))
+            .collect()
     }
 
     pub(crate) fn get(&self, price: f64) -> f64 {
@@ -467,7 +479,11 @@ impl FarLevels {
     /// tail is. Distance only grows away from the touch, so that is one end.
     pub(crate) fn clip<const IS_BUY: bool>(&mut self, midpoint: f64, max_bps: f64) {
         let reach = midpoint * max_bps / 10_000.0;
-        let edge = if IS_BUY { midpoint - reach } else { midpoint + reach };
+        let edge = if IS_BUY {
+            midpoint - reach
+        } else {
+            midpoint + reach
+        };
         self.fence = (edge * self.scale) as i64;
         while let Some(last) = self.base.back()
             && !within_depth(last.price, midpoint, max_bps)
@@ -510,7 +526,11 @@ impl FarLevels {
 
     /// Moves the best levels here onto the end of `levels`, from the ring and
     /// the base as their prices fall, until it holds `until` or none is left.
-    fn move_onto<const IS_BUY: bool>(&mut self, levels: &mut VecDeque<FeedBookLevel>, until: usize) {
+    fn move_onto<const IS_BUY: bool>(
+        &mut self,
+        levels: &mut VecDeque<FeedBookLevel>,
+        until: usize,
+    ) {
         let toward: i64 = if IS_BUY { -1 } else { 1 };
         let mut step = if IS_BUY { self.high } else { self.low };
         while levels.len() < until {
@@ -573,7 +593,8 @@ impl FarLevels {
         self.forget();
         let first = far[0].first().or(far[1].first());
         let last = far[1].last().or(far[0].last());
-        let step_of = |level: Option<&FeedBookLevel>| level.and_then(|level| self.step(level.price));
+        let step_of =
+            |level: Option<&FeedBookLevel>| level.and_then(|level| self.step(level.price));
         let (Some(first), Some(last)) = (step_of(first), step_of(last)) else {
             return false;
         };
@@ -586,7 +607,10 @@ impl FarLevels {
         let mut held = true;
         for level in far.into_iter().flatten() {
             let step = (level.price * scale + 0.5) as i64;
-            held &= (step as f64 / scale == level.price) & (step >= low) & (step <= high) & plain(level);
+            held &= (step as f64 / scale == level.price)
+                & (step >= low)
+                & (step <= high)
+                & plain(level);
             self.ring[step as usize & mask] = level.quantity;
         }
         if !held {
@@ -608,7 +632,10 @@ impl FarLevels {
         if self.count == 0 {
             let (front, back) = levels.as_slices();
             let split = front.len();
-            let far = [&front[near.min(split)..], &back[near.saturating_sub(split)..]];
+            let far = [
+                &front[near.min(split)..],
+                &back[near.saturating_sub(split)..],
+            ];
             if !self.fill(far) {
                 return false;
             }
@@ -624,7 +651,9 @@ impl FarLevels {
                 return false;
             }
             for level in levels.range(near..) {
-                let held = self.step(level.price).is_some_and(|step| self.put(step, level.quantity));
+                let held = self
+                    .step(level.price)
+                    .is_some_and(|step| self.put(step, level.quantity));
                 debug_assert!(held, "checked just above");
             }
         }

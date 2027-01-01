@@ -348,21 +348,31 @@ impl<const IS_BUY: bool> SideBook<IS_BUY> {
     /// waiting on a trim.
     fn waits_short(&self) -> bool {
         let len = self.levels.levels().len();
-        self.far.as_ref().is_some_and(|far| far.has_strays() && len < far.near().levels / 2)
+        self.far
+            .as_ref()
+            .is_some_and(|far| far.has_strays() && len < far.near().levels / 2)
     }
 
     /// Moves a few more of the levels the last snapshot left in the base into
     /// the ring; see `FarLevels::drain`.
     #[inline(always)]
     fn drain_far(&mut self) {
-        if self.far.as_mut().is_some_and(|far| far.has_base() && !far.drain()) {
+        if self
+            .far
+            .as_mut()
+            .is_some_and(|far| far.has_base() && !far.drain())
+        {
             self.hold_whole();
         }
     }
 
     /// A change has ended without a trim.
     fn leave_untrimmed(&mut self, capped: bool) {
-        if self.far.as_ref().is_some_and(|far| !capped || far.has_too_many_strays()) {
+        if self
+            .far
+            .as_ref()
+            .is_some_and(|far| !capped || far.has_too_many_strays())
+        {
             self.settle_strays(None);
             self.level_out();
         }
@@ -560,8 +570,8 @@ impl FeedSubscriptions {
                 Some(existing) => existing == graph_id,
                 None => false,
             };
-            let keep_indices =
-                same_graph && lists.book_update_indices.len() == lists.book_update_subscribers.len();
+            let keep_indices = same_graph
+                && lists.book_update_indices.len() == lists.book_update_subscribers.len();
             lists.book_update_subscribers.push(signal_id);
             if keep_indices {
                 lists.book_update_indices.push(index);
@@ -635,7 +645,7 @@ impl FeedSubscriptions {
         }
         (self.0.graph_id == Some(graph_id)
             && self.0.book_update_indices.len() == self.0.book_update_subscribers.len())
-            .then_some(self.0.book_update_indices.as_slice())
+        .then_some(self.0.book_update_indices.as_slice())
     }
 
     pub fn trade_update_subscribers(&self) -> &[SignalId] {
@@ -658,7 +668,7 @@ impl FeedSubscriptions {
         }
         (self.0.graph_id == Some(graph_id)
             && self.0.trade_update_indices.len() == self.0.trade_update_subscribers.len())
-            .then_some(self.0.trade_update_indices.as_slice())
+        .then_some(self.0.trade_update_indices.as_slice())
     }
 }
 
@@ -1019,8 +1029,10 @@ impl Feed {
         self.sell_book.hold_whole();
         (self.buy_book.far, self.sell_book.far) = (None, None);
         if let Some(near) = near {
-            self.buy_book.start_far(Box::new(FarLevels::new(near, true)), false);
-            self.sell_book.start_far(Box::new(FarLevels::new(near, false)), false);
+            self.buy_book
+                .start_far(Box::new(FarLevels::new(near, true)), false);
+            self.sell_book
+                .start_far(Box::new(FarLevels::new(near, false)), false);
         }
     }
 
@@ -1070,9 +1082,11 @@ impl Feed {
     fn apply_book_update_untrimmed_no_seed(&mut self, update: &BookUpdate) -> f64 {
         self.record_level_update(update);
         let (before, _) = match update.side {
-            Side::Buy => self.buy_book
+            Side::Buy => self
+                .buy_book
                 .set_level(update.price, update.qty_after, update.curve),
-            Side::Sell => self.sell_book
+            Side::Sell => self
+                .sell_book
                 .set_level(update.price, update.qty_after, update.curve),
         };
         before
@@ -1269,8 +1283,12 @@ impl Feed {
         }?;
         let kept = level_order(update.side, update.price, worst_kept.price) != Ordering::Greater
             || match update.side {
-                Side::Buy => self.buy_book.keeps_far() && self.buy_book.quantity_at(update.price) > 0.0,
-                Side::Sell => self.sell_book.keeps_far() && self.sell_book.quantity_at(update.price) > 0.0,
+                Side::Buy => {
+                    self.buy_book.keeps_far() && self.buy_book.quantity_at(update.price) > 0.0
+                }
+                Side::Sell => {
+                    self.sell_book.keeps_far() && self.sell_book.quantity_at(update.price) > 0.0
+                }
             };
         (update.qty_after > 0.0 && kept).then_some(CrossingEvidence::RestingOrder {
             side: update.side,
@@ -1761,7 +1779,9 @@ pub enum PendleRedraw {
     Swap,
     Reprice,
     /// Proportional Mint or Burn. Curve quantities scale with PT reserves.
-    Liquidity { scale: f64 },
+    Liquidity {
+        scale: f64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2162,7 +2182,10 @@ mod tests {
         assert!(!unknown.has_received_book_data());
 
         let empty = Feed::from_levels("KURU2.MONUSDC", Vec::new(), Vec::new());
-        assert!(empty.has_received_book_data(), "an empty snapshot is book data");
+        assert!(
+            empty.has_received_book_data(),
+            "an empty snapshot is book data"
+        );
         assert!(!empty.has_book_data());
         assert!(!empty.is_valid());
 
@@ -2189,7 +2212,10 @@ mod tests {
         emptied.apply_book_update(&BookUpdate::new(1, Side::Buy, 100.0, 0.0, 1.0));
         emptied.apply_book_update(&BookUpdate::new(2, Side::Buy, 100.0, 1.0, 0.0));
         assert!(!emptied.has_book_data());
-        assert!(emptied.has_received_book_data(), "an emptied book stays known");
+        assert!(
+            emptied.has_received_book_data(),
+            "an emptied book stays known"
+        );
     }
 
     /// A book arriving whole, which is what a snapshot carries, is brought
@@ -3114,24 +3140,54 @@ mod tests {
         let mut book = BuyBook::new(vec![FeedBookLevel::aggregate(99.0, 10.0)]);
 
         // Canceling a missing price is a no-op returning (0.0, 0.0).
-        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), 0.0), (0.0, 0.0));
-        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), -1.0), (0.0, 0.0));
-        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), f64::NAN), (0.0, 0.0));
+        assert_eq!(
+            book.set_order_quantity(100.0, &OrderId::from("a"), 0.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            book.set_order_quantity(100.0, &OrderId::from("a"), -1.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            book.set_order_quantity(100.0, &OrderId::from("a"), f64::NAN),
+            (0.0, 0.0)
+        );
 
         // Inserting into a missing level creates it and returns (0.0, qty).
-        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), 2.5), (0.0, 2.5));
-        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("b"), 3.5), (2.5, 6.0));
-        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), 4.0), (6.0, 7.5));
+        assert_eq!(
+            book.set_order_quantity(100.0, &OrderId::from("a"), 2.5),
+            (0.0, 2.5)
+        );
+        assert_eq!(
+            book.set_order_quantity(100.0, &OrderId::from("b"), 3.5),
+            (2.5, 6.0)
+        );
+        assert_eq!(
+            book.set_order_quantity(100.0, &OrderId::from("a"), 4.0),
+            (6.0, 7.5)
+        );
 
         // Removing individual orders updates totals (including NaN and negative as 0.0)
         // and drops the level when empty.
-        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("a"), f64::NAN), (7.5, 3.5));
-        assert_eq!(book.set_order_quantity(100.0, &OrderId::from("b"), -2.0), (3.5, 0.0));
+        assert_eq!(
+            book.set_order_quantity(100.0, &OrderId::from("a"), f64::NAN),
+            (7.5, 3.5)
+        );
+        assert_eq!(
+            book.set_order_quantity(100.0, &OrderId::from("b"), -2.0),
+            (3.5, 0.0)
+        );
         assert_eq!(book.quantity_at(100.0), 0.0);
 
         // Named order update on an aggregate level replaces unnamed liquidity.
-        assert_eq!(book.set_order_quantity(99.0, &OrderId::from("x"), 1.5), (10.0, 1.5));
-        assert_eq!(book.set_order_quantity(99.0, &OrderId::from("x"), 0.0), (1.5, 0.0));
+        assert_eq!(
+            book.set_order_quantity(99.0, &OrderId::from("x"), 1.5),
+            (10.0, 1.5)
+        );
+        assert_eq!(
+            book.set_order_quantity(99.0, &OrderId::from("x"), 0.0),
+            (1.5, 0.0)
+        );
         assert!(book.levels().is_empty());
     }
 

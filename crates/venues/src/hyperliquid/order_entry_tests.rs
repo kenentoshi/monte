@@ -1,4 +1,3 @@
-use super::{DmsRefusalPolicy, HyperliquidMarginMode};
 use super::live::{
     HyperliquidListingGuards, HyperliquidLiveConfig, RecoveryLimits, account_mode_message,
     order_units, schedule_cancel_action, spawn_live_venue_with, spawn_live_venue_with_guards,
@@ -10,6 +9,7 @@ use super::orders::{
 };
 use super::signing::{HyperliquidSigner, parse_vault_address};
 use super::units::OrderUnits;
+use super::{DmsRefusalPolicy, HyperliquidMarginMode};
 use crate::worker::{VenueEvent, wait_for_events};
 use monte_core::{ActorId, InstrumentId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::VenueTime;
@@ -1210,7 +1210,15 @@ fn recovery_retires_identical_unfilled_cancels_without_assigning_venue_ids() {
 
 #[test]
 fn recovery_rejects_conflicting_evidence_for_identical_cancels() {
-    for case in ["fill", "extra", "wrong side", "missing size", "liquidation", "conflict", "buffered"] {
+    for case in [
+        "fill",
+        "extra",
+        "wrong side",
+        "missing size",
+        "liquidation",
+        "conflict",
+        "buffered",
+    ] {
         let mut orders = unanswered_requotes();
         let mut rows = vec![requote_row(78, "canceled"), requote_row(80, "canceled")];
         match case {
@@ -1221,7 +1229,10 @@ fn recovery_rejects_conflicting_evidence_for_identical_cancels() {
             }
             "conflict" => rows.insert(0, requote_row(78, "filled")),
             "buffered" => {
-                events(&mut orders, update(cloid(1), 78, "canceled", "0.003", "0.002"));
+                events(
+                    &mut orders,
+                    update(cloid(1), 78, "canceled", "0.003", "0.002"),
+                );
             }
             "extra" => rows.push(requote_row(82, "open")),
             "wrong side" => rows[0]["order"]["side"] = json!("A"),
@@ -1540,7 +1551,10 @@ fn chained_modifies_while_in_flight_full_are_refused() {
     let mut in_flight_posts = Vec::new();
     for i in 0..MAX_POSTS_IN_FLIGHT {
         orders
-            .submit(&submit(&format!("pad-{i}"), Side::Buy, 59_000.0, 0.001), NOW)
+            .submit(
+                &submit(&format!("pad-{i}"), Side::Buy, 59_000.0, 0.001),
+                NOW,
+            )
             .unwrap();
         let sent = posts(&mut orders);
         assert_eq!(sent.len(), 1);
@@ -1568,10 +1582,7 @@ fn chained_modifies_while_in_flight_full_are_refused() {
     assert_eq!(sent.len(), 1);
     assert_eq!(action(&sent[0])["type"], "batchModify");
     assert_eq!(action(&sent[0])["modifies"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        action(&sent[0])["modifies"][0]["oid"],
-        cloid_text(cloid(1))
-    );
+    assert_eq!(action(&sent[0])["modifies"][0]["oid"], cloid_text(cloid(1)));
 }
 
 /// Signed `order`, `batchModify`, `cancelByCloid`, and `cancel_all_posts`
@@ -1650,7 +1661,13 @@ fn batches_are_chunked_to_max_batch_size() {
     for i in 0..total {
         events(
             &mut orders,
-            update(cloid((i + 1) as u64), 1_000 + i as u64, "canceled", "0.001", "0.001"),
+            update(
+                cloid((i + 1) as u64),
+                1_000 + i as u64,
+                "canceled",
+                "0.001",
+                "0.001",
+            ),
         );
     }
 
@@ -2144,11 +2161,11 @@ fn the_venue_ending_an_order_on_its_own_expires_it() {
     for status in ["marginCanceled", "reduceOnlyCanceled"] {
         let mut orders = orders();
         resting(&mut orders, "o1", 0.003, 77);
-        let ended = events(
-            &mut orders,
-            update(cloid(1), 77, status, "0.003", "0.003"),
+        let ended = events(&mut orders, update(cloid(1), 77, status, "0.003", "0.003"));
+        assert!(
+            matches!(ended.as_slice(), [OrderEvent::Expired { .. }]),
+            "{status}"
         );
-        assert!(matches!(ended.as_slice(), [OrderEvent::Expired { .. }]), "{status}");
     }
 }
 
@@ -2649,7 +2666,10 @@ fn late_updates_for_an_ended_order_are_dropped() {
                         matches!(&seen, Ok(events) if events.is_empty()),
                         "{name}, {status}, cloid {cloid_sent}: {seen:?}"
                     );
-                    assert!(orders.unexpected_oids().next().is_none(), "{name}, {status}");
+                    assert!(
+                        orders.unexpected_oids().next().is_none(),
+                        "{name}, {status}"
+                    );
                 }
                 assert!(orders.take_venue_times().is_empty(), "{name}");
                 assert_eq!(orders.position(), position, "{name}");
@@ -3243,13 +3263,22 @@ impl MockSocket {
     /// Send `message` on the newest connection.
     fn send(&self, message: Value) {
         let connections = self.connections.lock().unwrap();
-        connections.last().unwrap().send(Some((message, None))).unwrap();
+        connections
+            .last()
+            .unwrap()
+            .send(Some((message, None)))
+            .unwrap();
     }
 
     fn send_and_flush(&self, message: Value) {
         let (sent, flushed) = std_mpsc::channel();
-        self.connections.lock().unwrap().last().unwrap()
-            .send(Some((message, Some(sent)))).unwrap();
+        self.connections
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .send(Some((message, Some(sent))))
+            .unwrap();
         flushed.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
@@ -3449,7 +3478,11 @@ impl MockApi {
                 }
                 let route = if route == "orderStatus" && body["oid"].is_u64() {
                     let specific = format!("orderStatus:{}", body["oid"]);
-                    if shared.lock().unwrap().contains_key(&specific) { specific } else { route }
+                    if shared.lock().unwrap().contains_key(&specific) {
+                        specific
+                    } else {
+                        route
+                    }
                 } else {
                     route
                 };
@@ -3495,9 +3528,11 @@ impl MockApi {
                     let gate = shared_held.clone();
                     thread::spawn(move || {
                         let (lock, cvar) = &*gate;
-                        let _released = cvar.wait_while(lock.lock().unwrap(), |held| {
-                            held.as_deref() == Some(&route)
-                        }).unwrap();
+                        let _released = cvar
+                            .wait_while(lock.lock().unwrap(), |held| {
+                                held.as_deref() == Some(&route)
+                            })
+                            .unwrap();
                         respond();
                     });
                 } else {
@@ -3798,7 +3833,10 @@ fn only_modes_without_order_priority_are_warned_about() {
     }
     for mode in ["unifiedAccount", "portfolioMargin", "dexAbstraction"] {
         let message = account_mode_message(Ok(json!(mode))).unwrap();
-        assert!(message.starts_with("WARNING") && message.contains(mode), "{message}");
+        assert!(
+            message.starts_with("WARNING") && message.contains(mode),
+            "{message}"
+        );
     }
     for unreadable in [Ok(Value::Null), Err("timed out".to_owned())] {
         let message = account_mode_message(unreadable).unwrap();
@@ -4202,15 +4240,21 @@ fn position_throttle_does_not_skip_a_pending_sweep() {
     let o1 = partially_fill_order(&mut venue, &socket);
     api.expect_action("scheduleCancel");
     let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
-    api.replies("orderStatus", vec![
-        json!({"status":"order", "order":status}),
-        canceled_untracked(900),
-    ]);
+    api.replies(
+        "orderStatus",
+        vec![
+            json!({"status":"order", "order":status}),
+            canceled_untracked(900),
+        ],
+    );
     let position = json!({"assetPositions": [{"position": {"coin": "BTC", "szi": "0.001"}}]});
     let reads = api.route_count("clearinghouseState");
     api.replies("clearinghouseState", vec![json!("mock-429"), position]);
     let snapshots = api.route_count("openOrders");
-    api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
+    api.replies(
+        "openOrders",
+        vec![json!([{"coin":"BTC", "oid":900}]), json!([])],
+    );
     socket.close();
     api.expect_action("cancel");
     api.expect_action("scheduleCancel");
@@ -4233,7 +4277,10 @@ fn idle_reconnect_sweeps_untracked_orders_and_requires_a_fresh_empty_book() {
     let mut venue = spawn_for_sweep_test(&socket, &api);
     api.expect_action("scheduleCancel");
     let snapshots = api.route_count("openOrders");
-    api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
+    api.replies(
+        "openOrders",
+        vec![json!([{"coin":"BTC", "oid":900}]), json!([])],
+    );
     api.reply("orderStatus", canceled_untracked(900));
     socket.close();
     let cancel = api.expect_action("cancel");
@@ -4305,7 +4352,10 @@ fn check_offsetting_cancels(retry: bool, route: &str) {
     let error = wait_unhealthy(&mut venue);
     assert!(error.contains("did not place"), "{error}");
     assert_eq!(api.route_count("userFillsByTime"), 1);
-    assert_eq!(api.route_count("exchange:scheduleCancel"), if route == "openOrders" { 1 } else { 2 });
+    assert_eq!(
+        api.route_count("exchange:scheduleCancel"),
+        if route == "openOrders" { 1 } else { 2 }
+    );
 }
 
 #[test]
@@ -4404,7 +4454,10 @@ fn empty_book_cannot_clear_an_unresolved_rest_order() {
     let api = MockApi::start();
     let mut venue = spawn(live_config(&socket, &api), Duration::from_millis(250)).unwrap();
     api.expect_action("scheduleCancel");
-    api.replies("openOrders", vec![json!([{"coin":"BTC", "oid":900}]), json!([])]);
+    api.replies(
+        "openOrders",
+        vec![json!([{"coin":"BTC", "oid":900}]), json!([])],
+    );
     // A failed cancel must not discard the observation. Status stays unknown.
     api.reply("exchange:cancel", json!("mock-429"));
     socket.close();
@@ -4419,11 +4472,20 @@ fn untracked_partial_cancellation_cannot_settle_from_lagging_fill_history() {
     let mut orders = orders();
     orders.lose_connection(NOW);
     orders.observe_resting(900, 100);
-    events(&mut orders, update(cloid(999), 900, "canceled", "0.003", "0.002"));
+    events(
+        &mut orders,
+        update(cloid(999), 900, "canceled", "0.003", "0.002"),
+    );
     // A socket cancellation overtook the next REST poll.
     assert_eq!(orders.begin_history_read(), Some(100));
     assert!(!orders.has_open_orders());
-    assert!(orders.check_settled_fills(None).unwrap_err().to_string().contains("oid 900"));
+    assert!(
+        orders
+            .check_settled_fills(None)
+            .unwrap_err()
+            .to_string()
+            .contains("oid 900")
+    );
 }
 
 #[test]
@@ -4437,9 +4499,12 @@ fn idle_reconnect_checks_history_for_offsetting_rest_only_fills() {
         {"coin":"BTC","oid":900,"side":"B","origSz":"0.003","sz":"0.002","timestamp":placed},
         {"coin":"BTC","oid":901,"side":"A","origSz":"0.003","sz":"0.002","timestamp":placed}
     ]), json!([])]);
-    api.reply("exchange:cancel", json!({"status":"ok","response":{
-        "type":"cancel","data":{"statuses":["success","success"]}
-    }}));
+    api.reply(
+        "exchange:cancel",
+        json!({"status":"ok","response":{
+            "type":"cancel","data":{"statuses":["success","success"]}
+        }}),
+    );
     let mut statuses = vec![canceled_untracked(900), canceled_untracked(901)];
     for status in &mut statuses {
         status["order"]["order"]["sz"] = json!("0.002");
@@ -4475,7 +4540,10 @@ fn persistent_position_rate_limit_still_stops_recovery() {
     api.reply("clearinghouseState", json!("mock-429"));
     socket.close();
     let error = wait_unhealthy(&mut venue);
-    assert!(error.contains("cannot confirm the Hyperliquid position"), "{error}");
+    assert!(
+        error.contains("cannot confirm the Hyperliquid position"),
+        "{error}"
+    );
     assert!(error.contains("429"), "{error}");
     let attempts = api.route_count("clearinghouseState") - reads;
     assert!((2..=5).contains(&attempts), "{attempts} position reads");
@@ -4992,13 +5060,14 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
     };
     let mut venue = spawn_live_venue_with(config, signer, RecoveryLimits::default()).unwrap();
 
-    let mk_submit = |id: &str, side: Side, price: f64, qty: f64, tif: TimeInForce, post_only: bool| {
-        let mut req = submit(id, side, price, qty);
-        req.instrument = inst.clone();
-        req.time_in_force = tif;
-        req.post_only = post_only;
-        req
-    };
+    let mk_submit =
+        |id: &str, side: Side, price: f64, qty: f64, tif: TimeInForce, post_only: bool| {
+            let mut req = submit(id, side, price, qty);
+            req.instrument = inst.clone();
+            req.time_in_force = tif;
+            req.post_only = post_only;
+            req
+        };
     let mk_cancel = |id: &str, side: Side| {
         let mut req = cancel(id, side);
         req.instrument = inst.clone();
@@ -5020,7 +5089,14 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
 
     // 1. Place far-from-mid GTC post-only Buy (100 shares @ 0.011 = $1.10, above $1 min value).
     venue
-        .submit(mk_submit("h1", Side::Buy, 0.011, 100.0, TimeInForce::Gtc, true))
+        .submit(mk_submit(
+            "h1",
+            Side::Buy,
+            0.011,
+            100.0,
+            TimeInForce::Gtc,
+            true,
+        ))
         .unwrap();
     let ev1 = wait_for_events(&mut venue, |events| !events.is_empty());
     println!("h1 events: {ev1:?}");
@@ -5067,7 +5143,9 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
             ))
             .unwrap();
         let ev_buy = wait_for_events(&mut venue, |events| {
-            has(events, "filled", "hb") || has(events, "expired", "hb") || has(events, "rejected", "hb")
+            has(events, "filled", "hb")
+                || has(events, "expired", "hb")
+                || has(events, "rejected", "hb")
         });
         println!("hb IOC buy events: {ev_buy:?}");
         assert!(has(&ev_buy, "filled", "hb"), "expected hb fill: {ev_buy:?}");
@@ -5086,10 +5164,15 @@ fn hyperliquid_live_hip4_outcome_orders_modifies_and_cancels() {
             ))
             .unwrap();
         let ev_sell = wait_for_events(&mut venue, |events| {
-            has(events, "filled", "hs") || has(events, "expired", "hs") || has(events, "rejected", "hs")
+            has(events, "filled", "hs")
+                || has(events, "expired", "hs")
+                || has(events, "rejected", "hs")
         });
         println!("hs IOC sell events: {ev_sell:?}");
-        assert!(has(&ev_sell, "filled", "hs"), "expected hs fill: {ev_sell:?}");
+        assert!(
+            has(&ev_sell, "filled", "hs"),
+            "expected hs fill: {ev_sell:?}"
+        );
 
         let balances_after = balance_reader.read().unwrap();
         println!("HIP-4 wallet balances after sell: {balances_after:?}");
@@ -5249,9 +5332,13 @@ fn dead_man_switch_startup_arm_failure_aborts_startup() {
         json!({"status": "err", "response": "scheduleCancel rejected"}),
     );
     let signer = HyperliquidSigner::new(KEY, true).unwrap();
-    let err = spawn_live_venue_with(live_config(&socket, &api), signer, RecoveryLimits::default())
-        .err()
-        .expect("startup must fail when arming scheduleCancel fails");
+    let err = spawn_live_venue_with(
+        live_config(&socket, &api),
+        signer,
+        RecoveryLimits::default(),
+    )
+    .err()
+    .expect("startup must fail when arming scheduleCancel fails");
     assert!(
         err.message().contains("dead-man switch"),
         "unexpected error: {}",
@@ -5451,7 +5538,10 @@ fn dead_man_switch_resolves_environment_unless_pinned() {
     let result = spawn(config, Duration::from_secs(1));
     let attempts = if case == "off" { 0 } else { 1 };
     assert_eq!(api.route_count("exchange:scheduleCancel"), attempts);
-    assert_eq!(result.is_ok(), matches!(case.as_str(), "unset" | "warn" | "off"));
+    assert_eq!(
+        result.is_ok(),
+        matches!(case.as_str(), "unset" | "warn" | "off")
+    );
 }
 
 #[test]
@@ -5551,7 +5641,8 @@ fn dead_man_switch_refresh_failure_and_rearm_failure_is_fatal() {
             }
         }
     }
-    let err = fatal_err.expect("venue must stop fatally when recovery cannot re-arm scheduleCancel");
+    let err =
+        fatal_err.expect("venue must stop fatally when recovery cannot re-arm scheduleCancel");
     assert!(
         err.message().contains("dead-man switch"),
         "unexpected fatal error: {}",
@@ -5565,12 +5656,8 @@ fn armed_venue_with_open_order(
     oid: u64,
 ) -> crate::worker::WorkerVenue {
     let signer = HyperliquidSigner::new(KEY, true).unwrap();
-    let mut venue = spawn_live_venue_with(
-        live_config(socket, api),
-        signer,
-        TEST_RECOVERY_LIMITS,
-    )
-    .unwrap();
+    let mut venue =
+        spawn_live_venue_with(live_config(socket, api), signer, TEST_RECOVERY_LIMITS).unwrap();
 
     api.expect_action("scheduleCancel");
     venue
@@ -5645,9 +5732,12 @@ fn dead_man_switch_fatal_disarms_only_after_clean_sweep() {
         let socket = MockSocket::start();
         let api = MockApi::start();
         let signer = HyperliquidSigner::new(KEY, true).unwrap();
-        let mut venue =
-            spawn_live_venue_with(live_config(&socket, &api), signer, RecoveryLimits::default())
-                .unwrap();
+        let mut venue = spawn_live_venue_with(
+            live_config(&socket, &api),
+            signer,
+            RecoveryLimits::default(),
+        )
+        .unwrap();
         let _armed = api.expect_action("scheduleCancel");
 
         // Trigger a fatal parse error (invalid JSON) on the socket.
@@ -5665,7 +5755,10 @@ fn dead_man_switch_fatal_disarms_only_after_clean_sweep() {
                 disarmed = true;
             }
         }
-        assert!(disarmed, "fatal with clean REST sweep must disarm scheduleCancel");
+        assert!(
+            disarmed,
+            "fatal with clean REST sweep must disarm scheduleCancel"
+        );
     }
 
     // 2. Fatal error with failing REST sweep keeps scheduleCancel armed.
@@ -5673,9 +5766,12 @@ fn dead_man_switch_fatal_disarms_only_after_clean_sweep() {
         let socket = MockSocket::start();
         let api = MockApi::start();
         let signer = HyperliquidSigner::new(KEY, true).unwrap();
-        let mut venue =
-            spawn_live_venue_with(live_config(&socket, &api), signer, RecoveryLimits::default())
-                .unwrap();
+        let mut venue = spawn_live_venue_with(
+            live_config(&socket, &api),
+            signer,
+            RecoveryLimits::default(),
+        )
+        .unwrap();
         let _armed = api.expect_action("scheduleCancel");
         api.reply("openOrders", json!({"error": "rest down"}));
 
@@ -5706,12 +5802,8 @@ fn submits_queued_during_dead_man_rearm_are_refused_and_fresh_quote_succeeds() {
     let socket = MockSocket::start();
     let api = MockApi::start();
     let signer = HyperliquidSigner::new(KEY, true).unwrap();
-    let mut venue = spawn_live_venue_with(
-        live_config(&socket, &api),
-        signer,
-        TEST_RECOVERY_LIMITS,
-    )
-    .unwrap();
+    let mut venue =
+        spawn_live_venue_with(live_config(&socket, &api), signer, TEST_RECOVERY_LIMITS).unwrap();
 
     // Wait for startup scheduleCancel arm to complete.
     let _startup = api.expect_action("scheduleCancel");
@@ -5754,7 +5846,9 @@ fn submits_queued_during_dead_man_rearm_are_refused_and_fresh_quote_succeeds() {
         ]
     );
     assert!(
-        socket.try_expect("order", Duration::from_millis(50)).is_none(),
+        socket
+            .try_expect("order", Duration::from_millis(50))
+            .is_none(),
         "stale quotes queued during dead-man re-arm must not be sent"
     );
 
@@ -5804,19 +5898,17 @@ fn replace_queued_during_dead_man_rearm_is_refused_as_not_sent() {
     let socket = MockSocket::start();
     let api = MockApi::start();
     let signer = HyperliquidSigner::new(KEY, true).unwrap();
-    let mut venue = spawn_live_venue_with(
-        live_config(&socket, &api),
-        signer,
-        TEST_RECOVERY_LIMITS,
-    )
-    .unwrap();
+    let mut venue =
+        spawn_live_venue_with(live_config(&socket, &api), signer, TEST_RECOVERY_LIMITS).unwrap();
 
     let _startup = api.expect_action("scheduleCancel");
     let hold = api.hold_route("exchange:scheduleCancel");
     socket.close();
     let _rearm = api.expect_action("scheduleCancel");
 
-    venue.replace(replace("absent_parent", "child_stale", 60_005.0)).unwrap();
+    venue
+        .replace(replace("absent_parent", "child_stale", 60_005.0))
+        .unwrap();
     drop(hold);
 
     let events = wait_for_events(&mut venue, |events| {
@@ -5983,7 +6075,9 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
         }]
     }));
     let events = wait_for_events(&mut venue, |events| {
-        events.iter().any(|e| matches!(e, OrderEvent::Filled { .. }))
+        events
+            .iter()
+            .any(|e| matches!(e, OrderEvent::Filled { .. }))
     });
     assert!(events.iter().any(|e| matches!(
         e,
@@ -6000,7 +6094,10 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
     sell.instrument = outcome_inst.clone();
     venue.submit(sell).unwrap();
     let sell_post = socket.expect("order");
-    let cloid2 = action(&sell_post)["orders"][0]["c"].as_str().unwrap().to_owned();
+    let cloid2 = action(&sell_post)["orders"][0]["c"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     socket.send(reply(&sell_post, json!([{"resting": {"oid": 9002}}])));
     wait_for_events(&mut venue, |events| {
         events.iter().any(|e| matches!(
@@ -6057,10 +6154,12 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
         }]
     }));
     wait_for_events(&mut venue, |events| {
-        events.iter().any(|e| matches!(
-            e, OrderEvent::Filled { internal_order_id, quantity, side, .. }
-                if internal_order_id.as_str() == "o3" && *quantity == 3.0 && *side == Side::Sell
-        ))
+        events.iter().any(|e| {
+            matches!(
+                e, OrderEvent::Filled { internal_order_id, quantity, side, .. }
+                    if internal_order_id.as_str() == "o3" && *quantity == 3.0 && *side == Side::Sell
+            )
+        })
     });
 
     // Leave one order open across a disconnect to test HIP-4 reconnect cancel,
@@ -6069,7 +6168,10 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
     resting.instrument = outcome_inst.clone();
     venue.submit(resting).unwrap();
     let rest_post = socket.expect("order");
-    let cloid4 = action(&rest_post)["orders"][0]["c"].as_str().unwrap().to_owned();
+    let cloid4 = action(&rest_post)["orders"][0]["c"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     socket.send(reply(&rest_post, json!([{"resting": {"oid": 9004}}])));
     wait_for_events(&mut venue, |events| {
         events.iter().any(|e| matches!(
@@ -6131,7 +6233,10 @@ fn hip4_outcome_live_venue_starts_submits_fills_recovers_and_shuts_down() {
     }
     let final_post = final_post.expect("post-recovery order should reach socket");
     assert!(api.route_count("spotClearinghouseState") >= 2);
-    let cloid5 = action(&final_post)["orders"][0]["c"].as_str().unwrap().to_owned();
+    let cloid5 = action(&final_post)["orders"][0]["c"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     socket.send(reply(&final_post, json!([{"resting": {"oid": 9005}}])));
     wait_for_events(&mut venue, |events| {
         events.iter().any(|e| matches!(
@@ -6235,7 +6340,10 @@ fn hip4_outcome_startup_refusals_and_recovery_position_mismatch() {
             );
             break;
         }
-        assert!(Instant::now() < deadline, "venue did not stop fatally on position mismatch");
+        assert!(
+            Instant::now() < deadline,
+            "venue did not stop fatally on position mismatch"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -6287,8 +6395,11 @@ fn invalidation_waits_for_an_unrelated_sweep_before_and_after_noop() {
     resting(&mut book, "prior", 0.003, 77);
     resting(&mut book, "later", 0.003, 78);
     for n in 0..6 {
-        book.submit(&submit(&format!("lost{n}"), Side::Buy, 60_000.0, 0.003), NOW)
-            .unwrap();
+        book.submit(
+            &submit(&format!("lost{n}"), Side::Buy, 60_000.0, 0.003),
+            NOW,
+        )
+        .unwrap();
     }
     let batch = posts(&mut book);
     assert_eq!(batch.len(), 1);
@@ -6297,7 +6408,10 @@ fn invalidation_waits_for_an_unrelated_sweep_before_and_after_noop() {
 
     book.observe_resting(77, NOW / 1_000_000);
     assert!(book.take_invalidations(&unknown, None).is_empty());
-    events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+    events(
+        &mut book,
+        update(cloid(1), 77, "canceled", "0.003", "0.003"),
+    );
     let mut ready = book.take_invalidations(&unknown, None);
     assert_eq!(ready.len(), 1);
     let (nonce, keys) = ready.pop().unwrap();
@@ -6307,13 +6421,19 @@ fn invalidation_waits_for_an_unrelated_sweep_before_and_after_noop() {
     book.observe_resting(78, NOW / 1_000_000);
     book.record_invalidation(keys);
     assert!(book.release_invalidations(NOW, None).is_empty());
-    events(&mut book, update(cloid(2), 78, "canceled", "0.003", "0.003"));
+    events(
+        &mut book,
+        update(cloid(2), 78, "canceled", "0.003", "0.003"),
+    );
     assert!(book.take_invalidations(&unknown, None).is_empty());
     let rejected = book.release_invalidations(NOW, None);
     assert_eq!(rejected.len(), 6);
     assert!(rejected.iter().all(|event| matches!(
         event,
-        OrderEvent::Rejected { reason: RejectReason::Reconnecting(_), .. }
+        OrderEvent::Rejected {
+            reason: RejectReason::Reconnecting(_),
+            ..
+        }
     )));
     assert!(book.release_invalidations(NOW, None).is_empty());
     assert!(!book.has_open_orders());
@@ -6322,10 +6442,12 @@ fn invalidation_waits_for_an_unrelated_sweep_before_and_after_noop() {
 #[test]
 fn invalidation_exempts_only_the_observed_ids_covered_by_modify_history() {
     let mut book = unanswered_requotes();
-    book.submit(&submit("lost", Side::Sell, 60_100., 0.003), NOW).unwrap();
+    book.submit(&submit("lost", Side::Sell, 60_100., 0.003), NOW)
+        .unwrap();
     let post = posts(&mut book).remove(0);
     let unknown = [action(&post)["orders"][0]["c"].as_str().unwrap().to_owned()]
-        .into_iter().collect();
+        .into_iter()
+        .collect();
     book.lose_connection(NOW);
     book.observe_resting(80, NOW / 1_000_000);
     let mut open = canceled_untracked(80);
@@ -6352,10 +6474,14 @@ fn invalidation_exempts_only_the_observed_ids_covered_by_modify_history() {
 fn invalidation_survives_a_fill_parked_at_disconnect() {
     let mut book = orders();
     for id in ["filled", "lost"] {
-        book.submit(&submit(id, Side::Buy, 60_000.0, 0.003), NOW).unwrap();
+        book.submit(&submit(id, Side::Buy, 60_000.0, 0.003), NOW)
+            .unwrap();
         assert_eq!(posts(&mut book).len(), 1);
     }
-    events(&mut book, fills(vec![fill_json(77, 1, "B", "0.003", false)]));
+    events(
+        &mut book,
+        fills(vec![fill_json(77, 1, "B", "0.003", false)]),
+    );
     book.lose_connection(NOW);
     let unknown = [cloid_text(cloid(2))].into_iter().collect();
     assert!(book.take_invalidations(&unknown, None).is_empty());
@@ -6381,7 +6507,10 @@ fn invalidation_of_a_modify_needs_history_and_excludes_unwritten_posts() {
         .unwrap();
     assert_eq!(book.take_posts(NOW).unwrap().len(), 1);
     assert_eq!(book.lose_connection(NOW).len(), 1);
-    events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+    events(
+        &mut book,
+        update(cloid(1), 77, "canceled", "0.003", "0.003"),
+    );
     // `orderStatus` never asks about the child, so it cannot rule it out.
     let unknown = [cloid_text(cloid(1))].into_iter().collect();
     assert!(book.take_invalidations(&unknown, None).is_empty());
@@ -6411,7 +6540,10 @@ fn modify_invalidation_waits_for_unbound_updates_and_fills() {
                 .unwrap();
             posts(&mut book);
             book.lose_connection(NOW);
-            events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+            events(
+                &mut book,
+                update(cloid(1), 77, "canceled", "0.003", "0.003"),
+            );
             let missing = [cloid_text(cloid(2))].into_iter().collect();
             let mut ready = Vec::new();
             if !before_noop {
@@ -6444,18 +6576,27 @@ fn modify_invalidation_waits_for_unbound_updates_and_fills() {
 fn invalidation_resolves_identical_modifies_when_one_never_arrived() {
     let mut book = orders();
     resting(&mut book, "a", 0.003, 77);
-    for (old, new, price) in [("a", "b", 60_001.), ("b", "c", 60_002.), ("c", "d", 60_001.)] {
+    for (old, new, price) in [
+        ("a", "b", 60_001.),
+        ("b", "c", 60_002.),
+        ("c", "d", 60_001.),
+    ] {
         book.replace(&replace(old, new, price), NOW).unwrap();
         posts(&mut book);
     }
     book.lose_connection(NOW);
-    events(&mut book, update(cloid(1), 77, "canceled", "0.003", "0.003"));
+    events(
+        &mut book,
+        update(cloid(1), 77, "canceled", "0.003", "0.003"),
+    );
     let history = json!([requote_row(78, "canceled"), requote_row(79, "canceled")]);
     let plan = book.stage_history(&history, NOW, &mut vec![]).unwrap();
     let missing = book.missing_from_history(&plan);
     assert_eq!(
         missing,
-        [cloid_text(cloid(2)), cloid_text(cloid(4))].into_iter().collect()
+        [cloid_text(cloid(2)), cloid_text(cloid(4))]
+            .into_iter()
+            .collect()
     );
     let ready = book.take_invalidations(&missing, Some(&plan));
     assert_eq!(ready.len(), 2);
@@ -6505,12 +6646,20 @@ fn lost_modify_recovers_only_after_its_nonce_is_invalidated() {
             assert_eq!(noop["nonce"], modify["request"]["payload"]["nonce"]);
             api.expect_action("scheduleCancel");
             let recovered = wait_for_events(&mut venue, |events| events.len() >= 2);
-            assert!(recovered.iter().any(|event| matches!(event, OrderEvent::Rejected {
+            assert!(
+                recovered
+                    .iter()
+                    .any(|event| matches!(event, OrderEvent::Rejected {
                 internal_order_id, reason: RejectReason::Reconnecting(_), ..
-            } if internal_order_id.as_str() == "child")));
-            assert!(recovered.iter().any(|event| matches!(event, OrderEvent::CancelAccepted {
+            } if internal_order_id.as_str() == "child"))
+            );
+            assert!(
+                recovered
+                    .iter()
+                    .any(|event| matches!(event, OrderEvent::CancelAccepted {
                 internal_order_id, ..
-            } if internal_order_id.as_str() == "parent")));
+            } if internal_order_id.as_str() == "parent"))
+            );
             venue.check_health().unwrap();
         } else {
             assert!(wait_unhealthy(&mut venue).contains("child"), "{case}");
@@ -6602,24 +6751,39 @@ fn invalidation_queries_a_rest_only_order_before_projecting_position() {
     config.mainnet = false;
     let mut venue = spawn(config, Duration::from_secs(3)).unwrap();
     api.expect_action("scheduleCancel");
-    venue.submit(submit("lost", Side::Buy, 60_000.0, 0.001)).unwrap();
+    venue
+        .submit(submit("lost", Side::Buy, 60_000.0, 0.001))
+        .unwrap();
     socket.expect("order");
-    api.reply("exchange:noop", json!({"status":"ok","response":{"type":"default"}}));
+    api.reply(
+        "exchange:noop",
+        json!({"status":"ok","response":{"type":"default"}}),
+    );
     api.reply("orderStatus:900", canceled_untracked(900));
-    api.replies("openOrders", vec![json!([{"coin":"BTC","oid":900}]), json!([])]);
+    api.replies(
+        "openOrders",
+        vec![json!([{"coin":"BTC","oid":900}]), json!([])],
+    );
     // A sweep discovers an unrelated venue ID while the noop is in flight.
     // Neither the socket nor subsequent open-order snapshots mention it again.
     let hold = api.hold_route("exchange:noop");
     socket.close();
     socket.expect("cancelByCloid");
     api.expect_action("noop");
-    assert_eq!(api.expect_action("cancel")["action"]["cancels"][0]["o"], 900);
+    assert_eq!(
+        api.expect_action("cancel")["action"]["cancels"][0]["o"],
+        900
+    );
     drop(hold);
     api.expect_action("scheduleCancel");
     let recovered = wait_for_events(&mut venue, |events| !events.is_empty());
-    assert!(matches!(recovered.as_slice(), [OrderEvent::Rejected {
-        reason: RejectReason::Reconnecting(_), ..
-    }]));
+    assert!(matches!(
+        recovered.as_slice(),
+        [OrderEvent::Rejected {
+            reason: RejectReason::Reconnecting(_),
+            ..
+        }]
+    ));
     assert_eq!(api.route_count("exchange:noop"), 1);
     assert_eq!(api.route_count("orderStatus:900"), 1);
     venue.check_health().unwrap();
@@ -6755,7 +6919,9 @@ fn recover_repeated_prices(case: &str) {
     )
     .unwrap();
     api.expect_action("scheduleCancel");
-    venue.submit(submit("a", Side::Buy, 60_000., 0.003)).unwrap();
+    venue
+        .submit(submit("a", Side::Buy, 60_000., 0.003))
+        .unwrap();
     let first = socket.expect("order");
     let wire = &action(&first)["orders"][0]["c"];
     socket.send(reply(&first, json!([{"resting":{"oid":77}}])));
@@ -6773,9 +6939,14 @@ fn recover_repeated_prices(case: &str) {
     terminal["order"]["cloid"] = wire.clone();
     api.reply("orderStatus:77", json!({"status":"order","order":terminal}));
     if lost {
-        venue.submit(submit("lost", Side::Sell, 60_100., 0.003)).unwrap();
+        venue
+            .submit(submit("lost", Side::Sell, 60_100., 0.003))
+            .unwrap();
         socket.expect("order");
-        api.reply("exchange:noop", json!({"status":"ok","response":{"type":"default"}}));
+        api.reply(
+            "exchange:noop",
+            json!({"status":"ok","response":{"type":"default"}}),
+        );
     }
     let mut history = Vec::new();
     for oid in (78..=81).rev() {
@@ -6847,9 +7018,13 @@ fn recover_repeated_prices(case: &str) {
     let recovered = wait_for_events(&mut venue, |events| events.len() >= expected);
     assert_eq!(recovered.len(), expected);
     if lost {
-        assert!(recovered.iter().any(|event| matches!(event, OrderEvent::Rejected {
+        assert!(
+            recovered
+                .iter()
+                .any(|event| matches!(event, OrderEvent::Rejected {
             internal_order_id, reason: RejectReason::Reconnecting(_), ..
-        } if internal_order_id.as_str() == "lost")));
+        } if internal_order_id.as_str() == "lost"))
+        );
     }
     assert_eq!(
         recovered
@@ -6860,8 +7035,13 @@ fn recover_repeated_prices(case: &str) {
     );
     // Submits during the final recovery drain can still be refused.
     for i in 0..4 {
-        venue.submit(submit(&format!("fresh{i}"), Side::Buy, 59_998., 0.003)).unwrap();
-        if socket.try_expect("order", Duration::from_millis(100)).is_some() {
+        venue
+            .submit(submit(&format!("fresh{i}"), Side::Buy, 59_998., 0.003))
+            .unwrap();
+        if socket
+            .try_expect("order", Duration::from_millis(100))
+            .is_some()
+        {
             venue.check_health().unwrap();
             return;
         }
@@ -7453,7 +7633,13 @@ fn listed_under(
         margin_mode,
         ..coin_config(coin)
     };
-    order_units(&config, guards, &builder_spot(), &builder_perps(), &perp_dexes())
+    order_units(
+        &config,
+        guards,
+        &builder_spot(),
+        &builder_perps(),
+        &perp_dexes(),
+    )
 }
 
 /// Invariant 1: a builder-dex perp signs `100_000 + k * 10_000 + index`, `k`
@@ -7469,8 +7655,14 @@ fn builder_dex_asset_ids_count_from_the_dexs_place_in_perp_dexs() {
     let btc = listed("BTC", guards).unwrap();
     assert_eq!(btc.units, OrderUnits::new(1, "BTC", 5));
     assert_eq!(btc.growth_mode, None);
-    assert_eq!(coin_config("xyz:ANT").instrument.as_str(), "HYPERLIQUID.XYZ.ANTUSDCP");
-    assert_eq!(coin_config("io:NVDA").instrument.as_str(), "HYPERLIQUID.IO.NVDAUSDCP");
+    assert_eq!(
+        coin_config("xyz:ANT").instrument.as_str(),
+        "HYPERLIQUID.XYZ.ANTUSDCP"
+    );
+    assert_eq!(
+        coin_config("io:NVDA").instrument.as_str(),
+        "HYPERLIQUID.IO.NVDAUSDCP"
+    );
 }
 
 /// Invariant 1, on the wire: the order signs `a` = 110002, with the size
@@ -7500,8 +7692,14 @@ fn a_builder_dex_order_signs_its_asset_id_and_units() {
     // The same order under the dex-local index signs differently.
     let local = signed(2);
     assert_eq!(action(&local)["orders"][0]["a"], 2);
-    assert_eq!(post["request"]["payload"]["nonce"], local["request"]["payload"]["nonce"]);
-    assert_ne!(post["request"]["payload"]["signature"], local["request"]["payload"]["signature"]);
+    assert_eq!(
+        post["request"]["payload"]["nonce"],
+        local["request"]["payload"]["nonce"]
+    );
+    assert_ne!(
+        post["request"]["payload"]["signature"],
+        local["request"]["payload"]["signature"]
+    );
     // Off `xyz:ANT`'s grid: three size decimals, five significant figures.
     let mut orders = HyperliquidOrders::new(
         ant.clone(),
@@ -7513,7 +7711,10 @@ fn a_builder_dex_order_signs_its_asset_id_and_units() {
     for (price, quantity) in [(123.45, 1.555), (123.456, 1.5)] {
         let mut request = submit("o2", Side::Buy, price, quantity);
         request.instrument = ant.clone();
-        assert!(orders.submit(&request, NOW).is_err(), "{price} x {quantity}");
+        assert!(
+            orders.submit(&request, NOW).is_err(),
+            "{price} x {quantity}"
+        );
     }
 }
 
@@ -7522,32 +7723,90 @@ fn a_builder_dex_order_signs_its_asset_id_and_units() {
 #[test]
 fn startup_refuses_builder_dex_perps_it_cannot_trade_safely() {
     let off = HyperliquidListingGuards::default();
-    let growth = HyperliquidListingGuards { require_growth_mode: true };
+    let growth = HyperliquidListingGuards {
+        require_growth_mode: true,
+    };
     let coin = |name: &str| name.to_owned();
     let cases = [
-        ("xyz:BB", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:BB") }),
-        ("xyz:QNT", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:QNT") }),
-        ("xyz:CVX", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:CVX") }),
-        ("xyz:SKHY", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:SKHY") }),
-        ("io:ANTH", off, BuilderDexRefusal::NotOneToOne { coin: coin("io:ANTH") }),
-        ("xyz:SOXL", off, BuilderDexRefusal::IsolatedOnly { coin: coin("xyz:SOXL") }),
+        (
+            "xyz:BB",
+            off,
+            BuilderDexRefusal::TickerCollision {
+                coin: coin("xyz:BB"),
+            },
+        ),
+        (
+            "xyz:QNT",
+            off,
+            BuilderDexRefusal::TickerCollision {
+                coin: coin("xyz:QNT"),
+            },
+        ),
+        (
+            "xyz:CVX",
+            off,
+            BuilderDexRefusal::TickerCollision {
+                coin: coin("xyz:CVX"),
+            },
+        ),
+        (
+            "xyz:SKHY",
+            off,
+            BuilderDexRefusal::TickerCollision {
+                coin: coin("xyz:SKHY"),
+            },
+        ),
+        (
+            "io:ANTH",
+            off,
+            BuilderDexRefusal::NotOneToOne {
+                coin: coin("io:ANTH"),
+            },
+        ),
+        (
+            "xyz:SOXL",
+            off,
+            BuilderDexRefusal::IsolatedOnly {
+                coin: coin("xyz:SOXL"),
+            },
+        ),
         (
             "xyz:OLD",
             off,
-            BuilderDexRefusal::NoCrossMargin { coin: coin("xyz:OLD"), margin_mode: coin("strictIsolated") },
+            BuilderDexRefusal::NoCrossMargin {
+                coin: coin("xyz:OLD"),
+                margin_mode: coin("strictIsolated"),
+            },
         ),
         (
             "xyz:NCR",
             off,
-            BuilderDexRefusal::NoCrossMargin { coin: coin("xyz:NCR"), margin_mode: coin("noCross") },
+            BuilderDexRefusal::NoCrossMargin {
+                coin: coin("xyz:NCR"),
+                margin_mode: coin("noCross"),
+            },
         ),
-        ("xyz:MSTR", growth, BuilderDexRefusal::GrowthModeOff { coin: coin("xyz:MSTR"), growth_mode: None }),
+        (
+            "xyz:MSTR",
+            growth,
+            BuilderDexRefusal::GrowthModeOff {
+                coin: coin("xyz:MSTR"),
+                growth_mode: None,
+            },
+        ),
         (
             "xyz:SLOW",
             growth,
-            BuilderDexRefusal::GrowthModeOff { coin: coin("xyz:SLOW"), growth_mode: Some(coin("disabled")) },
+            BuilderDexRefusal::GrowthModeOff {
+                coin: coin("xyz:SLOW"),
+                growth_mode: Some(coin("disabled")),
+            },
         ),
-        ("abc:TSLA", off, BuilderDexRefusal::UnknownDex { dex: coin("abc") }),
+        (
+            "abc:TSLA",
+            off,
+            BuilderDexRefusal::UnknownDex { dex: coin("abc") },
+        ),
     ];
     for (name, guards, refusal) in cases {
         let error = listed(name, guards).unwrap_err();
@@ -7556,22 +7815,36 @@ fn startup_refuses_builder_dex_perps_it_cannot_trade_safely() {
     // A name `perpDexs` puts where only the main dex may be.
     let misplaced: Vec<Option<PerpDexEntry>> =
         serde_json::from_value(json!([{"name": "xyz"}])).unwrap();
-    let error =
-        order_units(&coin_config("xyz:ANT"), off, &builder_spot(), &builder_perps(), &misplaced)
-            .unwrap_err();
+    let error = order_units(
+        &coin_config("xyz:ANT"),
+        off,
+        &builder_spot(),
+        &builder_perps(),
+        &misplaced,
+    )
+    .unwrap_err();
     assert_eq!(
         error,
-        BuilderDexRefusal::NotABuilderPosition { dex: coin("xyz"), position: 0 }.to_string()
+        BuilderDexRefusal::NotABuilderPosition {
+            dex: coin("xyz"),
+            position: 0
+        }
+        .to_string()
     );
     // What the checks let through.
     assert_eq!(listed("xyz:MSTR", off).unwrap().growth_mode, Some(false));
     assert_eq!(listed("xyz:ANT", growth).unwrap().units.asset, 110_002);
-    assert_eq!(listed("BB", growth).unwrap().units, OrderUnits::new(2, "BB", 0));
+    assert_eq!(
+        listed("BB", growth).unwrap().units,
+        OrderUnits::new(2, "BB", 0)
+    );
     // The checks read the asset alone.
     let soxl = &builder_perps()["xyz"].universe[7];
     assert_eq!(
         check_builder_dex_perp(soxl, false),
-        Err(BuilderDexRefusal::IsolatedOnly { coin: coin("xyz:SOXL") })
+        Err(BuilderDexRefusal::IsolatedOnly {
+            coin: coin("xyz:SOXL")
+        })
     );
     assert!(!soxl.cross_margin());
 }
@@ -7587,7 +7860,10 @@ fn a_builder_dex_perp_starts_with_every_request_for_its_dex() {
     let api = MockApi::start();
     api.reply("perpDexs", json!([null, {"name": "xyz"}, {"name": "io"}]));
     api.reply("meta@xyz", xyz_meta());
-    api.reply("allMids@xyz", json!({"xyz:ANT": "123.45", "xyz:TSLA": "250.1"}));
+    api.reply(
+        "allMids@xyz",
+        json!({"xyz:ANT": "123.45", "xyz:TSLA": "250.1"}),
+    );
     let resting = json!([{"coin": "xyz:ANT", "side": "B", "limitPx": "120.0", "sz": "1",
                           "oid": 9, "timestamp": 1, "origSz": "1"}]);
     api.replies("openOrders@xyz", vec![resting, json!([])]);
@@ -7608,7 +7884,9 @@ fn a_builder_dex_perp_starts_with_every_request_for_its_dex() {
     mstr.instrument = InstrumentId::from("HYPERLIQUID.XYZ.MSTRUSDCP");
     let error = spawn_live_venue_with_guards(
         mstr,
-        HyperliquidListingGuards { require_growth_mode: true },
+        HyperliquidListingGuards {
+            require_growth_mode: true,
+        },
         HyperliquidSigner::new(KEY, true).unwrap(),
         RecoveryLimits::default(),
     )
@@ -7710,8 +7988,14 @@ fn a_reduce_only_outcome_order_is_refused_before_it_is_signed() {
 fn a_perp_order_carries_its_own_reduce_only_flag() {
     for (name, units) in [
         ("HYPERLIQUID.BTCUSDCP", OrderUnits::new(0, "BTC", 5)),
-        ("HYPERLIQUID.XYZ.ANTUSDCP", OrderUnits::new(110_002, "xyz:ANT", 2)),
-        ("HYPERLIQUID.XYZ.TSLAUSDCP", OrderUnits::new(110_000, "xyz:TSLA", 3)),
+        (
+            "HYPERLIQUID.XYZ.ANTUSDCP",
+            OrderUnits::new(110_002, "xyz:ANT", 2),
+        ),
+        (
+            "HYPERLIQUID.XYZ.TSLAUSDCP",
+            OrderUnits::new(110_000, "xyz:TSLA", 3),
+        ),
     ] {
         let asset = units.asset;
         let mut orders = HyperliquidOrders::new(
@@ -7723,8 +8007,16 @@ fn a_perp_order_carries_its_own_reduce_only_flag() {
         );
         let order = |id: &str, tif: &str, reduce_only| SubmitOrderRequest {
             instrument: InstrumentId::from(name),
-            order_type: if tif == "Ioc" { OrderType::Ioc } else { OrderType::Limit },
-            time_in_force: if tif == "Ioc" { TimeInForce::Ioc } else { TimeInForce::Gtc },
+            order_type: if tif == "Ioc" {
+                OrderType::Ioc
+            } else {
+                OrderType::Limit
+            },
+            time_in_force: if tif == "Ioc" {
+                TimeInForce::Ioc
+            } else {
+                TimeInForce::Gtc
+            },
             post_only: tif == "Alo",
             reduce_only,
             ..submit(id, Side::Sell, 120.0, 1.0)
@@ -7769,7 +8061,10 @@ fn a_modify_carries_the_new_orders_reduce_only_flag() {
         orders.submit(&request, NOW).unwrap();
         let place = posts(&mut orders).remove(0);
         assert_eq!(action(&place)["orders"][0]["r"], flags[0], "{flags:?}");
-        events(&mut orders, reply(&place, json!([{"resting": {"oid": 77}}])));
+        events(
+            &mut orders,
+            reply(&place, json!([{"resting": {"oid": 77}}])),
+        );
         for (old, new, reduce_only) in [("o1", "o2", flags[1]), ("o2", "o3", flags[2])] {
             let mut modify = replace(old, new, 60_001.0);
             modify.submit.reduce_only = reduce_only;
@@ -7790,9 +8085,15 @@ fn a_modify_carries_the_new_orders_reduce_only_flag() {
 fn isolated_margin_admits_the_perps_that_take_no_cross_margin() {
     use HyperliquidMarginMode::{Cross, Isolated};
     let off = HyperliquidListingGuards::default();
-    let growth = HyperliquidListingGuards { require_growth_mode: true };
+    let growth = HyperliquidListingGuards {
+        require_growth_mode: true,
+    };
     // `onlyIsolated`, `strictIsolated`, `noCross`.
-    for (coin, asset) in [("xyz:SOXL", 110_007), ("xyz:OLD", 110_008), ("xyz:NCR", 110_009)] {
+    for (coin, asset) in [
+        ("xyz:SOXL", 110_007),
+        ("xyz:OLD", 110_008),
+        ("xyz:NCR", 110_009),
+    ] {
         for guards in [off, growth] {
             let error = listed_under(coin, guards, Cross).unwrap_err();
             assert!(error.contains("margin_mode is cross"), "{coin}: {error}");
@@ -7809,16 +8110,48 @@ fn isolated_margin_admits_the_perps_that_take_no_cross_margin() {
     }
     let coin = |name: &str| name.to_owned();
     for (name, guards, refusal) in [
-        ("xyz:BB", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:BB") }),
-        ("xyz:SKHY", off, BuilderDexRefusal::TickerCollision { coin: coin("xyz:SKHY") }),
-        ("io:ANTH", off, BuilderDexRefusal::NotOneToOne { coin: coin("io:ANTH") }),
-        ("xyz:MSTR", growth, BuilderDexRefusal::GrowthModeOff { coin: coin("xyz:MSTR"), growth_mode: None }),
+        (
+            "xyz:BB",
+            off,
+            BuilderDexRefusal::TickerCollision {
+                coin: coin("xyz:BB"),
+            },
+        ),
+        (
+            "xyz:SKHY",
+            off,
+            BuilderDexRefusal::TickerCollision {
+                coin: coin("xyz:SKHY"),
+            },
+        ),
+        (
+            "io:ANTH",
+            off,
+            BuilderDexRefusal::NotOneToOne {
+                coin: coin("io:ANTH"),
+            },
+        ),
+        (
+            "xyz:MSTR",
+            growth,
+            BuilderDexRefusal::GrowthModeOff {
+                coin: coin("xyz:MSTR"),
+                growth_mode: None,
+            },
+        ),
         (
             "xyz:SLOW",
             growth,
-            BuilderDexRefusal::GrowthModeOff { coin: coin("xyz:SLOW"), growth_mode: Some(coin("disabled")) },
+            BuilderDexRefusal::GrowthModeOff {
+                coin: coin("xyz:SLOW"),
+                growth_mode: Some(coin("disabled")),
+            },
         ),
-        ("abc:TSLA", off, BuilderDexRefusal::UnknownDex { dex: coin("abc") }),
+        (
+            "abc:TSLA",
+            off,
+            BuilderDexRefusal::UnknownDex { dex: coin("abc") },
+        ),
     ] {
         let error = listed_under(name, guards, Isolated).unwrap_err();
         assert_eq!(error, refusal.to_string(), "{name}");
@@ -7830,8 +8163,14 @@ fn isolated_margin_admits_the_perps_that_take_no_cross_margin() {
         margin_mode: Isolated,
         ..coin_config("xyz:OLD")
     };
-    let error = order_units(&config, off, &builder_spot(), &builder_perps(), &perp_dexes())
-        .unwrap_err();
+    let error = order_units(
+        &config,
+        off,
+        &builder_spot(),
+        &builder_perps(),
+        &perp_dexes(),
+    )
+    .unwrap_err();
     assert!(error.contains("3x maximum"), "{error}");
 
     // The check without a margin mode is the one for cross.
@@ -7863,7 +8202,11 @@ fn an_isolated_session_sets_isolated_leverage() {
     config.instrument = InstrumentId::from("HYPERLIQUID.XYZ.SOXLUSDCP");
     config.tick_size = 0.01;
     let error = spawn(config.clone(), Duration::from_secs(1)).err().unwrap();
-    assert!(error.message().contains("onlyIsolated"), "{}", error.message());
+    assert!(
+        error.message().contains("onlyIsolated"),
+        "{}",
+        error.message()
+    );
     assert_eq!(api.route_count("exchange:updateLeverage"), 0);
 
     config.margin_mode = HyperliquidMarginMode::Isolated;
@@ -7898,7 +8241,11 @@ fn a_hip4_outcome_refuses_isolated_margin() {
     let mut config = hip4_live_config(&socket, &api);
     config.margin_mode = HyperliquidMarginMode::Isolated;
     let error = spawn(config, Duration::from_secs(1)).err().unwrap();
-    assert!(error.message().contains("takes no isolated margin"), "{}", error.message());
+    assert!(
+        error.message().contains("takes no isolated margin"),
+        "{}",
+        error.message()
+    );
     assert!(api.actions.try_recv().is_err());
 }
 
@@ -7935,7 +8282,11 @@ fn in_signed_order(value: &Value) -> super::wire::Wire {
                 .iter()
                 .filter_map(|key| map.get(*key).map(|value| (*key, in_signed_order(value))))
                 .collect();
-            assert_eq!(entries.len(), map.len(), "a key this does not order: {value}");
+            assert_eq!(
+                entries.len(),
+                map.len(),
+                "a key this does not order: {value}"
+            );
             Wire::Map(entries)
         }
     }
@@ -7994,13 +8345,19 @@ fn a_subaccount_session_signs_for_it_and_reads_only_it() {
     let rests = json!([{"coin": "BTC", "side": "B", "limitPx": "59000.0", "sz": "0.01",
                         "oid": 9, "timestamp": 1, "origSz": "0.01"}]);
     api.replies("openOrders", vec![rests, json!([])]);
-    let (mut venue, o1) =
-        trading_under(subaccount_config(&socket, &api), &socket, Duration::from_secs(5));
+    let (mut venue, o1) = trading_under(
+        subaccount_config(&socket, &api),
+        &socket,
+        Duration::from_secs(5),
+    );
 
     // Lose the connection with the rest of `o1` open; it is cancelled.
     let status = update(o1, 77, "canceled", "0.003", "0.002")["data"][0].clone();
     api.reply("orderStatus", json!({"status": "order", "order": status}));
-    api.reply("userFillsByTime", json!([fill_json(77, 1, "B", "0.001", false)]));
+    api.reply(
+        "userFillsByTime",
+        json!([fill_json(77, 1, "B", "0.001", false)]),
+    );
     api.reply(
         "clearinghouseState",
         json!({"assetPositions": [{"type": "oneWay", "position": {"coin": "BTC", "szi": "0.001"}}]}),
@@ -8011,12 +8368,17 @@ fn a_subaccount_session_signs_for_it_and_reads_only_it() {
     }
     assert_signed_for_the_subaccount(&socket.expect("cancelByCloid")["request"]["payload"]);
     wait_for_events(&mut venue, |events| {
-        events.iter().any(|event| matches!(event, OrderEvent::Expired { .. }))
+        events
+            .iter()
+            .any(|event| matches!(event, OrderEvent::Expired { .. }))
     });
     // Startup armed the dead-man switch, and recovery arms it again.
     let deadline = Instant::now() + Duration::from_secs(5);
     while api.route_count("exchange:scheduleCancel") < 2 {
-        assert!(Instant::now() < deadline, "recovery did not re-arm the dead-man switch");
+        assert!(
+            Instant::now() < deadline,
+            "recovery did not re-arm the dead-man switch"
+        );
         thread::sleep(Duration::from_millis(2));
     }
     drop(venue);
@@ -8026,7 +8388,10 @@ fn a_subaccount_session_signs_for_it_and_reads_only_it() {
         .iter()
         .map(|request| request["action"]["type"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, BTreeSet::from(["cancel", "scheduleCancel", "updateLeverage"]));
+    assert_eq!(
+        kinds,
+        BTreeSet::from(["cancel", "scheduleCancel", "updateLeverage"])
+    );
     actions.iter().for_each(assert_signed_for_the_subaccount);
 
     let users = api.users.lock().unwrap().clone();
@@ -8100,8 +8465,11 @@ fn a_subaccounts_orders_modifies_cancels_and_heartbeats_are_signed_for_it() {
 fn a_subaccount_session_stops_on_its_own_liquidation() {
     let socket = MockSocket::start();
     let api = MockApi::start();
-    let (mut venue, _) =
-        trading_under(subaccount_config(&socket, &api), &socket, Duration::from_secs(1));
+    let (mut venue, _) = trading_under(
+        subaccount_config(&socket, &api),
+        &socket,
+        Duration::from_secs(1),
+    );
     let liquidation = |tid: u64, user: &str| {
         let mut fill = fill_json(77, tid, "B", "0.001", false);
         fill["liquidation"] = json!({"liquidatedUser": user, "markPx": "1", "method": "market"});
@@ -8109,7 +8477,10 @@ fn a_subaccount_session_stops_on_its_own_liquidation() {
     };
     socket.send(liquidation(2, MASTER));
     let filled = wait_for_events(&mut venue, |events| !events.is_empty());
-    assert!(matches!(filled.as_slice(), [OrderEvent::Filled { .. }]), "{filled:?}");
+    assert!(
+        matches!(filled.as_slice(), [OrderEvent::Filled { .. }]),
+        "{filled:?}"
+    );
     assert!(venue.check_health().is_ok());
     socket.send(liquidation(3, SUBACCOUNT));
     let error = wait_unhealthy(&mut venue);
@@ -8155,7 +8526,9 @@ fn a_bad_vault_address_is_refused_before_any_request() {
         config.vault_address = Some(vault_address.to_owned());
         let error = spawn(config, Duration::from_secs(1)).err().unwrap();
         assert!(
-            error.message().contains("invalid Hyperliquid vault_address"),
+            error
+                .message()
+                .contains("invalid Hyperliquid vault_address"),
             "{vault_address:?}: {}",
             error.message()
         );
@@ -8169,8 +8542,16 @@ fn a_bad_vault_address_is_refused_before_any_request() {
 fn paying(id: &str, tif: &str, rate: Option<u64>) -> SubmitOrderRequest {
     let ioc = tif == "Ioc";
     SubmitOrderRequest {
-        order_type: if ioc { OrderType::Ioc } else { OrderType::Limit },
-        time_in_force: if ioc { TimeInForce::Ioc } else { TimeInForce::Gtc },
+        order_type: if ioc {
+            OrderType::Ioc
+        } else {
+            OrderType::Limit
+        },
+        time_in_force: if ioc {
+            TimeInForce::Ioc
+        } else {
+            TimeInForce::Gtc
+        },
         post_only: tif == "Alo",
         priority_fee_rate: rate,
         ..submit(id, Side::Buy, 60_000.0, 0.003)
@@ -8187,7 +8568,11 @@ fn placements(posts: &[Value]) -> Vec<(String, Value, Vec<String>)> {
             assert_eq!(action["type"], "order");
             let orders = action["orders"].as_array().unwrap();
             let tif = &orders[0]["t"]["limit"]["tif"];
-            assert!(orders.iter().all(|order| order["t"]["limit"]["tif"] == *tif));
+            assert!(
+                orders
+                    .iter()
+                    .all(|order| order["t"]["limit"]["tif"] == *tif)
+            );
             let cloids = orders.iter().map(|order| text(&order["c"])).collect();
             (text(tif), action["grouping"].clone(), cloids)
         })
@@ -8195,7 +8580,10 @@ fn placements(posts: &[Value]) -> Vec<(String, Value, Vec<String>)> {
 }
 
 fn cloids(sequences: impl IntoIterator<Item = u64>) -> Vec<String> {
-    sequences.into_iter().map(|n| cloid_text(cloid(n))).collect()
+    sequences
+        .into_iter()
+        .map(|n| cloid_text(cloid(n)))
+        .collect()
 }
 
 /// The whole request the adapter posts for an order that pays a priority fee,
@@ -8226,7 +8614,11 @@ fn a_priority_fee_order_is_posted_as_the_hyperliquid_sdk_posts_it() {
         for (n, order) in vector["orders"].as_array().unwrap().iter().enumerate() {
             let number = |key: &str| order[key].as_str().unwrap().parse::<f64>().unwrap();
             let request = SubmitOrderRequest {
-                side: if order["b"] == true { Side::Buy } else { Side::Sell },
+                side: if order["b"] == true {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                },
                 price: number("p"),
                 quantity: number("s"),
                 reduce_only: order["r"].as_bool().unwrap(),
@@ -8252,7 +8644,11 @@ fn a_priority_fee_order_is_posted_as_the_hyperliquid_sdk_posts_it() {
             signed.unwrap().write_payload_json(&mut text);
             text
         };
-        assert_eq!(request(None), vector["mainnet_request"].as_str().unwrap(), "{name}");
+        assert_eq!(
+            request(None),
+            vector["mainnet_request"].as_str().unwrap(),
+            "{name}"
+        );
         assert_eq!(
             posts[0].text,
             format!(
@@ -8287,7 +8683,9 @@ fn orders_paying_different_priority_fees_go_in_different_actions() {
     .into_iter()
     .enumerate()
     {
-        orders.submit(&paying(&format!("o{n}"), tif, rate), NOW).unwrap();
+        orders
+            .submit(&paying(&format!("o{n}"), tif, rate), NOW)
+            .unwrap();
     }
     let posts = posts(&mut orders);
     let want = [
@@ -8312,7 +8710,9 @@ fn priority_fees_keep_to_the_batch_and_in_flight_limits() {
         let mut orders = orders();
         let mut fillers = Vec::new();
         for n in 0..MAX_POSTS_IN_FLIGHT - free {
-            orders.submit(&paying(&format!("f{n}"), "Ioc", None), NOW).unwrap();
+            orders
+                .submit(&paying(&format!("f{n}"), "Ioc", None), NOW)
+                .unwrap();
             fillers.extend(posts(&mut orders));
         }
         let first = fillers.len() as u64 + 1;
@@ -8341,7 +8741,10 @@ fn priority_fees_keep_to_the_batch_and_in_flight_limits() {
                 // Answered, the post frees its place.
                 let count = action(post)["orders"].as_array().unwrap().len();
                 let missed = "Order could not immediately match against any resting orders.";
-                events(&mut orders, reply(post, json!(vec![json!({"error": missed}); count])));
+                events(
+                    &mut orders,
+                    reply(post, json!(vec![json!({"error": missed}); count])),
+                );
                 answered += 1;
             }
         }
@@ -8377,9 +8780,17 @@ fn an_order_that_may_not_pay_a_priority_fee_is_never_queued() {
         ..paying("o1", "Alo", Some(1))
     };
     for (mut orders, order, why) in [
-        (perp(), paying("o1", "Gtc", Some(1)), "must be an IOC or post-only"),
+        (
+            perp(),
+            paying("o1", "Gtc", Some(1)),
+            "must be an IOC or post-only",
+        ),
         (perp(), reducing, "both post-only and reduce_only"),
-        (perp(), paying("o1", "Ioc", Some(100_000_001)), "over the maximum"),
+        (
+            perp(),
+            paying("o1", "Ioc", Some(100_000_001)),
+            "over the maximum",
+        ),
         (outcome(), on_outcome("Ioc"), "HIP-4 outcome"),
         (outcome(), on_outcome("Alo"), "HIP-4 outcome"),
     ] {
@@ -8404,10 +8815,15 @@ fn an_order_that_may_not_pay_a_priority_fee_is_never_queued() {
 #[test]
 fn a_modify_pays_no_priority_fee() {
     let mut orders = orders();
-    orders.submit(&paying("o1", "Alo", Some(12_345)), NOW).unwrap();
+    orders
+        .submit(&paying("o1", "Alo", Some(12_345)), NOW)
+        .unwrap();
     let place = posts(&mut orders).remove(0);
     assert_eq!(action(&place)["grouping"], json!({"p": 12_345}));
-    events(&mut orders, reply(&place, json!([{"resting": {"oid": 77}}])));
+    events(
+        &mut orders,
+        reply(&place, json!([{"resting": {"oid": 77}}])),
+    );
 
     let mut modify = replace("o1", "o2", 60_001.0);
     modify.submit.priority_fee_rate = Some(1);
@@ -8435,11 +8851,16 @@ fn a_modify_pays_no_priority_fee() {
 fn a_fill_with_priority_gas_reads_as_any_other() {
     let filled = |priority_gas: Option<Value>, raw: bool| {
         let mut orders = orders();
-        orders.submit(&paying("o1", "Ioc", Some(80_000)), NOW).unwrap();
+        orders
+            .submit(&paying("o1", "Ioc", Some(80_000)), NOW)
+            .unwrap();
         let place = posts(&mut orders).remove(0);
         events(
             &mut orders,
-            reply(&place, json!([{"filled": {"totalSz": "0.003", "avgPx": "60000", "oid": 77}}])),
+            reply(
+                &place,
+                json!([{"filled": {"totalSz": "0.003", "avgPx": "60000", "oid": 77}}]),
+            ),
         );
         let mut fill = fill_json(77, 1, "B", "0.003", true);
         if let Some(gas) = priority_gas {
@@ -8452,7 +8873,10 @@ fn a_fill_with_priority_gas_reads_as_any_other() {
             venue_events(&mut orders, message)
         };
         assert_eq!(orders.position(), 300);
-        events.into_iter().map(|event| event.event).collect::<Vec<_>>()
+        events
+            .into_iter()
+            .map(|event| event.event)
+            .collect::<Vec<_>>()
     };
     for raw in [false, true] {
         let plain = filled(None, raw);
@@ -8460,7 +8884,12 @@ fn a_fill_with_priority_gas_reads_as_any_other() {
             matches!(plain.as_slice(), [OrderEvent::Filled { fee_quote, .. }] if *fee_quote == -0.0012),
             "{plain:?}"
         );
-        for gas in [json!("0.00123"), json!(123_000), json!(null), json!({"token": "HYPE"})] {
+        for gas in [
+            json!("0.00123"),
+            json!(123_000),
+            json!(null),
+            json!({"token": "HYPE"}),
+        ] {
             assert_eq!(filled(Some(gas.clone()), raw), plain, "{gas}");
         }
     }
@@ -8550,13 +8979,21 @@ async fn preflight_queries_read_the_account_they_name() {
 
     api.reply("userAbstraction", json!("somethingNew"));
     api.reply("delegatorSummary", json!({"delegated": "12.5"}));
-    let error = fetch_user_abstraction(&http, &info_url, ACCOUNT).await.unwrap_err();
+    let error = fetch_user_abstraction(&http, &info_url, ACCOUNT)
+        .await
+        .unwrap_err();
     assert!(error.contains("bad Hyperliquid info response"), "{error}");
-    let error = fetch_delegator_summary(&http, &info_url, ACCOUNT).await.unwrap_err();
+    let error = fetch_delegator_summary(&http, &info_url, ACCOUNT)
+        .await
+        .unwrap_err();
     assert!(error.contains("bad Hyperliquid info response"), "{error}");
     // No request goes out for what is no address.
     let before = api.route_count("userAbstraction");
-    assert!(fetch_user_abstraction(&http, &info_url, "0x12").await.is_err());
+    assert!(
+        fetch_user_abstraction(&http, &info_url, "0x12")
+            .await
+            .is_err()
+    );
     assert_eq!(api.route_count("userAbstraction"), before);
 }
 
@@ -8877,7 +9314,11 @@ fn hyperliquid_testnet_placement_invalidation_race() {
     let decimals = btc["szDecimals"].as_u64().unwrap();
     let mut book = HyperliquidOrders::new(
         instrument(),
-        OrderUnits::new(asset.try_into().unwrap(), "BTC", decimals.try_into().unwrap()),
+        OrderUnits::new(
+            asset.try_into().unwrap(),
+            "BTC",
+            decimals.try_into().unwrap(),
+        ),
         signer,
         &account,
         crate::worker::now_timestamp_ns(),
@@ -8925,7 +9366,9 @@ fn hyperliquid_testnet_placement_invalidation_race() {
             assert!(
                 status["filled"].is_object()
                     || status["error"].as_str().is_some_and(|error| {
-                        error.starts_with("Order could not immediately match against any resting orders")
+                        error.starts_with(
+                            "Order could not immediately match against any resting orders",
+                        )
                     }),
                 "unexpected BTC order outcome: {accepted}"
             );

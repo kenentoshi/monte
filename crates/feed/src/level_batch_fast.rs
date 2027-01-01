@@ -328,7 +328,15 @@ pub(crate) fn apply_level_batch_fast(
 
     let whole = |s: usize| first_idx[s]..=last_idx[s];
     let odd = [0, 1].map(|s| any_curve[s] || any_nan[s]);
-    if counts[0] > 0 && !set_near_and_far(&mut feed.buy_book, &mut updates[whole(0)], counts[0], listed[0], odd[0]) {
+    if counts[0] > 0
+        && !set_near_and_far(
+            &mut feed.buy_book,
+            &mut updates[whole(0)],
+            counts[0],
+            listed[0],
+            odd[0],
+        )
+    {
         let nan = any_nan[0] || feed.buy_book.levels.nan_price_seen();
         let sub = &mut updates[whole(0)];
         let contiguous = sub.len() == counts[0];
@@ -387,7 +395,15 @@ pub(crate) fn apply_level_batch_fast(
         }
     }
 
-    if counts[1] > 0 && !set_near_and_far(&mut feed.sell_book, &mut updates[whole(1)], counts[1], listed[1], odd[1]) {
+    if counts[1] > 0
+        && !set_near_and_far(
+            &mut feed.sell_book,
+            &mut updates[whole(1)],
+            counts[1],
+            listed[1],
+            odd[1],
+        )
+    {
         let nan = any_nan[1] || feed.sell_book.levels.nan_price_seen();
         let sub = &mut updates[whole(1)];
         let contiguous = sub.len() == counts[1];
@@ -511,7 +527,9 @@ fn split_batch<const IS_BUY: bool>(
         }
         (false, _) => (0..len, 0..len),
     };
-    let first = updates[near].iter_mut().filter(|update| ours(update) && is_near(update));
+    let first = updates[near]
+        .iter_mut()
+        .filter(|update| ours(update) && is_near(update));
     match listed {
         ListedOrder::BookOrder => set_in_book_order_fast::<IS_BUY>(levels, false, first),
         _ => set_in_book_order_fast::<IS_BUY>(levels, false, first.rev()),
@@ -520,22 +538,27 @@ fn split_batch<const IS_BUY: bool>(
     let far = book.far.as_mut().expect("a side that keeps far levels");
     let strays = far.has_strays();
     let mut set = 0;
-    let held = past.iter_mut().filter(|update| ours(update) && !is_near(update)).all(|update| {
-        let before = match strays {
-            false => far.set_distinct(update.price, update.qty_after),
-            true => far.set(update.price, update.qty_after),
-        };
-        if let Some(before) = before {
-            update.qty_before = before;
-            set += 1;
-        }
-        before.is_some()
-    });
+    let held = past
+        .iter_mut()
+        .filter(|update| ours(update) && !is_near(update))
+        .all(|update| {
+            let before = match strays {
+                false => far.set_distinct(update.price, update.qty_after),
+                true => far.set(update.price, update.qty_after),
+            };
+            if let Some(before) = before {
+                update.qty_before = before;
+                set += 1;
+            }
+            before.is_some()
+        });
     if !held {
         // Each change names its own price: set again, it is the same level.
         // What rested there before is known already for the ones set above.
         book.hold_whole();
-        let past = past.iter_mut().filter(|update| ours(update) && !is_near(update));
+        let past = past
+            .iter_mut()
+            .filter(|update| ours(update) && !is_near(update));
         for (at, update) in past.enumerate() {
             let (before, _) = book.set_level(update.price, update.qty_after, None);
             if at >= set {
@@ -564,7 +587,8 @@ fn set_in_book_order_fast<'a, const IS_BUY: bool>(
             cursor = match found {
                 Ok(index) | Err(index) => index,
             };
-            change.qty_before = set_found_level_quantity(levels, found, change.price, change.qty_after);
+            change.qty_before =
+                set_found_level_quantity(levels, found, change.price, change.qty_after);
         }
         return;
     }
@@ -625,7 +649,11 @@ fn give_back_structural(mut structural: Vec<Structural>) {
     }
     let _ = STRUCTURAL.try_with(|slot| {
         let held = slot.take();
-        slot.set(if held.capacity() == 0 { structural } else { held });
+        slot.set(if held.capacity() == 0 {
+            structural
+        } else {
+            held
+        });
     });
 }
 
@@ -649,7 +677,10 @@ fn move_levels(levels: &mut VecDeque<FeedBookLevel>, structural: &[Structural]) 
         return;
     }
     let len = levels.len();
-    let made = structural.iter().filter(|change| change.made.is_some()).count();
+    let made = structural
+        .iter()
+        .filter(|change| change.made.is_some())
+        .count();
     let net = made as isize - (structural.len() - made) as isize;
     let (mut from_front, mut from_back) = (0, 0);
     each_stretch(len, structural, |stretch, by| {
@@ -842,9 +873,9 @@ pub(crate) fn in_strict_book_order<const IS_BUY: bool>(levels: &[FeedBookLevel])
     match levels {
         [] => true,
         [only] => !only.price.is_nan(),
-        _ => levels.windows(2).all(|pair| {
-            cmp_price::<IS_BUY>(pair[0].price, pair[1].price) == Ordering::Less
-        }),
+        _ => levels
+            .windows(2)
+            .all(|pair| cmp_price::<IS_BUY>(pair[0].price, pair[1].price) == Ordering::Less),
     }
 }
 
@@ -907,10 +938,12 @@ mod tests {
                     for u in update.updates.iter_mut().filter(|u| u.side == side) {
                         match side {
                             Side::Buy => {
-                                (u.qty_before, _) = feed.buy_book.set_level(u.price, u.qty_after, u.curve);
+                                (u.qty_before, _) =
+                                    feed.buy_book.set_level(u.price, u.qty_after, u.curve);
                             }
                             Side::Sell => {
-                                (u.qty_before, _) = feed.sell_book.set_level(u.price, u.qty_after, u.curve);
+                                (u.qty_before, _) =
+                                    feed.sell_book.set_level(u.price, u.qty_after, u.curve);
                             }
                         }
                     }
@@ -943,7 +976,11 @@ mod tests {
         fast.apply_multi_level_book_update(&mut filled);
         apply_upstream_ref(&mut ref_feed, &mut expected);
         let before = |batch: &MultiLevelBookUpdate| -> Vec<u64> {
-            batch.updates.iter().map(|update| update.qty_before.to_bits()).collect()
+            batch
+                .updates
+                .iter()
+                .map(|update| update.qty_before.to_bits())
+                .collect()
         };
         assert_eq!(before(&filled), before(&expected), "qty_before mismatch");
         assert_eq!(
@@ -982,8 +1019,13 @@ mod tests {
             seen || levels.iter().all(|level| !level.price.is_nan())
         };
         assert!(
-            holds(feed.buy_book.levels.nan_price_seen(), feed.buy_book().levels())
-                && holds(feed.sell_book.levels.nan_price_seen(), feed.sell_book().levels()),
+            holds(
+                feed.buy_book.levels.nan_price_seen(),
+                feed.buy_book().levels()
+            ) && holds(
+                feed.sell_book.levels.nan_price_seen(),
+                feed.sell_book().levels()
+            ),
             "a NaN price rests unnoted: {context}"
         );
     }
@@ -1003,7 +1045,9 @@ mod tests {
             assert_flags_hold(&feed, "an order");
             for others in 0..4 {
                 let mut updates = vec![BookUpdate::new(1, side, f64::NAN, 0.0, 1.0)];
-                updates.extend((0..others).map(|i| BookUpdate::new(1, side, 100.0 + f64::from(i), 0.0, 1.0)));
+                updates.extend(
+                    (0..others).map(|i| BookUpdate::new(1, side, 100.0 + f64::from(i), 0.0, 1.0)),
+                );
                 let mut feed = Feed::new("TEST");
                 feed.apply_multi_level_book_update(&mut MultiLevelBookUpdate::new(1, updates));
                 assert_flags_hold(&feed, "a batch");
@@ -1015,7 +1059,9 @@ mod tests {
     #[test]
     fn ordinary_changes_leave_a_side_known_to_hold_no_nan() {
         let side = |from: f64, step: f64| -> Vec<FeedBookLevel> {
-            (0..60).map(|i| FeedBookLevel::aggregate(from + step * f64::from(i), 1.0)).collect()
+            (0..60)
+                .map(|i| FeedBookLevel::aggregate(from + step * f64::from(i), 1.0))
+                .collect()
         };
         let mut feed = Feed::from_levels("TEST", side(100.0, -0.5), side(101.0, 0.5))
             .with_max_book_depth_bps(Some(2_000.0));
@@ -1031,8 +1077,22 @@ mod tests {
             let batch: Vec<BookUpdate> = (0..8)
                 .map(|i| BookUpdate::new(1, side, best + away * (1.1 + f64::from(i)), 0.0, 1.0))
                 .collect();
-            let both = batch.iter().cloned().chain([BookUpdate::new(1, if side == Side::Buy { Side::Sell } else { Side::Buy }, 50.5, 0.0, 0.0)]);
-            for updates in [batch.clone(), batch.iter().rev().cloned().collect(), both.collect()] {
+            let both = batch.iter().cloned().chain([BookUpdate::new(
+                1,
+                if side == Side::Buy {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                },
+                50.5,
+                0.0,
+                0.0,
+            )]);
+            for updates in [
+                batch.clone(),
+                batch.iter().rev().cloned().collect(),
+                both.collect(),
+            ] {
                 feed.apply_multi_level_book_update(&mut MultiLevelBookUpdate::new(1, updates));
                 assert!(clean(&feed), "a batch");
             }
@@ -1057,7 +1117,14 @@ mod tests {
             (state % below as u64) as usize
         };
         let mut wrapped = 0;
-        for (depth, steps) in [(0, 400), (1, 400), (3, 400), (25, 400), (300, 900), (3000, 400)] {
+        for (depth, steps) in [
+            (0, 400),
+            (1, 400),
+            (3, 400),
+            (25, 400),
+            (300, 900),
+            (3000, 400),
+        ] {
             let price = |buy: bool, at: usize| match buy {
                 true => 10_000.0 - at as f64 * 0.5,
                 false => 10_001.0 + at as f64 * 0.5,
@@ -1067,7 +1134,10 @@ mod tests {
                     .map(|i| match i % 7 {
                         3 => FeedBookLevel::new(
                             price(buy, 2 * i + 40),
-                            vec![crate::BookOrder::new("a", 1.0), crate::BookOrder::new("b", 2.0)],
+                            vec![
+                                crate::BookOrder::new("a", 1.0),
+                                crate::BookOrder::new("b", 2.0),
+                            ],
                         ),
                         _ => FeedBookLevel::aggregate(price(buy, 2 * i + 40), 1.0 + i as f64),
                     })
@@ -1116,7 +1186,10 @@ mod tests {
                     wrapped += usize::from(!ours.as_slices().1.is_empty());
                 }
                 if let Some((ours, theirs)) = &shared {
-                    assert!(ours == theirs, "a shared copy changed: depth {depth} step {step}");
+                    assert!(
+                        ours == theirs,
+                        "a shared copy changed: depth {depth} step {step}"
+                    );
                 }
             }
         }
@@ -1163,8 +1236,16 @@ mod tests {
                 let batch = MultiLevelBookUpdate::new(step, updates);
                 fast.apply_level_batch(&mut batch.clone());
                 apply_upstream_ref(&mut expected, &mut batch.clone());
-                assert_eq!(levels_bits(fast.buy_book().levels()), levels_bits(expected.buy_book().levels()), "case {case} step {step}");
-                assert_eq!(levels_bits(fast.sell_book().levels()), levels_bits(expected.sell_book().levels()), "case {case} step {step}");
+                assert_eq!(
+                    levels_bits(fast.buy_book().levels()),
+                    levels_bits(expected.buy_book().levels()),
+                    "case {case} step {step}"
+                );
+                assert_eq!(
+                    levels_bits(fast.sell_book().levels()),
+                    levels_bits(expected.sell_book().levels()),
+                    "case {case} step {step}"
+                );
                 assert_flags_hold(&fast, "a side that held one");
             }
         }
@@ -1216,9 +1297,18 @@ mod tests {
                 for quantity in [0.0, 2.0] {
                     let what = format!("case {number} {side:?} quantity {quantity}");
                     // The buy side is the same prices mirrored.
-                    let at = |price: f64| if side == Side::Buy { 400.0 - price } else { price };
-                    let levels: Vec<FeedBookLevel> =
-                        case.held.iter().map(|price| FeedBookLevel::aggregate(at(*price), 1.0)).collect();
+                    let at = |price: f64| {
+                        if side == Side::Buy {
+                            400.0 - price
+                        } else {
+                            price
+                        }
+                    };
+                    let levels: Vec<FeedBookLevel> = case
+                        .held
+                        .iter()
+                        .map(|price| FeedBookLevel::aggregate(at(*price), 1.0))
+                        .collect();
                     let built = || match side {
                         Side::Buy => Feed::from_levels("TEST", levels.clone(), vec![]),
                         Side::Sell => Feed::from_levels("TEST", vec![], levels.clone()),
@@ -1241,7 +1331,10 @@ mod tests {
                             Side::Buy => feed.buy_book().levels(),
                             Side::Sell => feed.sell_book().levels(),
                         };
-                        levels.iter().map(|level| (level.price, level.quantity())).collect()
+                        levels
+                            .iter()
+                            .map(|level| (level.price, level.quantity()))
+                            .collect()
                     };
                     let seen = |feed: &Feed| match side {
                         Side::Buy => feed.buy_book.levels.nan_price_seen(),
@@ -1249,7 +1342,8 @@ mod tests {
                     };
 
                     apply(&mut feeds, &batch(&case.batch));
-                    let after: Vec<(f64, f64)> = case.after.iter().map(|price| (at(*price), 1.0)).collect();
+                    let after: Vec<(f64, f64)> =
+                        case.after.iter().map(|price| (at(*price), 1.0)).collect();
                     for (feed, first_half) in feeds.iter().zip(case.first_half) {
                         assert_eq!(held(feed), after, "{what}");
                         let levels = match side {
@@ -1264,11 +1358,17 @@ mod tests {
                     for (feed, taken) in feeds.iter().zip(case.taken) {
                         let expected: Vec<(f64, f64)> = after
                             .iter()
-                            .map(|(price, was)| (*price, if *price == at(taken) { quantity } else { *was }))
+                            .map(|(price, was)| {
+                                (*price, if *price == at(taken) { quantity } else { *was })
+                            })
                             .filter(|(_, quantity)| *quantity > 0.0)
                             .collect();
                         assert_eq!(held(feed), expected, "{what}");
-                        assert_eq!(expected.len(), after.len() - usize::from(quantity == 0.0), "{what}");
+                        assert_eq!(
+                            expected.len(),
+                            after.len() - usize::from(quantity == 0.0),
+                            "{what}"
+                        );
                     }
                     // No NaN price came to rest. The mark only says one might.
                     assert!(seen(&feeds[0]), "{what}: not marked by the NaN price");
@@ -1308,7 +1408,11 @@ mod tests {
             let (len, room) = kept_structural();
             assert!(len == 0 && room >= 5, "{len} of {room}");
             give_back_structural(Vec::with_capacity(64));
-            assert_eq!(kept_structural(), (0, room), "a second list replaced the first");
+            assert_eq!(
+                kept_structural(),
+                (0, room),
+                "a second list replaced the first"
+            );
             let taken = take_structural();
             assert!(taken.is_empty() && taken.capacity() == room);
             assert_eq!(kept_structural(), (0, 0));
@@ -1322,10 +1426,15 @@ mod tests {
     #[test]
     fn a_batch_takes_the_list_only_for_levels_made_or_emptied() {
         on_a_new_thread(|| {
-            let levels = |from: f64| (0..100).map(|i| FeedBookLevel::aggregate(from + f64::from(i), 1.0)).collect::<Vec<_>>();
+            let levels = |from: f64| {
+                (0..100)
+                    .map(|i| FeedBookLevel::aggregate(from + f64::from(i), 1.0))
+                    .collect::<Vec<_>>()
+            };
             let mut feed = Feed::from_levels("TEST", vec![], levels(100.0));
             let batch = |from: f64, quantity: f64| {
-                let updates = (0..5).map(|i| BookUpdate::new(1, Side::Sell, from + f64::from(i), 0.0, quantity));
+                let updates = (0..5)
+                    .map(|i| BookUpdate::new(1, Side::Sell, from + f64::from(i), 0.0, quantity));
                 MultiLevelBookUpdate::new(1, updates.collect())
             };
             feed.apply_level_batch(&mut batch(110.0, 3.0));
@@ -1379,19 +1488,26 @@ mod tests {
             AFTER.with(|_| ());
         });
         assert_eq!(RAN.load(SeqCst), 2);
-        assert!(UNREACHABLE.load(SeqCst) >= 1, "neither guard outlived the slot");
+        assert!(
+            UNREACHABLE.load(SeqCst) >= 1,
+            "neither guard outlived the slot"
+        );
     }
 
     /// Changes near one end of a deep side leave the other where it rests.
     #[test]
     fn a_batch_moves_only_the_nearer_end_of_a_deep_side() {
-        let init = (0..4000).map(|i| FeedBookLevel::aggregate(100.0 + f64::from(i), 1.0)).collect::<Vec<_>>();
+        let init = (0..4000)
+            .map(|i| FeedBookLevel::aggregate(100.0 + f64::from(i), 1.0))
+            .collect::<Vec<_>>();
         let mut feed = Feed::from_levels("TEST", vec![], init);
         let batch = |from: f64, made: bool| {
             let quantity = if made { 1.0 } else { 0.0 };
             MultiLevelBookUpdate::new(
                 1,
-                (0..6).map(|i| BookUpdate::new(1, Side::Sell, from + f64::from(i), 0.0, quantity)).collect(),
+                (0..6)
+                    .map(|i| BookUpdate::new(1, Side::Sell, from + f64::from(i), 0.0, quantity))
+                    .collect(),
             )
         };
         // Grows the buffer, after which it has room for what follows.
@@ -1401,7 +1517,11 @@ mod tests {
             for made in [true, false] {
                 let place = |feed: &Feed| {
                     let levels = feed.sell_book().levels();
-                    let level = if near_front { levels.back() } else { levels.front() };
+                    let level = if near_front {
+                        levels.back()
+                    } else {
+                        levels.front()
+                    };
                     std::ptr::from_ref(level.unwrap())
                 };
                 let before = place(&feed);
@@ -1417,9 +1537,12 @@ mod tests {
     #[test]
     fn a_snapshot_in_any_order_is_what_sorting_and_merging_makes_it() {
         let level = |price: f64, quantity: f64| FeedBookLevel::aggregate(price, quantity);
-        let named = |price: f64, id: &str| FeedBookLevel::new(price, vec![crate::BookOrder::new(id, 1.0)]);
+        let named =
+            |price: f64, id: &str| FeedBookLevel::new(price, vec![crate::BookOrder::new(id, 1.0)]);
         let nan = f64::NAN;
-        let rising: Vec<_> = (0..50).map(|i| level(100.0 + f64::from(i), 1.0 + f64::from(i))).collect();
+        let rising: Vec<_> = (0..50)
+            .map(|i| level(100.0 + f64::from(i), 1.0 + f64::from(i)))
+            .collect();
         let falling: Vec<_> = rising.iter().rev().cloned().collect();
         let mut swapped = rising.clone();
         swapped.swap(48, 49);
@@ -1430,7 +1553,11 @@ mod tests {
             vec![level(nan, 1.0), level(nan, 2.0)],
             vec![level(0.0, 1.0), level(-0.0, 2.0)],
             vec![level(-0.0, 1.0), level(0.0, 2.0)],
-            vec![level(f64::NEG_INFINITY, 1.0), level(1.0, 1.0), level(f64::INFINITY, 1.0)],
+            vec![
+                level(f64::NEG_INFINITY, 1.0),
+                level(1.0, 1.0),
+                level(f64::INFINITY, 1.0),
+            ],
             vec![named(100.0, "a"), named(100.0, "b"), named(101.0, "c")],
             vec![level(100.0, 1.0), level(101.0, 1.0), level(101.0, 4.0)],
             rising,
@@ -1449,16 +1576,35 @@ mod tests {
         for (case, levels) in cases.into_iter().enumerate() {
             let same = |taken: &VecDeque<FeedBookLevel>, seen: bool, side: Side| {
                 let expected = VecDeque::from(crate::sorted_levels(levels.clone(), side));
-                assert_eq!(levels_bits(taken), levels_bits(&expected), "case {case} {side:?}");
-                let listed = |side: &VecDeque<FeedBookLevel>| -> Vec<(Vec<crate::BookOrder>, Option<u32>)> {
-                    side.iter().map(|l| (l.orders().to_vec(), l.order_count)).collect()
-                };
+                assert_eq!(
+                    levels_bits(taken),
+                    levels_bits(&expected),
+                    "case {case} {side:?}"
+                );
+                let listed =
+                    |side: &VecDeque<FeedBookLevel>| -> Vec<(Vec<crate::BookOrder>, Option<u32>)> {
+                        side.iter()
+                            .map(|l| (l.orders().to_vec(), l.order_count))
+                            .collect()
+                    };
                 assert_eq!(listed(taken), listed(&expected), "case {case} {side:?}");
-                assert_eq!(seen, expected.iter().any(|l| l.price.is_nan()), "case {case} {side:?}");
+                assert_eq!(
+                    seen,
+                    expected.iter().any(|l| l.price.is_nan()),
+                    "case {case} {side:?}"
+                );
             };
             let feed = Feed::from_levels("TEST", levels.clone(), levels.clone());
-            same(feed.buy_book().levels(), feed.buy_book.levels.nan_price_seen(), Side::Buy);
-            same(feed.sell_book().levels(), feed.sell_book.levels.nan_price_seen(), Side::Sell);
+            same(
+                feed.buy_book().levels(),
+                feed.buy_book.levels.nan_price_seen(),
+                Side::Buy,
+            );
+            same(
+                feed.sell_book().levels(),
+                feed.sell_book.levels.nan_price_seen(),
+                Side::Sell,
+            );
         }
     }
 
@@ -1749,7 +1895,8 @@ mod tests {
             make_sells(),
         );
         for (ts, p, q) in [(1, 99.0, 1.0), (2, 98.0, 1.0), (3, 98.0, 2.0)] {
-            let mut b = MultiLevelBookUpdate::new(ts, vec![BookUpdate::new(ts, Side::Sell, p, 0.0, q)]);
+            let mut b =
+                MultiLevelBookUpdate::new(ts, vec![BookUpdate::new(ts, Side::Sell, p, 0.0, q)]);
             fast.apply_multi_level_book_update(&mut b);
             apply_upstream_ref(&mut ref_feed, &mut b);
         }

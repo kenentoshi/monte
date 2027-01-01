@@ -62,7 +62,9 @@ impl ValuationBatch {
         let mut batch = Self::new(data, actors.clone().flat_map(ActorSlot::valuations));
         batch.edges = Self::new(
             data,
-            actors.clone().filter_map(|actor| actor.edge_signal.as_ref()),
+            actors
+                .clone()
+                .filter_map(|actor| actor.edge_signal.as_ref()),
         )
         .values;
         for id in actors

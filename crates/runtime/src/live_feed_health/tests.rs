@@ -931,7 +931,9 @@ fn an_overrun_holds_the_feed_until_a_whole_book_arrives() {
             false,
             Box::new(|ts| {
                 let trade = TradeUpdate::new(ts, Side::Buy, 11.0, 1.0);
-                Some(MarketDataPacket::single(MarketDataUpdate::trade_update(OKX, trade)))
+                Some(MarketDataPacket::single(MarketDataUpdate::trade_update(
+                    OKX, trade,
+                )))
             }),
         ),
         (
@@ -939,7 +941,9 @@ fn an_overrun_holds_the_feed_until_a_whole_book_arrives() {
             false,
             Box::new(|ts| {
                 let delta = BookUpdate::new(ts, Side::Buy, 10.0, 5.0, 7.0);
-                Some(MarketDataPacket::single(MarketDataUpdate::book_update(OKX, delta)))
+                Some(MarketDataPacket::single(MarketDataUpdate::book_update(
+                    OKX, delta,
+                )))
             }),
         ),
         (
@@ -952,7 +956,9 @@ fn an_overrun_holds_the_feed_until_a_whole_book_arrives() {
                     Vec::<FeedBookLevel>::new(),
                     Vec::<FeedBookLevel>::new(),
                 );
-                Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(empty)))
+                Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+                    empty,
+                )))
             }),
         ),
         (
@@ -1014,18 +1020,35 @@ fn an_overrun_holds_the_feed_until_a_whole_book_arrives() {
         let deliver = |health: &mut LiveFeedHealth, md: &mut _, seq, ts, packet| {
             deliver_envelope(health, md, make_meta(OKX, ts, seq, "s"), packet, ts);
         };
-        deliver(&mut health, &mut md, 7, base, Some(row_snapshot(OKX, base, None)));
+        deliver(
+            &mut health,
+            &mut md,
+            7,
+            base,
+            Some(row_snapshot(OKX, base, None)),
+        );
         assert!(md.feed_is_valid(&inst));
 
         let lost_at = base + SECOND;
-        assert!(health.sequences_mut().mark_overrun(&mut md, &inst, lost_at, 2 * SECOND));
-        assert!(!md.feed_is_valid(&inst) && md.feed_is_gapped(&inst), "{label}");
+        assert!(
+            health
+                .sequences_mut()
+                .mark_overrun(&mut md, &inst, lost_at, 2 * SECOND)
+        );
+        assert!(
+            !md.feed_is_valid(&inst) && md.feed_is_gapped(&inst),
+            "{label}"
+        );
         // The next envelope read is in sequence, as after a lap that lost
         // only frames which carried no sequence of their own.
         let ts = lost_at + SECOND / 2;
         deliver(&mut health, &mut md, 8, ts, packet(ts));
         // A whole book ends the wait, not the hold's least length.
-        assert!(health.release_expired_holds(&mut md, lost_at + 2 * SECOND - 1).is_empty());
+        assert!(
+            health
+                .release_expired_holds(&mut md, lost_at + 2 * SECOND - 1)
+                .is_empty()
+        );
         assert!(md.feed_is_gapped(&inst), "{label}");
         let released = health.release_expired_holds(&mut md, lost_at + 1_000 * SECOND);
         assert_eq!(released.len(), usize::from(is_whole), "{label}");
@@ -1040,11 +1063,26 @@ fn an_overrun_holds_the_feed_until_a_whole_book_arrives() {
             let delta = MarketDataPacket::single(MarketDataUpdate::book_update(OKX, delta));
             deliver(&mut health, &mut md, seq, ts + seq, Some(delta));
         }
-        assert!(health.release_expired_holds(&mut md, ts + SECOND).is_empty(), "{label}");
+        assert!(
+            health
+                .release_expired_holds(&mut md, ts + SECOND)
+                .is_empty(),
+            "{label}"
+        );
         // A book from a ring that began again, so with a lower sequence, does.
         let ts = ts + 2 * SECOND;
-        deliver(&mut health, &mut md, 3, ts, Some(row_snapshot(OKX, ts, None)));
-        assert_eq!(health.release_expired_holds(&mut md, ts).len(), 1, "{label}");
+        deliver(
+            &mut health,
+            &mut md,
+            3,
+            ts,
+            Some(row_snapshot(OKX, ts, None)),
+        );
+        assert_eq!(
+            health.release_expired_holds(&mut md, ts).len(),
+            1,
+            "{label}"
+        );
         assert!(md.feed_is_valid(&inst), "{label}");
     }
 }
@@ -1070,7 +1108,9 @@ fn an_overrun_waits_for_a_book_only_where_one_can_come() {
             LiveFeedHealth::new(FeedAgePolicy::default(), &BTreeMap::new(), 2 * SECOND);
         let now = 1_000 * SECOND;
         // Even before the feed's first envelope.
-        health.sequences_mut().mark_overrun(&mut md, &inst, now, 2 * SECOND);
+        health
+            .sequences_mut()
+            .mark_overrun(&mut md, &inst, now, 2 * SECOND);
         health.release_expired_holds(&mut md, now + 2 * SECOND - 1);
         assert!(md.feed_is_gapped(&inst));
         health.release_expired_holds(&mut md, now + 2 * SECOND);
@@ -1098,12 +1138,17 @@ fn a_session_that_begins_at_zero_reseeds_without_a_hold_even_after_an_overrun() 
         deliver_envelope(&mut health, &mut md, meta, Some(seed), base);
         assert!(md.feed_is_valid(&inst));
         if overrun {
-            health.sequences_mut().mark_overrun(&mut md, &inst, base, 2 * SECOND);
+            health
+                .sequences_mut()
+                .mark_overrun(&mut md, &inst, base, 2 * SECOND);
         }
 
         let ts = base + SECOND;
         let meta = make_meta(inst.as_str(), ts, 0, "b");
-        let event = health.sequences_mut().observe(&mut md, meta.as_feed_health_ref(), ts, 2 * SECOND);
+        let event =
+            health
+                .sequences_mut()
+                .observe(&mut md, meta.as_feed_health_ref(), ts, 2 * SECOND);
         assert!(
             matches!(&event, Some(SequenceEvent::SessionChanged { previous_session, session, .. })
                 if previous_session.as_deref() == Some("a") && session.as_deref() == Some("b")),
@@ -1262,7 +1307,13 @@ fn empty_bitget_envelopes_count_for_continuity_but_not_freshness() {
 
 #[test]
 fn trades_cannot_refresh_silent_depth_or_mask_an_old_join_image() {
-    for symbol in ["ARCUS.BTCUSDGP", "ASTER.BTCUSDTP", "BULLET.BTCUSDCP", "KALSHI.TEST", "GUM.BTCUSDCP"] {
+    for symbol in [
+        "ARCUS.BTCUSDGP",
+        "ASTER.BTCUSDTP",
+        "BULLET.BTCUSDCP",
+        "KALSHI.TEST",
+        "GUM.BTCUSDCP",
+    ] {
         let id = InstrumentId::from(symbol);
         let setup = || {
             (
@@ -1496,7 +1547,14 @@ fn recorder_image_silence_deadline_uses_depth_time_on_join_and_gap_recovery() {
 
 #[test]
 fn overdue_trades_can_trip_the_stale_hold_but_only_depth_can_clear_it() {
-    for symbol in ["ARCUS.BTCUSDGP", "ASTER.BTCUSDTP", "BULLET.BTCUSDCP", "KALSHI.TEST", "KALSHI.PERP.XRPUSDP", "GUM.BTCUSDCP"] {
+    for symbol in [
+        "ARCUS.BTCUSDGP",
+        "ASTER.BTCUSDTP",
+        "BULLET.BTCUSDCP",
+        "KALSHI.TEST",
+        "KALSHI.PERP.XRPUSDP",
+        "GUM.BTCUSDCP",
+    ] {
         let id = InstrumentId::from(symbol);
         let mut md = MarketDataEngine::from_signal_configs(
             &[],
@@ -1587,23 +1645,29 @@ fn gum_markets_on_one_connection_have_independent_silence_deadlines() {
     let btc = "GUM.BTCUSDCP";
     let eth = "GUM.ETHUSDCP";
     let ids = [btc, eth].map(InstrumentId::from);
-    let mut md = MarketDataEngine::from_signal_configs(
-        &[], ids.clone(), &SignalRegistry::with_builtins(),
-    ).unwrap();
+    let mut md =
+        MarketDataEngine::from_signal_configs(&[], ids.clone(), &SignalRegistry::with_builtins())
+            .unwrap();
     let mut health = LiveFeedHealth::new(Default::default(), &BTreeMap::new(), 10 * SECOND);
     for (symbol, seq, at) in [(btc, 0, 1), (eth, 0, 1), (eth, 1, 25)] {
         let ts = at * SECOND;
         deliver_envelope(
-            &mut health, &mut md, make_meta(symbol, ts, seq, "shared"),
-            Some(snapshot_packet(symbol, ts, 0.50, 0.60)), ts,
+            &mut health,
+            &mut md,
+            make_meta(symbol, ts, seq, "shared"),
+            Some(snapshot_packet(symbol, ts, 0.50, 0.60)),
+            ts,
         );
     }
     health.hold_silent_feeds(&mut md, 32 * SECOND);
     assert!(md.feed_is_stale(&ids[0]));
     assert!(md.feed_is_valid(&ids[1]));
     deliver_envelope(
-        &mut health, &mut md, make_meta(btc, 33 * SECOND, 1, "shared"),
-        Some(snapshot_packet(btc, 33 * SECOND, 0.51, 0.61)), 33 * SECOND,
+        &mut health,
+        &mut md,
+        make_meta(btc, 33 * SECOND, 1, "shared"),
+        Some(snapshot_packet(btc, 33 * SECOND, 0.51, 0.61)),
+        33 * SECOND,
     );
     assert!(ids.iter().all(|id| md.feed_is_valid(id)));
 }

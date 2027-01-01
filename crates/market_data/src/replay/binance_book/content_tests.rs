@@ -418,7 +418,11 @@ impl Run {
             .state
             .apply_bbo(Some(u), Some(1), bid, bid_size, ask, ask_size);
         assert!(deltas.is_empty());
-        assert!(self.state.apply_fast_l2_update(u, Some(1), Some(u), &[]).is_empty());
+        assert!(
+            self.state
+                .apply_fast_l2_update(u, Some(1), Some(u), &[])
+                .is_empty()
+        );
         assert_eq!(self.state.content(false, false, false), None);
 
         let behind = self.venue.rng.below((u - self.canonical_u + 1) as u64) as i64;

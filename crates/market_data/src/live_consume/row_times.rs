@@ -6,8 +6,8 @@
 //! know them reads the same updates as before. An envelope without them, or
 //! with one that does not fit its updates, decodes to updates without these
 //! times and never fails: a queue estimate then waits instead of guessing.
-use super::wire::{FlatUpdate, WireUpdate};
 use super::update_type;
+use super::wire::{FlatUpdate, WireUpdate};
 use monte_core::Timestamp;
 use monte_feed::{BookContent, DepthStamp, OwnerBand};
 use serde::{Deserialize, Deserializer};

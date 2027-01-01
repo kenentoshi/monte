@@ -1,6 +1,6 @@
-use super::*;
 use super::kuru_live::KuruLiveSafetyVenue;
 use super::live::{between_messages, shut_down, tests::quoting_strategy_runtime};
+use super::*;
 use monte_execution::{ExecutionLimits, FundingPayment, GuardedExecutionVenue};
 use monte_venues::bitget::DcpLease;
 use std::sync::{Arc, Mutex, Weak};
@@ -630,7 +630,10 @@ fn arcus_venues_need_their_own_subaccount_and_api_key() {
     assert!(error.contains(&format!("arcus-{OWNER}-0")), "{error}");
     assert!(error.contains("Arcus (account_address)"), "{error}");
     let error = check(["A", "COPY_OF_A"], [0, 1]).unwrap_err();
-    assert!(error.contains("Arcus (MULTI_VENUE_ARCUS_COPY_OF_A)"), "{error}");
+    assert!(
+        error.contains("Arcus (MULTI_VENUE_ARCUS_COPY_OF_A)"),
+        "{error}"
+    );
 }
 
 /// Two Bitget perpetuals of one strategy whose API keys trade `uids`, on a fake
@@ -846,7 +849,10 @@ fn a_wrapped_venue_is_passed_all_fifteen_methods() {
         "send_shutdown_cancels",
         batch_said(venue.send_shutdown_cancels(&batch), "send_shutdown_cancels"),
     );
-    check("send_batch", batch_said(venue.send_batch(&batch), "send_batch"));
+    check(
+        "send_batch",
+        batch_said(venue.send_batch(&batch), "send_batch"),
+    );
 
     // A method added to the trait must be passed on here and by every
     // wrapper, so adding one fails until this test knows it.
@@ -855,7 +861,11 @@ fn a_wrapped_venue_is_passed_all_fifteen_methods() {
     let body = body.split_once("\n}\n").unwrap().0;
     let mut declared: Vec<&str> = body
         .lines()
-        .filter_map(|line| line.strip_prefix("    fn ")?.split_once('(').map(|(name, _)| name))
+        .filter_map(|line| {
+            line.strip_prefix("    fn ")?
+                .split_once('(')
+                .map(|(name, _)| name)
+        })
         .collect();
     assert_eq!(declared.len(), 15, "{declared:?}");
     declared.sort_unstable();
@@ -970,13 +980,23 @@ fn two_hooked_venues_need_a_declared_dual_takeover() {
     let two = of(&[&worker, &worker]);
     let three = of(&[&worker, &worker, &worker]);
     let refused = |config: &RuntimeConfig, dual: bool| {
-        check_hooked_venues(config, dual).err().map(|error| error.to_string())
+        check_hooked_venues(config, dual)
+            .err()
+            .map(|error| error.to_string())
     };
-    assert!(refused(&two, false).unwrap().contains("runs one venue, not 2"));
+    assert!(
+        refused(&two, false)
+            .unwrap()
+            .contains("runs one venue, not 2")
+    );
     assert_eq!(refused(&two, true), None);
     for dual in [false, true] {
         assert_eq!(refused(&one, dual), None);
-        for with_kuru2 in [of(&[&kuru2]), of(&[&kuru2, &worker]), of(&[&worker, &kuru2])] {
+        for with_kuru2 in [
+            of(&[&kuru2]),
+            of(&[&kuru2, &worker]),
+            of(&[&worker, &kuru2]),
+        ] {
             let why = refused(&with_kuru2, dual).unwrap();
             let expected = if dual || with_kuru2.venues.len() == 1 {
                 "cannot stand in front of KURU2"
@@ -986,8 +1006,16 @@ fn two_hooked_venues_need_a_declared_dual_takeover() {
             assert!(why.contains(expected), "{why}");
         }
     }
-    assert!(refused(&three, false).unwrap().contains("runs one venue, not 3"));
-    assert!(refused(&three, true).unwrap().contains("runs at most two venues, not 3"));
+    assert!(
+        refused(&three, false)
+            .unwrap()
+            .contains("runs one venue, not 3")
+    );
+    assert!(
+        refused(&three, true)
+            .unwrap()
+            .contains("runs at most two venues, not 3")
+    );
 
     // The declaration is read from the hooks themselves.
     let host = HookHost::new(Box::new(dual(|_| unreachable!("nothing runs"))));
@@ -1049,10 +1077,17 @@ impl DualRun {
             handles(&leases[0]),
             limits(1.0),
         );
-        extension.add_venue(InstrumentId::from(CRYSTAL), handles(&leases[1]), limits(2.0));
+        extension.add_venue(
+            InstrumentId::from(CRYSTAL),
+            handles(&leases[1]),
+            limits(2.0),
+        );
         runtime.extension = Some(extension);
         let quotes = [first, second].map(|venue| venue.state().submitted.clone());
-        assert!(quotes.iter().all(|quotes| !quotes.is_empty()), "both venues quote");
+        assert!(
+            quotes.iter().all(|quotes| !quotes.is_empty()),
+            "both venues quote"
+        );
         for venue in &venues {
             venue.accept_all();
         }
@@ -1151,15 +1186,28 @@ fn a_fatal_error_on_one_venue_leaves_the_others_connection_to_the_takeover() {
             panic!("{} takeovers", takeovers.len());
         };
         assert_eq!(*connected, [true, true], "closed before the takeover");
-        assert_eq!(*sent_by_then, sent, "the strategy sent more after the failure");
-        assert_eq!(*answered, sorted(run.quotes[alive].clone()), "cancels answered");
+        assert_eq!(
+            *sent_by_then, sent,
+            "the strategy sent more after the failure"
+        );
+        assert_eq!(
+            *answered,
+            sorted(run.quotes[alive].clone()),
+            "cancels answered"
+        );
         assert!(run.venues[dead].state().canceled.is_empty());
 
         for (index, (ctx, failure)) in contexts.iter().enumerate() {
             assert_eq!(ctx.instrument.as_str(), [KURU2, CRYSTAL][index]);
             assert_eq!(ctx.min_notional, [1.0, 2.0][index]);
-            assert!(Arc::ptr_eq(ctx.dcp_lease.as_ref().unwrap(), &run.leases[index]));
-            let open = ctx.open_orders.iter().map(|order| order.internal_order_id.clone());
+            assert!(Arc::ptr_eq(
+                ctx.dcp_lease.as_ref().unwrap(),
+                &run.leases[index]
+            ));
+            let open = ctx
+                .open_orders
+                .iter()
+                .map(|order| order.internal_order_id.clone());
             assert_eq!(sorted(open.collect()), sorted(run.quotes[index].clone()));
             assert_eq!(ctx.venue_alive, index == alive);
             assert_eq!(
@@ -1170,7 +1218,10 @@ fn a_fatal_error_on_one_venue_leaves_the_others_connection_to_the_takeover() {
         // Only the count of the venue that failed is in doubt.
         assert_eq!(contexts[dead].0.trigger, TakeoverTrigger::PositionUntrusted);
         assert_eq!(contexts[alive].0.trigger, TakeoverTrigger::VenueFatal);
-        assert!(error.contains("trigger=PositionUntrusted flat=false"), "{error}");
+        assert!(
+            error.contains("trigger=PositionUntrusted flat=false"),
+            "{error}"
+        );
 
         // Closed once it was done, with both switches left to run out.
         assert!(run.venues.iter().all(|venue| !venue.connected()));
@@ -1203,8 +1254,14 @@ fn a_dual_takeover_that_ends_flat_keeps_what_it_permitted() {
         TakeoverTrigger::SettleStop,
     )
     .unwrap();
-    assert!(summary.contains("trigger=SettleStop flat=true"), "{summary}");
-    assert_eq!(run.leases.each_ref().map(|lease| lease.can_disarm()), [true, false]);
+    assert!(
+        summary.contains("trigger=SettleStop flat=true"),
+        "{summary}"
+    );
+    assert_eq!(
+        run.leases.each_ref().map(|lease| lease.can_disarm()),
+        [true, false]
+    );
     assert!(run.leases.iter().all(|lease| !lease.is_revoked()));
 }
 
@@ -1592,7 +1649,11 @@ fn worker_venue_runs_shutdown_sweep_when_cancels_outlast_grace() {
     )
     .unwrap();
     let mut clean_runtime = LiveRuntime::new(
-        StrategyRunner::new(clean_engine, clean_multi, RuntimePostTradeSink::disconnected()),
+        StrategyRunner::new(
+            clean_engine,
+            clean_multi,
+            RuntimePostTradeSink::disconnected(),
+        ),
         &config,
         Duration::from_millis(25),
         None,
@@ -1644,7 +1705,11 @@ fn worker_venue_runs_shutdown_sweep_when_cancels_outlast_grace() {
     )
     .unwrap();
     let mut panic_runtime = LiveRuntime::new(
-        StrategyRunner::new(panic_engine, panic_multi, RuntimePostTradeSink::disconnected()),
+        StrategyRunner::new(
+            panic_engine,
+            panic_multi,
+            RuntimePostTradeSink::disconnected(),
+        ),
         &config,
         Duration::from_millis(25),
         None,
@@ -1699,7 +1764,11 @@ fn worker_venue_runs_shutdown_sweep_when_cancels_outlast_grace() {
     )
     .unwrap();
     let mut fatal_runtime = LiveRuntime::new(
-        StrategyRunner::new(fatal_engine, fatal_multi, RuntimePostTradeSink::disconnected()),
+        StrategyRunner::new(
+            fatal_engine,
+            fatal_multi,
+            RuntimePostTradeSink::disconnected(),
+        ),
         &config,
         Duration::from_millis(25),
         None,

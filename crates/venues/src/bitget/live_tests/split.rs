@@ -161,7 +161,10 @@ impl Split {
     /// How many reduce-only placements Bitget was sent.
     fn reduce_only_placements(&self) -> usize {
         let state = self.fake.state();
-        let placed = state.frames.iter().filter(|(_, name, _)| name == "place-order");
+        let placed = state
+            .frames
+            .iter()
+            .filter(|(_, name, _)| name == "place-order");
         placed
             .filter(|(_, _, frame)| frame["args"][0]["reduceOnly"] == "yes")
             .count()

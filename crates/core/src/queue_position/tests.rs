@@ -231,7 +231,10 @@ fn an_amendment_in_flight_counts_what_is_certain() {
         rig.tracker.on_amended(&root(), PX, 0.4, effect);
         assert_eq!(rig.quality(), QueueQuality::AwaitingBook);
         rig.frame(1_010, 8.0);
-        assert_eq!((rig.quality(), rig.upper()), (QueueQuality::AwaitingBook, None));
+        assert_eq!(
+            (rig.quality(), rig.upper()),
+            (QueueQuality::AwaitingBook, None)
+        );
     }
 }
 
@@ -277,7 +280,10 @@ fn a_gap_ends_the_estimate_until_a_whole_book_from_after_entry() {
     rig.frame(1_001, 11.0);
     rig.tracker.on_gap(1);
     rig.whole_book(995, 20.0);
-    assert_eq!((rig.quality(), rig.upper()), (QueueQuality::AwaitingBook, None));
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (QueueQuality::AwaitingBook, None)
+    );
     rig.quiet(1_005);
     assert_eq!(rig.upper(), Some(19.0));
 }
@@ -299,9 +305,8 @@ fn a_row_that_goes_back_is_dropped() {
 #[test]
 fn two_depths_with_interleaved_sequences_are_no_regression() {
     let mut rig = Rig::accepted(1_000);
-    let books = |fast: (u64, i64), deep: (u64, i64)| {
-        content(Some((fast.0, fast.1, 101.0)), Some(deep))
-    };
+    let books =
+        |fast: (u64, i64), deep: (u64, i64)| content(Some((fast.0, fast.1, 101.0)), Some(deep));
     rig.row(&books((30, 1_006), (20, 1_001)), &[(Side::Buy, PX, 11.0)]);
     rig.row(&books((30, 1_006), (25, 1_003)), &[(Side::Buy, PX, 10.0)]);
     rig.row(&books((31, 1_007), (25, 1_003)), &[(Side::Buy, 101.0, 1.0)]);
@@ -372,7 +377,10 @@ fn without_an_entry_time_there_is_no_estimate() {
     let mut rig = Rig::submitted();
     rig.frame(5_000, 16.0);
     rig.quiet(6_000);
-    assert_eq!((rig.quality(), rig.upper()), (QueueQuality::AwaitingBook, None));
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (QueueQuality::AwaitingBook, None)
+    );
     rig.tracker.on_accepted(&root(), 6_500);
     rig.tracker.on_accepted(&root(), 100);
     rig.quiet(6_400);
@@ -387,7 +395,10 @@ fn without_an_entry_time_there_is_no_estimate() {
 fn a_level_smaller_than_our_order_disproves_the_entry_time() {
     let mut rig = Rig::accepted(970);
     rig.frame(980, 0.5);
-    assert_eq!((rig.quality(), rig.upper()), (QueueQuality::AwaitingBook, None));
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (QueueQuality::AwaitingBook, None)
+    );
     rig.wait(1_999);
     assert_eq!(rig.tracker.counters().upper_gate_falsified_total, 0);
     rig.wait(1);
@@ -419,7 +430,10 @@ fn a_lost_queue_waits_for_a_frame_from_after_the_amendment() {
         // A report of the order as it was is not the amendment's.
         rig.tracker.on_accepted(&root(), 990);
         rig.frame_at(2_020, new_px, 31.0);
-        assert_eq!((rig.quality(), rig.upper()), (QueueQuality::AwaitingBook, None));
+        assert_eq!(
+            (rig.quality(), rig.upper()),
+            (QueueQuality::AwaitingBook, None)
+        );
         rig.tracker.on_amend_effective(&root(), 2_025);
         assert_eq!(rig.upper(), None);
         rig.frame_at(2_040, new_px, 41.0);
@@ -443,7 +457,10 @@ fn a_refused_amendment_restores_price_and_entry_time() {
         .on_amended(&root(), PX - 1.0, 2.0, QueueOnAmend::LosesQueue);
     rig.frame(2_010, 14.0);
     rig.tracker.on_amend_rejected(&root());
-    assert_eq!((rig.quality(), rig.upper()), (QueueQuality::AwaitingBook, None));
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (QueueQuality::AwaitingBook, None)
+    );
     rig.frame(2_030, 12.0);
     assert_eq!(rig.upper(), Some(11.0));
 
@@ -463,8 +480,7 @@ fn a_refused_reduction_restores_what_the_fills_left() {
     let mut rig = Rig::accepted(990);
     rig.tracker
         .on_amended(&root(), PX, 0.4, QueueOnAmend::KeepsQueue);
-    rig.tracker
-        .on_own_fill(&root(), 0.5, Some(1_005), 0.0, 0.0);
+    rig.tracker.on_own_fill(&root(), 0.5, Some(1_005), 0.0, 0.0);
     rig.tracker.on_amend_rejected(&root());
     rig.frame(1_010, 3.0);
     assert_eq!(rig.upper(), Some(2.5));
@@ -477,8 +493,7 @@ fn a_refused_amendment_explains_an_empty_level() {
     let mut rig = Rig::accepted(990);
     rig.tracker
         .on_amended(&root(), PX, 1.2, QueueOnAmend::KeepsQueue);
-    rig.tracker
-        .on_own_fill(&root(), 1.0, Some(1_005), 0.2, 0.2);
+    rig.tracker.on_own_fill(&root(), 1.0, Some(1_005), 0.2, 0.2);
     rig.frame(1_010, 0.0);
     rig.tracker.on_amend_rejected(&root());
     rig.tracker.on_removed(&root());
@@ -533,15 +548,24 @@ fn a_minute_image_changes_nothing() {
 
     let mut bounded = Rig::accepted(990);
     bounded.frame(1_000, 16.0);
-    let before = (bounded.tracker.get(&root()), bounded.tracker.base_stamp(&root()));
+    let before = (
+        bounded.tracker.get(&root()),
+        bounded.tracker.base_stamp(&root()),
+    );
     image(&mut bounded);
-    let after = (bounded.tracker.get(&root()), bounded.tracker.base_stamp(&root()));
+    let after = (
+        bounded.tracker.get(&root()),
+        bounded.tracker.base_stamp(&root()),
+    );
     assert_eq!(after, before);
 
     let mut stale = Rig::accepted(990);
     stale.tracker.on_gap(1);
     image(&mut stale);
-    assert_eq!((stale.quality(), stale.upper()), (QueueQuality::Stale, None));
+    assert_eq!(
+        (stale.quality(), stale.upper()),
+        (QueueQuality::Stale, None)
+    );
 }
 
 /// T-71: rows of a publisher that does not say when they are from never give
@@ -550,12 +574,17 @@ fn a_minute_image_changes_nothing() {
 fn a_row_without_content_gives_no_estimate() {
     let bare = |rig: &mut Rig, qty| {
         let levels = Levels(vec![(Side::Buy, PX, qty)]);
-        rig.packet().on_book_row(None, BookRowChange::Delta(&levels));
-        rig.packet().on_book_row(None, BookRowChange::Snapshot(&levels));
+        rig.packet()
+            .on_book_row(None, BookRowChange::Delta(&levels));
+        rig.packet()
+            .on_book_row(None, BookRowChange::Snapshot(&levels));
     };
     let mut rig = Rig::accepted(990);
     bare(&mut rig, 10.0);
-    assert_eq!((rig.quality(), rig.upper()), (QueueQuality::AwaitingBook, None));
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (QueueQuality::AwaitingBook, None)
+    );
     rig.quiet(1_000);
     assert_eq!(rig.upper(), None);
     rig.frame(1_010, 5.0);
@@ -579,7 +608,10 @@ fn a_lost_depth_ends_the_estimate() {
         };
         rig.row(&left, &[(Side::Buy, 99.0, 0.0)]);
         assert_eq!((rig.quality(), rig.upper()), (QueueQuality::Stale, None));
-        rig.row(&content(Some((1_020, 1_020, PX)), None), &[(Side::Buy, PX, 9.0)]);
+        rig.row(
+            &content(Some((1_020, 1_020, PX)), None),
+            &[(Side::Buy, PX, 9.0)],
+        );
         assert_eq!(rig.quality(), QueueQuality::Stale);
         rig.whole_book(1_030, 9.0);
         assert_eq!(rig.upper(), Some(8.0));
@@ -600,7 +632,10 @@ fn a_price_past_every_depth_has_no_estimate() {
         ..content(None, Some((ts as u64, ts)))
     };
     rig.row(&shallow(1_010, PX + 0.1), &[(Side::Buy, PX, 0.0)]);
-    assert_eq!((rig.quality(), rig.upper()), (QueueQuality::AwaitingBook, None));
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (QueueQuality::AwaitingBook, None)
+    );
     rig.row(&shallow(1_020, PX), &[(Side::Buy, 101.0, 0.0)]);
     assert_eq!(rig.upper(), None);
     rig.row(&shallow(1_030, PX), &[(Side::Buy, PX, 12.0)]);
@@ -634,8 +669,7 @@ fn trades_past_the_bound_withdraw_the_estimate() {
         rig.trade(1, 1_005, 2.5);
         if let Some(ms) = filled_after {
             rig.wait(ms);
-            rig.tracker
-                .on_own_fill(&root(), 0.5, Some(1_005), 0.5, 0.5);
+            rig.tracker.on_own_fill(&root(), 0.5, Some(1_005), 0.5, 0.5);
         }
         rig.wait(2_000);
         rig
@@ -664,8 +698,7 @@ fn a_trade_without_a_venue_time_takes_nothing_off() {
     let mut rig = Rig::accepted(990);
     rig.frame(1_000, 10.0);
     for id in 1..=3 {
-        rig.packet()
-            .on_trade(Some(id), PX, 9.0, Side::Sell, None);
+        rig.packet().on_trade(Some(id), PX, 9.0, Side::Sell, None);
     }
     assert_eq!(rig.upper(), Some(9.0));
     rig.wait(3_000);

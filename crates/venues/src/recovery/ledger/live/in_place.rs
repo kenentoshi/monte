@@ -26,7 +26,9 @@ impl LiveOrder {
         events: &mut Vec<VenueEvent>,
     ) -> Result<(), ExecutionError> {
         self.execute_before_amend(client, fill, events)?;
-        if self.amend_total.is_some_and(|total| self.executed() < total)
+        if self
+            .amend_total
+            .is_some_and(|total| self.executed() < total)
             && let Some(VenueEvent {
                 event: OrderEvent::Filled { left_book, .. },
                 ..

@@ -37,7 +37,10 @@ fn envelope(updates: &str) -> String {
 #[track_caller]
 fn assert_same_parse(payload: &str) {
     let kept = format!("{:?}", parse_venue_envelope(payload.as_bytes()));
-    let fresh = format!("{:?}", parse_venue_envelope_in_two_passes(payload.as_bytes()));
+    let fresh = format!(
+        "{:?}",
+        parse_venue_envelope_in_two_passes(payload.as_bytes())
+    );
     assert_eq!(kept, fresh, "{payload}");
 }
 
@@ -48,7 +51,9 @@ fn warm(room: usize) {
 }
 
 fn flat_boundaries(count: usize) -> Vec<WireUpdate> {
-    (0..count).map(|_| WireUpdate::Flat(FlatUpdate::RowBoundary)).collect()
+    (0..count)
+        .map(|_| WireUpdate::Flat(FlatUpdate::RowBoundary))
+        .collect()
 }
 
 #[test]
@@ -58,7 +63,13 @@ fn an_empty_array_takes_no_buffer() {
         assert_eq!(held(), (0, 0));
         warm(8);
         assert!(canonical::parse_updates(b"[]", false).unwrap().is_empty());
-        assert!(parse_venue_envelope(envelope("").as_bytes()).unwrap().unwrap().packet.is_none());
+        assert!(
+            parse_venue_envelope(envelope("").as_bytes())
+                .unwrap()
+                .unwrap()
+                .packet
+                .is_none()
+        );
         assert_eq!(held(), (0, 8));
     });
 }
@@ -66,9 +77,16 @@ fn an_empty_array_takes_no_buffer() {
 #[test]
 fn an_array_refused_partway_gives_its_buffer_back_empty() {
     on_a_new_thread(|| {
-        for refused in [format!("[{DELTA},{SPELLED}]"), format!("[{DELTA}"), format!("[{DELTA};")] {
+        for refused in [
+            format!("[{DELTA},{SPELLED}]"),
+            format!("[{DELTA}"),
+            format!("[{DELTA};"),
+        ] {
             warm(8);
-            assert!(canonical::parse_updates(refused.as_bytes(), false).is_none(), "{refused}");
+            assert!(
+                canonical::parse_updates(refused.as_bytes(), false).is_none(),
+                "{refused}"
+            );
             assert_eq!(held(), (0, 8), "{refused}");
             drop(take_wire_updates());
         }
@@ -102,9 +120,12 @@ fn a_buffer_lost_after_the_array_leaves_an_empty_slot() {
             &|payload| assert!(parse_venue_envelope(payload).unwrap().is_none()),
         );
         // No instrument to decode them for.
-        lost(&whole.replacen(r#""instrument":"BTCUSDTP","#, "", 1), &|payload| {
-            assert!(parse_venue_envelope(payload).is_err());
-        });
+        lost(
+            &whole.replacen(r#""instrument":"BTCUSDTP","#, "", 1),
+            &|payload| {
+                assert!(parse_venue_envelope(payload).is_err());
+            },
+        );
     });
 }
 
@@ -152,8 +173,15 @@ fn buffers_serde_made_are_kept_when_none_is_and_they_fit() {
         drop(take_wire_updates());
 
         let instrument = InstrumentId::from("BINANCE.BTCUSDTP");
-        for (json, what) in [(format!("[{DELTA}]"), "by hand"), (format!("[ {DELTA}]"), "by serde")] {
-            assert_eq!(decode_wire_updates(&json, &instrument, 11).unwrap().len(), 1, "{what}");
+        for (json, what) in [
+            (format!("[{DELTA}]"), "by hand"),
+            (format!("[ {DELTA}]"), "by serde"),
+        ] {
+            assert_eq!(
+                decode_wire_updates(&json, &instrument, 11).unwrap().len(),
+                1,
+                "{what}"
+            );
             let (len, room) = held();
             assert!(len == 0 && room >= 1, "{what}: {len} of {room}");
             drop(take_wire_updates());
@@ -177,8 +205,15 @@ fn the_slot_keeps_one_empty_buffer_of_bounded_size() {
         give_back(Vec::with_capacity(MAX_RETAINED_WIRE_UPDATES));
         assert_eq!(held(), (0, MAX_RETAINED_WIRE_UPDATES));
         let size = std::mem::size_of::<WireUpdate>();
-        println!("size_of WireUpdate = {size}, kept at most {}", size * MAX_RETAINED_WIRE_UPDATES);
-        assert!(size <= 64, "a thread may keep {} bytes", size * MAX_RETAINED_WIRE_UPDATES);
+        println!(
+            "size_of WireUpdate = {size}, kept at most {}",
+            size * MAX_RETAINED_WIRE_UPDATES
+        );
+        assert!(
+            size <= 64,
+            "a thread may keep {} bytes",
+            size * MAX_RETAINED_WIRE_UPDATES
+        );
     });
 }
 
@@ -221,7 +256,10 @@ fn a_thread_that_is_ending_still_takes_and_gives_back() {
         AFTER.with(|_| ());
     });
     assert_eq!(RAN.load(SeqCst), 2);
-    assert!(UNREACHABLE.load(SeqCst) >= 1, "neither guard outlived the slot");
+    assert!(
+        UNREACHABLE.load(SeqCst) >= 1,
+        "neither guard outlived the slot"
+    );
 }
 
 /// An array refused after some of it was read must leave none of it for the
@@ -235,7 +273,9 @@ fn a_refused_array_leaves_nothing_for_the_next_envelope() {
         assert!(held().1 > 0);
         assert_same_parse(&envelope(&format!("{trade},{SPELLED}")));
         assert_same_parse(&envelope(DELTA));
-        let parsed = parse_venue_envelope(envelope(DELTA).as_bytes()).unwrap().unwrap();
+        let parsed = parse_venue_envelope(envelope(DELTA).as_bytes())
+            .unwrap()
+            .unwrap();
         assert_eq!(parsed.packet.unwrap().updates().len(), 1);
     });
 }
@@ -252,7 +292,8 @@ fn whole_update(instrument: &str, timestamp: u64, price: f64) -> String {
             ],
         ),
     );
-    let written = encode_live_updates(&live_updates_from_market_data_updates(vec![update])).unwrap();
+    let written =
+        encode_live_updates(&live_updates_from_market_data_updates(vec![update])).unwrap();
     written[1..written.len() - 1].to_owned()
 }
 
@@ -262,22 +303,44 @@ pub(super) fn random_update(rng: &mut StdRng, instrument: &str) -> String {
     let side = if rng.random_bool(0.5) { "buy" } else { "sell" };
     let levels = |rng: &mut StdRng| -> String {
         let one = |rng: &mut StdRng| match rng.random_bool(0.3) {
-            true => format!(r#"{{"order_count":{},"price":{price},"quantity":{quantity}}}"#, rng.random_range(0..9)),
+            true => format!(
+                r#"{{"order_count":{},"price":{price},"quantity":{quantity}}}"#,
+                rng.random_range(0..9)
+            ),
             false => format!(r#"{{"price":{price},"quantity":{quantity}}}"#),
         };
-        (0..rng.random_range(0..4)).map(|_| one(rng)).collect::<Vec<_>>().join(",")
+        (0..rng.random_range(0..4))
+            .map(|_| one(rng))
+            .collect::<Vec<_>>()
+            .join(",")
     };
     match rng.random_range(0..20) {
-        0..=7 => format!(r#"{{"price":{price},"qty_after":{quantity},"side":"{side}","type":"BookDelta"}}"#),
-        8 => format!(r#"{{"price":{price},"quantity":{quantity},"side":"{side}","trade_id":"core:{}:0","type":"Trade"}}"#, rng.random_range(0..99)),
+        0..=7 => format!(
+            r#"{{"price":{price},"qty_after":{quantity},"side":"{side}","type":"BookDelta"}}"#
+        ),
+        8 => format!(
+            r#"{{"price":{price},"quantity":{quantity},"side":"{side}","trade_id":"core:{}:0","type":"Trade"}}"#,
+            rng.random_range(0..99)
+        ),
         9 => format!(r#"{{"price":{price},"quantity":{quantity},"side":"{side}","type":"Trade"}}"#),
-        10 | 11 => format!(r#"{{"asks":[{}],"bids":[{}],"type":"BookSnapshot"}}"#, levels(rng), levels(rng)),
-        12 => format!(r#"{{"key":"k{}","type":"Scalar","value":-{quantity}}}"#, rng.random_range(0..3)),
+        10 | 11 => format!(
+            r#"{{"asks":[{}],"bids":[{}],"type":"BookSnapshot"}}"#,
+            levels(rng),
+            levels(rng)
+        ),
+        12 => format!(
+            r#"{{"key":"k{}","type":"Scalar","value":-{quantity}}}"#,
+            rng.random_range(0..3)
+        ),
         13 => r#"{"key":"k","type":"Scalar"}"#.to_owned(),
         14 => r#"{"message":"bbo","type":"Status"}"#.to_owned(),
         15 | 16 => r#"{"type":"RowBoundary"}"#.to_owned(),
-        17 => format!(r#"{{"price":"{price}","qty_after":{quantity},"side":"{side}","type":"BookDelta"}}"#),
-        18 => format!(r#"{{"price":"{price}","quantity":{quantity},"side":"{side}","trade_id":"core:7:1","type":"Trade"}}"#),
+        17 => format!(
+            r#"{{"price":"{price}","qty_after":{quantity},"side":"{side}","type":"BookDelta"}}"#
+        ),
+        18 => format!(
+            r#"{{"price":"{price}","quantity":{quantity},"side":"{side}","trade_id":"core:7:1","type":"Trade"}}"#
+        ),
         _ => whole_update(instrument, 11, price),
     }
 }
@@ -295,7 +358,9 @@ fn random_envelopes_parse_as_they_do_without_a_kept_buffer() {
             let venue = venues[rng.random_range(0..venues.len())];
             let instrument = format!("{venue}.BTCUSDTP");
             let count = rng.random_range(0..12);
-            let updates: Vec<_> = (0..count).map(|_| random_update(&mut rng, &instrument)).collect();
+            let updates: Vec<_> = (0..count)
+                .map(|_| random_update(&mut rng, &instrument))
+                .collect();
             let mut payload = envelope_of(venue, "BTCUSDTP", &updates.join(","));
             match rng.random_range(0..12) {
                 0 => payload.truncate(rng.random_range(0..payload.len())),
@@ -319,7 +384,10 @@ fn random_envelopes_parse_as_they_do_without_a_kept_buffer() {
             }
         }
         assert!(both_ways > 5_000, "{both_ways} in two passes too");
-        assert!(by_hand > 1_000 && refused > 500, "{by_hand} by hand, {refused} refused");
+        assert!(
+            by_hand > 1_000 && refused > 500,
+            "{by_hand} by hand, {refused} refused"
+        );
     });
 }
 
@@ -338,6 +406,9 @@ fn a_run_of_envelopes_allocates_one_buffer() {
         assert_eq!(end.takes - start.takes, 500);
         assert_eq!(end.takes_from_empty, start.takes_from_empty);
         assert_eq!(end.kept - start.kept, 500);
-        assert_eq!((end.dropped_occupied, end.dropped_over_cap), (start.dropped_occupied, start.dropped_over_cap));
+        assert_eq!(
+            (end.dropped_occupied, end.dropped_over_cap),
+            (start.dropped_occupied, start.dropped_over_cap)
+        );
     });
 }

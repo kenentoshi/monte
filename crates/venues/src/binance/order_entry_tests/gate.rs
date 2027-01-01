@@ -83,7 +83,11 @@ impl Gated {
     }
 
     fn refuses_to_start(&self) -> String {
-        self.start().err().expect("should refuse to start").message().to_owned()
+        self.start()
+            .err()
+            .expect("should refuse to start")
+            .message()
+            .to_owned()
     }
 
     fn set(&self, change: impl FnOnce(&mut FakeState)) {
@@ -142,7 +146,8 @@ fn lost_place_lands(s: &mut FakeState) {
         status: "NEW".into(),
         post_only: true,
     };
-    s.all_orders.insert(order.client_order_id.clone(), order.clone());
+    s.all_orders
+        .insert(order.client_order_id.clone(), order.clone());
     s.open_orders.push(order);
 }
 
@@ -248,7 +253,9 @@ impl Engine {
 
     /// Nothing is left open on either side, and it stays so.
     fn all_ended(&mut self, gated: &Gated) {
-        self.pump_until("every order ended", |engine| !engine.manager.has_open_orders());
+        self.pump_until("every order ended", |engine| {
+            !engine.manager.has_open_orders()
+        });
         std::thread::sleep(Duration::from_millis(100));
         self.pump();
         assert!(!self.manager.has_open_orders());
@@ -417,7 +424,10 @@ fn a_second_instance_on_the_same_market_refuses_to_start() {
     let first = gated.start().unwrap();
     let sent = gated.count("POST /fapi/v1/leverage");
     let refused = gated.refuses_to_start();
-    assert!(refused.contains("another instance already trades"), "{refused}");
+    assert!(
+        refused.contains("another instance already trades"),
+        "{refused}"
+    );
     assert_eq!(gated.count("POST /fapi/v1/leverage"), sent);
     drop(first);
     drop(gated.start().unwrap());
@@ -446,7 +456,10 @@ fn no_session_starts_without_the_switch_armed_on_a_cleared_book() {
     };
     gated.set(resting);
     let refused = gated.refuses_to_start();
-    assert!(refused.contains("cannot arm the dead-man switch"), "{refused}");
+    assert!(
+        refused.contains("cannot arm the dead-man switch"),
+        "{refused}"
+    );
     assert_eq!(gated.count("order.place"), 0);
 
     gated.set(|s| {
@@ -459,9 +472,15 @@ fn no_session_starts_without_the_switch_armed_on_a_cleared_book() {
     let log: Vec<String> = gated.log().into_iter().map(|(_, entry)| entry).collect();
     let at = |entry: &str| log.iter().position(|e| e == entry).unwrap();
     let armed = at(COUNTDOWN);
-    assert!(at(CANCEL_ALL) < armed && armed < at("order.place"), "{log:?}");
+    assert!(
+        at(CANCEL_ALL) < armed && armed < at("order.place"),
+        "{log:?}"
+    );
     let checked = log[at(CANCEL_ALL)..armed].iter().any(|e| e == OPEN_ORDERS);
-    assert!(checked, "the book was not read after the cancel-all: {log:?}");
+    assert!(
+        checked,
+        "the book was not read after the cancel-all: {log:?}"
+    );
 }
 
 /// The whole of a lease that is not renewed: opening stops, then our own
@@ -489,19 +508,30 @@ fn a_lease_not_renewed_stops_opening_then_sweeps_then_reconciles() {
     });
     let at = armed.elapsed();
     let (from, to) = (Duration::from_millis(1_990), Duration::from_millis(2_900));
-    assert!(at > from && at < to, "swept {at:?} after the switch was armed");
-    wait_until("the book is empty", Duration::from_secs(1), || gated.open_cloids().is_empty());
+    assert!(
+        at > from && at < to,
+        "swept {at:?} after the switch was armed"
+    );
+    wait_until("the book is empty", Duration::from_secs(1), || {
+        gated.open_cloids().is_empty()
+    });
 
     // It ran out: nothing is sent, and the switch is not armed, until the
     // session has read where it stands.
     let expired = armed + Duration::from_secs(3);
-    let reads = [OPEN_ORDERS, "GET /fapi/v1/userTrades", "GET /fapi/v2/account"];
+    let reads = [
+        OPEN_ORDERS,
+        "GET /fapi/v1/userTrades",
+        "GET /fapi/v2/account",
+    ];
     gated.set(|s| s.countdown_refused = None);
     let renewals = gated.count(COUNTDOWN);
     if Instant::now() < expired - Duration::from_millis(200) {
         // A renewal that still makes it keeps the lease; make it miss again.
         gated.set(|s| s.countdown_refused = Some("503 Service Unavailable"));
-        wait_until("the switch ran out", Duration::from_secs(3), || Instant::now() > expired);
+        wait_until("the switch ran out", Duration::from_secs(3), || {
+            Instant::now() > expired
+        });
         gated.set(|s| s.countdown_refused = None);
     }
     wait_until("the switch is armed again", Duration::from_secs(5), || {
@@ -513,7 +543,9 @@ fn a_lease_not_renewed_stops_opening_then_sweeps_then_reconciles() {
         .position(|(at, entry)| *at > expired && entry == COUNTDOWN)
         .unwrap();
     for read in reads {
-        let seen = log[..rearmed].iter().any(|(at, e)| *at > expired && e == read);
+        let seen = log[..rearmed]
+            .iter()
+            .any(|(at, e)| *at > expired && e == read);
         assert!(seen, "armed again without {read}");
     }
     wait_until("orders go out again", Duration::from_secs(3), || {
@@ -648,7 +680,9 @@ fn a_sweep_answered_with_a_server_error_is_reconciled() {
     let gated = Gated::scaled_down(4);
     let mut engine = Engine::start(&gated);
     let id = engine.quote("Quoter:a");
-    engine.pump_until("the order rests", |engine| engine.story(&id) == ["accepted"]);
+    engine.pump_until("the order rests", |engine| {
+        engine.story(&id) == ["accepted"]
+    });
     gated.set(|s| {
         s.countdown_refused = Some("503 Service Unavailable");
         s.cancel_all_refused = true;
@@ -679,7 +713,11 @@ fn a_sweep_answered_with_a_server_error_is_reconciled() {
             "id": held["id"], "status": 503,
             "error": {"code": -1008, "msg": "Request throttled by system-level protection."}
         });
-        s.ws_api_tx.as_ref().unwrap().send(answer.to_string()).unwrap();
+        s.ws_api_tx
+            .as_ref()
+            .unwrap()
+            .send(answer.to_string())
+            .unwrap();
     });
     engine.all_ended(&gated);
     assert_eq!(engine.story(&id), ["accepted", "expired"]);
@@ -716,7 +754,11 @@ fn a_beating_engine_keeps_the_switch_renewed() {
         assert_eq!(refused, None);
     }
     assert!(gated.count("order.place") > 10);
-    assert_eq!(gated.count(CANCEL_ALL), swept, "swept under a healthy engine");
+    assert_eq!(
+        gated.count(CANCEL_ALL),
+        swept,
+        "swept under a healthy engine"
+    );
 }
 
 /// The engine hangs while the session's thread lives on: the switch is renewed
@@ -738,14 +780,19 @@ fn a_silent_engine_stops_the_renewals_and_loses_its_orders() {
     accepted(&mut venue, reducing("r1"));
     let ended = wait_for_events(&mut venue, 2);
     assert!(
-        matches!(ended[..], [OrderEvent::Expired { .. }, OrderEvent::Expired { .. }]),
+        matches!(
+            ended[..],
+            [OrderEvent::Expired { .. }, OrderEvent::Expired { .. }]
+        ),
         "{ended:?}"
     );
     assert!(gated.open_cloids().is_empty());
     // The last renewal went out within the lease's second and runs 3 s; our own
     // cancel-all comes 1 s before that ends.
     let log = gated.log();
-    let swept = log.iter().find(|(at, entry)| *at > silent && entry == CANCEL_ALL);
+    let swept = log
+        .iter()
+        .find(|(at, entry)| *at > silent && entry == CANCEL_ALL);
     let swept = swept.unwrap().0 - silent;
     assert!(
         swept > Duration::from_millis(1_900) && swept < Duration::from_millis(3_900),
@@ -756,7 +803,10 @@ fn a_silent_engine_stops_the_renewals_and_loses_its_orders() {
     // not arm it for an engine that is still silent.
     std::thread::sleep(Duration::from_millis(5_500).saturating_sub(silent.elapsed()));
     let renewed = gated.last(COUNTDOWN).saturating_duration_since(silent);
-    assert!(renewed < Duration::from_millis(1_500), "renewed after {renewed:?}");
+    assert!(
+        renewed < Duration::from_millis(1_500),
+        "renewed after {renewed:?}"
+    );
     venue.check_health().unwrap();
     held_back(&gated, &mut venue, opening("p3"), "engine's lease");
 
@@ -783,7 +833,10 @@ fn closing_stops_the_switch_only_if_the_engine_permits_it() {
         }
         let closing = Instant::now();
         drop(venue);
-        assert!(closing.elapsed() < Duration::from_millis(900), "waited for nothing");
+        assert!(
+            closing.elapsed() < Duration::from_millis(900),
+            "waited for nothing"
+        );
         assert_eq!(gated.count(STOP), 0);
         assert!(gated.open_cloids().is_empty());
     }
@@ -820,7 +873,10 @@ fn healthy_renewals_hold_back_no_order() {
         std::thread::sleep(Duration::from_millis(if near { 10 } else { 80 }));
         engine.pump();
         let refused = engine.events.iter().find(|event| {
-            matches!(event, OrderEvent::Rejected { .. } | OrderEvent::CancelRejected { .. })
+            matches!(
+                event,
+                OrderEvent::Rejected { .. } | OrderEvent::CancelRejected { .. }
+            )
         });
         assert_eq!(refused, None, "held back {age:?} after a renewal was sent");
     }
@@ -943,7 +999,10 @@ fn fills_that_cost_more_than_configured_stop_opening_but_not_reducing() {
     // 80 USDT at the configured 2 bps.
     gated.fill("0.001", "0.016", "USDT");
     let filled = wait_for_events(&mut venue, 1);
-    assert!(matches!(filled[..], [OrderEvent::Filled { .. }]), "{filled:?}");
+    assert!(
+        matches!(filled[..], [OrderEvent::Filled { .. }]),
+        "{filled:?}"
+    );
     accepted(&mut venue, opening("p2"));
 
     // At 5 bps.
@@ -1207,7 +1266,10 @@ fn only_an_exempt_reduce_only_perp_order_may_be_below_the_minimum_notional() {
         let result = json!({"orderId": 500, "origQty": "0.010", "executedQty": "0",
                             "status": "NEW", "updateTime": 1_700_000_000_001u64});
         orders
-            .on_ws_reply(&json!({"id": sent["id"], "status": 200, "result": result}), 3)
+            .on_ws_reply(
+                &json!({"id": sent["id"], "status": 200, "result": result}),
+                3,
+            )
             .unwrap();
         let replace = ReplaceOrderRequest {
             cancel: cancel("old", instrument, Side::Sell),

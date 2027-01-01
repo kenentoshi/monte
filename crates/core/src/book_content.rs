@@ -60,8 +60,14 @@ impl BookContent {
     pub fn owner(&self, side: Side, px: f64) -> Option<DepthStamp> {
         let bits = px.to_bits();
         let band = match side {
-            Side::Buy => self.bid_bands.iter().find(|band| bits >= band.limit_px_bits),
-            Side::Sell => self.ask_bands.iter().find(|band| bits <= band.limit_px_bits),
+            Side::Buy => self
+                .bid_bands
+                .iter()
+                .find(|band| bits >= band.limit_px_bits),
+            Side::Sell => self
+                .ask_bands
+                .iter()
+                .find(|band| bits <= band.limit_px_bits),
         }?;
         self.depths.get(usize::from(band.depth)).copied()
     }

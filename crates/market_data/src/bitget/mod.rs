@@ -792,7 +792,9 @@ impl CategoryApp {
                     .book
                     .apply_fast_snapshot(depth, update.seq, &update.bids, &update.asks)?;
             if applied.accepted {
-                market.book.set_depth_ts(depth, venue_ms(update.timestamp_ns));
+                market
+                    .book
+                    .set_depth_ts(depth, venue_ms(update.timestamp_ns));
             }
             return market.emit_merged_update(
                 applied.update,
@@ -810,7 +812,9 @@ impl CategoryApp {
                 &update.bids,
                 &update.asks,
             )?;
-            market.book.set_depth_ts(depth, venue_ms(update.timestamp_ns));
+            market
+                .book
+                .set_depth_ts(depth, venue_ms(update.timestamp_ns));
             market.last_book_received_ns = Some(received_timestamp_ns);
             market.next_image_ns = Some(next_image_ns(received_timestamp_ns));
             return market.emit_merged_update(
@@ -917,11 +921,10 @@ impl CategoryApp {
             let Some(market) = self.markets.get_mut(&trade.venue_symbol) else {
                 continue;
             };
-            let gap = market.trades.recorded(
-                &trade.trade_id,
-                trade.timestamp_ns,
-                received_timestamp_ns,
-            );
+            let gap =
+                market
+                    .trades
+                    .recorded(&trade.trade_id, trade.timestamp_ns, received_timestamp_ns);
             if let Some(gap) = gap {
                 gaps.push((trade.venue_symbol.clone(), gap));
             }

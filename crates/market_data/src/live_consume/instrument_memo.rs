@@ -96,6 +96,10 @@ pub(super) mod counts {
     /// This thread's counts so far.
     pub fn instrument_memo_counts() -> InstrumentMemoCounts {
         let (hits, misses) = HITS_AND_MISSES.with(Cell::get);
-        InstrumentMemoCounts { hits, misses, known: super::known() }
+        InstrumentMemoCounts {
+            hits,
+            misses,
+            known: super::known(),
+        }
     }
 }

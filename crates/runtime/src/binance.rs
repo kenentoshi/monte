@@ -33,9 +33,7 @@ const RULES_REFRESH: Duration = Duration::from_secs(60);
 /// Where `wallet_lock` keeps its locks unless `MONTE_WALLET_LOCK_DIR` is set.
 const DEFAULT_LOCK_DIR: &str = "/run/monte-wallets";
 
-pub fn binance_venue_config(
-    venue: &VenueConfig,
-) -> Result<&BinanceVenueConfig, RuntimeBuildError> {
+pub fn binance_venue_config(venue: &VenueConfig) -> Result<&BinanceVenueConfig, RuntimeBuildError> {
     match venue {
         VenueConfig::Binance(venue) => Ok(venue),
         other => Err(RuntimeBuildError::UnsupportedVenue(
@@ -89,9 +87,7 @@ fn binance_live_gate(
         return Ok(None);
     }
     let engine_lease = engine_lease.map(Arc::clone).ok_or_else(|| {
-        venue_error(
-            "live_gate = \"required\" needs a lease the engine's loop touches".to_owned(),
-        )
+        venue_error("live_gate = \"required\" needs a lease the engine's loop touches".to_owned())
     })?;
     let maker_bps = venue
         .maker_cost_bps
@@ -253,7 +249,10 @@ mod tests {
         );
         assert_eq!(gate.dms, DmsTiming::default());
         assert_eq!(gate.lock_account, "7");
-        assert_eq!(gate.account_probe_url.as_deref(), Some("https://api.binance.com"));
+        assert_eq!(
+            gate.account_probe_url.as_deref(),
+            Some("https://api.binance.com")
+        );
 
         let set = format!(
             r#"{costs}, "network": "testnet", "fee_tolerance_bps": 0.5,
@@ -274,7 +273,10 @@ mod tests {
         for costs in [r#", "maker_cost_bps": 2"#, r#", "taker_cost_bps": 4"#, ""] {
             let venue = venue(&format!(r#", "live_gate": "required"{costs}"#));
             let refused = gate(&venue).unwrap_err();
-            assert!(matches!(refused, RuntimeBuildError::MissingField(_)), "{refused:?}");
+            assert!(
+                matches!(refused, RuntimeBuildError::MissingField(_)),
+                "{refused:?}"
+            );
         }
     }
 
@@ -283,8 +285,15 @@ mod tests {
     fn the_live_gate_needs_a_lease_of_the_engines_loop() {
         let costs = r#", "live_gate": "required", "maker_cost_bps": 1.5, "taker_cost_bps": 4"#;
         let refused = binance_live_gate(&venue(costs), "7".into(), None).unwrap_err();
-        assert!(format!("{refused:?}").contains("needs a lease"), "{refused:?}");
-        assert!(binance_live_gate(&venue(""), "7".into(), None).unwrap().is_none());
+        assert!(
+            format!("{refused:?}").contains("needs a lease"),
+            "{refused:?}"
+        );
+        assert!(
+            binance_live_gate(&venue(""), "7".into(), None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Only a gated session takes a lease. A plain run may stop the switch once

@@ -868,8 +868,7 @@ mod tests {
     /// `0x1719…75ea`, on mainnet and testnet.
     #[test]
     fn signs_the_sdks_dummy_action_with_and_without_a_vault() {
-        const SDK_KEY: &str =
-            "0x0123456789012345678901234567890123456789012345678901234567890123";
+        const SDK_KEY: &str = "0x0123456789012345678901234567890123456789012345678901234567890123";
         const VAULT: &str = "0x1719884eb866cb12b2287399b15f7db5e7d775ea";
         // `{"type": "dummy", "num": float_to_int_for_hashing(1000)}`.
         let dummy = Wire::Map(vec![
@@ -945,7 +944,9 @@ mod tests {
         let mut wallet = signer(false);
         let expiry = Some(NONCE + 10_000);
         let order = wallet.sign_fresh(order_action(), NONCE, expiry).unwrap();
-        let expected = signer(false).sign_with_nonce(&order.action, NONCE, expiry).unwrap();
+        let expected = signer(false)
+            .sign_with_nonce(&order.action, NONCE, expiry)
+            .unwrap();
         assert_eq!(order.signature, expected);
         let mut direct = String::new();
         order.write_payload_json(&mut direct);
@@ -954,7 +955,10 @@ mod tests {
         assert_eq!(noop.nonce, NONCE);
         assert_eq!(noop.expires_after, None);
         assert_ne!(order.signature.r, noop.signature.r);
-        assert_eq!(wallet.sign(cancel_action(), NONCE).unwrap().nonce, NONCE + 1);
+        assert_eq!(
+            wallet.sign(cancel_action(), NONCE).unwrap().nonce,
+            NONCE + 1
+        );
     }
 
     #[test]

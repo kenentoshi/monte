@@ -114,11 +114,13 @@ fn a_close_frame_on_one_category_ends_the_recorder() {
         &[("spot", "BTCUSDT"), ("linear", "BTCUSDT")],
         (&spot.url, &linear.url),
         None,
-        |_| crate::test_env::assert_recorder_stops(
-            &runtime,
-            run_from_env,
-            "Bybit spot websocket closed by the venue",
-        ),
+        |_| {
+            crate::test_env::assert_recorder_stops(
+                &runtime,
+                run_from_env,
+                "Bybit spot websocket closed by the venue",
+            )
+        },
     );
 }
 
@@ -410,11 +412,13 @@ fn a_silent_connection_ends_the_recorder() {
         &[("linear", "BTCUSDT")],
         ("ws://unused", &linear.url),
         Some("perp"),
-        |_| crate::test_env::assert_recorder_stops(
-            &runtime,
-            run_from_env,
-            "Bybit linear websocket silent for",
-        ),
+        |_| {
+            crate::test_env::assert_recorder_stops(
+                &runtime,
+                run_from_env,
+                "Bybit linear websocket silent for",
+            )
+        },
     );
 }
 

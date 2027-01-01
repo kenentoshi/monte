@@ -162,14 +162,22 @@ mod tests {
     /// book order: what answering from its last level rests on.
     #[track_caller]
     fn assert_sound(feed: &Feed, context: &str) {
-        for (side, held) in [(Side::Buy, &feed.buy_book.levels), (Side::Sell, &feed.sell_book.levels)] {
+        for (side, held) in [
+            (Side::Buy, &feed.buy_book.levels),
+            (Side::Sell, &feed.sell_book.levels),
+        ] {
             if held.nan_price_seen {
                 continue;
             }
             let prices: Vec<f64> = held.levels().iter().map(|level| level.price).collect();
-            assert!(prices.iter().all(|price| !price.is_nan()), "{context}: {side:?} {prices:?}");
             assert!(
-                prices.windows(2).all(|pair| level_order(side, pair[0], pair[1]) == Ordering::Less),
+                prices.iter().all(|price| !price.is_nan()),
+                "{context}: {side:?} {prices:?}"
+            );
+            assert!(
+                prices
+                    .windows(2)
+                    .all(|pair| level_order(side, pair[0], pair[1]) == Ordering::Less),
                 "{context}: {side:?} {prices:?}"
             );
         }
@@ -210,7 +218,13 @@ mod tests {
                     }
                     4 | 5 => {
                         let (price, quantity) = (price(&mut draw), draw(3) as f64);
-                        feed.update_order_quantity(1, side, price, if draw(2) == 0 { "a" } else { "b" }, quantity);
+                        feed.update_order_quantity(
+                            1,
+                            side,
+                            price,
+                            if draw(2) == 0 { "a" } else { "b" },
+                            quantity,
+                        );
                         "an order"
                     }
                     6..=9 => {
@@ -226,7 +240,9 @@ mod tests {
                             1 => updates.sort_by(|a, b| b.price.total_cmp(&a.price)),
                             _ => {}
                         }
-                        feed.apply_multi_level_book_update(&mut MultiLevelBookUpdate::new(1, updates));
+                        feed.apply_multi_level_book_update(&mut MultiLevelBookUpdate::new(
+                            1, updates,
+                        ));
                         "a batch"
                     }
                     10 => {
@@ -248,7 +264,10 @@ mod tests {
                 }
             }
         }
-        assert!(clean > 10_000 && marked > 2_000, "{clean} clean, {marked} marked");
+        assert!(
+            clean > 10_000 && marked > 2_000,
+            "{clean} clean, {marked} marked"
+        );
     }
 
     /// Each place in this crate that takes a side mutably, on a side with no
@@ -267,11 +286,16 @@ mod tests {
                 }),
             ));
         }
-        for (side, other, best, away) in [(Side::Buy, Side::Sell, 100.0, -1.0), (Side::Sell, Side::Buy, 101.0, 1.0)] {
+        for (side, other, best, away) in [
+            (Side::Buy, Side::Sell, 100.0, -1.0),
+            (Side::Sell, Side::Buy, 101.0, 1.0),
+        ] {
             cases.push((
                 "a level".to_owned(),
                 side,
-                Box::new(move |feed: &mut Feed| feed.apply_book_update(&set(side, best + away * 0.25, 1.0))),
+                Box::new(move |feed: &mut Feed| {
+                    feed.apply_book_update(&set(side, best + away * 0.25, 1.0))
+                }),
             ));
             cases.push((
                 "an order".to_owned(),
@@ -287,33 +311,43 @@ mod tests {
             ));
             for reversed in [false, true] {
                 for between in [false, true] {
-                    let mut listed: Vec<BookUpdate> =
-                        (0..4).map(|i| set(side, best + away * (0.25 + f64::from(i)), 1.0)).collect();
+                    let mut listed: Vec<BookUpdate> = (0..4)
+                        .map(|i| set(side, best + away * (0.25 + f64::from(i)), 1.0))
+                        .collect();
                     if reversed {
                         listed.reverse();
                     }
                     if between {
                         // Nothing rests at 500 on the other side.
-                        listed = listed.into_iter().flat_map(|update| [update, set(other, 500.0, 0.0)]).collect();
+                        listed = listed
+                            .into_iter()
+                            .flat_map(|update| [update, set(other, 500.0, 0.0)])
+                            .collect();
                     }
                     let batch = MultiLevelBookUpdate::new(1, listed);
                     cases.push((
                         format!("a batch, reversed {reversed}, the other side between {between}"),
                         side,
-                        Box::new(move |feed: &mut Feed| feed.apply_multi_level_book_update(&mut batch.clone())),
+                        Box::new(move |feed: &mut Feed| {
+                            feed.apply_multi_level_book_update(&mut batch.clone())
+                        }),
                     ));
                 }
             }
         }
         for (what, side, change) in cases {
-            let mut feed = Feed::from_levels("TEST", ladder(30, 100.0, -0.5), ladder(30, 101.0, 0.5));
+            let mut feed =
+                Feed::from_levels("TEST", ladder(30, 100.0, -0.5), ladder(30, 101.0, 0.5));
             let before = feed.clone();
             change(&mut feed);
             let of = |feed: &Feed| match side {
                 Side::Buy => feed.buy_book().levels().clone(),
                 Side::Sell => feed.sell_book().levels().clone(),
             };
-            assert!(of(&feed) != of(&before), "{side:?}, {what}: nothing changed");
+            assert!(
+                of(&feed) != of(&before),
+                "{side:?}, {what}: nothing changed"
+            );
             assert!(!feed.buy_book.levels.nan_price_seen, "{side:?}, {what}");
             assert!(!feed.sell_book.levels.nan_price_seen, "{side:?}, {what}");
         }
@@ -327,7 +361,10 @@ mod tests {
         assert!(side.nan_price_seen && !side.tail_within_depth(100.5, 10_000.0));
         side.levels_mut_noting(false);
         assert!(side.nan_price_seen, "cleared by a later access");
-        assert!(side == SideLevels::new(ladder(30, 101.0, 0.5)), "the mark is no part of the book");
+        assert!(
+            side == SideLevels::new(ladder(30, 101.0, 0.5)),
+            "the mark is no part of the book"
+        );
     }
 
     /// A cap applied against the search it stands in for, on the very ring it
@@ -361,7 +398,8 @@ mod tests {
                 let mut held = SideLevels::new(levels);
                 for i in 1..=ahead {
                     let price = (best - step * i as f64) * scale;
-                    held.levels_mut_noting(false).push_front(FeedBookLevel::aggregate(price, 1.0));
+                    held.levels_mut_noting(false)
+                        .push_front(FeedBookLevel::aggregate(price, 1.0));
                 }
                 held
             };
@@ -371,17 +409,25 @@ mod tests {
             let max_bps = [0.0, 1.0, 50.0, 200.0, 1e4, 1e9, f64::INFINITY, f64::NAN][draw(8)];
 
             let bits = |held: &SideLevels, keep: usize| -> Vec<u64> {
-                held.levels().iter().take(keep).map(|level| level.price.to_bits()).collect()
+                held.levels()
+                    .iter()
+                    .take(keep)
+                    .map(|level| level.price.to_bits())
+                    .collect()
             };
             let (buy, sell) = (&feed.buy_book.levels, &feed.sell_book.levels);
             let midpoint = match (buy.levels().front(), sell.levels().front()) {
-                (Some(bid), Some(ask)) if !(bid.price > ask.price) => Some((bid.price + ask.price) / 2.0),
+                (Some(bid), Some(ask)) if !(bid.price > ask.price) => {
+                    Some((bid.price + ask.price) / 2.0)
+                }
                 _ => None,
             }
             .filter(|midpoint| midpoint.is_finite() && *midpoint > 0.0);
             let expected = [buy, sell].map(|held| {
                 let len = held.levels().len();
-                let keep = midpoint.map_or(len, |midpoint| retained_level_count(held.levels(), midpoint, max_bps));
+                let keep = midpoint.map_or(len, |midpoint| {
+                    retained_level_count(held.levels(), midpoint, max_bps)
+                });
                 bits(held, keep)
             });
             if let Some(midpoint) = midpoint {
@@ -392,15 +438,25 @@ mod tests {
                     answered += usize::from(within && held.levels().len() > MIN_RETAINED_LEVELS);
                     wrapped += usize::from(!held.levels().as_slices().1.is_empty());
                 }
-                assert!(scale == 1.0 || !midpoint.is_normal(), "case {case}: {midpoint:e}");
+                assert!(
+                    scale == 1.0 || !midpoint.is_normal(),
+                    "case {case}: {midpoint:e}"
+                );
             }
             let held = [buy.levels().len(), sell.levels().len()];
             feed.set_max_book_depth_bps(Some(max_bps));
-            let kept = [&feed.buy_book.levels, &feed.sell_book.levels].map(|held| bits(held, usize::MAX));
-            assert_eq!(kept, expected, "case {case}: {max_bps} bps about {midpoint:?}");
+            let kept =
+                [&feed.buy_book.levels, &feed.sell_book.levels].map(|held| bits(held, usize::MAX));
+            assert_eq!(
+                kept, expected,
+                "case {case}: {max_bps} bps about {midpoint:?}"
+            );
             cut += usize::from(held != [kept[0].len(), kept[1].len()]);
         }
-        assert!(answered > 300 && cut > 300 && wrapped > 1_000, "{answered} {cut} {wrapped}");
+        assert!(
+            answered > 300 && cut > 300 && wrapped > 1_000,
+            "{answered} {cut} {wrapped}"
+        );
     }
 
     /// `Debug` prints what its derive did before the mark was added, which is
@@ -442,11 +498,17 @@ mod tests {
         let mut feed = Feed::from_levels("TEST", ladder(30, 100.0, -0.01), ladder(30, 101.0, 5.0));
         feed.set_max_book_depth_bps(Some(200.0));
         let after = crate::depth_trim_counts();
-        assert_eq!((after.eligible - before.eligible, after.hits - before.hits), (2, 1));
+        assert_eq!(
+            (after.eligible - before.eligible, after.hits - before.hits),
+            (2, 1)
+        );
         // Down to the fewest a side keeps, the asks have none to lose.
         assert_eq!(feed.sell_book().levels().len(), MIN_RETAINED_LEVELS);
         feed.set_max_book_depth_bps(Some(200.0));
         let again = crate::depth_trim_counts();
-        assert_eq!((again.eligible - after.eligible, again.hits - after.hits), (1, 1));
+        assert_eq!(
+            (again.eligible - after.eligible, again.hits - after.hits),
+            (1, 1)
+        );
     }
 }

@@ -115,7 +115,13 @@ impl TestRecorder {
         bids: TestLevels<'_>,
         asks: TestLevels<'_>,
     ) -> Result<()> {
-        let frame = (BookChannel::Books50, false, seq, Some(previous_seq), venue_ms);
+        let frame = (
+            BookChannel::Books50,
+            false,
+            seq,
+            Some(previous_seq),
+            venue_ms,
+        );
         self.book(frame, received_ns, bids, asks)
     }
 

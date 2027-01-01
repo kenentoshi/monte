@@ -484,7 +484,9 @@ impl PerpDex {
         let position = listed
             .iter()
             .position(|entry| entry.as_ref().is_some_and(|entry| entry.name == name))
-            .ok_or_else(|| BuilderDexRefusal::UnknownDex { dex: name.to_owned() })?;
+            .ok_or_else(|| BuilderDexRefusal::UnknownDex {
+                dex: name.to_owned(),
+            })?;
         let position = u32::try_from(position)
             .ok()
             .and_then(NonZeroU32::new)
@@ -501,7 +503,8 @@ impl PerpDex {
     /// The asset ID an order signs for the perp at `index` in this dex's
     /// `meta` universe.
     pub fn asset(&self, index: usize) -> Result<u32, String> {
-        let index_u32 = u32::try_from(index).map_err(|_| format!("asset index {index} out of range"));
+        let index_u32 =
+            u32::try_from(index).map_err(|_| format!("asset index {index} out of range"));
         match self {
             Self::Main => index_u32,
             Self::Builder { name, position } => {
@@ -539,13 +542,18 @@ pub enum BuilderDexRefusal {
     /// margined cross.
     NoCrossMargin { coin: String, margin_mode: String },
     /// Growth mode is required and the market is not in it.
-    GrowthModeOff { coin: String, growth_mode: Option<String> },
+    GrowthModeOff {
+        coin: String,
+        growth_mode: Option<String>,
+    },
 }
 
 impl fmt::Display for BuilderDexRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownDex { dex } => write!(f, "Hyperliquid perpDexs lists no builder dex {dex}"),
+            Self::UnknownDex { dex } => {
+                write!(f, "Hyperliquid perpDexs lists no builder dex {dex}")
+            }
             Self::NotABuilderPosition { dex, position } => write!(
                 f,
                 "Hyperliquid perpDexs lists dex {dex} at position {position}, where only the main dex may be"
@@ -599,10 +607,14 @@ pub fn check_builder_dex_perp_for_margin(
         .iter()
         .any(|collision| collision.eq_ignore_ascii_case(ticker))
     {
-        return Err(BuilderDexRefusal::TickerCollision { coin: coin.to_owned() });
+        return Err(BuilderDexRefusal::TickerCollision {
+            coin: coin.to_owned(),
+        });
     }
     if BUILDER_DEX_NOT_ONE_TO_ONE.contains(&coin) {
-        return Err(BuilderDexRefusal::NotOneToOne { coin: coin.to_owned() });
+        return Err(BuilderDexRefusal::NotOneToOne {
+            coin: coin.to_owned(),
+        });
     }
     if !asset.supports_margin_mode(margin_mode) {
         return Err(match &asset.margin_mode {
@@ -610,7 +622,9 @@ pub fn check_builder_dex_perp_for_margin(
                 coin: coin.to_owned(),
                 margin_mode: listed.clone(),
             },
-            _ => BuilderDexRefusal::IsolatedOnly { coin: coin.to_owned() },
+            _ => BuilderDexRefusal::IsolatedOnly {
+                coin: coin.to_owned(),
+            },
         });
     }
     if require_growth_mode && !asset.growth_mode_enabled() {
@@ -704,8 +718,8 @@ pub fn resolve(
         .iter()
         .map(|coin| {
             let definition = if is_outcome_coin(coin) {
-                let meta = outcomes
-                    .ok_or_else(|| format!("no Hyperliquid outcomeMeta for {coin}"))?;
+                let meta =
+                    outcomes.ok_or_else(|| format!("no Hyperliquid outcomeMeta for {coin}"))?;
                 resolve_outcome(coin, meta)?
             } else if is_spot_coin(coin) {
                 resolve_spot(coin, spot)?
@@ -841,7 +855,10 @@ fn parse_outcome_description(description: &str) -> BTreeMap<&str, &str> {
 /// into an uppercase ASCII alphanumeric symbol suffix (`"YES"`, `"LONG"`,
 /// `"NOP"`, `"NOPWIN"`).
 fn resolve_outcome_side_label(raw_name: &str, description: &str) -> Result<String, String> {
-    let stripped = raw_name.strip_prefix("template:").unwrap_or(raw_name).trim();
+    let stripped = raw_name
+        .strip_prefix("template:")
+        .unwrap_or(raw_name)
+        .trim();
     if !stripped.contains('{') && !stripped.contains('}') {
         return symbol_part(stripped);
     }
@@ -1107,7 +1124,10 @@ mod tests {
 
     #[test]
     fn margin_modes_default_to_cross_and_read_as_they_are_named() {
-        assert_eq!(HyperliquidMarginMode::default(), HyperliquidMarginMode::Cross);
+        assert_eq!(
+            HyperliquidMarginMode::default(),
+            HyperliquidMarginMode::Cross
+        );
         for (mode, name, is_cross) in [
             (HyperliquidMarginMode::Cross, "cross", true),
             (HyperliquidMarginMode::Isolated, "isolated", false),
@@ -1115,7 +1135,10 @@ mod tests {
             assert_eq!(mode.as_str(), name);
             assert_eq!(mode.is_cross(), is_cross);
             assert_eq!(serde_json::to_value(mode).unwrap(), name);
-            assert_eq!(serde_json::from_value::<HyperliquidMarginMode>(json!(name)).unwrap(), mode);
+            assert_eq!(
+                serde_json::from_value::<HyperliquidMarginMode>(json!(name)).unwrap(),
+                mode
+            );
         }
     }
 
@@ -1216,7 +1239,9 @@ mod tests {
         assert_eq!(io.asset(5), Ok(120_005));
         assert_eq!(
             PerpDex::locate("abc:TSLA", &listed),
-            Err(BuilderDexRefusal::UnknownDex { dex: "abc".to_owned() })
+            Err(BuilderDexRefusal::UnknownDex {
+                dex: "abc".to_owned()
+            })
         );
     }
 
@@ -1236,7 +1261,16 @@ mod tests {
         assert_eq!(parse_outcome_coin("#1").unwrap(), (0, 1));
         assert_eq!(parse_outcome_coin("#538920").unwrap(), (53892, 0));
         assert_eq!(parse_outcome_coin("#538921").unwrap(), (53892, 1));
-        for bad in ["#538922", "#", "538920", "#0538920", "#00", "#01", "#abc", "#99999999999"] {
+        for bad in [
+            "#538922",
+            "#",
+            "538920",
+            "#0538920",
+            "#00",
+            "#01",
+            "#abc",
+            "#99999999999",
+        ] {
             assert!(parse_outcome_coin(bad).is_err(), "{bad}");
         }
 
@@ -1341,7 +1375,9 @@ mod tests {
 
     #[test]
     fn an_unlisted_coin_is_refused() {
-        for coin in ["NOPE", "xyz:NOPE", "@9999", "abc:TSLA", "#999990", "#538922", "#0538920"] {
+        for coin in [
+            "NOPE", "xyz:NOPE", "@9999", "abc:TSLA", "#999990", "#538922", "#0538920",
+        ] {
             assert!(instruments(&[coin]).is_err(), "{coin}");
         }
     }

@@ -694,8 +694,7 @@ impl HyperliquidOrders {
     fn post(&mut self, action: Wire, batch: Option<Batch>, now: Timestamp) -> Result<Post, String> {
         let now_ms = now / 1_000_000;
         // Bound delayed placement. Expiration alone never settles it.
-        let expires = matches!(batch, Some(Batch::Place(_)))
-            .then(|| now_ms.saturating_add(10_000));
+        let expires = matches!(batch, Some(Batch::Place(_))).then(|| now_ms.saturating_add(10_000));
         let signed = self.signer.sign_fresh(action, now_ms, expires)?;
         let id = self.next_post_id;
         self.next_post_id += 1;
@@ -754,9 +753,8 @@ impl HyperliquidOrders {
         text: &str,
         now: Timestamp,
     ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        let envelope: WsEnvelope<'_> = serde_json::from_str(text).map_err(|error| {
-            fatal(format!("Hyperliquid sent invalid JSON ({error}): {text}"))
-        })?;
+        let envelope: WsEnvelope<'_> = serde_json::from_str(text)
+            .map_err(|error| fatal(format!("Hyperliquid sent invalid JSON ({error}): {text}")))?;
         let mut events = Vec::new();
         match (envelope.channel.as_deref(), envelope.data) {
             (Some("post"), Some(data)) => self.on_post_raw(data, now, &mut events)?,
@@ -765,7 +763,9 @@ impl HyperliquidOrders {
                     for raw in updates {
                         let update: WsOrderUpdate<'_> =
                             serde_json::from_str(raw.get()).map_err(|error| {
-                                fatal(format!("Hyperliquid order update invalid JSON ({error}): {raw}"))
+                                fatal(format!(
+                                    "Hyperliquid order update invalid JSON ({error}): {raw}"
+                                ))
                             })?;
                         let order = update.order.as_ref();
                         let view = OrderUpdateView {
@@ -1134,7 +1134,11 @@ impl HyperliquidOrders {
                     let lots = |size: Option<&str>| {
                         size.and_then(|s| self.units.reported_quantity(s).ok())
                     };
-                    self.recovery_book.cancel_untracked(oid, lots(update.orig_sz), lots(update.sz))?;
+                    self.recovery_book.cancel_untracked(
+                        oid,
+                        lots(update.orig_sz),
+                        lots(update.sz),
+                    )?;
                 }
                 _ => {}
             }
@@ -1161,9 +1165,7 @@ impl HyperliquidOrders {
             .oid
             // An `open` without its cloid can come before the reply that names
             // the oid. Once a request is bound to it, its updates are ours.
-            .is_some_and(|oid| {
-                self.recovery_book.untracked(oid) && !self.oids.contains_key(&oid)
-            })
+            .is_some_and(|oid| self.recovery_book.untracked(oid) && !self.oids.contains_key(&oid))
         {
             return self.untracked_update(update, Some(wire));
         }
@@ -1177,7 +1179,10 @@ impl HyperliquidOrders {
                 // Only the post binds an ambiguous oid to a specific request.
                 // Late updates for retired oids are discarded after all replies.
                 if update.oid.is_none() {
-                    return Err(fatal(format!("Hyperliquid order update without oid: {}", update.raw)));
+                    return Err(fatal(format!(
+                        "Hyperliquid order update without oid: {}",
+                        update.raw
+                    )));
                 }
                 if group.members.iter().any(|key| self.orders[key].placing) {
                     let value = serde_json::from_str(&update.raw.to_string())
@@ -1225,12 +1230,7 @@ impl HyperliquidOrders {
             value
                 .ok_or_else(|| format!("no {field}"))
                 .and_then(|text| self.units.reported_quantity(text))
-                .map_err(|error| {
-                    fatal(format!(
-                        "Hyperliquid order update {error}: {}",
-                        update.raw
-                    ))
-                })
+                .map_err(|error| fatal(format!("Hyperliquid order update {error}: {}", update.raw)))
         };
         let (original, remaining) = (lots(update.orig_sz, "origSz")?, lots(update.sz, "sz")?);
         let quantity = self.orders[&cloid].core.quantity;

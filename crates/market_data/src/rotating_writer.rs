@@ -304,10 +304,7 @@ pub(crate) fn recover_unfinalized_files_under(root: &Path, codec: Codec, label: 
                     "{label}: removed {}, left open by an earlier run with no readable rows",
                     path.display()
                 ),
-                Err(error) => eprintln!(
-                    "{label}: could not recover {}: {error:#}",
-                    path.display()
-                ),
+                Err(error) => eprintln!("{label}: could not recover {}: {error:#}", path.display()),
             }
         }
     }

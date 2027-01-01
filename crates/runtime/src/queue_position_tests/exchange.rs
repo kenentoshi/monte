@@ -100,7 +100,10 @@ pub enum Report {
 /// What we ask of the venue.
 #[derive(Clone, Copy, Debug)]
 pub enum Request {
-    Submit { tick: i64, qty: i64 },
+    Submit {
+        tick: i64,
+        qty: i64,
+    },
     /// `qty` is the order's whole size, filled part included.
     Amend {
         number: usize,

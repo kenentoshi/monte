@@ -182,7 +182,10 @@ fn an_acceptance_without_a_venue_time_gives_no_estimate() {
     let mut rig = Rig::new(CEX, true);
     rig.accept(None);
     rig.row(2_000, PX, 15.0);
-    assert_eq!((rig.quality(), rig.upper()), (Some(QueueQuality::AwaitingBook), None));
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (Some(QueueQuality::AwaitingBook), None)
+    );
 }
 
 /// An order that is not post-only may be reported accepted at the time of an
@@ -238,11 +241,17 @@ fn a_repeated_fill_report_counts_once() {
     let mut rig = Rig::five_ahead(CEX);
     for _ in 0..2 {
         rig.fill("fill-1", 7.5, 1_002);
-        assert_eq!(rig.manager.live_order(&rig.id).unwrap().remaining_quantity, 2.5);
+        assert_eq!(
+            rig.manager.live_order(&rig.id).unwrap().remaining_quantity,
+            2.5
+        );
     }
     rig.row(1_003, PX, 32.5);
     // Our fill shows nothing was ahead of us; what joined since is behind.
-    assert!(rig.upper().is_some_and(|upper| (0.0..=5.0).contains(&upper)));
+    assert!(
+        rig.upper()
+            .is_some_and(|upper| (0.0..=5.0).contains(&upper))
+    );
 
     rig.fill("fill-2", 2.5, 1_004);
     assert_eq!(rig.quality(), None);
@@ -263,14 +272,21 @@ fn a_modify_ends_the_estimate_until_it_is_refused() {
     for sent in [true, false] {
         let mut rig = Rig::five_ahead(PIPELINED);
         let child = rig.modify(99.4);
-        assert_eq!((rig.quality(), rig.upper()), (Some(QueueQuality::AwaitingBook), None));
+        assert_eq!(
+            (rig.quality(), rig.upper()),
+            (Some(QueueQuality::AwaitingBook), None)
+        );
         rig.row(1_002, PX, 14.0);
         if sent {
             let events = Replacement {
                 parent: rig.id.clone(),
                 child,
             }
-            .rejected(1_200 * MS, RejectReason::VenueError("busy".to_owned()), None);
+            .rejected(
+                1_200 * MS,
+                RejectReason::VenueError("busy".to_owned()),
+                None,
+            );
             for event in events {
                 rig.event(event, Some(1_003));
             }
@@ -297,7 +313,10 @@ fn the_answer_to_a_modify_gives_no_time_of_entry() {
         rig.event(event, Some(1_003));
     }
     rig.row(1_010, 99.4, 13.0);
-    assert_eq!((rig.quality(), rig.upper()), (Some(QueueQuality::AwaitingBook), None));
+    assert_eq!(
+        (rig.quality(), rig.upper()),
+        (Some(QueueQuality::AwaitingBook), None)
+    );
 
     let tracker = rig.manager.queue_tracker_mut(&rig.instrument).unwrap();
     tracker.on_amend_effective(&rig.id, 1_005);

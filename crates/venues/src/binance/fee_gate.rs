@@ -132,7 +132,10 @@ impl FeeWatch {
     pub(crate) fn record(&mut self, fill: FillFee<'_>) {
         let notional = fill.price * fill.quantity;
         if !fill.commission.is_finite() || !notional.is_finite() {
-            self.stop(format!("trade {} has no readable commission", fill.trade_id));
+            self.stop(format!(
+                "trade {} has no readable commission",
+                fill.trade_id
+            ));
             return;
         }
         let asset = fill.asset.unwrap_or_default();
@@ -307,7 +310,11 @@ mod tests {
 
     #[test]
     fn a_commission_that_cannot_be_read_stops() {
-        for bad in [fill(f64::NAN, Some("USDT")), fill(0.4, None), fill(0.4, Some(""))] {
+        for bad in [
+            fill(f64::NAN, Some("USDT")),
+            fill(0.4, None),
+            fill(0.4, Some("")),
+        ] {
             let mut watch = watch();
             watch.record(bad);
             assert!(watch.refuses_opening().is_some(), "{bad:?}");

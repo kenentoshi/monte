@@ -115,7 +115,8 @@ fn envelope_encode_cost() {
         let with_header = nanos_per(|| {
             let fields = black_box(fields);
             black_box(
-                EnvelopeBody::encode(black_box(&header), &fields, black_box(&updates), &[]).unwrap(),
+                EnvelopeBody::encode(black_box(&header), &fields, black_box(&updates), &[])
+                    .unwrap(),
             );
         });
         eprintln!(

@@ -118,7 +118,10 @@ impl World {
         }
         for event in events {
             if let Err(error) = self.manager.apply_order_event(event.event) {
-                panic!("the order manager refused the last of {:?}: {error:?}", self.events);
+                panic!(
+                    "the order manager refused the last of {:?}: {error:?}",
+                    self.events
+                );
             }
         }
     }
@@ -133,7 +136,8 @@ impl World {
             OrderRequest::Submit(submit) => self.orders.prepare_submit(submit, NOW, NOW),
             OrderRequest::Replace(replace) => self.orders.prepare_replace(replace, NOW, NOW),
             OrderRequest::Cancel(cancel) => {
-                self.orders.prepare_cancel(&cancel.internal_order_id, NOW, NOW)
+                self.orders
+                    .prepare_cancel(&cancel.internal_order_id, NOW, NOW)
             }
         };
         match prepared {
@@ -177,9 +181,7 @@ impl World {
     fn handle(&mut self, request: &Value) -> Value {
         let method = request["method"].as_str().unwrap();
         let params = &request["params"];
-        let refuse = |status: u64, code: i64| {
-            json!({"id": request["id"], "status": status, "error": {"code": code, "msg": "no"}})
-        };
+        let refuse = |status: u64, code: i64| json!({"id": request["id"], "status": status, "error": {"code": code, "msg": "no"}});
         if self.left.refuses == Some(method) {
             self.left.refuses = None;
             return match method {
@@ -273,7 +275,11 @@ impl World {
                 let book = self.book.as_mut().unwrap();
                 book.filled += last;
                 book.open = book.filled < book.total;
-                let status = if book.open { "PARTIALLY_FILLED" } else { "FILLED" };
+                let status = if book.open {
+                    "PARTIALLY_FILLED"
+                } else {
+                    "FILLED"
+                };
                 self.push("TRADE", status, last);
             }
         }
@@ -282,13 +288,19 @@ impl World {
 
     fn possible(&self) -> Vec<Step> {
         let mut steps = Vec::new();
-        let open = self.manager.live_order(&self.newest).is_some_and(|order| order.is_open());
+        let open = self
+            .manager
+            .live_order(&self.newest)
+            .is_some_and(|order| order.is_open());
         let on_book = self.book.as_ref().is_some_and(|book| book.open);
         for (step, is_possible) in [
             (Step::Cancel, self.left.cancels > 0 && open),
             (Step::Modify, self.left.modifies > 0 && open),
             (Step::Take, !self.asked.is_empty()),
-            (Step::SweepWs, self.left.ws_sweeps > 0 && !self.orders.unswept().is_empty()),
+            (
+                Step::SweepWs,
+                self.left.ws_sweeps > 0 && !self.orders.unswept().is_empty(),
+            ),
             (Step::SweepRest, self.left.rest_sweeps > 0 && on_book),
             (Step::Stream, !self.stream.is_empty()),
             (Step::Fill, self.left.fill.is_some() && on_book),
@@ -328,14 +340,24 @@ impl World {
     fn finish(&mut self) {
         for _ in 0..4 {
             while let Some(step) = self.possible().into_iter().find(|step| {
-                matches!(step, Step::Take | Step::Stream | Step::Handle(_) | Step::Answer(_))
+                matches!(
+                    step,
+                    Step::Take | Step::Stream | Step::Handle(_) | Step::Answer(_)
+                )
             }) {
                 self.step(step);
             }
             self.sweep();
         }
-        assert!(self.sent.is_empty() && !self.orders.has_open_orders(), "still open");
-        assert!(!self.manager.has_open_orders(), "{:?}", self.manager.orders());
+        assert!(
+            self.sent.is_empty() && !self.orders.has_open_orders(),
+            "still open"
+        );
+        assert!(
+            !self.manager.has_open_orders(),
+            "{:?}",
+            self.manager.orders()
+        );
         assert!(self.book.as_ref().is_none_or(|book| !book.open));
     }
 }

@@ -422,10 +422,7 @@ fn records_and_replays_every_image_level_for_level() {
         let mut zero_size_changes = 0;
         for (packet, expect) in packets.iter().zip(&archived) {
             let update = &packet.updates()[0];
-            assert_eq!(
-                update.header.source_exchange,
-                SourceExchange::Ondo
-            );
+            assert_eq!(update.header.source_exchange, SourceExchange::Ondo);
             assert!(update.header.venue_timestamp_ns.is_some());
             match (&update.payload, expect) {
                 (

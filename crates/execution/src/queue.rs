@@ -15,7 +15,10 @@ use monte_core::{InstrumentId, InternalOrderId, TimeInForce, Timestamp};
 
 /// The ID an order keeps through modifies, which its tracker knows it by.
 fn root(order: &LiveOrder) -> &InternalOrderId {
-    order.modify_root.as_ref().unwrap_or(&order.internal_order_id)
+    order
+        .modify_root
+        .as_ref()
+        .unwrap_or(&order.internal_order_id)
 }
 
 /// What the order certainly holds in the book once its venue has it: nothing

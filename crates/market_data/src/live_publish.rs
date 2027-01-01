@@ -195,13 +195,9 @@ impl BestEffortNatsPublisher {
         books: &[batch::BookRow],
     ) {
         #[cfg(test)]
-        shm::parity::check_published(
-            &header.ring,
-            &fields.frame_fields(),
-            updates,
-            rows,
-            || encode_rows(header, &fields, updates, rows),
-        );
+        shm::parity::check_published(&header.ring, &fields.frame_fields(), updates, rows, || {
+            encode_rows(header, &fields, updates, rows)
+        });
         if let Some(shm) = &self.shm
             && let Err(error) = publish_to_ring(shm, ring, header, &fields, updates, rows)
             && self.inner.is_none()
@@ -519,7 +515,8 @@ fn header_is_plain(
 
 /// `ts_ns` in milliseconds, if none of it is lost.
 fn whole_ms(ts_ns: monte_core::Timestamp) -> Option<i64> {
-    ts_ns.is_multiple_of(1_000_000)
+    ts_ns
+        .is_multiple_of(1_000_000)
         .then(|| i64::try_from(ts_ns / 1_000_000).ok())
         .flatten()
 }
@@ -559,8 +556,8 @@ pub fn flat_live_updates_for_timestamp(
     };
     let mut out = Vec::with_capacity(updates.len());
     for update in updates {
-        let timestamp_matches = envelope_timestamp_ns
-            .is_none_or(|expected| update.header.timestamp_ns == expected);
+        let timestamp_matches =
+            envelope_timestamp_ns.is_none_or(|expected| update.header.timestamp_ns == expected);
         match update.payload {
             MarketDataUpdatePayload::Snapshot(SnapshotUpdate::BookSnapshot(snapshot))
                 if timestamp_matches
@@ -633,7 +630,9 @@ pub fn flat_live_updates_for_timestamp(
                         SourceEventType::Generic(GenericSourceEventType::PublicTrade),
                     )
                     && trade.timestamp == update.header.timestamp_ns
-                    && trade.venue_timestamp_ns.is_none_or(|ts| whole_ms(ts).is_some()) =>
+                    && trade
+                        .venue_timestamp_ns
+                        .is_none_or(|ts| whole_ms(ts).is_some()) =>
             {
                 out.push(LiveMarketDataUpdate::Trade {
                     side: LiveSide::from(trade.side),
@@ -1281,7 +1280,10 @@ mod tests {
             (
                 "xnas",
                 "DBMBO.SPY",
-                MarketDataUpdate::order_added("XNAS.DBMBO.SPY", order(Side::Buy, 500.0, "101", 50.0)),
+                MarketDataUpdate::order_added(
+                    "XNAS.DBMBO.SPY",
+                    order(Side::Buy, 500.0, "101", 50.0),
+                ),
             ),
             (
                 "xnas",
@@ -1832,8 +1834,9 @@ mod tests {
             instrument.clone(),
             TradeUpdate::new(100, Side::Buy, 100.0, 1.0),
         );
-        custom_event_trade.header.source_event_type =
-            monte_engine::SourceEventType::Generic(monte_engine::GenericSourceEventType::LevelUpdate);
+        custom_event_trade.header.source_event_type = monte_engine::SourceEventType::Generic(
+            monte_engine::GenericSourceEventType::LevelUpdate,
+        );
         let curved_level = MarketDataUpdate::book_update(
             instrument.clone(),
             BookUpdate::new(100, Side::Buy, 100.0, 0.0, 1.0)
@@ -1878,9 +1881,10 @@ mod tests {
             curved_snapshot,
             venue_timed_scalar,
         ]);
-        assert!(kept
-            .iter()
-            .all(|u| matches!(u, LiveMarketDataUpdate::Update(_))));
+        assert!(
+            kept.iter()
+                .all(|u| matches!(u, LiveMarketDataUpdate::Update(_)))
+        );
     }
 }
 

@@ -702,12 +702,8 @@ impl BinanceBookState {
         previous_final_update_id: Option<i64>,
         changes: &[LevelChange],
     ) -> Vec<MarketDataUpdate> {
-        let changes = self.apply_fast_l2_update(
-            source_sequence,
-            None,
-            previous_final_update_id,
-            changes,
-        );
+        let changes =
+            self.apply_fast_l2_update(source_sequence, None, previous_final_update_id, changes);
         deltas_replay_direct(timestamp, instrument, &changes)
     }
 
@@ -813,13 +809,7 @@ impl BinanceBookState {
         (bids, asks)
     }
 
-    fn apply_bbo_side(
-        &mut self,
-        side: Side,
-        price: f64,
-        size: f64,
-        deltas: &mut Vec<LevelChange>,
-    ) {
+    fn apply_bbo_side(&mut self, side: Side, price: f64, size: f64, deltas: &mut Vec<LevelChange>) {
         use std::ops::Bound;
         let mut better = self.raw_book.levels_better_than(side, price);
         let bits = price.to_bits();
@@ -1167,10 +1157,7 @@ mod tests {
             &[lvl(100.0, 5.0), lvl(99.0, 4.0)],
             &[lvl(101.0, 6.0), lvl(102.0, 7.0)],
         );
-        assert_eq!(
-            bids,
-            vec![lvl(100.5, 2.0), lvl(100.0, 5.0), lvl(99.0, 4.0)]
-        );
+        assert_eq!(bids, vec![lvl(100.5, 2.0), lvl(100.0, 5.0), lvl(99.0, 4.0)]);
         assert_eq!(asks, vec![lvl(101.5, 3.0), lvl(102.0, 7.0)]);
         assert!(state.has_active_bbo());
 
@@ -1399,7 +1386,8 @@ mod tests {
                 .apply_fast_l2_update(102, None, Some(100), &[chg(Side::Buy, 100.0, 0.0)])
                 .is_empty()
         );
-        let catchup = state.apply_fast_l2_update(103, None, Some(102), &[chg(Side::Buy, 99.0, 4.0)]);
+        let catchup =
+            state.apply_fast_l2_update(103, None, Some(102), &[chg(Side::Buy, 99.0, 4.0)]);
         apply_to_consumer(&mut consumer, &catchup);
         assert_eq!(consumer.size_at(Side::Buy, 100.0), 0.0);
         assert_eq!(consumer.best_bid(), Some(99.0));

@@ -500,14 +500,7 @@ fn a_full_ioc_fill_ends_the_order_whatever_its_float_size() {
         r.post_only = false;
         r.quantity = quantity;
         v.submit(r).unwrap();
-        let data = [
-            uint(1),
-            uint(paid),
-            uint(raw),
-            uint(PRICE),
-            uint(PRICE),
-        ]
-        .concat();
+        let data = [uint(1), uint(paid), uint(raw), uint(PRICE), uint(PRICE)].concat();
         v.transport_mut()
             .receipts
             .push_back(receipt(1, vec![log(TRADE, data, 0)]));
@@ -843,7 +836,10 @@ fn cancel_before_ack_after_reverted_replace_with_no_events_is_fatal() {
         [("cancel_rejected", "test-order"), ("rejected", CHILD)]
     );
     let err = v.check_health().unwrap_err();
-    assert!(err.to_string().contains("no matching order change"), "{err}");
+    assert!(
+        err.to_string().contains("no matching order change"),
+        "{err}"
+    );
 }
 
 #[test]

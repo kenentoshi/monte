@@ -203,8 +203,7 @@ impl CliArgs {
             mode,
             Some(CliMode::ShadowLive(_) | CliMode::LiveSim { .. } | CliMode::Live(_))
         ) {
-            let needs_auth =
-                matches!(mode, Some(CliMode::Live(_))) && !allow_unauthenticated_nats;
+            let needs_auth = matches!(mode, Some(CliMode::Live(_))) && !allow_unauthenticated_nats;
             let market_data_url = market_data_source(
                 market_data_url.as_deref(),
                 market_data_env()?.as_deref(),
@@ -332,7 +331,10 @@ impl fmt::Debug for ShadowLiveSettings {
             .field("nats_addr", &redact_nats_url(&self.nats_addr))
             .field(
                 "market_data_url",
-                &self.market_data_url.as_ref().map(|_| self.market_data_label()),
+                &self
+                    .market_data_url
+                    .as_ref()
+                    .map(|_| self.market_data_label()),
             )
             .field("disable_nats_comms", &self.disable_nats_comms)
             .field("subjects", &self.subjects)
@@ -456,8 +458,15 @@ mod tests {
     const BOT: [&str; 4] = ["--config", "bot.json", "--strategy", "strategy.json"];
 
     fn parse(rest: &[&str]) -> Result<ShadowLiveSettings, String> {
-        let args: Vec<_> = BOT.iter().chain(rest).map(|arg| (*arg).to_owned()).collect();
-        match CliArgs::parse(args).map_err(|error| error.to_string())?.mode {
+        let args: Vec<_> = BOT
+            .iter()
+            .chain(rest)
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        match CliArgs::parse(args)
+            .map_err(|error| error.to_string())?
+            .mode
+        {
             CliMode::Live(settings) | CliMode::ShadowLive(settings) => Ok(settings),
             other => panic!("not a live mode: {other:?}"),
         }
@@ -505,16 +514,30 @@ mod tests {
         let error = live(&["--nats-url", BARE, "--market-data-url", "shm://mm"]).unwrap_err();
         assert!(error.contains("credentials in NATS_URL"), "{error}");
         let error = live(&["--nats-url", WITH_AUTH, "--market-data-url", BARE]).unwrap_err();
-        assert!(error.contains("credentials in --market-data-url"), "{error}");
+        assert!(
+            error.contains("credentials in --market-data-url"),
+            "{error}"
+        );
         assert!(error.contains("nats://user:pass@host:port"), "{error}");
-        live(&["--nats-url", BARE, "--market-data-url", BARE, "--allow-unauthenticated-nats"])
-            .unwrap();
+        live(&[
+            "--nats-url",
+            BARE,
+            "--market-data-url",
+            BARE,
+            "--allow-unauthenticated-nats",
+        ])
+        .unwrap();
 
         let split = live(&["--nats-url", WITH_AUTH, "--market-data-url", "shm://mm"]).unwrap();
         assert_eq!(split.nats_addr, "bot:pw@127.0.0.1:4222");
         assert_eq!(split.market_data_url.as_deref(), Some("shm://mm"));
         assert_eq!(split.market_data_label(), "shm://mm");
-        let split = live(&["--nats-url", WITH_AUTH, "--market-data-url", "nats://md:s3@h:1"]);
+        let split = live(&[
+            "--nats-url",
+            WITH_AUTH,
+            "--market-data-url",
+            "nats://md:s3@h:1",
+        ]);
         let split = split.unwrap();
         assert_eq!(split.market_data_label(), "nats://md:***@h:1");
         assert!(!format!("{split:?}").contains("s3"), "{split:?}");
@@ -529,12 +552,20 @@ mod tests {
             let settings = parse(&[&[mode, "--nats-url", "not an address"], &shm[..]].concat());
             let settings = settings.unwrap();
             assert!(settings.disable_nats_comms);
-            assert_eq!((settings.nats_addr.as_str(), settings.nats_label.as_str()), ("", ""));
+            assert_eq!(
+                (settings.nats_addr.as_str(), settings.nats_label.as_str()),
+                ("", "")
+            );
             assert_eq!(settings.market_data_label(), "shm://mm");
         }
         for rest in [
             &["--live", "--disable-nats-comms"][..],
-            &["--live", "--disable-nats-comms", "--market-data-url", "nats://u:p@h:1"],
+            &[
+                "--live",
+                "--disable-nats-comms",
+                "--market-data-url",
+                "nats://u:p@h:1",
+            ],
         ] {
             let error = parse(rest).unwrap_err();
             assert!(error.contains("--market-data-url shm://"), "{error}");
@@ -545,7 +576,12 @@ mod tests {
     fn a_market_data_flag_is_given_once_and_with_its_value_apart() {
         for (rest, message) in [
             (
-                &["--market-data-url", "shm://a", "--market-data-url", "shm://a"][..],
+                &[
+                    "--market-data-url",
+                    "shm://a",
+                    "--market-data-url",
+                    "shm://a",
+                ][..],
                 "--market-data-url is given more than once",
             ),
             (
@@ -553,7 +589,10 @@ mod tests {
                 "--disable-nats-comms is given more than once",
             ),
             (&["--market-data-url"], "--market-data-url"),
-            (&["--market-data-url", "--disable-nats-comms"], "requires a value"),
+            (
+                &["--market-data-url", "--disable-nats-comms"],
+                "requires a value",
+            ),
             // No flag here takes its value after `=`.
             (&["--market-data-url=shm://a"], "unknown argument"),
         ] {

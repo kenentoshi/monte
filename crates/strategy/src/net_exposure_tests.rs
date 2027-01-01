@@ -329,7 +329,10 @@ fn a_fill_of_one_of_several_orders_is_booked_once_and_is_a_mismatch() {
         assert_eq!(ledger.snapshot().hedge_pos, -0.2);
         assert_eq!(ledger.snapshot().hedge_quality, ExposureQuality::Mismatch);
     }
-    assert_eq!(ledger.snapshot().primary_quality, ExposureQuality::Confirmed);
+    assert_eq!(
+        ledger.snapshot().primary_quality,
+        ExposureQuality::Confirmed
+    );
 
     // An execution booked before does not leave the leg trusted either.
     let mut booked = self::ledger(0.0, 0.0);

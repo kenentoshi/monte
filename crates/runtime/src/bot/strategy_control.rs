@@ -307,14 +307,11 @@ pub(crate) fn apply_control_command(
 ) -> Result<&'static str, String> {
     match command {
         StrategyControlCommand::SetMode { mode } => {
-            engine
-                .strategy
-                .state
-                .set_mode(
-                    parse_settable_mode(mode)?,
-                    monte_strategy::ModeChangeCause::ControlCommand,
-                    "set by control command",
-                );
+            engine.strategy.state.set_mode(
+                parse_settable_mode(mode)?,
+                monte_strategy::ModeChangeCause::ControlCommand,
+                "set by control command",
+            );
             Ok("mode updated")
         }
         StrategyControlCommand::SetDrawdownParams {
@@ -430,10 +427,7 @@ fn telemetry_loop(
 }
 
 /// [`telemetry_loop`] for a run with no NATS: only the log file.
-fn local_log_loop(
-    mut log_file: Option<log_file::StrategyLogFile>,
-    rx: Receiver<TelemetryMessage>,
-) {
+fn local_log_loop(mut log_file: Option<log_file::StrategyLogFile>, rx: Receiver<TelemetryMessage>) {
     for message in rx {
         match message {
             TelemetryMessage::Status(_) => {}

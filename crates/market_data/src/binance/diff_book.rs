@@ -27,12 +27,12 @@
 
 use super::book_sync::{BookSync, DepthDiff, DepthSequencing, DiffOutcome};
 use super::fast_depth::{FastAdmit, FastDepthTracker};
-use crate::binance::depth_snapshot::{SnapshotRequest, SnapshotResult};
 use super::{
     BinanceCategory, BinanceEvent, BinancePayload, BookStream, CategoryApp, VENUE, WsDepth,
     levels_from_ws,
 };
 use crate::background_avro_writer::WriterQueue;
+use crate::binance::depth_snapshot::{SnapshotRequest, SnapshotResult};
 use crate::level_events::{Level, LevelChange};
 use crate::recorder_common::{next_image_ns, now_timestamp_ns, timestamp_ms_to_ns};
 use anyhow::Result;
@@ -375,7 +375,11 @@ impl CategoryApp {
             ))?;
         }
         self.flush_live()?;
-        Ok(self.markets.values().map(|market| market.writer.rotation_queue()).collect())
+        Ok(self
+            .markets
+            .values()
+            .map(|market| market.writer.rotation_queue())
+            .collect())
     }
 
     /// Retry depth-snapshot fetches whose backoff has elapsed.

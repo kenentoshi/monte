@@ -974,7 +974,8 @@ mod tests {
 
         let bids = [lvl(100.0, 5.0), lvl(99.9, 4.0), lvl(99.8, 3.0)];
         let asks = [lvl(100.1, 5.0), lvl(100.2, 4.0), lvl(100.3, 3.0)];
-        book.apply_incremental_snapshot(50, 10, &bids, &asks).unwrap();
+        book.apply_incremental_snapshot(50, 10, &bids, &asks)
+            .unwrap();
         assert_eq!(book.content(), None, "a depth without a time");
         book.set_depth_ts(50, 1_000);
         book.set_depth_ts(1, 1_001);

@@ -272,7 +272,7 @@ impl BinanceOrders {
                                 || parent.live.reported() == parent.live.quantity()
                         }
                     })
-                    .then(|| (parent.live.id().clone(), child_id.clone()))
+                .then(|| (parent.live.id().clone(), child_id.clone()))
             })
             .collect();
         let mut events = Vec::new();
@@ -310,7 +310,8 @@ impl BinanceOrders {
                     .then_some(child_id)
             })
             .collect();
-        let mut open: Vec<_> = self.orders
+        let mut open: Vec<_> = self
+            .orders
             .values()
             .filter(|order| !order.live.complete() && !shadowed_children.contains(order.live.id()))
             .collect();
@@ -354,7 +355,9 @@ impl BinanceOrders {
 
     /// Whether the order may still be on the book.
     pub(crate) fn is_live(&self, id: &InternalOrderId) -> bool {
-        self.orders.get(id).is_some_and(|order| !order.live.complete())
+        self.orders
+            .get(id)
+            .is_some_and(|order| !order.live.complete())
     }
 
     /// Whether the order is live and the order manager has not asked to cancel
@@ -383,13 +386,18 @@ impl BinanceOrders {
     /// what a count of steps means, so it waits until no order is open, and is
     /// refused if the position is not a whole number of new steps.
     pub(crate) fn adopt_units(&mut self, units: OrderUnits) -> Result<(), String> {
-        let position = self.units.signed_qty_to_string(self.expected_position_steps);
+        let position = self
+            .units
+            .signed_qty_to_string(self.expected_position_steps);
         let steps = units.signed_qty_from_str(&position)?;
         if units.step_size() != self.units.step_size() {
             if self.has_open_orders() {
                 return Err("the step size changed while orders are open".to_owned());
             }
-            let (old, new) = (position.parse::<f64>(), units.signed_qty_to_string(steps).parse());
+            let (old, new) = (
+                position.parse::<f64>(),
+                units.signed_qty_to_string(steps).parse(),
+            );
             if old != new {
                 return Err(format!(
                     "position {position} does not fit the new step size {}",
@@ -507,13 +515,19 @@ impl BinanceOrders {
         let price = request.price;
         let price_str = self.units.format_price(price).map_err(reject)?;
         let price_ticks = self.units.price_from_str(&price_str).ok();
-        let (qty_steps, qty_str) = self.units.format_quantity(request.quantity).map_err(reject)?;
+        let (qty_steps, qty_str) = self
+            .units
+            .format_quantity(request.quantity)
+            .map_err(reject)?;
         self.check_notional(request).map_err(reject)?;
 
         let cloid = self.next_cloid();
         let mut params = BTreeMap::new();
         params.insert("symbol".into(), Value::String(self.symbol.clone()));
-        params.insert("side".into(), Value::String(binance_side(request.side).into()));
+        params.insert(
+            "side".into(),
+            Value::String(binance_side(request.side).into()),
+        );
         params.insert("quantity".into(), Value::String(qty_str));
         params.insert("price".into(), Value::String(price_str));
         params.insert("newClientOrderId".into(), Value::String(cloid.clone()));
@@ -565,7 +579,8 @@ impl BinanceOrders {
             sweeping: false,
             pending_replace: None,
         };
-        self.by_cloid.insert(cloid, request.internal_order_id.clone());
+        self.by_cloid
+            .insert(cloid, request.internal_order_id.clone());
         self.orders.insert(request.internal_order_id.clone(), order);
 
         Ok(self.build_ws_request(
@@ -741,8 +756,14 @@ impl BinanceOrders {
                     "cancelReplaceMode".into(),
                     Value::String("STOP_ON_FAILURE".into()),
                 );
-                params.insert("cancelOrigClientOrderId".into(), Value::String(parent_cloid));
-                params.insert("newClientOrderId".into(), Value::String(child_cloid.clone()));
+                params.insert(
+                    "cancelOrigClientOrderId".into(),
+                    Value::String(parent_cloid),
+                );
+                params.insert(
+                    "newClientOrderId".into(),
+                    Value::String(child_cloid.clone()),
+                );
                 params.insert("newOrderRespType".into(), Value::String("ACK".into()));
                 if request.submit.post_only {
                     params.insert("type".into(), Value::String("LIMIT_MAKER".into()));
@@ -1054,7 +1075,6 @@ impl BinanceOrders {
         }
         self.needs_recovery = None;
     }
-
 }
 
 pub(crate) fn binance_side(side: Side) -> &'static str {
@@ -1077,9 +1097,7 @@ pub(crate) fn classify_reject(code: i64, msg: &str, is_cancel: bool) -> RejectRe
     match code {
         -1003 | -1015 | 429 | 418 => RejectReason::RateLimited(detail),
         -5022 => RejectReason::PostOnlyWouldCross(detail),
-        -2010 if msg.contains("would immediately match and take")
-            || msg.contains("Post Only") =>
-        {
+        -2010 if msg.contains("would immediately match and take") || msg.contains("Post Only") => {
             RejectReason::PostOnlyWouldCross(detail)
         }
         -1013 => {

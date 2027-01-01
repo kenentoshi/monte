@@ -24,7 +24,6 @@ use crate::live_publish::{
     BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
 };
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
-use crate::recorder_output;
 use crate::recorder_common::{
     IMAGE_TICK, ShutdownSignal, WsStr, json_scalar_to_string, next_image_ns, normalize_symbol,
     now_timestamp_ns, optional_bool_value, optional_long_value, optional_string_value,
@@ -32,6 +31,7 @@ use crate::recorder_common::{
     timestamp_ms_to_ns,
 };
 use crate::recorder_lanes::{Lane, LaneEvent, limit_write, next_event, stopped, unless_stopped};
+use crate::recorder_output;
 use crate::recorder_websocket::{Handled, skip_interval};
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, bail};

@@ -11,7 +11,9 @@ impl StrategyEngine {
     pub(crate) fn track_queues(&mut self, packet: &MarketDataPacket, now: Timestamp) {
         let updates = packet.updates();
         if !self.order_manager.tracks_queues()
-            && updates.iter().all(|update| update.header.book_content.is_none())
+            && updates
+                .iter()
+                .all(|update| update.header.book_content.is_none())
         {
             return;
         }
@@ -20,7 +22,9 @@ impl StrategyEngine {
         for run in updates.chunk_by(|a, b| a.instrument() == b.instrument()) {
             let instrument = run[0].instrument();
             if self.order_manager.queue_tracker(instrument).is_none()
-                && run.iter().any(|update| update.header.book_content.is_some())
+                && run
+                    .iter()
+                    .any(|update| update.header.book_content.is_some())
                 && self.strategy.trades(instrument)
             {
                 let rules = self.strategy.order_rules_for_instrument(instrument);
@@ -66,6 +70,8 @@ impl StrategyEngine {
 
 impl StrategyRuntime {
     fn trades(&self, instrument: &InstrumentId) -> bool {
-        self.actors().iter().any(|slot| &slot.instrument == instrument)
+        self.actors()
+            .iter()
+            .any(|slot| &slot.instrument == instrument)
     }
 }

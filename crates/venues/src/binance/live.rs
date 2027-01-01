@@ -36,9 +36,9 @@ use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
+use futures_util::{SinkExt, StreamExt};
 use monte_core::{InstrumentId, InternalOrderId};
 use monte_execution::{ExecutionError, FatalKind, OrderEvent, RejectReason, ReplaceOrderRequest};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -272,21 +272,25 @@ async fn open_sockets(
                 "method": "userDataStream.subscribe.signature",
                 "params": params,
             });
-            within(HANDSHAKE_TIMEOUT, "Binance Spot userDataStream.subscribe.signature", async {
-                send_text(&mut ws_api, sub_req.to_string()).await?;
-                loop {
-                    let msg = next_json(&mut ws_api, VENUE).await?;
-                    if msg["id"].as_str() == Some("sub_user_data") {
-                        let status = msg["status"].as_u64().unwrap_or(0);
-                        if status == 200 {
-                            return Ok(());
+            within(
+                HANDSHAKE_TIMEOUT,
+                "Binance Spot userDataStream.subscribe.signature",
+                async {
+                    send_text(&mut ws_api, sub_req.to_string()).await?;
+                    loop {
+                        let msg = next_json(&mut ws_api, VENUE).await?;
+                        if msg["id"].as_str() == Some("sub_user_data") {
+                            let status = msg["status"].as_u64().unwrap_or(0);
+                            if status == 200 {
+                                return Ok(());
+                            }
+                            return Err(format!(
+                                "userDataStream.subscribe.signature refused ({status}): {msg}"
+                            ));
                         }
-                        return Err(format!(
-                            "userDataStream.subscribe.signature refused ({status}): {msg}"
-                        ));
                     }
-                }
-            })
+                },
+            )
             .await?;
             Ok((ws_api, None))
         }
@@ -720,15 +724,16 @@ impl Session {
         }
 
         match &command {
-            WorkerCommand::Submit(req) => match self.orders.prepare_submit(req, now_ns, timestamp_ms)
-            {
-                Ok(ws_req) => self.send_order(ws_req).await,
-                Err(events) => {
-                    self.untimed.drain(&self.output);
-                    self.output.emit_all(events);
-                    None
+            WorkerCommand::Submit(req) => {
+                match self.orders.prepare_submit(req, now_ns, timestamp_ms) {
+                    Ok(ws_req) => self.send_order(ws_req).await,
+                    Err(events) => {
+                        self.untimed.drain(&self.output);
+                        self.output.emit_all(events);
+                        None
+                    }
                 }
-            },
+            }
             WorkerCommand::Cancel(req) => self.cancel(&req.internal_order_id).await,
             WorkerCommand::Replace(req) => {
                 match self.orders.prepare_replace(req, now_ns, timestamp_ms) {
@@ -934,7 +939,9 @@ impl Session {
 
     // Either the placement reply or a user data event can confirm an order first.
     async fn send_deferred_cancels(&mut self) -> Option<SessionEnd> {
-        let deferred = self.orders.drain_deferred_cancels(self.rest.adjusted_now_ms());
+        let deferred = self
+            .orders
+            .drain_deferred_cancels(self.rest.adjusted_now_ms());
         for req in deferred {
             if let Some(gate) = &self.gate {
                 gate.cancel_sent();

@@ -946,12 +946,7 @@ impl BitgetOrders {
         self.needs_recovery.get_or_insert(reason);
     }
 
-    fn reject(
-        &mut self,
-        cloid: &str,
-        reason: RejectReason,
-        at: Stamp,
-    ) -> Checked {
+    fn reject(&mut self, cloid: &str, reason: RejectReason, at: Stamp) -> Checked {
         if let Some(order) = self.orders.get_mut(cloid) {
             order.live.reject(reason, at, &mut self.events)?;
             self.end_order(cloid);

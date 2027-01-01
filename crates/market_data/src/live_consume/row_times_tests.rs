@@ -166,7 +166,11 @@ fn each_row_and_trade_gets_its_own_time_on_either_parse() {
         );
         // The header's venue time stays a venue's that gates trades by
         // sequence.
-        assert!(updates.iter().all(|u| u.header.venue_timestamp_ns.is_none()));
+        assert!(
+            updates
+                .iter()
+                .all(|u| u.header.venue_timestamp_ns.is_none())
+        );
     }
 }
 
@@ -178,7 +182,13 @@ fn the_order_of_the_keys_does_not_matter() {
     let to = envelope.find(",\"updates\":").unwrap();
     let times = &envelope[from..to];
     let end = envelope.rfind(",\"published_ts_ns\":").unwrap();
-    let moved = [&envelope[..from], &envelope[to..end], times, &envelope[end..]].concat();
+    let moved = [
+        &envelope[..from],
+        &envelope[to..end],
+        times,
+        &envelope[end..],
+    ]
+    .concat();
     assert!(moved.find("\"updates\"") < moved.find("\"trade_ts_ms\""));
     assert!(is_read_by_hand(&moved));
     assert_eq!(updates(&moved), updates(&envelope));
@@ -227,7 +237,13 @@ fn unknown_keys_of_these_shapes_are_skipped_on_the_fast_path() {
 fn times_that_do_not_fit_the_trades_are_counted_and_dropped() {
     let _counted = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
     let envelope = envelope();
-    for times in ["[1005]", "[1005,null,1006]", "[]", "[1005,\"x\"]", "{\"a\":1}"] {
+    for times in [
+        "[1005]",
+        "[1005,null,1006]",
+        "[]",
+        "[1005,\"x\"]",
+        "{\"a\":1}",
+    ] {
         let misfit = envelope.replace("[1005,null]", times);
         assert_ne!(misfit, envelope);
         for misfit in [misfit.clone(), spaced(&misfit)] {

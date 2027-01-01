@@ -171,7 +171,9 @@ fn live_sim_quotes_at_the_constant_edge_signal() {
     strategy["actors"][0]["baseline_edge_bps"] = serde_json::json!("Constant:edge");
     let mut runtime = build_sim_runtime(
         &config.to_string(),
-        Some(r#"{ "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10, "default_cancel_latency_ms": 10 }"#),
+        Some(
+            r#"{ "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10, "default_cancel_latency_ms": 10 }"#,
+        ),
     );
     feed_snapshot(
         &mut runtime,
@@ -226,7 +228,9 @@ fn live_runtime_batches_actor_valuations_but_keeps_marks_eager() {
         config["strategy"]["pnl_mark_signal"] = serde_json::json!(mark);
         let mut runtime = build_sim_runtime(
             &config.to_string(),
-            Some(r#"{"default_alo_submit_latency_ms": 12, "default_non_alo_submit_latency_ms": 12, "default_cancel_latency_ms": 12}"#),
+            Some(
+                r#"{"default_alo_submit_latency_ms": 12, "default_non_alo_submit_latency_ms": 12, "default_cancel_latency_ms": 12}"#,
+            ),
         );
         let data = &mut runtime.runner.engine.market_data;
         let packet = MarketDataPacket::new(vec![snapshot(100.0), snapshot(101.0)]);
@@ -334,7 +338,9 @@ fn l2_level_venue_charges_fees_and_disables_own_order_subtraction() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         lighter_runtime_config_json(),
-        Some(r#"{ "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10, "default_cancel_latency_ms": 10 }"#),
+        Some(
+            r#"{ "default_alo_submit_latency_ms": 10, "default_non_alo_submit_latency_ms": 10, "default_cancel_latency_ms": 10 }"#,
+        ),
     );
     let comms = strategy_control::StrategyComms::offline("Strategy:l2_test");
     let mut stats = ShadowLiveStats::default();
@@ -443,7 +449,9 @@ fn recorder_clock_skew_does_not_affect_simulated_latencies() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         lighter_runtime_config_json(),
-        Some(r#"{ "default_alo_submit_latency_ms": 50, "default_non_alo_submit_latency_ms": 50, "default_cancel_latency_ms": 50 }"#),
+        Some(
+            r#"{ "default_alo_submit_latency_ms": 50, "default_non_alo_submit_latency_ms": 50, "default_cancel_latency_ms": 50 }"#,
+        ),
     );
     let inst = InstrumentId::from("LIGHTER.ETHUSDCP");
 
@@ -508,7 +516,9 @@ fn quiet_feed_wakeup_and_graceful_shutdown_via_drive_live() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         runtime_config_json(),
-        Some(r#"{ "default_alo_submit_latency_ms": 30, "default_non_alo_submit_latency_ms": 30, "default_cancel_latency_ms": 20 }"#),
+        Some(
+            r#"{ "default_alo_submit_latency_ms": 30, "default_non_alo_submit_latency_ms": 30, "default_cancel_latency_ms": 20 }"#,
+        ),
     );
     feed_snapshot(
         &mut runtime,
@@ -788,7 +798,14 @@ fn fill_delta_vs_md_ms_delays_fill_notification_and_schedules_wakeup() {
     let mut stats = ShadowLiveStats::default();
     let instrument = InstrumentId::from("LIGHTER.ETHUSDCP");
 
-    feed_snapshot(&mut runtime, "LIGHTER.ETHUSDCP", BASE_NS, BASE_NS, 2000.0, 2001.0);
+    feed_snapshot(
+        &mut runtime,
+        "LIGHTER.ETHUSDCP",
+        BASE_NS,
+        BASE_NS,
+        2000.0,
+        2001.0,
+    );
     clock.advance_to(BASE_NS + 10 * MS);
     between_messages(&mut runtime, &comms, &mut stats).unwrap();
     assert!(runtime.open_order_count() >= 1);
@@ -907,7 +924,9 @@ fn overdue_timer_preempts_busy_feed_without_triggering_feed_silence() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
         lighter_runtime_config_json(),
-        Some(r#"{ "default_alo_submit_latency_ms": 50, "default_non_alo_submit_latency_ms": 50, "default_cancel_latency_ms": 50 }"#),
+        Some(
+            r#"{ "default_alo_submit_latency_ms": 50, "default_non_alo_submit_latency_ms": 50, "default_cancel_latency_ms": 50 }"#,
+        ),
     );
     assert!(runtime.runner.venue.prioritizes_overdue_timers());
 
@@ -932,7 +951,14 @@ fn overdue_timer_preempts_busy_feed_without_triggering_feed_silence() {
     // overdue) and the 30s off-chain feed-silence limit while a busy feed
     // reports `has_pending_data() == true`. Overdue timer preemption must run
     // the timer WITHOUT marking the feed stale while packets are queued.
-    feed_snapshot(&mut runtime, "LIGHTER.ETHUSDCP", BASE_NS, BASE_NS, 2000.0, 2001.0);
+    feed_snapshot(
+        &mut runtime,
+        "LIGHTER.ETHUSDCP",
+        BASE_NS,
+        BASE_NS,
+        2000.0,
+        2001.0,
+    );
     assert!(runtime.runner.engine.feeds_valid());
 
     clock.advance_to(BASE_NS + 35_000 * MS);
@@ -943,16 +969,22 @@ fn overdue_timer_preempts_busy_feed_without_triggering_feed_silence() {
         fn has_pending_data(&mut self) -> anyhow::Result<bool> {
             Ok(true)
         }
-        fn next_message(&mut self, _timeout: Duration, _busy_poll: bool) -> anyhow::Result<LiveRead> {
+        fn next_message(
+            &mut self,
+            _timeout: Duration,
+            _busy_poll: bool,
+        ) -> anyhow::Result<LiveRead> {
             self.reads += 1;
             // After the overdue timer preempts and runs, deliver one heartbeat
             // so `max_messages: Some(1)` exits cleanly.
-            Ok(LiveRead::Message(monte_market_data::live_consume::NatsMessage {
-                subscription_id: 1,
-                subject: "md.heartbeat".to_owned(),
-                reply: None,
-                payload: br#"{"type":"heartbeat"}"#.to_vec(),
-            }))
+            Ok(LiveRead::Message(
+                monte_market_data::live_consume::NatsMessage {
+                    subscription_id: 1,
+                    subject: "md.heartbeat".to_owned(),
+                    reply: None,
+                    payload: br#"{"type":"heartbeat"}"#.to_vec(),
+                },
+            ))
         }
     }
     let mut feed = BusyFeedOnce { reads: 0 };
@@ -1006,23 +1038,24 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
         normalized_ts_ns: published_ns,
         published_ts_ns: published_ns,
     };
-    let make_snapshot_envelope = |published_ns: Option<u64>, packet_ts: u64, seq: u64| ParsedEnvelope {
-        meta: make_meta(published_ns, seq),
-        packet: Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(
-            BookSnapshot::new(
-                packet_ts,
-                "HYPERLIQUID.BTCUSDCP",
-                vec![
-                    FeedBookLevel::aggregate(100_000.0, 5.0),
-                    FeedBookLevel::aggregate(99_990.0, 5.0),
-                ],
-                vec![
-                    FeedBookLevel::aggregate(100_010.0, 5.0),
-                    FeedBookLevel::aggregate(100_020.0, 5.0),
-                ],
-            ),
-        ))),
-    };
+    let make_snapshot_envelope =
+        |published_ns: Option<u64>, packet_ts: u64, seq: u64| ParsedEnvelope {
+            meta: make_meta(published_ns, seq),
+            packet: Some(MarketDataPacket::single(MarketDataUpdate::book_snapshot(
+                BookSnapshot::new(
+                    packet_ts,
+                    "HYPERLIQUID.BTCUSDCP",
+                    vec![
+                        FeedBookLevel::aggregate(100_000.0, 5.0),
+                        FeedBookLevel::aggregate(99_990.0, 5.0),
+                    ],
+                    vec![
+                        FeedBookLevel::aggregate(100_010.0, 5.0),
+                        FeedBookLevel::aggregate(100_020.0, 5.0),
+                    ],
+                ),
+            ))),
+        };
 
     // Missing published_ts_ns degrades gracefully (not treated as stale).
     let no_pub_env = make_snapshot_envelope(None, BASE_NS, 1);
@@ -1226,7 +1259,12 @@ fn backlog_recovery_incremental_venue_resumes_without_snapshot_and_handles_bound
             ),
         ))),
     };
-    assert!(runtime.backlog_delivery_gate(&init, BASE_NS).unwrap().is_none());
+    assert!(
+        runtime
+            .backlog_delivery_gate(&init, BASE_NS)
+            .unwrap()
+            .is_none()
+    );
     runtime.on_envelope(init, BASE_NS).unwrap();
     clock.advance_to(BASE_NS + 10 * MS);
     between_messages(&mut runtime, &comms, &mut stats).unwrap();
@@ -1636,11 +1674,26 @@ fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
             ),
         ))),
     };
-    assert!(runtime.backlog_delivery_gate(&lighter_init, BASE_NS).unwrap().is_none());
+    assert!(
+        runtime
+            .backlog_delivery_gate(&lighter_init, BASE_NS)
+            .unwrap()
+            .is_none()
+    );
     runtime.on_envelope(lighter_init, BASE_NS).unwrap();
-    assert!(runtime.backlog_delivery_gate(&btc_init, BASE_NS).unwrap().is_none());
+    assert!(
+        runtime
+            .backlog_delivery_gate(&btc_init, BASE_NS)
+            .unwrap()
+            .is_none()
+    );
     runtime.on_envelope(btc_init, BASE_NS).unwrap();
-    assert!(runtime.backlog_delivery_gate(&eth_init, BASE_NS).unwrap().is_none());
+    assert!(
+        runtime
+            .backlog_delivery_gate(&eth_init, BASE_NS)
+            .unwrap()
+            .is_none()
+    );
     runtime.on_envelope(eth_init, BASE_NS).unwrap();
     assert!(runtime.runner.engine.feeds_valid());
 
@@ -1656,7 +1709,12 @@ fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
             TradeUpdate::new(BASE_NS + 100 * MS, Side::Buy, 50_000.5, 0.1),
         ))),
     };
-    assert!(runtime.backlog_delivery_gate(&stale_env, stale_recv).unwrap().is_some());
+    assert!(
+        runtime
+            .backlog_delivery_gate(&stale_env, stale_recv)
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(runtime.backlog_recovery.gapped_count(), 3);
     assert_eq!(runtime.backlog_recovery.waiting_count(), 1);
 
@@ -1674,7 +1732,12 @@ fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
             ),
         ))),
     };
-    assert!(runtime.backlog_delivery_gate(&discarded_btc, drain_ts).unwrap().is_some());
+    assert!(
+        runtime
+            .backlog_delivery_gate(&discarded_btc, drain_ts)
+            .unwrap()
+            .is_some()
+    );
 
     // Drain cancels and advance past quiet window.
     let resume_ts = stale_recv + 2_500 * MS;
@@ -1694,10 +1757,23 @@ fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
             ),
         ))),
     };
-    assert!(runtime.backlog_delivery_gate(&post_drain_btc, resume_ts).unwrap().is_none());
+    assert!(
+        runtime
+            .backlog_delivery_gate(&post_drain_btc, resume_ts)
+            .unwrap()
+            .is_none()
+    );
     runtime.on_envelope(post_drain_btc, resume_ts).unwrap();
     assert_eq!(
-        runtime.runner.engine.market_data.feeds.get(&btc).unwrap().best_bid().map(|l| l.price),
+        runtime
+            .runner
+            .engine
+            .market_data
+            .feeds
+            .get(&btc)
+            .unwrap()
+            .best_bid()
+            .map(|l| l.price),
         Some(50_020.0),
         "BTCUSDT post-drain BBO snapshot must not be dropped as out-of-order"
     );
@@ -1717,12 +1793,25 @@ fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
             ),
         ))),
     };
-    assert!(runtime.backlog_delivery_gate(&eth_quiet_snap, eth_resync_ts).unwrap().is_none());
+    assert!(
+        runtime
+            .backlog_delivery_gate(&eth_quiet_snap, eth_resync_ts)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(runtime.backlog_recovery.waiting_count(), 0);
     assert_eq!(runtime.backlog_recovery.gapped_count(), 0);
     runtime.on_envelope(eth_quiet_snap, eth_resync_ts).unwrap();
     assert_eq!(
-        runtime.runner.engine.market_data.feeds.get(&eth).unwrap().best_bid().map(|l| l.price),
+        runtime
+            .runner
+            .engine
+            .market_data
+            .feeds
+            .get(&eth)
+            .unwrap()
+            .best_bid()
+            .map(|l| l.price),
         Some(3_050.0)
     );
 }

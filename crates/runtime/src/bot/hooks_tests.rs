@@ -496,8 +496,7 @@ fn every_way_a_run_ends_is_one_takeover() {
 /// `runtime_config_json`, with OKX read straight from a recorder.
 fn direct_config() -> RuntimeConfig {
     let mut config: Value = serde_json::from_str(runtime_config_json()).unwrap();
-    config["feed_overrides"] =
-        serde_json::json!({FEEDS[0]: {"direct_socket": "/run/okx/md.sock"}});
+    config["feed_overrides"] = serde_json::json!({FEEDS[0]: {"direct_socket": "/run/okx/md.sock"}});
     RuntimeConfig::from_json(&config.to_string()).unwrap()
 }
 
@@ -561,8 +560,10 @@ fn every_failure_to_read_recorders_ends_in_a_takeover() {
             stop: |run| {
                 let mut config = direct_config();
                 config.strategy_id = None;
-                start_direct_feed(&mut run.runtime, &config, |_| unreachable!("no name to read by"))
-                    .map(|_| unreachable!("started"))
+                start_direct_feed(&mut run.runtime, &config, |_| {
+                    unreachable!("no name to read by")
+                })
+                .map(|_| unreachable!("started"))
             },
         },
         Failure {
@@ -1237,7 +1238,10 @@ fn a_run_without_hooks_touches_its_venues_leases() {
     let result = run.drive(
         &mut Quiet(|| {
             passes += 1;
-            assert!(lease.is_valid(Instant::now()), "pass {passes} did not touch it");
+            assert!(
+                lease.is_valid(Instant::now()),
+                "pass {passes} did not touch it"
+            );
             if started.elapsed() > Duration::from_millis(600) {
                 venue.state().failure = Some(ExecutionError::new("enough"));
             }
@@ -1255,7 +1259,10 @@ fn a_run_without_hooks_touches_its_venues_leases() {
         "signal",
         TakeoverTrigger::SettleStop,
     );
-    assert!(lease.is_valid(Instant::now()), "not touched while cancelling");
+    assert!(
+        lease.is_valid(Instant::now()),
+        "not touched while cancelling"
+    );
 }
 
 /// The cycles the timed events of 50 ms run, from `after_ms` from now, asked
@@ -1309,7 +1316,11 @@ fn a_stopped_strategy_is_not_woken() {
     run.seen().wakes_due = vec![1];
     let set_mode = |run: &mut Run, mode| {
         let state = &mut run.runtime.runner.engine.strategy.state;
-        state.set_mode(mode, monte_strategy::ModeChangeCause::ControlCommand, "test");
+        state.set_mode(
+            mode,
+            monte_strategy::ModeChangeCause::ControlCommand,
+            "test",
+        );
     };
     set_mode(&mut run, StrategyMode::Stopped);
     assert!(timed_cycles(&mut run, 0).is_empty());

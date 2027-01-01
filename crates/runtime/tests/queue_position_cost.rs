@@ -75,7 +75,9 @@ fn envelopes(count: usize) -> Vec<Vec<u8>> {
     let mut recorder = TestRecorder::new(Path::new("unused")).unwrap();
     let side = |side, levels: usize, salt: usize| -> Vec<(f64, f64)> {
         let size = |level| 1_000.0 + ((salt + level) % 97) as f64;
-        (0..levels).map(|level| (px(side, level), size(level))).collect()
+        (0..levels)
+            .map(|level| (px(side, level), size(level)))
+            .collect()
     };
     let (mut published, mut deep_seq) = (Vec::with_capacity(count), 1);
     for i in 0..count {
@@ -101,8 +103,19 @@ fn envelopes(count: usize) -> Vec<Vec<u8>> {
             let trade = |n: u64| TestTrade {
                 id: i as u64 * 4 + n,
                 venue_ms,
-                aggressor: if n.is_multiple_of(2) { Side::Sell } else { Side::Buy },
-                price: px(if n.is_multiple_of(2) { Side::Buy } else { Side::Sell }, 0),
+                aggressor: if n.is_multiple_of(2) {
+                    Side::Sell
+                } else {
+                    Side::Buy
+                },
+                price: px(
+                    if n.is_multiple_of(2) {
+                        Side::Buy
+                    } else {
+                        Side::Sell
+                    },
+                    0,
+                ),
                 size: 0.001,
             };
             recorder
@@ -265,9 +278,17 @@ fn p99_and_max(mut values: Vec<i64>) -> String {
 #[ignore = "a measurement, for a release build on a quiet machine"]
 fn time_queue_estimates() {
     const PASSES: usize = 7;
-    const NAMES: [&str; 4] = ["parse with times", "parse without", "added to parse", "queue track"];
+    const NAMES: [&str; 4] = [
+        "parse with times",
+        "parse without",
+        "added to parse",
+        "queue track",
+    ];
     let envelopes = envelopes(100_000);
-    let old: Vec<_> = envelopes.iter().map(|envelope| without_times(envelope)).collect();
+    let old: Vec<_> = envelopes
+        .iter()
+        .map(|envelope| without_times(envelope))
+        .collect();
     let nanos = |start: Instant| start.elapsed().as_nanos() as i64;
     let time = |envelope: &[u8]| {
         let start = Instant::now();
@@ -308,7 +329,10 @@ fn time_queue_estimates() {
     }
     for (at, name) in NAMES.into_iter().enumerate() {
         let least = least.iter().map(|times| times[at]).collect();
-        println!("{name}: every time {}", p99_and_max(std::mem::take(&mut raw[at])));
+        println!(
+            "{name}: every time {}",
+            p99_and_max(std::mem::take(&mut raw[at]))
+        );
         println!("{name}: least of {PASSES} {}", p99_and_max(least));
     }
 }

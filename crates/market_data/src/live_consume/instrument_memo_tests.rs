@@ -13,10 +13,17 @@ fn on_a_new_thread(test: impl FnOnce() + Send + 'static) {
 #[track_caller]
 fn assert_spelled_out(exchange: &str, raw_instrument: &str) {
     let (name, id) = canonical(exchange, raw_instrument);
-    assert_eq!(name, canonical_instrument(exchange, raw_instrument), "{exchange} {raw_instrument}");
+    assert_eq!(
+        name,
+        canonical_instrument(exchange, raw_instrument),
+        "{exchange} {raw_instrument}"
+    );
     let fresh = InstrumentId::from(name.as_str());
     assert_eq!(id, fresh, "{exchange} {raw_instrument}");
-    assert!(std::ptr::eq(id.as_str(), fresh.as_str()), "{name} is on an allocation of its own");
+    assert!(
+        std::ptr::eq(id.as_str(), fresh.as_str()),
+        "{name} is on an allocation of its own"
+    );
 }
 
 #[test]
@@ -26,7 +33,11 @@ fn more_headers_than_places_are_all_read_right_and_none_is_replaced() {
         for round in 0..3 {
             for (seen, symbol) in symbols.iter().enumerate() {
                 assert_spelled_out("BINANCE", symbol);
-                let expected = if round == 0 { (seen + 1).min(MAX_KNOWN) } else { MAX_KNOWN };
+                let expected = if round == 0 {
+                    (seen + 1).min(MAX_KNOWN)
+                } else {
+                    MAX_KNOWN
+                };
                 assert_eq!(known(), expected, "round {round}, {symbol}");
             }
         }
@@ -73,7 +84,10 @@ fn a_long_header_takes_no_place() {
 #[test]
 fn envelopes_of_one_symbol_on_many_venues_keep_their_own_instruments() {
     on_a_new_thread(|| {
-        let venues = ["BINANCE", "BYBIT", "KURU", "ATLAS", "OKX", "GATE", "BITGET", "COINBASE", "KRAKEN", "HTX"];
+        let venues = [
+            "BINANCE", "BYBIT", "KURU", "ATLAS", "OKX", "GATE", "BITGET", "COINBASE", "KRAKEN",
+            "HTX",
+        ];
         for round in 0..3 {
             for venue in venues {
                 let payload = format!(
@@ -82,11 +96,20 @@ fn envelopes_of_one_symbol_on_many_venues_keep_their_own_instruments() {
                 let parsed = parse_venue_envelope(payload.as_bytes()).unwrap().unwrap();
                 let name = canonical_instrument(venue, "BTCUSDTP");
                 assert_eq!(parsed.meta.instrument.as_str(), name, "round {round}");
-                assert_eq!(parsed.meta.feed_id, format!("{name}.default"), "round {round}");
+                assert_eq!(
+                    parsed.meta.feed_id,
+                    format!("{name}.default"),
+                    "round {round}"
+                );
                 assert_eq!(parsed.meta.exchange, venue, "round {round}");
                 let updates = parsed.packet.unwrap().into_updates();
                 assert_eq!(updates.len(), 2);
-                assert!(updates.iter().all(|update| update.instrument().as_str() == name), "round {round}");
+                assert!(
+                    updates
+                        .iter()
+                        .all(|update| update.instrument().as_str() == name),
+                    "round {round}"
+                );
             }
         }
         assert_eq!(known(), MAX_KNOWN);

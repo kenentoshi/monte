@@ -21,9 +21,7 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
     !source.is_onchain()
         && !matches!(
             source,
-            SourceExchange::HelloTrade
-                | SourceExchange::PendleLob
-                | SourceExchange::BinanceEquity
+            SourceExchange::HelloTrade | SourceExchange::PendleLob | SourceExchange::BinanceEquity
         )
         && crate::OrderBookExchangeSimulator::simulates(instrument)
 }

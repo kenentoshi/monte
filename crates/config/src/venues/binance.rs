@@ -335,9 +335,7 @@ fn validate_live_gate(venue: &BinanceVenueConfig, errors: &mut Vec<ValidationErr
     if countdown < refresh.saturating_add(MIN_DMS_SLACK_MS) {
         errors.push(ValidationError::new(
             "venue.dead_man_switch_countdown_ms",
-            format!(
-                "must exceed venue.dead_man_switch_refresh_ms by at least {MIN_DMS_SLACK_MS}"
-            ),
+            format!("must exceed venue.dead_man_switch_refresh_ms by at least {MIN_DMS_SLACK_MS}"),
         ));
     }
 }

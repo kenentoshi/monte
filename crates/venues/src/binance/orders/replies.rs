@@ -147,7 +147,10 @@ impl BinanceOrders {
             ));
             return Vec::new();
         }
-        let order = self.orders.get_mut(internal_order_id).expect("checked above");
+        let order = self
+            .orders
+            .get_mut(internal_order_id)
+            .expect("checked above");
         // REST cancel-all may have succeeded before the targeted retry.
         // Keep the cancel pending until the stream reports the actual outcome.
         if matches!(code, -2011 | -2013) && order.cancel == CancelState::RetryAfterRestCancelAll {
@@ -219,7 +222,10 @@ impl BinanceOrders {
                 .and_then(|s| self.units.qty_from_str(s).ok())
                 .unwrap_or(cum_filled);
             let stamp = Stamp::from_ms(venue_ms, now_ns);
-            let order = self.orders.get_mut(internal_order_id).expect("checked above");
+            let order = self
+                .orders
+                .get_mut(internal_order_id)
+                .expect("checked above");
             let mut events = Vec::new();
             if let Err(error) = order.end(venue_filled, cancelled, stamp, &mut events) {
                 self.needs_recovery = Some(error.to_string());
@@ -320,7 +326,12 @@ impl BinanceOrders {
                 if let Some(parent) = self.orders.get_mut(parent_id) {
                     parent.pending_replace = None;
                 }
-                self.reject_child_order(child_id, RejectReason::ReplacedOrderGone, now_ns, &mut events);
+                self.reject_child_order(
+                    child_id,
+                    RejectReason::ReplacedOrderGone,
+                    now_ns,
+                    &mut events,
+                );
                 return events;
             }
             let reason = classify_reject(cancel_code, cancel_msg, true);
@@ -401,7 +412,12 @@ impl BinanceOrders {
                 && parent.pending_replace.as_ref() == Some(child_id)
             {
                 parent.pending_replace = None;
-                self.reject_child_order(child_id, RejectReason::ReplacedOrderGone, now_ns, &mut events);
+                self.reject_child_order(
+                    child_id,
+                    RejectReason::ReplacedOrderGone,
+                    now_ns,
+                    &mut events,
+                );
                 return events;
             }
             // "No need to modify the order": the requested price and total
@@ -442,7 +458,12 @@ impl BinanceOrders {
             if let Some(parent) = self.orders.get_mut(parent_id) {
                 parent.pending_replace = None;
             }
-            self.reject_child_order(child_id, RejectReason::ReplacedOrderGone, now_ns, &mut events);
+            self.reject_child_order(
+                child_id,
+                RejectReason::ReplacedOrderGone,
+                now_ns,
+                &mut events,
+            );
             return events;
         }
         let reason = classify_reject(code, &err_msg, false);
@@ -600,7 +621,10 @@ impl BinanceOrders {
 
     /// The unaccepted in-place USD-M modify child of `parent_id`, if one is in
     /// flight: it shares the parent's `clientOrderId` until Binance answers.
-    pub(crate) fn in_flight_modify_child(&self, parent_id: &InternalOrderId) -> Option<InternalOrderId> {
+    pub(crate) fn in_flight_modify_child(
+        &self,
+        parent_id: &InternalOrderId,
+    ) -> Option<InternalOrderId> {
         let parent = self.orders.get(parent_id)?;
         let child_id = parent.pending_replace.as_ref()?;
         let child = self.orders.get(child_id)?;

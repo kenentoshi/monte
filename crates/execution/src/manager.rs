@@ -1,8 +1,8 @@
 use crate::fill_ids::FillIds;
 use crate::transitions::{
-    add_better_price_shares, apply_accepted, apply_amend_capacity, apply_cancel_accepted, apply_cancel_rejected,
-    apply_expired, apply_fill, apply_fill_reversed, apply_left_book, apply_rejected,
-    validate_positive_finite,
+    add_better_price_shares, apply_accepted, apply_amend_capacity, apply_cancel_accepted,
+    apply_cancel_rejected, apply_expired, apply_fill, apply_fill_reversed, apply_left_book,
+    apply_rejected, validate_positive_finite,
 };
 use crate::{
     CancelOrderIdentifier, CancelOrderRequest, LiveOrder, OrderEvent, OrderManagerError,
@@ -1322,12 +1322,8 @@ impl OrderManager {
             // Only an IOC is ever reduce-only, and an IOC is never modified.
             reduce_only: false,
         };
-        let submit = self.insert_pending_submit(
-            draft,
-            Some(internal_order_id.clone()),
-            timestamp,
-            undo_log,
-        );
+        let submit =
+            self.insert_pending_submit(draft, Some(internal_order_id.clone()), timestamp, undo_log);
         self.orders.get_mut(internal_order_id).unwrap().replaced_by =
             Some(submit.internal_order_id.clone());
         Ok(OrderRequest::Replace(ReplaceOrderRequest {

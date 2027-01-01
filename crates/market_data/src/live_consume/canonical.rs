@@ -390,12 +390,7 @@ impl<'a> Reader<'a> {
             let bid_bands = reader.bands()?;
             reader.eat(b",")?;
             let ask_bands = reader.bands()?;
-            rows.push(content_row(
-                (from, to, flags),
-                depths,
-                bid_bands,
-                ask_bands,
-            ));
+            rows.push(content_row((from, to, flags), depths, bid_bands, ask_bands));
             reader.eat(b"]")
         })?;
         Some(rows)
@@ -421,9 +416,8 @@ impl<'a> Reader<'a> {
     fn trade_times(&mut self) -> Option<TradeTimes> {
         let rest = self.bytes.get(self.at..)?;
         let list = &rest[..rest.iter().position(|&byte| byte == b']')?];
-        let mut times = TradeTimes::with_capacity(
-            1 + list.iter().filter(|&&byte| byte == b',').count(),
-        );
+        let mut times =
+            TradeTimes::with_capacity(1 + list.iter().filter(|&&byte| byte == b',').count());
         self.list(|reader| {
             times.push(match reader.eat(b"null") {
                 Some(()) => None,
@@ -508,7 +502,10 @@ impl<'a> Reader<'a> {
         let first = *self.bytes.get(self.at)?;
         if first == b'0' {
             self.at += 1;
-            if self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'.' || b == b'e' || b == b'E') {
+            if self
+                .peek()
+                .is_some_and(|b| b.is_ascii_digit() || b == b'.' || b == b'e' || b == b'E')
+            {
                 return None;
             }
             return Some(0);
@@ -524,7 +521,10 @@ impl<'a> Reader<'a> {
             value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
             self.at += 1;
         }
-        if self.peek().is_some_and(|b| b == b'.' || b == b'e' || b == b'E') {
+        if self
+            .peek()
+            .is_some_and(|b| b == b'.' || b == b'e' || b == b'E')
+        {
             return None;
         }
         Some(value)

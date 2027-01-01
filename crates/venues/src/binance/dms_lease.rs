@@ -150,9 +150,13 @@ pub(crate) enum DmsState {
     Disarmed,
     /// The first countdown was sent and is not confirmed.
     Arming,
-    Armed { term: ArmedTerm },
+    Armed {
+        term: ArmedTerm,
+    },
     /// A renewal is on its way; `term` still guards the orders.
-    Refreshing { term: ArmedTerm },
+    Refreshing {
+        term: ArmedTerm,
+    },
     /// The last confirmed term ran out. Binance may have cancelled the orders.
     Expired,
     /// `countdownTime=0` was sent and is not confirmed.
@@ -239,7 +243,10 @@ impl DmsLease {
     /// only while the lease is not in force at all.
     pub(crate) fn refuses_opening(&self, now: Instant, ioc: bool) -> Option<String> {
         let Some(left) = self.remaining(now) else {
-            return Some(format!("the dead-man switch is not armed ({:?})", self.state));
+            return Some(format!(
+                "the dead-man switch is not armed ({:?})",
+                self.state
+            ));
         };
         if ioc || left >= self.timing.open_floor {
             return None;
@@ -247,9 +254,8 @@ impl DmsLease {
         // Due and not sent yet, or on its way. Once one failed there is no
         // such allowance.
         let on_time = !self.missed && left + self.timing.on_time() >= self.timing.open_floor;
-        (!on_time).then(|| {
-            format!("the dead-man switch has {left:?} left and its renewal is overdue")
-        })
+        (!on_time)
+            .then(|| format!("the dead-man switch has {left:?} left and its renewal is overdue"))
     }
 
     /// From when the session must cancel its own orders, or `None` while no
@@ -381,7 +387,13 @@ impl DmsLease {
     /// a renewal on its way that could land after it, and once revoked.
     pub(crate) fn begin_disarm(&mut self, book: BookCheck, now: Instant) -> bool {
         self.expire(now);
-        if book != (BookCheck { open: 0, unknown: 0 }) || !self.outstanding.is_empty() {
+        if book
+            != (BookCheck {
+                open: 0,
+                unknown: 0,
+            })
+            || !self.outstanding.is_empty()
+        {
             return false;
         }
         if !matches!(self.state, DmsState::Armed { .. }) {
@@ -423,9 +435,8 @@ impl DmsLock {
             }
         }
         let path = dir.join(format!("binance-dms-{account}-{symbol}"));
-        let failed = |error: std::io::Error| {
-            format!("dead-man switch lock {}: {error}", path.display())
-        };
+        let failed =
+            |error: std::io::Error| format!("dead-man switch lock {}: {error}", path.display());
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -475,7 +486,10 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const CLEAR: BookCheck = BookCheck { open: 0, unknown: 0 };
+    const CLEAR: BookCheck = BookCheck {
+        open: 0,
+        unknown: 0,
+    };
 
     fn s(secs: f64) -> Duration {
         Duration::from_secs_f64(secs)
@@ -619,7 +633,12 @@ mod tests {
                         look += timing.tick();
                     }
                     let refused = lease.refuses_opening(now, false);
-                    assert_eq!(refused, None, "{:?} in, {first_look} {round_trip}", now - t0);
+                    assert_eq!(
+                        refused,
+                        None,
+                        "{:?} in, {first_look} {round_trip}",
+                        now - t0
+                    );
                 }
                 assert!(renewals >= 5, "{renewals}");
             }
@@ -669,8 +688,14 @@ mod tests {
         let t0 = Instant::now();
         let mut lease = armed(t0);
         for book in [
-            BookCheck { open: 1, unknown: 0 },
-            BookCheck { open: 0, unknown: 1 },
+            BookCheck {
+                open: 1,
+                unknown: 0,
+            },
+            BookCheck {
+                open: 0,
+                unknown: 1,
+            },
         ] {
             assert!(!lease.begin_disarm(book, t0 + s(1.0)));
             assert!(matches!(lease.state(), DmsState::Armed { .. }));

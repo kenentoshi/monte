@@ -98,8 +98,8 @@ fn a_batch_with_a_curve_holds_its_side_whole() {
             buy(FAR, 6.0),
         ],
     );
-    let gone =
-        [&mut near, &mut whole].map(|feed| feed.apply_multi_level_book_update_uncrossed(&mut batch.clone()));
+    let gone = [&mut near, &mut whole]
+        .map(|feed| feed.apply_multi_level_book_update_uncrossed(&mut batch.clone()));
     assert_eq!(gone[0], gone[1]);
     assert_eq!(
         near.buy_book().curves().get(at(999_995)),

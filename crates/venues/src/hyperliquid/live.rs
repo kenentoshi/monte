@@ -46,7 +46,6 @@ use super::{
     check_builder_dex_perp_for_margin, coin_dex, fetch_metas, for_coin_dex, outcome_asset_id,
     resolve,
 };
-use std::collections::BTreeMap;
 use crate::evm::hex::address_hex;
 pub(crate) use crate::live_session::RecoveryLimits;
 use crate::live_session::{
@@ -57,10 +56,11 @@ use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
+use futures_util::StreamExt;
 use monte_core::InstrumentId;
 use monte_execution::{ExecutionError, OrderEvent};
-use futures_util::StreamExt;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -762,7 +762,8 @@ impl Session {
     /// without stalling the trading loop.
     fn start_dead_man_refresh(&mut self) -> Result<DeadManRefreshFuture, ExecutionError> {
         let now = now_timestamp_ns();
-        let trigger_ms = (now / 1_000_000).saturating_add(DEAD_MAN_SWITCH_TIMEOUT.as_millis() as u64);
+        let trigger_ms =
+            (now / 1_000_000).saturating_add(DEAD_MAN_SWITCH_TIMEOUT.as_millis() as u64);
         let body = self
             .orders
             .exchange_body(schedule_cancel_action(Some(trigger_ms)), now)
@@ -939,7 +940,9 @@ pub(crate) fn account_mode_message(reply: Result<Value, String>) -> Option<Strin
         Ok(other) => format!("unexpected reply {other}"),
         Err(error) => error,
     };
-    Some(format!("Hyperliquid: cannot read the account mode: {error}"))
+    Some(format!(
+        "Hyperliquid: cannot read the account mode: {error}"
+    ))
 }
 
 impl Rest {
@@ -1115,7 +1118,9 @@ impl Rest {
         let mid = if units.kind() == MarketKind::Outcome {
             None
         } else {
-            let mids = self.info(for_coin_dex(json!({"type": "allMids"}), coin)).await?;
+            let mids = self
+                .info(for_coin_dex(json!({"type": "allMids"}), coin))
+                .await?;
             let mid = mids[coin]
                 .as_str()
                 .and_then(|text| text.parse::<f64>().ok())
@@ -1130,7 +1135,10 @@ impl Rest {
             } else {
                 String::new()
             },
-            growth_mode.map_or(String::new(), |on| format!(", growth mode {}", if on { "on" } else { "off" })),
+            growth_mode.map_or(String::new(), |on| format!(
+                ", growth mode {}",
+                if on { "on" } else { "off" }
+            )),
             if config.vault_address.is_some() {
                 "vault/subaccount"
             } else {
@@ -1187,7 +1195,10 @@ impl Rest {
     fn parse_position(orders: &HyperliquidOrders, state: &Value) -> Result<i128, String> {
         if orders.units().kind() == MarketKind::Outcome {
             let balance_coin = orders.units().balance_coin().ok_or_else(|| {
-                format!("Hyperliquid outcome {} has no balance token", orders.units().coin)
+                format!(
+                    "Hyperliquid outcome {} has no balance token",
+                    orders.units().coin
+                )
             })?;
             orders.spot_balance_position(state, &balance_coin)
         } else {
@@ -1259,9 +1270,13 @@ impl Rest {
                 ("type", Wire::str("cancel")),
                 ("cancels", Wire::Array(cancels)),
             ]);
-            if let Err(error) = within(per_chunk, "Hyperliquid cancel", self.exchange(orders, action))
-                .await
-                .and_then(|response| check_cancel_statuses(&response, chunk.len()))
+            if let Err(error) = within(
+                per_chunk,
+                "Hyperliquid cancel",
+                self.exchange(orders, action),
+            )
+            .await
+            .and_then(|response| check_cancel_statuses(&response, chunk.len()))
             {
                 first_error.get_or_insert(error);
             }
@@ -1280,7 +1295,12 @@ impl Rest {
         limit: Duration,
     ) -> Result<usize, String> {
         // Even if discovery times out, cancel IDs from earlier observations.
-        let snapshot = within(limit, "Hyperliquid openOrders", self.open_orders(&orders.units().coin)).await;
+        let snapshot = within(
+            limit,
+            "Hyperliquid openOrders",
+            self.open_orders(&orders.units().coin),
+        )
+        .await;
         let coin = orders.units().coin.clone();
         let mut oids = Vec::new();
         let mut malformed = false;
@@ -1289,7 +1309,9 @@ impl Rest {
                 Some(name) if name == coin => match order["oid"].as_u64() {
                     Some(oid) => {
                         // Keep evidence even if cancellation or another row fails.
-                        let time = order["timestamp"].as_u64().unwrap_or_else(|| now_timestamp_ns() / 1_000_000);
+                        let time = order["timestamp"]
+                            .as_u64()
+                            .unwrap_or_else(|| now_timestamp_ns() / 1_000_000);
                         orders.observe_resting(oid, time);
                         oids.push(oid);
                     }
@@ -1390,7 +1412,9 @@ pub(crate) fn order_units(
             Some(listing.growth_mode_enabled())
         }
     };
-    let asset = dex.asset(index).map_err(|error| format!("{coin}: {error}"))?;
+    let asset = dex
+        .asset(index)
+        .map_err(|error| format!("{coin}: {error}"))?;
     Ok(ListedPerp {
         units: OrderUnits::new(asset, coin, definition.sz_decimals),
         growth_mode,

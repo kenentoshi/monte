@@ -3,8 +3,8 @@
 //! and every book a consumer holds, live and in replay, is checked against
 //! the venue's book as of the update id it claims.
 
-use super::super::depth_snapshot::{self, DepthSnapshot, SnapshotFetcher};
 use super::super::MarketRuntime;
+use super::super::depth_snapshot::{self, DepthSnapshot, SnapshotFetcher};
 use super::*;
 use crate::background_avro_writer::{BackgroundAvroWriter, BackgroundAvroWriterBackend};
 use crate::live_publish::{BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader};

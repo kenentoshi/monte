@@ -355,7 +355,11 @@ mod tests {
     fn the_room_kept_follows_the_packets_before() {
         let next = next_notification_capacity;
         assert_eq!(next(0, 0), 0);
-        assert_eq!(next(512, 0), 0, "a quiet packet is followed by no room at all");
+        assert_eq!(
+            next(512, 0),
+            0,
+            "a quiet packet is followed by no room at all"
+        );
         assert_eq!(next(0, 1), 1);
         assert_eq!(next(0, 5), 8);
         assert_eq!(next(8, 8), 8);
@@ -363,8 +367,14 @@ mod tests {
         assert_eq!(next(128, 3), 120, "eases off by a sixteenth");
         assert_eq!(next(16, 3), 15);
         assert_eq!(next(15, 3), 15, "and not below sixteen");
-        assert_eq!(next(0, MAX_NOTIFICATION_CAPACITY + 1), MAX_NOTIFICATION_CAPACITY);
-        assert_eq!(next(MAX_NOTIFICATION_CAPACITY, 5_000), MAX_NOTIFICATION_CAPACITY);
+        assert_eq!(
+            next(0, MAX_NOTIFICATION_CAPACITY + 1),
+            MAX_NOTIFICATION_CAPACITY
+        );
+        assert_eq!(
+            next(MAX_NOTIFICATION_CAPACITY, 5_000),
+            MAX_NOTIFICATION_CAPACITY
+        );
     }
 
     #[test]
@@ -381,7 +391,11 @@ mod tests {
                 last = 100.0 + update as f64 + (round % 4) as f64 * 0.25;
             }
             let ours = sized.packet_signal_notifications(packet.clone());
-            assert_eq!(ours, grown.market_data.on_packet_signal_notifications(packet), "round {round}");
+            assert_eq!(
+                ours,
+                grown.market_data.on_packet_signal_notifications(packet),
+                "round {round}"
+            );
             assert_eq!(ours.len(), count, "round {round}");
         }
     }
@@ -396,10 +410,17 @@ mod tests {
             let made = engine.packet_signal_notifications(books(round, 5));
             assert_eq!((made.len(), made.capacity()), (5, room), "round {round}");
         }
-        assert_eq!(engine.packet_signal_notifications(books(20, 2_000)).len(), 2_000);
+        assert_eq!(
+            engine.packet_signal_notifications(books(20, 2_000)).len(),
+            2_000
+        );
         let after = engine.packet_signal_notifications(books(21, 1));
         assert_eq!(after.len(), 1);
-        assert!(after.capacity() <= MAX_NOTIFICATION_CAPACITY, "{}", after.capacity());
+        assert!(
+            after.capacity() <= MAX_NOTIFICATION_CAPACITY,
+            "{}",
+            after.capacity()
+        );
         println!(
             "size_of SignalNotification = {}, room for at most {MAX_NOTIFICATION_CAPACITY}",
             std::mem::size_of::<monte_signals::SignalNotification>()
@@ -413,7 +434,9 @@ mod tests {
         let mut engine = engine();
         engine.on_market_data_packet(books(0, 5)).unwrap();
         assert_eq!(engine.fast_scratch.notification_capacity, 8);
-        engine.on_market_data_packet_with_start_time(books(1, 20), 0).unwrap();
+        engine
+            .on_market_data_packet_with_start_time(books(1, 20), 0)
+            .unwrap();
         assert_eq!(engine.fast_scratch.notification_capacity, 32);
         engine.on_time_clock(SECOND + 2, &[]).unwrap();
         assert_eq!(engine.fast_scratch.notification_capacity, 32);

@@ -120,7 +120,10 @@ pub(super) fn claim(
     }
     let lock = DmsLock::acquire(&gate.lock_dir, &gate.lock_account, &config.symbol)?;
     // The limits are read with the market's rules.
-    Ok(Some((lock, Rc::new(RefCell::new(BinanceLimiter::new(&[]))))))
+    Ok(Some((
+        lock,
+        Rc::new(RefCell::new(BinanceLimiter::new(&[]))),
+    )))
 }
 
 /// Refuse an account the session cannot trade, or whose commissions are above
@@ -206,7 +209,10 @@ impl Gate {
         // The term runs from here, before the request leaves.
         let begun = self.lease.borrow_mut().begin(Instant::now());
         let Some(request) = begun else {
-            return Err(format!("not to be armed while {:?}", self.lease.borrow().state()));
+            return Err(format!(
+                "not to be armed while {:?}",
+                self.lease.borrow().state()
+            ));
         };
         let answer = within(
             self.timing.request_timeout(),
@@ -351,10 +357,7 @@ impl Gate {
 
     /// Hand newer rules, if any, to `adopt`. Until it takes them over, nothing
     /// is opened.
-    pub(super) fn take_over_rules(
-        &self,
-        adopt: impl FnOnce(&MarketRules) -> Result<(), String>,
-    ) {
+    pub(super) fn take_over_rules(&self, adopt: impl FnOnce(&MarketRules) -> Result<(), String>) {
         let mut rules = self.rules.borrow_mut();
         let Some(waiting) = rules.waiting.take() else {
             return;
@@ -414,8 +417,7 @@ impl Gate {
     /// lasted past its grace it is a failure to send like the others.
     pub(super) fn admit(&self, submit: &SubmitOrderRequest) -> Result<(), RejectReason> {
         let now_ms = self.rest.adjusted_now_ms();
-        let ioc =
-            submit.order_type == OrderType::Ioc || submit.time_in_force == TimeInForce::Ioc;
+        let ioc = submit.order_type == OrderType::Ioc || submit.time_in_force == TimeInForce::Ioc;
         if !submit.reduce_only {
             let rules = self.rules.borrow();
             let now = Instant::now();

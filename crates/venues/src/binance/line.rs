@@ -138,11 +138,31 @@ mod tests {
             .endpoints(BinanceNetwork::Mainnet)
             .unwrap();
         for (rest, ws_api, stream) in [
-            ("https://papi.binance.com", line.ws_api_url, line.user_stream_url),
-            ("https://fapi.binance.com/papi/v1", line.ws_api_url, line.user_stream_url),
-            ("https://fapi.binance.com/PAPI", line.ws_api_url, line.user_stream_url),
-            (line.rest_url, line.ws_api_url, "wss://fstream.binance.com/pm/ws"),
-            (line.rest_url, "wss://ws-papi.binance.com/ws", line.user_stream_url),
+            (
+                "https://papi.binance.com",
+                line.ws_api_url,
+                line.user_stream_url,
+            ),
+            (
+                "https://fapi.binance.com/papi/v1",
+                line.ws_api_url,
+                line.user_stream_url,
+            ),
+            (
+                "https://fapi.binance.com/PAPI",
+                line.ws_api_url,
+                line.user_stream_url,
+            ),
+            (
+                line.rest_url,
+                line.ws_api_url,
+                "wss://fstream.binance.com/pm/ws",
+            ),
+            (
+                line.rest_url,
+                "wss://ws-papi.binance.com/ws",
+                line.user_stream_url,
+            ),
         ] {
             let error = check(rest, ws_api, stream).unwrap_err();
             assert!(error.contains("/papi"), "{rest} {ws_api} {stream}: {error}");
@@ -160,12 +180,22 @@ mod tests {
         for other in [public, testnet] {
             assert!(check(other.rest_url, DEDICATED_WS_API_URL, other.user_stream_url).is_err());
             assert!(
-                check(DEDICATED_REST_URL, DEDICATED_WS_API_URL, other.user_stream_url).is_err()
+                check(
+                    DEDICATED_REST_URL,
+                    DEDICATED_WS_API_URL,
+                    other.user_stream_url
+                )
+                .is_err()
             );
         }
         assert!(
-            check_endpoints(Category::Spot, DEDICATED_REST_URL, DEDICATED_WS_API_URL, None)
-                .is_err()
+            check_endpoints(
+                Category::Spot,
+                DEDICATED_REST_URL,
+                DEDICATED_WS_API_URL,
+                None
+            )
+            .is_err()
         );
     }
 }

@@ -298,7 +298,9 @@ pub fn parse_rate_limits(exchange_info: &Value) -> Result<Vec<RateLimit>, String
         .collect();
     for kind in [LimitKind::Orders, LimitKind::Weight] {
         if !rules.iter().any(|rule| rule.kind == kind) {
-            return Err(format!("Binance exchangeInfo rateLimits has no {kind:?} limit"));
+            return Err(format!(
+                "Binance exchangeInfo rateLimits has no {kind:?} limit"
+            ));
         }
     }
     Ok(rules)
@@ -339,7 +341,11 @@ fn header_interval_ms(text: &str) -> Option<u64> {
         "d" => 24 * 60 * MINUTE_MS,
         _ => return None,
     };
-    digits.parse::<u64>().ok().filter(|n| *n > 0)?.checked_mul(unit_ms)
+    digits
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)?
+        .checked_mul(unit_ms)
 }
 
 #[cfg(test)]
@@ -383,7 +389,11 @@ mod tests {
         assert_eq!(fill(&mut limiter, OrderClass::ReduceOnly), 15);
         assert_eq!(fill(&mut limiter, OrderClass::HedgeIoc), 5);
         // The next ten seconds start afresh; the minute's count carries on.
-        assert!(limiter.admit(OrderClass::Passive, false, NOW + 10_000).is_ok());
+        assert!(
+            limiter
+                .admit(OrderClass::Passive, false, NOW + 10_000)
+                .is_ok()
+        );
         assert_eq!(limiter.windows[1].used, 100);
     }
 
@@ -408,7 +418,11 @@ mod tests {
         assert!(limiter.admit(OrderClass::Passive, false, NOW + 6).is_err());
         // A count from the last window says nothing about this one.
         limiter.observe_header("x-mbx-order-count-10s", "100", NOW + 9_999, NOW + 10_001);
-        assert!(limiter.admit(OrderClass::Passive, false, NOW + 10_001).is_ok());
+        assert!(
+            limiter
+                .admit(OrderClass::Passive, false, NOW + 10_001)
+                .is_ok()
+        );
 
         limiter.observe_ws_reply(
             &json!({"id": "1", "status": 200, "rateLimits": [
@@ -417,7 +431,11 @@ mod tests {
             ]}),
             NOW + 10_002,
         );
-        assert!(limiter.admit(OrderClass::Passive, false, NOW + 10_002).is_err());
+        assert!(
+            limiter
+                .admit(OrderClass::Passive, false, NOW + 10_002)
+                .is_err()
+        );
         limiter.observe_header("x-mbx-used-weight", "5", NOW, NOW);
         limiter.observe_header("x-mbx-used-weight-é", "5", NOW, NOW);
     }
@@ -425,9 +443,18 @@ mod tests {
     #[test]
     fn a_429_or_418_stops_new_risk_until_its_time_has_passed() {
         for (reply, held_ms) in [
-            (json!({"status": 429, "error": {"code": -1003, "msg": ""}}), DEFAULT_RETRY_MS),
-            (json!({"status": 418, "error": {"code": -1003, "msg": ""}}), DEFAULT_BAN_MS),
-            (json!({"status": 400, "error": {"code": -1015, "msg": ""}}), DEFAULT_RETRY_MS),
+            (
+                json!({"status": 429, "error": {"code": -1003, "msg": ""}}),
+                DEFAULT_RETRY_MS,
+            ),
+            (
+                json!({"status": 418, "error": {"code": -1003, "msg": ""}}),
+                DEFAULT_BAN_MS,
+            ),
+            (
+                json!({"status": 400, "error": {"code": -1015, "msg": ""}}),
+                DEFAULT_RETRY_MS,
+            ),
             (
                 json!({"status": 429, "error": {"code": -1003, "msg": "",
                        "data": {"serverTime": NOW, "retryAfter": NOW + 7_000}}}),
@@ -437,12 +464,29 @@ mod tests {
             let mut limiter = limiter();
             limiter.observe_ws_reply(&reply, NOW);
             let last = NOW + held_ms - 1;
-            assert!(limiter.admit(OrderClass::Passive, false, last).is_err(), "{reply}");
-            assert!(limiter.admit(OrderClass::HedgeIoc, false, last).is_err(), "{reply}");
+            assert!(
+                limiter.admit(OrderClass::Passive, false, last).is_err(),
+                "{reply}"
+            );
+            assert!(
+                limiter.admit(OrderClass::HedgeIoc, false, last).is_err(),
+                "{reply}"
+            );
             // Closing goes on.
-            assert!(limiter.admit(OrderClass::ReduceOnly, true, last).is_ok(), "{reply}");
-            assert!(limiter.admit(OrderClass::HedgeIoc, true, last).is_ok(), "{reply}");
-            assert!(limiter.admit(OrderClass::Passive, false, NOW + held_ms).is_ok(), "{reply}");
+            assert!(
+                limiter.admit(OrderClass::ReduceOnly, true, last).is_ok(),
+                "{reply}"
+            );
+            assert!(
+                limiter.admit(OrderClass::HedgeIoc, true, last).is_ok(),
+                "{reply}"
+            );
+            assert!(
+                limiter
+                    .admit(OrderClass::Passive, false, NOW + held_ms)
+                    .is_ok(),
+                "{reply}"
+            );
         }
         // A shorter hold does not cut a longer one short.
         let mut limiter = limiter();

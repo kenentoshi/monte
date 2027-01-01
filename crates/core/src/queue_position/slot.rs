@@ -230,13 +230,7 @@ impl Slot {
     }
 
     /// Returns whether the fill voided a breach sample.
-    pub fn on_fill(
-        &mut self,
-        qty: f64,
-        exec_ms: Option<i64>,
-        remaining: f64,
-        floor: f64,
-    ) -> bool {
+    pub fn on_fill(&mut self, qty: f64, exec_ms: Option<i64>, remaining: f64, floor: f64) -> bool {
         self.take_own(qty, remaining, floor);
         let Some(exec_ms) = exec_ms else {
             self.fills_incomplete = true;
@@ -245,7 +239,10 @@ impl Slot {
         };
         if let Some(displaced) = self.fills.push(exec_ms, qty) {
             // Without the displaced fill, neither sum can be completed.
-            if self.base_stamp.is_some_and(|base| displaced > base.content_ts_ms) {
+            if self
+                .base_stamp
+                .is_some_and(|base| displaced > base.content_ts_ms)
+            {
                 self.window_void = true;
             }
             self.contradiction = None;
@@ -500,11 +497,7 @@ impl Slot {
         let Some(base) = self.base_stamp else {
             return;
         };
-        if self.breach.is_some()
-            || self.window_void
-            || self.fills_incomplete
-            || self.leaving
-        {
+        if self.breach.is_some() || self.window_void || self.fills_incomplete || self.leaving {
             return;
         }
         let breach = Breach {

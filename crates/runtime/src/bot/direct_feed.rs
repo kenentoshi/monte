@@ -71,7 +71,12 @@ impl LiveSubjects {
                 .iter()
                 .map(|(subject, _)| format!("{subject}@{}", source.path.display()))
         });
-        self.nats.iter().cloned().chain(direct).collect::<Vec<_>>().join(",")
+        self.nats
+            .iter()
+            .cloned()
+            .chain(direct)
+            .collect::<Vec<_>>()
+            .join(",")
     }
 }
 
@@ -180,7 +185,10 @@ fn delivers_feed(pattern: &str, instrument: &InstrumentId, subject: &str) -> boo
             .copied()
             .chain(named_channel)
             .any(|channel| {
-                subject_matches(pattern, &market_data_subject_for_instrument(instrument, channel))
+                subject_matches(
+                    pattern,
+                    &market_data_subject_for_instrument(instrument, channel),
+                )
             })
 }
 
@@ -281,7 +289,10 @@ impl DirectFeed {
     }
 
     fn fds(&self) -> Vec<RawFd> {
-        let readers = self.readers.iter().filter_map(|reader| reader.client.as_ref());
+        let readers = self
+            .readers
+            .iter()
+            .filter_map(|reader| reader.client.as_ref());
         #[allow(unused_mut)]
         let mut fds: Vec<RawFd> = readers
             .flat_map(DirectClient::fds)
@@ -333,7 +344,11 @@ impl LiveFeed for DirectFeed {
                 std::hint::spin_loop();
                 continue;
             }
-            if self.nats.as_mut().map_or(Ok(false), NatsClient::has_pending_data)? {
+            if self
+                .nats
+                .as_mut()
+                .map_or(Ok(false), NatsClient::has_pending_data)?
+            {
                 // Part of a message, which the socket may not show again.
                 continue;
             }
@@ -356,7 +371,11 @@ impl Reader {
         let connector = Connector {
             path: source.path.clone(),
             client_name: client_name.to_owned(),
-            subjects: source.subjects.iter().map(|(subject, _)| subject.clone()).collect(),
+            subjects: source
+                .subjects
+                .iter()
+                .map(|(subject, _)| subject.clone())
+                .collect(),
             news: news_tx,
             stop: stop.clone(),
         };
