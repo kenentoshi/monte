@@ -315,6 +315,10 @@ pub struct RuntimeBuildOptions {
     pub net_exposure: Option<HedgeOptions>,
     /// The exchange simulator fixes a modify's total quantity when it is sent.
     pub modify_total_fixed_at_intent: bool,
+    /// Whether the order manager drops filled orders after a while. Live it
+    /// keeps them, to recognize a fill the venue reports again; the exchange
+    /// simulator reports each once.
+    pub prunes_filled_orders: bool,
 }
 
 impl RuntimeBuildOptions {
@@ -332,6 +336,7 @@ impl RuntimeBuildOptions {
             feeds_show_own_orders: false,
             net_exposure: None,
             modify_total_fixed_at_intent: false,
+            prunes_filled_orders: false,
         }
     }
 
@@ -340,11 +345,12 @@ impl RuntimeBuildOptions {
         self
     }
 
-    /// Both replay and live simulation use public books and fix a modify's
-    /// total quantity when the strategy sends it.
+    /// Both replay and live simulation use public books, fix a modify's total
+    /// quantity when the strategy sends it, and drop filled orders.
     pub fn with_simulated_execution(mut self) -> Self {
         self.feeds_show_own_orders = false;
         self.modify_total_fixed_at_intent = true;
+        self.prunes_filled_orders = true;
         self
     }
 

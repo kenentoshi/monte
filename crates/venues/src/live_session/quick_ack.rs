@@ -12,7 +12,8 @@ use tokio::net::TcpStream;
 /// A stream that asks for [`quick_ack`] again each time it has been read dry:
 /// once per burst read, however many reads and frames the burst took, and off
 /// the path of the message just read. Loopback connections are left alone.
-pub(crate) struct QuickAckStream<S> {
+#[derive(Debug)]
+pub struct QuickAckStream<S> {
     inner: S,
     enabled: bool,
     /// Bytes were read since the last [`quick_ack`].
@@ -31,7 +32,9 @@ pub(crate) struct Calls {
 }
 
 impl QuickAckStream<TcpStream> {
-    pub(crate) fn new(tcp: TcpStream) -> Self {
+    /// Wrap `tcp`, whose [`WebsocketConnector`](super::WebsocketConnector) has
+    /// connected it.
+    pub fn new(tcp: TcpStream) -> Self {
         let enabled = tcp.peer_addr().is_ok_and(|peer| !is_loopback(peer));
         Self::with(tcp, enabled)
     }

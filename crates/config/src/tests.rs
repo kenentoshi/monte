@@ -2232,9 +2232,11 @@ fn parses_extended_venue() {
     assert_eq!(venue.market_name.as_deref(), Some("BTC-USD"));
     assert_eq!(venue.network, None);
     assert_eq!(venue.api_key_env, None);
+    assert_eq!(venue.max_requests_per_minute, None);
 
     let spot_venue = r#"    "instrument": "EXTENDED.BTCUSDC",
     "market_name": "BTCSPOT-USD",
+    "max_requests_per_minute": 500,
     "tick_size": 1.0,
     "target_base_quantity": 0.1,
     "network": "testnet",
@@ -2245,6 +2247,7 @@ fn parses_extended_venue() {
     assert_eq!(config.venues[0].target_base_quantity(), Some(0.1));
     let venue = config.venues[0].as_extended().unwrap();
     assert_eq!(venue.market_name.as_deref(), Some("BTCSPOT-USD"));
+    assert_eq!(venue.max_requests_per_minute, Some(500));
     assert_eq!(venue.network, Some(ExtendedNetworkConfig::Testnet));
     assert_eq!(venue.api_key_env.as_deref(), Some("MY_EXTENDED_KEY"));
 }
@@ -2266,6 +2269,11 @@ fn extended_venue_validates_fields() {
             "EXTENDED.BTCUSDCP",
             format!("{EXTENDED_VENUE},\n    \"leverage\": 0"),
             "venue.leverage: must be at least 1",
+        ),
+        (
+            "EXTENDED.BTCUSDCP",
+            format!("{EXTENDED_VENUE},\n    \"max_requests_per_minute\": 99"),
+            "venue.max_requests_per_minute: must be at least 100",
         ),
         (
             "EXTENDED.BTCUSDC",
@@ -3867,6 +3875,37 @@ fn based_perp_and_spot_venue_config_validation() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("BASED spot has no native modify"), "{err}");
+}
+
+#[test]
+fn arcus_venue_names_its_market_and_account() {
+    let json = valid_runtime_json()
+        .replace(DEFAULT_VENUE, r#""venue": {
+            "type": "Arcus", "instrument": "ARCUS.BTCUSDGP", "market": "BTC-USD",
+            "account_address": "0xabcdef0123456789abcdef0123456789abcdef01",
+            "tick_size": 1.0, "network": "testnet"
+        }"#)
+        .replace("KURU2.MONUSDC", "ARCUS.BTCUSDGP");
+    let config = RuntimeConfig::from_json(&json).unwrap();
+    let venue = &config.venues[0];
+    assert_eq!(venue.key_use(), KeyUse::Unshared);
+    assert_eq!(venue.venue_type(), "Arcus");
+    assert_eq!(venue.tick_size(), Some(1.0));
+    assert!(venue.signs_with_key());
+    let VenueConfig::Arcus(arcus) = venue else { panic!() };
+    assert_eq!((arcus.account_index, arcus.network), (0, Some(NetworkConfig::Testnet)));
+    for (old, new, expected) in [
+        (r#""market": "BTC-USD","#, "", "venue.market: missing"),
+        ("0xabcdef", "0x", "venue.account_address: expected"),
+        (r#""tick_size": 1.0"#, r#""tick_size": 0"#, "venue.tick_size"),
+        (r#""market""#, r#""account_index": 10, "market""#, "venue.account_index: must be 0 to 9"),
+        (r#""market""#, r#""shutdown_grace_secs": 0, "market""#, "venue.shutdown_grace_secs"),
+    ] {
+        assert_validation_message_contains(
+            RuntimeConfig::from_json(&json.replace(old, new)),
+            expected,
+        );
+    }
 }
 
 #[test]

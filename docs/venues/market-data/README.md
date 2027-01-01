@@ -16,6 +16,7 @@ recorder.
 | [Crystal](crystal.md) | Monad | N/A | Order by order | Atomic | Yes (RPC) | Yes (OrderByOrder) | [Yes](../order-entry/crystal.md) |
 | [Aero Slipstream](slipstream.md) | Base, Elysium | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Signals only | No |
 | [Aftermath Perps](aftermath-perps.md) | Sui | N/A | Order by order | Atomic | Yes (gRPC / GraphQL) | Yes (OrderByOrder) | [Yes](../order-entry/aftermath-perps.md) |
+| [Arcus](arcus.md) | Off-chain | Unknown | Levels (top 100 diffs) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/arcus.md) |
 | [Aster](aster.md) | Off-chain | Unknown | Levels (diffs) | No local cleaning | Yes ([CryptoHFTData](cryptohftdata.md)) | Signals only | No |
 | [ATLAS](atlas.md) | Off-chain (Zero) | Tokyo | Levels (diffs + BBO) | Sequence-gated | Live-only | Yes (Levels) | [Yes](../order-entry/atlas.md) |
 | [Based (Atlas)](based.md) | Off-chain (Zero) | Tokyo | Levels (diffs) | No local cleaning | Live-only | Yes (Levels) | [Yes](../order-entry/based.md) |
@@ -23,6 +24,7 @@ recorder.
 | [Binance Equities](binance-equity.md) | Off-chain | Unknown | Top of book | No trades | Live-only | Signals only | No |
 | [Bitget](bitget.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs + BBO) | No local cleaning | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |
 | [Bullet](bullet.md) | Bullet (Solana rollup) | Tokyo | Levels (top 100 diffs + snapshots) | Trades lead | Yes (`data.bullet.xyz`) | Yes (Levels) | No |
+| [BULK](bulk.md) | BULK | Unknown | Levels (`l2Delta`, no sequence) | No local cleaning | Live-only | Signals only | No |
 | [Bybit](bybit.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/bybit.md) |
 | [Coinbase](coinbase.md) | CEX | N. Virginia (AWS `us-east-1`) | Levels (diffs) | No local cleaning | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/coinbase.md) |
 | [Crypto.com (CDC)](cdc.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | No |

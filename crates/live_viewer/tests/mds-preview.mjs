@@ -22,7 +22,7 @@ function snapshot() {
       feeds: [{instrument, valid: true}], pnl: [125.687, -12.348, 0, null][i],
       pnl_mark_valid: i !== 3, fair_value: 12.345, high_water_mark: 130, drawdown: 4.32,
       drawdown_reduce: 100, drawdown_shutdown: 200, fill_volume_quote: 12345.67,
-      markouts: [1, 2, 4, 8, 16].map((horizon_seconds, h) => ({horizon_seconds, markout_quote: [3.21, -1.5, 0][i % 3] * (h + 1)})),
+      markouts: [0, 1, 2, 4, 8, 16, 32, 64, 128, 256].map((horizon_seconds, h) => ({horizon_seconds, markout_quote: [3.21, -1.5, 0][i % 3] * (h + 1)})),
       submit_actions_sent: 125, cancel_actions_sent: 120, fills: 5,
       active_orders: i ? [] : [{internal_order_id: 'reference-bid', instrument, side: 'buy', price: 12.33,
         quantity: 4000, remaining_quantity: 3000, filled_quantity: 1000, status: 'resting'}],
@@ -82,5 +82,5 @@ createServer((req, res) => {
     res.end(shell(theme, `<body><main><h1>MDS viewer component reference</h1><p>Local adapters. Blue Online telemetry is a product exception.</p><section style="display:flex;flex-wrap:wrap;gap:16px">${badges.map(([cls,text])=>`<span class="${cls}">${text}</span>`).join('')}</section><p><button>Log</button> <button disabled>Disabled</button> <button class="active">Risk</button></p><p><label>Search <input placeholder="Search instruments"></label></p><p><label>Mode <select><option>ReducePosition</option></select></label></p><p><label><input type="checkbox" checked style="height:auto;min-width:0"> Follow</label></p><p id="font-check">Loading fonts</p></main></body>`, `document.fonts.ready.then(()=>{ document.getElementById('font-check').textContent = Array.from(document.fonts).map(f=>f.family+' '+f.weight+': '+f.status).join('; '); });`));
     return;
   }
-  res.end(shell(theme, read(ui,'body.html').replace('class="read-only-tag" hidden','class="read-only-tag"'), ['strategy_chart.js', 'strategy_filters.js', 'ladder_motion.js', 'viewer.js'].map(name => read(ui, name)).join('\n')));
+  res.end(shell(theme, read(ui,'body.html').replace('class="read-only-tag" hidden','class="read-only-tag"'), ['strategy_chart.js', 'strategy_filters.js', 'ladder_motion.js', 'order_log.js', 'viewer.js'].map(name => read(ui, name)).join('\n')));
 }).listen(8799, '127.0.0.1', () => console.log('MDS reference: http://127.0.0.1:8799/reference (theme=light|dark), /viewer, /frame?width=390&height=400'));

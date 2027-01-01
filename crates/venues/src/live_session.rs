@@ -12,14 +12,15 @@ mod quick_ack;
 
 use self::pin_cpu::leave_pinned_cpu;
 pub(crate) use self::pin_cpu::pin_order_entry_thread;
-use self::quick_ack::QuickAckStream;
+pub use self::quick_ack::QuickAckStream;
 use crate::tcp_dial::dial;
 use crate::worker::{CommandQueue, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns};
 use monte_execution::{ExecutionError, FatalKind, RejectReason};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::Value;
 use std::future::Future;
-use std::sync::mpsc as std_mpsc;
+use std::pin::Pin;
+use std::sync::{OnceLock, mpsc as std_mpsc};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
@@ -30,9 +31,54 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, Message, Utf8Bytes};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 
-/// A private websocket, open on the nearest of its venue's addresses
+/// A live venue's websocket, open on the nearest of its venue's addresses
 /// ([`dial`]) and ACKing the venue's messages at once ([`QuickAckStream`]).
-pub(crate) type Socket = WebSocketStream<MaybeTlsStream<QuickAckStream<TcpStream>>>;
+pub type Socket = WebSocketStream<MaybeTlsStream<QuickAckStream<TcpStream>>>;
+
+/// Opens the websockets of the live venues that share this module, in place
+/// of [`open_websocket`]. An application can supply one to control how its
+/// connections are made, such as through a proxy or with its own TLS setup.
+///
+/// The venue still bounds the call with its own timeout, and handles
+/// subscriptions, authentication, and reconnecting itself.
+pub trait WebsocketConnector: Send + Sync {
+    /// Called on the venue's worker thread, inside its Tokio runtime, for each
+    /// connection and reconnection. The returned socket must belong to that
+    /// runtime.
+    fn connect<'a>(
+        &'a self,
+        url: &'a str,
+        config: WebSocketConfig,
+    ) -> Pin<Box<dyn Future<Output = Result<Socket, tungstenite::Error>> + Send + 'a>>;
+}
+
+static CONNECTOR: OnceLock<Box<dyn WebsocketConnector>> = OnceLock::new();
+
+/// Use `connector` for every later connection in this process. Call it once,
+/// before starting a venue. Returns `false`, changing nothing, if one is
+/// already set.
+pub fn set_websocket_connector(connector: Box<dyn WebsocketConnector>) -> bool {
+    CONNECTOR.set(connector).is_ok()
+}
+
+/// Open a websocket the default way: on the nearest of the host's addresses,
+/// with Nagle's algorithm off and the venue's messages ACKed at once.
+pub async fn open_websocket(
+    url: &str,
+    config: WebSocketConfig,
+) -> Result<Socket, tungstenite::Error> {
+    open_request(url, config).await
+}
+
+async fn open_request(
+    request: impl IntoClientRequest,
+    config: WebSocketConfig,
+) -> Result<Socket, tungstenite::Error> {
+    let request = request.into_client_request()?;
+    let tcp = QuickAckStream::new(dial(request.uri()).await?);
+    let (socket, _) = client_async_tls_with_config(request, tcp, Some(config), None).await?;
+    Ok(socket)
+}
 
 /// Bounds opening a websocket.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -406,14 +452,33 @@ const WEBSOCKET_READ_BUFFER_BYTES: usize = 16 * 1024;
 /// [`flush_socket`]: one TLS record's worth.
 const WEBSOCKET_WRITE_BUFFER_BYTES: usize = 16 * 1024;
 
+fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(WEBSOCKET_READ_BUFFER_BYTES)
+        .write_buffer_size(WEBSOCKET_WRITE_BUFFER_BYTES)
+}
+
 pub(crate) async fn connect(url: &str) -> Result<Socket, String> {
     connect_within(url, CONNECT_TIMEOUT).await
 }
 
 /// [`connect`], given up after `limit`.
 pub(crate) async fn connect_within(url: &str, limit: Duration) -> Result<Socket, String> {
+    connect_with(CONNECTOR.get().map(Box::as_ref), url, limit).await
+}
+
+async fn connect_with(
+    connector: Option<&dyn WebsocketConnector>,
+    url: &str,
+    limit: Duration,
+) -> Result<Socket, String> {
+    let config = websocket_config();
     within(limit, url, async {
-        connect_request(url).await.map_err(|error| {
+        match connector {
+            Some(connector) => connector.connect(url, config).await,
+            None => open_websocket(url, config).await,
+        }
+        .map_err(|error| {
             // A refused upgrade says why in its body, e.g. that trading is
             // not available from this host's region.
             let body = match &error {
@@ -437,13 +502,7 @@ pub(crate) async fn connect_within(url: &str, limit: Duration) -> Result<Socket,
 pub(crate) async fn connect_request(
     request: impl IntoClientRequest,
 ) -> Result<Socket, tungstenite::Error> {
-    let request = request.into_client_request()?;
-    let tcp = QuickAckStream::new(dial(request.uri()).await?);
-    let config = WebSocketConfig::default()
-        .read_buffer_size(WEBSOCKET_READ_BUFFER_BYTES)
-        .write_buffer_size(WEBSOCKET_WRITE_BUFFER_BYTES);
-    let (socket, _) = client_async_tls_with_config(request, tcp, Some(config), None).await?;
-    Ok(socket)
+    open_request(request, websocket_config()).await
 }
 
 /// What one frame `socket` delivered means: its text, nothing (a ping, now
@@ -695,6 +754,81 @@ mod tests {
         let error = connect(&url).await.err().unwrap();
         assert!(error.contains(&url), "{error}");
         assert!(error.contains(&format!("{address}: ")), "{error}");
+    }
+
+    /// Accepts websockets and counts them.
+    async fn websocket_server() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    while let Some(Ok(_)) = socket.next().await {}
+                });
+            }
+        });
+        (url, accepted)
+    }
+
+    #[tokio::test]
+    async fn a_supplied_connector_opens_the_websocket() {
+        struct Redirect {
+            to: String,
+            asked: std::sync::Mutex<Vec<String>>,
+        }
+        impl WebsocketConnector for Redirect {
+            fn connect<'a>(
+                &'a self,
+                url: &'a str,
+                config: WebSocketConfig,
+            ) -> Pin<Box<dyn Future<Output = Result<Socket, tungstenite::Error>> + Send + 'a>>
+            {
+                self.asked.lock().unwrap().push(url.to_owned());
+                Box::pin(open_websocket(&self.to, config))
+            }
+        }
+        let (direct, direct_count) = websocket_server().await;
+        let (proxy, proxy_count) = websocket_server().await;
+        let connector = Redirect {
+            to: proxy,
+            asked: Default::default(),
+        };
+        connect_with(Some(&connector), &direct, CONNECT_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(connector.asked.lock().unwrap()[0], direct);
+        assert_eq!(proxy_count.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_count.load(Ordering::SeqCst), 0);
+
+        connect_with(None, &direct, CONNECT_TIMEOUT).await.unwrap();
+        assert_eq!(direct_count.load(Ordering::SeqCst), 1);
+        assert_eq!(connector.asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connector_error_names_the_url() {
+        struct Refuse;
+        impl WebsocketConnector for Refuse {
+            fn connect<'a>(
+                &'a self,
+                _: &'a str,
+                _: WebSocketConfig,
+            ) -> Pin<Box<dyn Future<Output = Result<Socket, tungstenite::Error>> + Send + 'a>>
+            {
+                Box::pin(async { Err(tungstenite::Error::ConnectionClosed) })
+            }
+        }
+        let error = connect_with(Some(&Refuse), "ws://venue.test/", CONNECT_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(
+            error.starts_with("cannot connect to ws://venue.test/: "),
+            "{error}"
+        );
     }
 
     #[tokio::test]

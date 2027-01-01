@@ -11,7 +11,7 @@ signed position across repeated reads. Workers share these checks so that
 the same evidence leads to the same order events even when venues use
 different protocols.
 
-Atlas, Extended, Hyperliquid, Kalshi, Lighter, Phoenix, Polymarket, Travix and QFEX
+Arcus, Atlas, Extended, Hyperliquid, Kalshi, Lighter, Phoenix, Polymarket, Travix and QFEX
 use shared records for individual orders during live trading and recovery.
 Binance, Based, Bitget, Bybit, Coinbase, HelloTrade, Kraken spot and OKX
 use the ledger continuously for live updates and history. Binance and Based
@@ -50,9 +50,9 @@ flowchart LR
 
 ## When trading can resume
 
-This diagram follows Extended, Travix and QFEX under the `Keep` policy.
-They check the position separately after reconciling orders. Extended also
-re-arms its dead-man switch.
+This diagram follows Arcus, Extended, Travix and QFEX under the `Keep` policy.
+They check the position separately after reconciling orders. Arcus and Extended
+also re-arm their dead-man switches.
 
 ```mermaid
 flowchart TD
@@ -60,7 +60,7 @@ flowchart TD
     Read -->|Incomplete evidence or failed read| Read
     Read -->|Orders settled and book verified| Position
     Position -->|Mismatch| Read
-    Position -->|Match on Extended| Arm
+    Position -->|Match on Arcus or Extended| Arm
     Position -->|Match on Travix or QFEX| Drain
     Arm -->|Armed| Drain
     Drain -->|Drained| Resume
@@ -95,12 +95,13 @@ position in each snapshot.
 | Worker | Manager integration | Policy | Recovery behavior |
 | --- | --- | --- | --- |
 | Extended | Live | `Keep` with re-arm | Preserve an uncertain placement through empty reads, process other fills and re-arm protection before trading. |
+| Arcus | Live | `Keep` with re-arm | Take the old connection's last replies, keep an uncertain placement through empty reads, read the position separately and re-arm the dead-man switch before trading. |
 | Travix | Live | `Keep` | Recover the venue order ID by client order ID and release an unsuccessful cancel when the order is confirmed resting. |
 | Hyperliquid | Live | `SweepMarket` | Cover cancels during recovery, sweep late opens, verify complete fill history and give the final position check a fresh budget. Re-arm when enabled. |
 | Binance | Live | `SweepSymbol` | Cancel orders on the symbol, reconcile cumulative fills and verify an empty book and the account within one settlement deadline. |
 | Based | Live | `SweepSymbol` | Same checks as Binance. Re-arm the dead-man switch for perpetuals before resuming. |
 | Lighter, one key | Live | `SweepSingleKey` | Sweep the market and verify the position within the original settlement budget. |
-| Lighter, split keys | Live | `SweepByKey` | Cancel only pre-disconnect orders eligible to rest, using the originating key. Still settle IOC fills. |
+| Lighter, split keys | Live | `SweepByKey` | Cancel only pre-disconnect orders, using the originating key. If the first history read leaves the outcome of an IOC unknown, cancel it too, so the cancel can use its nonce. Still settle IOC fills. |
 | QFEX | Live | `Keep` | Restore the configured cancel-on-disconnect setting and resolve pending modifies before resuming. |
 | Phoenix | Live | Native | Verify surviving order sequences and quantities against REST and compare the position with published fills. Stop on ambiguous attribution. |
 | Atlas | Live | Native | Replay account reports and resolve unanswered writes within the nonce window. Wait for trades reported by placement replies even if the remainder rests. |
@@ -108,7 +109,7 @@ position in each snapshot.
 | Bitget | Live | Streaming ledger | Verify the contract is clear, compare the position and refresh protection when enabled. |
 | Bybit | Live | Streaming ledger | Check execution history, order status and the listing for the symbol before confirming the account. |
 | Coinbase | Live | Streaming ledger | Cancel orders on the product, settle from history and verify a fresh listing and base balance. |
-| HelloTrade | Live | Streaming ledger | Resolve sent orders from terminal history and price any missed quantity from cumulative notional. |
+| HelloTrade | Live | Streaming ledger | Resolve sent orders from terminal history and price any missed quantity from cumulative notional. Reject an unacknowledged placement missing from history once a cancel-all has used its nonce. |
 | Kraken spot | Live | Streaming ledger | Reconcile executions and order totals, then verify the pair is clear and the base balance matches. |
 | OKX | Live | Streaming ledger | Resolve amendments before fills, verify the instrument is clear and re-arm automatic cancellation. |
 | Polymarket | Live | Native | Wait for failed trades to settle individually, verify the token book and balance, then restore the user socket and heartbeat. |
@@ -317,7 +318,7 @@ Run `cargo test -p monte-venues --lib generated_` for the deterministic
 They use exchange facts as the expected outcome. Changing the delivery
 schedule must preserve the outcome even if intermediate events differ.
 
-- The harness generates 96 delivery schedules for each of the 16 live
+- The harness generates 96 delivery schedules for each of the 17 live
   workers and the offline Aster adapter.
   One buy order receives two equal-sized fills, then the venue cancels the
   remainder. The generator varies the order of the three reports (6 ways),
@@ -326,7 +327,7 @@ schedule must preserve the outcome even if intermediate events differ.
   Every schedule requires exactly two distinct fills, one closure and
   progress once all evidence arrives. Separate worker tests exercise
   socket timing and shutdown during network requests.
-- Extended, Travix, Lighter and QFEX exercise their recovery adapters,
+- Arcus, Extended, Travix, Lighter and QFEX exercise their recovery adapters,
   including a failed read after reconnect. Hyperliquid exercises native
   order settlement. Binance and Based exercise perpetual order
   handlers, the streaming ledger and the manager, including delayed trade history.
@@ -376,6 +377,22 @@ original trade data for pricing, fees and timestamps. A recovered execution
 updates the worker's position once. Replaying it on the live stream adds
 nothing.
 
+## Arcus
+
+The adapter is `arcus/recovery.rs`. An acknowledgement on the order socket
+proves nothing about the order, so only a report or the account's records can
+settle one.
+
+- Before reconnecting, the worker waits up to 1 s for replies still due on the
+  old socket. A refusal is final proof that an order never rested, and the
+  account's records don't show it.
+- It subscribes on the new socket before reading, then reads open orders,
+  history and fills in that order. An order that ends during the reads is then
+  in the history.
+- An order that no source lists stays uncertain. At the 60-second deadline the
+  worker stops with the switch armed, rather than report the order rejected.
+- Reports that arrive during the position read or the re-arm cause another read.
+
 ## Extended
 
 The adapter in `extended/orders/recovery.rs` seeds outstanding orders and
@@ -418,6 +435,9 @@ checks position only after the ledger accounts for the orders. Travix skips the
 re-arm step because the venue has no dead-man switch.
 
 An open order, a private update or a trade can bind a client ID to its venue ID.
+Live trades carry no client ID, so in practice they wait for one of the others.
+The worker passes the ledger order ID and trade ID together as the trade ID,
+since two of our own orders that match each other could share a `match_id`.
 If an order disappears, `GET /api/v1/order/history` can supply a terminal
 status and cumulative size. The worker submits attributable trades and
 private reports to the ledger before waiting for history. A complete fill
@@ -694,7 +714,7 @@ The ledger learns every binding in a batch before applying trades. A bare
 binding establishes neither acceptance nor current exposure. When an adapter
 supplies `Snapshot.trade_order`, the ledger retains each key until publication
 and merges newly attributable trades with the current page in venue order.
-Travix uses creation time in milliseconds with trade ID as a tie breaker.
+Travix uses creation time in milliseconds, then order ID and trade ID.
 A previously published execution is never reordered.
 
 Unresolved executions and private reports block resumption. History can

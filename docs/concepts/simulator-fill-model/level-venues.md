@@ -58,7 +58,7 @@ between images on spot and perpetual markets.
 | Kind | Venues | Each book message |
 | --- | --- | --- |
 | Images | Based (partial depth), Binance (20-level partial stream), HelloTrade, Hyperliquid, PENDLELOB (APY-keyed), QFEX, Upbit | Every level the venue shows |
-| Changes | ATLAS, Based (diff-depth stream), Binance (diff-depth stream), Bitget, Bullet, Bybit, CDC, Coinbase, Extended, Gate, Hyperliquid (spot and perpetual BBO), Kalshi, Kraken, Kraken Futures, KuCoin, Lighter, OKX, Polymarket, Travix | The new quantity of each level that moved, after the whole book once on subscribe. Bullet also sends a full snapshot on the first change ≥ 8 s after the previous snapshot; Based, Binance, Bitget, Bullet, Bybit, CDC, Extended, Gate, Kalshi, Kraken, Kraken Futures, KuCoin, Polymarket, and Travix also write a recorder image every minute. |
+| Changes | Arcus, ATLAS, Based (diff-depth stream), Binance (diff-depth stream), Bitget, Bullet, Bybit, CDC, Coinbase, Extended, Gate, Hyperliquid (spot and perpetual BBO), Kalshi, Kraken, Kraken Futures, KuCoin, Lighter, OKX, Polymarket, Travix | The new quantity of each level that moved, after the whole book once on subscribe. Bullet also sends a full snapshot on the first change ≥ 8 s after the previous snapshot; Based, Binance, Bitget, Bullet, Bybit, CDC, Extended, Gate, Kalshi, Kraken, Kraken Futures, KuCoin, Polymarket, and Travix also write a recorder image every minute. |
 
 Binance's recorder has used the diff-depth stream since 2026-10-28; older
 recordings are images. The simulator reads a Binance feed as images until its
@@ -76,6 +76,25 @@ Orders that remain open rejoin behind the visible quantity when the next
 nonempty snapshot arrives. On feeds that can seed from level changes, each
 side can also recover once a change restores resting liquidity on that side.
 Until then, trades against the missing side cannot fill orders.
+
+A recorder can also recover trades it missed while disconnected, as Lighter's
+and Extended's do. For example, the book is lost at 12:00:00 and its new snapshot arrives at
+12:00:50, followed by a trade from 12:00:25. An order sent at 12:00:51 did not
+exist when that trade happened, and the new snapshot already shows the book
+after it. So once a side recovers, the simulator ignores trades against it whose
+venue time is before the recorder received the update that restored it. This
+holds on receive time and on [venue time](../execution-and-simulator-semantics.md#venue-time).
+Signals still see these trades when they arrive, as they do live. A trade with no
+venue time is never ignored. The rule can also skip a genuine trade from about
+the moment of recovery: one still on its way from the venue, or one from a venue
+whose clock runs behind or counts whole seconds.
+
+Trades missed during the loss fill no order, not even one that was already
+resting when they happened and would have filled at the venue. The same goes for
+missed trades that arrive before the new book. Leaving out such fills can
+make PnL look better than it would have been, because a price that moves through
+a resting order usually costs it money. It should be rare: a Quoter cancels its
+orders once its valuation is invalid.
 
 ## Queue estimate
 

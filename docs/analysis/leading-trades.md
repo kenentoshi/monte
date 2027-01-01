@@ -34,7 +34,8 @@ refresh immediately from the cleaned `Feed`.
   `tradeId` (`core:<seq>:<idx>`) shares `order_book`'s `updateId` sequence
   space, allowing the Engine to clean leading trades without double-subtracting
   book-first or `bbo`-first fills.
-- **Leave disabled** for `ASTER` (trades lead, but subtracting them left the
+- **Leave disabled** for `ARCUS` (the book shows 72% of trades first; see
+  [Arcus](#arcus)), `ASTER` (trades lead, but subtracting them left the
   best bid or ask wrong for longer on most markets; see [December 2026 recheck](#december-2026-recheck)),
   `BASED` (91% of trades lead, but the sample is small),
   `BINANCE` since its book includes `@bookTicker` (see
@@ -44,6 +45,8 @@ refresh immediately from the cleaned `Feed`.
   `COINBASE` (trades have led since we switched to Exchange `matches`, and
   subtracting them would help; see [Coinbase](#coinbase)), `EXTENDED` (see
   [Extended](../venues/market-data/extended.md#trades-and-book-alignment)),
+  `BULK` (subtracting trades left the best bid or ask wrong for longer; see
+  [BULK](#bulk)),
   `GATE` (see [Gate](../venues/market-data/gate.md#trades-and-book-alignment)),
   `GUM` (see [Gum Perps](../venues/market-data/gum.md#trades-and-book-alignment)),
   `HYPERLIQUID`, `KALSHI` (the book shows most perpetual trades first),
@@ -549,6 +552,22 @@ Enable trade cleaning on the 100-level feed. In the 2026-12-21 capture
 35 exactly matched trades led the next applicable reduction and one tied.
 See [Ondo Perps measurements](../concepts/simulator-fill-model/level-venue-measurements.md#ondo-perps).
 
+### Arcus
+
+Leave trade cleaning off. Arcus gives a trade and the book update it caused the
+same exchange-wide sequence, so they can be paired without guessing. Over 40
+minutes of BTC, ETH, SOL and HYPE on 2026-12-28 (786 trade messages, 1,079
+fills), every trade had such an update, and it touched the trade's price.
+
+| First to arrive | Trade messages | Lead |
+| --- | ---: | --- |
+| Book update | 563 (72%) | up to 20.5 ms |
+| Trade | 223 (28%) | up to 2.5 ms |
+
+The trade arrived 0.04 ms after its update at the median and 11.2 ms after at
+p99. Subtracting trades on arrival would remove most of them twice, to gain at
+most 2.5 ms on the rest.
+
 ### Bullet
 
 Bullet streams real-time `@aggTrade` prints alongside 100 ms conflated
@@ -587,3 +606,28 @@ Applying trades to the local book reduced combined mean absolute midpoint error
 (`0.1446` to `0.1204 bps`) and improved BTC, SOL, and ZEC; `ETH-USD` was
 slightly worse in this 134-trade sample (`0.1348` to `0.1419 bps`). Accordingly,
 `SourceExchange::trades_lead_the_book` is enabled (`true`) for `BULLET`.
+
+### BULK
+
+BULK publishes `trades` and `l2Delta` on separate streams with no shared
+sequence IDs. On one three-hour weekday recording (2026-12-28), 835 of 901
+trades matched an exact book reduction; 800 arrived in the same socket read,
+769 were trade-first and 66 book-first. Trade times are whole milliseconds
+while book timestamps are nanoseconds, so the venue times cannot tell which
+came first; only arrival order can.
+
+We replayed the recording twice, with and without subtracting trades from the
+book, and compared how long the best bid or ask was wrong after each packet
+(bid and ask time added together over the three hours):
+
+| Market | Trades | Best bid/ask wrong, no subtraction | With subtraction |
+| --- | ---: | ---: | ---: |
+| BTC | 720 | 4.98 s | 5.27 s |
+| ETH | 57 | 0.10 s | 0.27 s |
+| SOL | 54 | 0.01 s | 0.14 s |
+| HYPE | 10 | 0 s | 0 s |
+| NVDA | 60 | 0 s | 0 s |
+| Total | 901 | 5.09 s | 5.69 s |
+
+Subtraction left the best bid or ask wrong for longer overall, and on BTC, ETH,
+and SOL, so `SourceExchange::trades_lead_the_book` is `false` for `BULK`.

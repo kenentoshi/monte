@@ -125,6 +125,7 @@ itself each minute, so it has no venue time.
 | Venue (stream) | Receive time | Venue time | Publish time |
 | --- | --- | --- | --- |
 | **HelloTrade** | `timestampNs` (recorder receive time) | `sourceTimestampNs` (0 when absent) | Not archived |
+| **Arcus** perp | `receivedTimestampNs` | `timestamp` (engine time, μs → ns; minute images and empty books use write time) | Absent |
 | **Aster** perp — book (`depth@100ms`) | `receivedTimestampNs` | `T` (transaction time, ms → ns; minute images and empty invalidation snapshots use receive time) | `E` (publish time, ms → ns; `null` on synthetic images) |
 | **Aster** perp — trades (`trade`) | `receivedTimestampNs` | `T` (transaction time, ms → ns) | `E` (publish time, ms → ns) |
 | **Bullet** perp — book (`@depth100`) | `receivedTimestampNs` | `T` (chain-state time, μs → ns; minute images and disconnect markers use receive time) | `E` (publish time, μs → ns; `null` on synthetic images and disconnect markers) |
@@ -141,6 +142,8 @@ itself each minute, so it has no venue time.
 | **Binance Equities** — reference prices (`price`) | `receivedTimestampNs` | `t` (ms) | `null` |
 | **Bitget** — book (`books50` / `books`) | `receivedTimestampNs` | `data[].ts` (ms; minute images use write time) | Envelope `ts` (ms; `null` on minute images) |
 | **Bitget** — trades (`publicTrade`) | `receivedTimestampNs` | `data[].T` (trade fill time, ms) | Envelope `ts` (ms) |
+| **BULK** — book (`l2Delta`) | `receivedTimestampNs` | `data.book.timestamp` (ns; minute images use write time) | Not archived |
+| **BULK** — trades (`trades`) | `receivedTimestampNs` | `data.trades[].time` (ms → ns) | Not archived |
 | **Bybit** — book (`orderbook`) | `receivedTimestampNs` | `cts` (matching-engine time; falls back to `ts`; minute images use write time) | Not archived |
 | **Bybit** — trades (`publicTrade`) | `receivedTimestampNs` | `T` (trade fill time) | Not archived |
 | **Coinbase** — book (`level2`) | `receivedTimestampNs` | Envelope `timestamp` on snapshots; max level `event_time` on updates | Not archived |

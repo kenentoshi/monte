@@ -1,3 +1,4 @@
+use crate::ModeChangeCause;
 use crate::ValuationBatch;
 use crate::feed_indices::FeedIndices;
 use crate::pnl_mark::{DefaultPnlMarkError, with_default_pnl_mark_signals};
@@ -264,6 +265,10 @@ pub struct StrategyEngineOrderEventCycle {
     pub order_requests: monte_execution::OrderRequests,
     pub action_records: Vec<ActionRecord>,
     pub fill_record: Option<FillRecord>,
+    /// Whether the fill reached us after we sent a cancel, or a modify, for its
+    /// order. Kept here because a later event of the same poll can change the
+    /// order before this cycle is recorded.
+    pub filled_while_canceling: bool,
 }
 
 /// Responses already applied before a group failed. The runner can write
@@ -870,7 +875,11 @@ impl StrategyEngine {
     ) -> Result<StrategyEngineCycle, OrderManagerError> {
         self.strategy
             .state
-            .set_mode(StrategyMode::Stopped, "shutdown requested");
+            .set_mode(
+                StrategyMode::Stopped,
+                ModeChangeCause::Shutdown,
+                "shutdown requested",
+            );
         self.cancel_all_open_orders(timestamp, ActionTriggerType::Shutdown)
     }
 
@@ -1307,6 +1316,7 @@ impl StrategyEngine {
         }
         let mut metrics = None;
         let mut fill_record = None;
+        let mut filled_while_canceling = false;
         let mut actor_order_event = None;
         let response_bbo = self
             .order_manager
@@ -1331,7 +1341,11 @@ impl StrategyEngine {
                         if let Some(stop_reason) = action.stop_reason {
                             self.strategy
                                 .state
-                                .set_mode(StrategyMode::Stopped, stop_reason);
+                                .set_mode(
+                                    StrategyMode::Stopped,
+                                    ModeChangeCause::SubmitRejects,
+                                    stop_reason,
+                                );
                         }
                     }
                     _ => {}
@@ -1346,7 +1360,11 @@ impl StrategyEngine {
             ) {
                 self.strategy
                     .state
-                    .set_mode(StrategyMode::Stopped, stop_reason);
+                    .set_mode(
+                        StrategyMode::Stopped,
+                        ModeChangeCause::RateLimited,
+                        stop_reason,
+                    );
             }
             self.rate_limit_backoff
                 .release_after_order_event(timestamp, &self.order_manager);
@@ -1369,6 +1387,7 @@ impl StrategyEngine {
                     &order.instrument,
                     Fill::new(*side, *price, *quantity, *fee_quote),
                 );
+                filled_while_canceling = order.filled_while_canceling;
             }
             if let OrderEvent::FillReversed {
                 side,
@@ -1419,6 +1438,7 @@ impl StrategyEngine {
             order_requests: Default::default(),
             action_records: Vec::new(),
             fill_record,
+            filled_while_canceling,
         };
         Ok((cycle, actor_order_event))
     }
@@ -1669,7 +1689,7 @@ impl StrategyEngine {
                 .rate_limit_backoff
                 .has_owed_cancels_due(timestamp, &self.order_manager)
         {
-            self.order_manager.prune_ended_unfilled(timestamp);
+            self.order_manager.prune_ended(timestamp);
             if let Some(sb) = scratch_books.take() {
                 self.fast_scratch.actor_books_scratch = sb;
             }
@@ -2571,6 +2591,7 @@ fn actor_order_event_from_execution(
 fn order_manager_from_options(options: &RuntimeBuildOptions) -> OrderManager {
     let mut manager = OrderManager::new(options.strategy_id.clone())
         .with_modify_total_fixed_at_intent(options.modify_total_fixed_at_intent)
+        .with_filled_order_pruning(options.prunes_filled_orders)
         .with_cancel_identifier(options.default_cancel_identifier);
     for (instrument, cancel_identifier) in &options.cancel_identifiers {
         manager =

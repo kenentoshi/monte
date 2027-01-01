@@ -11,8 +11,8 @@
 - **The daily manifest export covers yesterday in UTC;** a repaired older date
   needs an explicit export.
 - **Every row names its colo.** Each colo records its own copy of a market,
-  so upload, manifest export, upload waits, and the Data Dashboard read one
-  colo's rows at a time and never mix two copies.
+  so upload, manifest export, and upload waits read one colo's rows at a time.
+  The Data Dashboard can show several colos but never merges their copies.
 - **A replaced segment file is uploaded again.** When ingestion sees new
   contents for an indexed file, its row goes back to the upload queue. Files
   replaced before this was automatic need a
@@ -81,7 +81,8 @@ every market it records, kept in its own trees:
 - Hourly market stats read `market_stats_job.colo`, by default the host's
   colo; a job that replays local files can read only the host's own. The
   stats table has no colo column, so only one colo's job loads it.
-- The Data Dashboard shows the colo the page's `?colo=` names, else
+- The Data Dashboard's instrument pages show each colo separately. Its
+  Availability page shows the colo the page's `?colo=` names, else
   `DATA_DASHBOARD_COLO`, else `fal`.
 - The archive from before colos (`market-data/v1/` at the bucket root) was
   moved into `fal`.
@@ -91,7 +92,9 @@ every market it records, kept in its own trees:
 - `scripts/market_data/metadata_db.py` creates the tables, ingests spool
   events, and exports manifests (`export-manifests`).
 - `scripts/market_data/sync.py upload-db` uploads pending segments and
-  updates each row as its file completes.
+  updates the rows a batch at a time. It stops a copy still running after 10
+  minutes, or longer for a file over 60 MB. The run then fails once the rest of
+  the batch is recorded, and the next run uploads that file again.
 - A spool event whose segment file is missing moves to the spool's `retry/`
   directory with an error report under `retry/errors/`, and is retried on
   each ingest run.

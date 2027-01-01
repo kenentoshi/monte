@@ -98,7 +98,14 @@ impl VenueTimeClock {
     }
 
     /// Apply the same timestamp rules as [`venue_time_packets`] in replay order.
+    /// The receive time stays in the header, for the simulator to tell which
+    /// trades a reconnect recovered.
     pub fn restamp(&mut self, update: &mut MarketDataUpdate) {
+        let received = update.timestamp();
+        update
+            .header
+            .source_received_timestamp_ns
+            .get_or_insert(received);
         let venue_ns = match (
             update.header.venue_timestamp_ns,
             self.floor,
@@ -146,6 +153,7 @@ mod tests {
             "BINANCE.BTCUSDTP",
             "BITGET.BTCUSDTP",
             "BITGET.BTCUSDT",
+            "ARCUS.BTCUSDGP",
             "BULLET.BTCUSDCP",
             "BYBIT.BTCUSDTP",
             "BYBIT.BTCUSDT",
@@ -176,6 +184,7 @@ mod tests {
             "HELLOTRADE.BTCUSDCP",
             "BINANCE_EQUITY.AAPL",
             "ASTER.BTCUSDTP",
+            "BULK.BTCUSDCP",
             "GUM.BTCUSDCP",
             "AFPERPS.BTCUSDCP",
             "KURU1.MONUSDC",

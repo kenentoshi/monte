@@ -1,26 +1,44 @@
 {
-  "closed_usd": 237.7486097599999,
+  "closed_usd": 78.66637744,
   "instr_stats": {
     "OKX.BTCUSDT": {
       "aggr_volume": 0.0,
-      "book_cross_volume": 0.014000000000000002,
+      "book_cross_volume": 0.012,
       "ending_mark_price": 79633.38793936875,
-      "ending_position": -0.003,
+      "ending_position": -0.001,
+      "fills_by_category": {
+        "aggressive_gtc": {
+          "num_fills": 0,
+          "volume": 0.0
+        },
+        "aggressive_ioc": {
+          "num_fills": 0,
+          "volume": 0.0
+        },
+        "passive_canceling": {
+          "num_fills": 1,
+          "volume": 0.001
+        },
+        "passive_not_canceling": {
+          "num_fills": 18,
+          "volume": 0.012
+        }
+      },
       "max_position": 0.0,
-      "min_position": -0.005,
-      "num_book_cross_fills": 17,
-      "num_cancel_attempts": 57,
+      "min_position": -0.004,
+      "num_book_cross_fills": 18,
+      "num_cancel_attempts": 53,
       "num_cancel_rejects": 0,
-      "num_cancel_successes": 45,
-      "num_fills": 18,
-      "num_submit_attempts": 73,
+      "num_cancel_successes": 41,
+      "num_fills": 19,
+      "num_submit_attempts": 67,
       "num_submit_rejects": 11,
-      "num_submit_successes": 62,
-      "pass_volume": 0.015000000000000003,
-      "volume": 0.015000000000000003
+      "num_submit_successes": 56,
+      "pass_volume": 0.013000000000000001,
+      "volume": 0.013000000000000001
     }
   },
-  "max_drawdown": 1.1740588021882843,
-  "num_actions": 130,
-  "pnl": -1.151554058106342
+  "max_drawdown": 0.9745120807293972,
+  "num_actions": 120,
+  "pnl": -0.9670104993687545
 }

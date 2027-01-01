@@ -292,10 +292,11 @@ pub(crate) fn apply_fill(
         order.status,
         OrderStatus::PendingCancel | OrderStatus::PendingSubmitAndCancel
     );
-    order.fill_ids.insert(fill_id.to_owned());
+    order.fill_ids.insert(fill_id);
     order.filled_quantity += quantity;
     order.remaining_quantity = (order.remaining_quantity - quantity).max(0.0);
     order.fee_quote += fee_quote;
+    order.filled_while_canceling = is_canceling(order.status);
     order.status = if order.remaining_quantity <= fill_slack(order.quantity) {
         order.remaining_quantity = 0.0;
         OrderStatus::Filled
@@ -363,9 +364,13 @@ fn apply_fill_after_cancel(
             message: "fill after cancel exceeds the order's unfilled quantity".to_owned(),
         });
     }
-    order.fill_ids.insert(fill_id.to_owned());
+    order.fill_ids.insert(fill_id);
     order.filled_quantity += quantity;
     order.fee_quote += fee_quote;
+    // Once expired, it depends on what the order was before. The record of an
+    // ambiguous fill is created canceled, so it keeps what its candidates were.
+    order.filled_while_canceling |=
+        order.status == OrderStatus::Canceled && order.group_members.is_none();
     order.updated_timestamp = timestamp;
     Ok(true)
 }
@@ -404,7 +409,7 @@ pub(crate) fn apply_fill_reversed(
             "reversal exceeds the order's filled quantity",
         ));
     }
-    order.reversed_fill_ids.insert(fill_id.to_owned());
+    order.reversed_fill_ids.insert(fill_id);
     order.filled_quantity = (order.filled_quantity - quantity).max(0.0);
     order.fee_quote -= fee_quote;
     order.updated_timestamp = timestamp;
@@ -424,6 +429,7 @@ pub(crate) fn apply_expired(
         | OrderStatus::PendingCancel
         | OrderStatus::PendingSubmitAndCancel
         | OrderStatus::PendingFill => {
+            order.filled_while_canceling = is_canceling(order.status);
             order.status = OrderStatus::Expired;
             order.remaining_quantity = 0.0;
             order.updated_timestamp = timestamp;
@@ -454,6 +460,15 @@ pub(crate) fn apply_amend_capacity(
     }
     order.updated_timestamp = timestamp;
     true
+}
+
+/// Whether we have sent a cancel that the venue has not refused, or refused
+/// only because the order had already filled (`PendingFill`).
+fn is_canceling(status: OrderStatus) -> bool {
+    matches!(
+        status,
+        OrderStatus::PendingCancel | OrderStatus::PendingSubmitAndCancel | OrderStatus::PendingFill
+    )
 }
 
 fn invalid_transition(order: &LiveOrder, event: &'static str) -> OrderManagerError {

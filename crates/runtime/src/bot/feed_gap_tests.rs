@@ -379,6 +379,52 @@ fn a_new_session_holds_a_listening_feed_until_a_whole_book() {
     }
 }
 
+/// Losing the recorder a feed is read from directly loses messages too. The
+/// signals that listen hear of it, and their feed is then held as at any gap:
+/// enough levels to make up a book do not end that. Without such a signal they
+/// do, at once.
+#[test]
+fn a_lost_recorder_holds_a_listening_feed_until_a_whole_book() {
+    for listens in [true, false] {
+        let mut run = Run::new(listens);
+        let now = run.at(1.0);
+        let lost = DirectEvent::Lost {
+            path: PathBuf::from("/run/md.sock"),
+            instruments: vec![InstrumentId::from(OKX)],
+            error: "gone".to_owned(),
+        };
+        run.runtime.on_direct_event(lost, now).unwrap();
+        run.assert_all_canceled("a lost recorder");
+        assert_eq!(gaps_heard(), usize::from(listens));
+        assert!(run.gapped());
+        run.idle();
+        let submitted = run.submitted();
+
+        let levels = u64::from(monte_feed::LEVEL_UPDATES_TO_SEED) + 1;
+        for sequence in 0..levels {
+            let ts = run.at(2.0 + sequence as f64 / 1e3);
+            let packet = MarketDataPacket::single(level(ts));
+            run.envelope(okx("b", sequence, Some(packet)));
+        }
+        run.idle();
+        assert_eq!(run.gapped(), listens);
+        if !listens {
+            continue;
+        }
+        run.at(20.0);
+        run.idle();
+        assert!(run.gapped(), "levels are not a whole book");
+        assert_eq!(run.submitted(), submitted);
+
+        let ts = run.at(20.1);
+        let book = MarketDataPacket::single(whole(OKX, ts, 2400.0));
+        run.envelope(okx("b", levels, Some(book)));
+        run.idle();
+        assert!(!run.gapped());
+        assert!(run.submitted() > submitted, "quotes again");
+    }
+}
+
 /// A second gap just before the first hold ends starts both waits over, even
 /// where the first already had its whole book.
 #[test]

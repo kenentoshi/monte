@@ -609,6 +609,9 @@ impl<T: Transport> Session<T> {
             }
         } else {
             T::close(&mut self).await;
+            // Those still queued as the session closed, held back by the rate
+            // cap for one: nothing will be sent for them.
+            self.untimed.drain(&self.output);
         }
     }
 

@@ -209,9 +209,15 @@ pub struct MarketDefinition {
     /// HIP-4 pipe-delimited outcome description from `outcomeMeta`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome_description: Option<String>,
-    /// HIP-4 deployer fee scale (e.g. `"1.0"`), when reported by `outcomeMeta`.
+    /// The deployer's fee scale (e.g. `"1.0"`), when `outcomeMeta` reports it
+    /// for a HIP-4 outcome or `meta` for a builder-dex perp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployer_fee_scale: Option<String>,
+    /// Whether a builder-dex perp was in growth mode, which cuts its fees to a
+    /// tenth. `None` for every other market, and in recordings made before
+    /// this was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_mode: Option<bool>,
 }
 
 impl MarketDefinition {
@@ -411,6 +417,9 @@ pub struct PerpAsset {
     /// HIP-3: `enabled` while the dex runs the market at reduced fees.
     #[serde(rename = "growthMode", default)]
     pub growth_mode: Option<String>,
+    /// HIP-3: the deployer's multiple of the base fees; absent on the main dex.
+    #[serde(rename = "deployerFeeScale", default)]
+    pub deployer_fee_scale: Option<String>,
 }
 
 impl PerpAsset {
@@ -749,7 +758,8 @@ fn resolve_perp(
         outcome_side: None,
         outcome_name: None,
         outcome_description: None,
-        deployer_fee_scale: None,
+        deployer_fee_scale: dex.and(asset.deployer_fee_scale.clone()),
+        growth_mode: dex.map(|_| asset.growth_mode.as_deref() == Some("enabled")),
     })
 }
 
@@ -777,6 +787,7 @@ fn resolve_spot(coin: &str, spot: &SpotMeta) -> Result<MarketDefinition, String>
         outcome_name: None,
         outcome_description: None,
         deployer_fee_scale: None,
+        growth_mode: None,
     })
 }
 
@@ -812,6 +823,7 @@ fn resolve_outcome(coin: &str, outcomes: &OutcomeMeta) -> Result<MarketDefinitio
         outcome_name: Some(spec.name.clone()),
         outcome_description: Some(spec.description.clone()),
         deployer_fee_scale: spec.deployer_fee_scale.clone(),
+        growth_mode: None,
     })
 }
 
@@ -1014,8 +1026,9 @@ mod tests {
         });
         let xyz = json!({
             "universe": [
-                {"szDecimals": 3, "name": "xyz:TSLA", "maxLeverage": 20},
-                {"szDecimals": 4, "name": "xyz:GOLD", "maxLeverage": 25},
+                {"szDecimals": 3, "name": "xyz:TSLA", "maxLeverage": 20,
+                 "growthMode": "enabled", "deployerFeeScale": "1.0"},
+                {"szDecimals": 4, "name": "xyz:GOLD", "maxLeverage": 25, "deployerFeeScale": "1.0"},
                 {"szDecimals": 2, "name": "xyz:ANT", "maxLeverage": 10}
             ],
             "collateralToken": 0
@@ -1115,6 +1128,28 @@ mod tests {
     }
 
     #[test]
+    fn only_builder_dex_perps_record_growth_mode() {
+        let coins = ["xyz:TSLA", "xyz:GOLD", "BTC"].map(str::to_owned);
+        let definitions = resolve(&coins, &spot(), &perps(), None).unwrap();
+        let recorded: Vec<_> = (definitions.iter())
+            .map(|definition| {
+                (
+                    definition.growth_mode,
+                    definition.deployer_fee_scale.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                (Some(true), Some("1.0")),
+                (Some(false), Some("1.0")),
+                (None, None)
+            ]
+        );
+    }
+
+    #[test]
     fn spot_pairs_are_named_for_their_tokens() {
         assert_eq!(
             instruments(&["PURR/USDC"]).unwrap(),
@@ -1143,6 +1178,7 @@ mod tests {
                 outcome_name: None,
                 outcome_description: None,
                 deployer_fee_scale: None,
+                growth_mode: Some(false),
             }
         );
         // Optional outcome fields must be omitted when serializing perp/spot definitions.

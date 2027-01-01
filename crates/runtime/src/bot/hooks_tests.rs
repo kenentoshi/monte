@@ -493,6 +493,160 @@ fn every_way_a_run_ends_is_one_takeover() {
     }
 }
 
+/// `runtime_config_json`, with OKX read straight from a recorder.
+fn direct_config() -> RuntimeConfig {
+    let mut config: Value = serde_json::from_str(runtime_config_json()).unwrap();
+    config["feed_overrides"] =
+        serde_json::json!({FEEDS[0]: {"direct_socket": "/run/okx/md.sock"}});
+    RuntimeConfig::from_json(&config.to_string()).unwrap()
+}
+
+/// A feed whose reader has fallen behind its recorder.
+struct Lapped;
+
+impl LiveFeed for Lapped {
+    fn has_pending_data(&mut self) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    fn next_message(&mut self, _: Duration, _: bool) -> anyhow::Result<LiveRead> {
+        Ok(LiveRead::Direct(DirectEvent::Lapped {
+            subject: "md.okx.xauusdtp.default".to_owned(),
+        }))
+    }
+}
+
+/// Once a venue can trade, whatever goes wrong with reading recorders directly
+/// ends a run with hooks in one takeover that says why. A plain run that has
+/// not reached its loop has placed nothing, and just ends with the error; one
+/// in its loop shuts down gracefully.
+#[test]
+fn every_failure_to_read_recorders_ends_in_a_takeover() {
+    use TakeoverTrigger::*;
+    struct Failure {
+        reason: &'static str,
+        trigger: TakeoverTrigger,
+        /// In the error, whatever else it says.
+        text: &'static str,
+        in_loop: bool,
+        stop: Stop,
+    }
+    let failures = [
+        Failure {
+            reason: "nats_error",
+            trigger: FeedOrNatsFatal,
+            text: "127.0.0.1:1",
+            in_loop: false,
+            stop: |run| {
+                let config = direct_config();
+                let subjects = live_subjects(&config, &[]).unwrap();
+                assert!(!subjects.direct.is_empty() && !subjects.nats.is_empty());
+                // Market data's own address goes before the one for the rest,
+                // and nothing listens at it.
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let settings = ShadowLiveSettings {
+                    nats_addr: listener.local_addr().unwrap().to_string(),
+                    market_data_url: Some("127.0.0.1:1".to_owned()),
+                    ..ShadowLiveSettings::default()
+                };
+                connect_market_data(&mut run.runtime, &settings, &subjects)
+                    .map(|_| unreachable!("connected"))
+            },
+        },
+        Failure {
+            reason: "startup_error",
+            trigger: IoFaultRetreat,
+            text: "missing strategy_id",
+            in_loop: false,
+            stop: |run| {
+                let mut config = direct_config();
+                config.strategy_id = None;
+                start_direct_feed(&mut run.runtime, &config, |_| unreachable!("no name to read by"))
+                    .map(|_| unreachable!("started"))
+            },
+        },
+        Failure {
+            reason: "startup_error",
+            trigger: IoFaultRetreat,
+            text: "no thread to spare",
+            in_loop: false,
+            stop: |run| {
+                let fails = |_: &str| Err(anyhow::anyhow!("no thread to spare"));
+                start_direct_feed(&mut run.runtime, &direct_config(), fails)
+                    .map(|_| unreachable!("started"))
+            },
+        },
+        Failure {
+            reason: "market_data_error",
+            trigger: IoFaultRetreat,
+            text: "fell so far behind the recorder on md.okx.xauusdtp.default",
+            in_loop: true,
+            stop: |run| run.drive(&mut Lapped, None),
+        },
+    ];
+    for failure in &failures {
+        for quoting in [false, true] {
+            let what = format!("{}, quoting {quoting}", failure.text);
+            let mut run = Run::flat(quoting);
+            let sent = run.venue.state().sent.len();
+            let error = (failure.stop)(&mut run).unwrap_err().to_string();
+            assert!(error.contains(failure.text), "{what}: {error}");
+            assert!(error.contains("live takeover"), "{what}: {error}");
+            let seen = run.seen();
+            let [ctx] = seen.takeovers.as_slice() else {
+                panic!("{what}: {} takeovers", seen.takeovers.len());
+            };
+            assert_eq!(ctx.reason, failure.reason, "{what}");
+            assert_eq!(ctx.trigger, failure.trigger, "{what}");
+            assert_eq!(seen.venue_at_takeover, [(0, sent)], "{what}");
+            assert_eq!(run.venue.state().closed, 1, "{what}");
+        }
+
+        let what = format!("{}, no hooks", failure.text);
+        let mut run = Run::flat(false);
+        run.runtime.extension = None;
+        let error = (failure.stop)(&mut run).unwrap_err().to_string();
+        assert!(error.contains(failure.text), "{what}: {error}");
+        assert_eq!(
+            error.contains("graceful shutdown completed"),
+            failure.in_loop,
+            "{what}: {error}"
+        );
+        assert!(run.seen().takeovers.is_empty(), "{what}");
+        if !failure.in_loop {
+            assert!(!error.contains("fatal live error"), "{what}: {error}");
+            assert!(run.venue.state().sent.is_empty(), "{what}");
+        }
+    }
+}
+
+/// A recorder's socket and shared memory rings cannot both be read. That is
+/// refused before the venue is built, so there is nothing to take over, and a
+/// run that only checks that everything assembles says so too.
+#[test]
+fn a_recorders_socket_beside_rings_is_refused_before_the_venue_is_built() {
+    for max_messages in [None, Some(0)] {
+        let settings = ShadowLiveSettings {
+            market_data_url: Some("shm://md".to_owned()),
+            disable_nats_comms: true,
+            max_messages,
+            ..ShadowLiveSettings::default()
+        };
+        let build = |_| -> Result<LiveRuntime<TakenVenue>, CliError> {
+            panic!("the venue was built");
+        };
+        let output = crate::bot::tests::test_output();
+        let path = Path::new("config.json");
+        let error = run_live(&direct_config(), path, 0, settings, output, None, build)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("direct_socket") && error.contains("shm://"),
+            "{max_messages:?}: {error}"
+        );
+    }
+}
+
 /// The last fills of a venue that has failed are still in its queue: its
 /// health is read before its events, so the loop never took them. The
 /// takeover counts them, and their IDs, and the strategy does not answer them
@@ -1155,7 +1309,7 @@ fn a_stopped_strategy_is_not_woken() {
     run.seen().wakes_due = vec![1];
     let set_mode = |run: &mut Run, mode| {
         let state = &mut run.runtime.runner.engine.strategy.state;
-        state.set_mode(mode, "test");
+        state.set_mode(mode, monte_strategy::ModeChangeCause::ControlCommand, "test");
     };
     set_mode(&mut run, StrategyMode::Stopped);
     assert!(timed_cycles(&mut run, 0).is_empty());

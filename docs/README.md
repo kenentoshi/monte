@@ -59,6 +59,7 @@ and process layout.
 | Crystal | [✓](venues/market-data/crystal.md) | [✓](venues/order-entry/crystal.md) | Monad | Spot | Order by order |
 | Aero Slipstream | [✓](venues/market-data/slipstream.md) |  | Base, Elysium | Spot (AMM) | Levels, drawn from each pool |
 | Aftermath Perps | [✓](venues/market-data/aftermath-perps.md) | [✓](venues/order-entry/aftermath-perps.md) | Sui | Perpetual | Order by order |
+| Arcus | [✓](venues/market-data/arcus.md) | [✓](venues/order-entry/arcus.md) | Off-chain | Perpetual | Levels (top 100) |
 | Aster | [✓](venues/market-data/aster.md) |  | Off-chain | Perpetual | Levels |
 | ATLAS | [✓](venues/market-data/atlas.md) | [✓](venues/order-entry/atlas.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | Based (Atlas) | [✓](venues/market-data/based.md) | [✓](venues/order-entry/based.md) | Off-chain (Zero) | Spot, perpetual | Levels |
@@ -66,6 +67,7 @@ and process layout.
 | Binance Equities | [✓](venues/market-data/binance-equity.md) |  | Off-chain | US equities | Top of book |
 | Bitget | [✓](venues/market-data/bitget.md) | [✓](venues/order-entry/bitget.md) | CEX | Spot, perpetual | Levels |
 | Bullet | [✓](venues/market-data/bullet.md) |  | Bullet (Solana rollup) | Perpetual | Levels (top 100) |
+| BULK | [✓](venues/market-data/bulk.md) |  | BULK | Perpetual | Levels (diffs) |
 | Bybit | [✓](venues/market-data/bybit.md) | [✓](venues/order-entry/bybit.md) | CEX | Spot, perpetual | Levels |
 | Coinbase | [✓](venues/market-data/coinbase.md) | [✓](venues/order-entry/coinbase.md) | CEX | Spot | Levels |
 | Crypto.com (CDC) | [✓](venues/market-data/cdc.md) |  | CEX | Spot, perpetual | Levels |

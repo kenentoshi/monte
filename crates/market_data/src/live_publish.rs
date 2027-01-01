@@ -8,6 +8,7 @@ use serde_json::{Value as JsonValue, json};
 use std::{
     env,
     io::Write,
+    path::Path,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -28,29 +29,38 @@ const DEFAULT_CHANNEL: &str = "default";
 /// ring (see [`crate::shm`]), before NATS or without it. Rings are not best
 /// effort: where nothing else carries the envelopes, a subject whose ring
 /// cannot be made ends the process.
+///
+/// With [`DIRECT_SOCKET_ENV`] set, strategies on the same host can also read
+/// envelopes from shared memory. They go there first, then to NATS, which
+/// still carries every envelope for everyone else.
 #[derive(Clone)]
 pub struct BestEffortNatsPublisher {
     inner: Option<Arc<nats::NatsPublisher>>,
     shm: Option<Arc<shm::ShmPublisher>>,
+    direct: Option<Arc<direct::DirectPublisher>>,
 }
+
+/// The path of the Unix socket where direct readers subscribe. Unset or empty
+/// serves none.
+pub const DIRECT_SOCKET_ENV: &str = "MARKET_DATA_DIRECT_SOCKET";
 
 impl BestEffortNatsPublisher {
     /// The publisher the environment asks for. An invalid shared memory
     /// setting ends the process with status 78 (`EX_CONFIG`), so a service
     /// manager does not keep restarting it.
     pub fn from_env(name: &str) -> Self {
-        let mut publisher = Self::nats_from_env(name);
-        publisher.shm = shm_from_env().unwrap_or_else(|error| {
-            eprintln!("cannot publish live market data to shared memory: {error:#}");
-            std::process::exit(78);
-        });
-        publisher
+        Self {
+            inner: Self::nats_from_env(name),
+            shm: shm_from_env().unwrap_or_else(|error| {
+                eprintln!("cannot publish live market data to shared memory: {error:#}");
+                std::process::exit(78);
+            }),
+            direct: Self::direct_from_env(),
+        }
     }
 
-    fn nats_from_env(name: &str) -> Self {
-        let Some(url) = env_var_any(&["MARKET_DATA_NATS_URL", "NATS_URL", "NATS_ADDR"]) else {
-            return Self::disabled();
-        };
+    fn nats_from_env(name: &str) -> Option<Arc<nats::NatsPublisher>> {
+        let url = env_var_any(&["MARKET_DATA_NATS_URL", "NATS_URL", "NATS_ADDR"])?;
         let addr = match nats_addr_from_url(&url) {
             Ok(addr) => addr,
             Err(error) => {
@@ -58,7 +68,7 @@ impl BestEffortNatsPublisher {
                     "live market-data NATS disabled: invalid address {}: {error}",
                     crate::nats_auth::redact_nats_url(&url)
                 );
-                return Self::disabled();
+                return None;
             }
         };
         let backlog_limit = env::var("MARKET_DATA_NATS_BACKLOG_BYTES")
@@ -66,20 +76,61 @@ impl BestEffortNatsPublisher {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_NATS_BACKLOG_BYTES);
-        Self::connect(addr, name, backlog_limit)
+        nats::NatsPublisher::connect(addr, name, backlog_limit)
     }
 
+    /// A socket that cannot be served is logged, not fatal: recording and
+    /// NATS go on without it.
+    fn direct_from_env() -> Option<Arc<direct::DirectPublisher>> {
+        let path = env_var_any(&[DIRECT_SOCKET_ENV])?;
+        let ring_mib = env_var_any(&[direct::RING_MIB_ENV]);
+        let overrides = env_var_any(&[direct::RING_MIB_OVERRIDES_ENV]);
+        let waker = env_var_any(&[crate::live_waker::SOCKET_ENV]);
+        let publisher = direct::RingSizes::from_settings(ring_mib.as_deref(), overrides.as_deref())
+            .and_then(|sizes| {
+                direct::DirectPublisher::shared(
+                    Path::new(&path),
+                    sizes,
+                    waker.as_deref().map(Path::new),
+                )
+            });
+        match publisher {
+            Ok(publisher) => {
+                eprintln!("serving direct market data at {path}");
+                Some(publisher)
+            }
+            Err(error) => {
+                eprintln!("direct market data disabled: {error:#}");
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn connect(addr: String, name: &str, backlog_limit: usize) -> Self {
         Self {
             inner: nats::NatsPublisher::connect(addr, name, backlog_limit),
             shm: None,
+            direct: None,
         }
+    }
+
+    /// Serve direct readers at `path` and nothing else, for a test or a tool
+    /// that needs a recorder's side of the direct socket without NATS.
+    pub fn direct_only(path: &Path) -> anyhow::Result<Self> {
+        let sizes = direct::RingSizes::from_settings(None, None)?;
+        Ok(Self {
+            inner: None,
+            shm: None,
+            direct: Some(direct::DirectPublisher::shared(path, sizes, None)?),
+        })
     }
 
     pub fn disabled() -> Self {
         Self {
             inner: None,
             shm: None,
+            direct: None,
         }
     }
 
@@ -89,6 +140,7 @@ impl BestEffortNatsPublisher {
         Self {
             inner: None,
             shm: Some(shm),
+            direct: None,
         }
     }
 
@@ -96,7 +148,7 @@ impl BestEffortNatsPublisher {
     /// publishing a market's envelopes in a stream should build the market's
     /// [`LiveEnvelopeHeader`] once and use [`Self::publish`].
     pub fn publish_envelope(&self, meta: LiveEnvelopeMeta, updates: Vec<LiveMarketDataUpdate>) {
-        if self.inner.is_some() || self.shm.is_some() {
+        if self.inner.is_some() || self.shm.is_some() || self.direct.is_some() {
             self.publish(
                 &LiveEnvelopeHeader::new(&meta),
                 LiveEnvelopeFields::from(&meta),
@@ -131,8 +183,8 @@ impl BestEffortNatsPublisher {
     /// [`Self::publish_rows`] for a caller that publishes one header's
     /// envelopes, and keeps its ring's writer in `ring` from one to the next.
     /// `books` are the venue's own fields for the book rows that have them.
-    /// Only NATS carries those: a ring's frame has no place for them, and no
-    /// consumer needs them of a merged row.
+    /// NATS and direct readers get those, as envelopes: a ring's frame has no
+    /// place for them, and no consumer needs them of a merged row.
     fn publish_batch(
         &self,
         ring: &mut Option<shm::SharedWriter>,
@@ -162,9 +214,16 @@ impl BestEffortNatsPublisher {
             );
             std::process::exit(error.exit_code());
         }
-        let Some(inner) = &self.inner else {
+        // NATS takes every envelope; without it, only a wanted one is worth
+        // serializing.
+        if self.inner.is_none()
+            && !self
+                .direct
+                .as_ref()
+                .is_some_and(|direct| direct.wants(&header.subject))
+        {
             return;
-        };
+        }
         let body = match EnvelopeBody::encode_with_books(header, &fields, updates, rows, books) {
             Ok(body) => body,
             Err(error) => {
@@ -172,7 +231,12 @@ impl BestEffortNatsPublisher {
                 return;
             }
         };
-        inner.publish(&header.subject, &header.market, &body);
+        if let Some(direct) = &self.direct {
+            direct.publish(&header.subject, &body);
+        }
+        if let Some(inner) = &self.inner {
+            inner.publish(&header.subject, &header.market, &body);
+        }
     }
 }
 
@@ -708,25 +772,33 @@ impl EnvelopeBody {
     /// Append the whole `PUB` frame for this envelope to `out`, stamped
     /// `published_ts_ns`.
     fn write_frame(&self, subject: &str, published_ts_ns: u64, out: &mut Vec<u8>) {
-        let digits = if published_ts_ns == 0 {
-            1
-        } else {
-            published_ts_ns.ilog10() as usize + 1
-        };
-        let length = self.0.len() + PUBLISHED_KEY.len() + digits + 1;
+        let length = self.payload_len(published_ts_ns);
         // Writing to a `Vec` cannot fail.
         let _ = write!(out, "PUB {subject} {length}\r\n");
+        self.write_payload(published_ts_ns, out);
+        out.extend_from_slice(b"\r\n");
+    }
+
+    /// How many bytes [`Self::write_payload`] appends, which a frame's
+    /// header gives before them.
+    fn payload_len(&self, published_ts_ns: u64) -> usize {
+        let digits = published_ts_ns.checked_ilog10().unwrap_or(0) as usize + 1;
+        self.0.len() + PUBLISHED_KEY.len() + digits + 1
+    }
+
+    /// Append the envelope's payload, stamped `published_ts_ns`, to `out`.
+    fn write_payload(&self, published_ts_ns: u64, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.0);
         out.extend_from_slice(PUBLISHED_KEY);
-        let _ = write!(out, "{published_ts_ns}}}\r\n");
+        // Writing to a `Vec` cannot fail.
+        let _ = write!(out, "{published_ts_ns}}}");
     }
 
     /// The envelope's payload, stamped `published_ts_ns`.
     fn stamped(&self, published_ts_ns: u64) -> Vec<u8> {
-        let mut frame = Vec::new();
-        self.write_frame("s", published_ts_ns, &mut frame);
-        let start = frame.windows(2).position(|w| w == b"\r\n").unwrap() + 2;
-        frame[start..frame.len() - 2].to_vec()
+        let mut payload = Vec::with_capacity(self.payload_len(published_ts_ns));
+        self.write_payload(published_ts_ns, &mut payload);
+        payload
     }
 }
 
@@ -1158,6 +1230,21 @@ mod tests {
                     trade_id: "tx".into(),
                     buyer: "buyer".into(),
                     seller: "seller".into(),
+                }),
+            ),
+        ));
+        cases.push((
+            "bulk",
+            "BTCUSDCP",
+            MarketDataUpdate::public_trade_update(
+                "BULK.BTCUSDCP",
+                monte_feed::PublicTradeUpdate::Bulk(monte_feed::BulkTradeUpdate {
+                    trade_update: trade(Side::Buy, 85000.0, 0.05),
+                    maker: "makerKey".into(),
+                    taker: "takerKey".into(),
+                    maker_fee: 0.01,
+                    taker_fee: -0.05,
+                    reason_code: 0,
                 }),
             ),
         ));
@@ -1802,6 +1889,8 @@ mod tests {
 mod priority_tests;
 
 mod batch;
+mod direct;
+pub(crate) use direct::{PROTOCOL_VERSION as DIRECT_PROTOCOL_VERSION, SocketFile};
 mod nats;
 mod wire;
 

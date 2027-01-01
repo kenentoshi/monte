@@ -100,7 +100,7 @@ MARKET_DATA_ROOT="$workdir/data" \
 MARKET_DATA_SEGMENT_SPOOL=none \
 MARKET_DATA_RECORDED_INSTRUMENTS="$workdir/instruments.json" \
 RUN_SECONDS=15 \
-cargo run -p monte-market-data-recorder --bin ondo_all_recorder
+cargo run -p monte-market-data-recorder --bin recorder -- ondo_all
 ```
 :::
 

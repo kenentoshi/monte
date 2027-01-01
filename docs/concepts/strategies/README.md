@@ -112,9 +112,11 @@ base inventory.
 - **Funding** (`FundingQuote`) is funding settled on perpetual positions, in
   quote: received adds, paid subtracts. It is kept apart from fill cash flow
   (`StrategyState::apply_funding`). [Strategy simulation](../../operations/data-backfill/README.md#perpetual-funding)
-  can replay settlements with `include_funding=True`. Live, only
-  [Bybit](../../venues/order-entry/bybit.md#fills-and-fees) reports funding to
-  the strategy so far.
+  can replay settlements with `include_funding=True`. Live,
+  [Arcus](../../venues/order-entry/arcus.md#fills-and-fees),
+  [Bybit](../../venues/order-entry/bybit.md#fills-and-fees) and
+  [Hyperliquid](../../venues/order-entry/hyperliquid.md#fills-and-fees) report
+  funding to the strategy.
 - **Yield** (`YieldQuote`) is interest settled on Pendle Yield Tokens, in quote.
   Only strategy simulation counts it, with
   [`include_yield=True`](../../venues/market-data/pendle.md#yield-and-maturity).
@@ -286,9 +288,9 @@ Actor <--ActorOrderEvent-- OrderManager <--OrderEvent-- venue
 - **A modify is a cancel plus a new order** with its own internal order ID.
 - **Repeated submit rejects throttle, then stop, a strategy.** Three on one
   side in 10 s block that side for 30 s. A run of one kind of reject on a
-  side with nothing accepted stops the strategy: 3 local checks, 50
-  expected, 25 unexpected, or 10 of unknown outcome. So do six rejects other
-  than expected ones for one Actor and instrument in 10 s.
+  side with nothing accepted stops the strategy: 3 local checks, 25
+  unexpected, or 10 of unknown outcome. So do six rejects for one Actor and
+  instrument in 10 s. Expected rejects never stop it.
 
 Every state and transition, one cancel in flight, modifies, and the full
 reject policy: [Order Management](../order-management.md).

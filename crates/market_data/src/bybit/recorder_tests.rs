@@ -2,7 +2,9 @@
 //! websockets.
 
 use super::*;
-use crate::recorder_websocket::RECONNECT_LIMIT_ENV;
+use crate::recorder_websocket::{
+    ConnectionHealth, ConnectionLost, HEALTHY_AFTER, RECONNECT_LIMIT_ENV,
+};
 use crate::test_env::{
     PlayedConnection, PlayedVenue, archived_rows, capturing_nats, frames, live_updates,
     replay_recent, run_until_done, scripted_socket, segment_definition, segment_files, serve_json,
@@ -990,6 +992,309 @@ fn bybit_one_lane_reset_keeps_other_lane() {
                 assert_eq!(books, states, "depth {lost}'s connection lost");
                 let spot_rows = archived_rows(&market_data.join("bybit/spot/events/BTCUSDT"));
                 assert_eq!(spot_rows.len(), 2, "both spot trades");
+            },
+        );
+    }
+}
+
+/// The one app that records `config`'s only category.
+fn only_app(config: Config) -> CategoryApp {
+    let schema = include_str!("../../schemas/bybit_market_event.avsc");
+    let schema = Box::leak(Box::new(Schema::parse_str(schema).unwrap()));
+    let mut apps = CategoryApp::from_config(config, schema).unwrap();
+    assert_eq!(apps.len(), 1);
+    apps.pop().unwrap()
+}
+
+/// Both lanes reset at once, twice: the book empties each time, and both new
+/// connections' snapshots rebuild all of it. One reconnect in a row is
+/// allowed, so the second loss is survived only because each lane was healthy
+/// again in between, which starts its count over.
+#[test]
+fn both_lanes_lost_rebuild_the_whole_book_and_start_the_retry_count_over() {
+    const ROUNDS: i64 = 3;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut linear = runtime.block_on(PlayedVenue::open(|_| {
+        vec![json!({"op": "subscribe", "success": true})]
+    }));
+    let (nats_url, payloads) = capturing_nats();
+    let linear_url = linear.url.clone();
+    with_bybit_vars(
+        &runtime,
+        "bybit_both_lanes_reset",
+        &[("linear", "DOGEUSDT")],
+        ("ws://unused", &linear_url),
+        None,
+        &[
+            ("BYBIT_ORDERBOOK_DEPTHS", Some("1,200")),
+            ("MARKET_DATA_NATS_URL", Some(nats_url.as_str())),
+            (RECONNECT_LIMIT_ENV, Some("1")),
+        ],
+        |root| {
+            let mut app = only_app(runtime.block_on(Config::from_env()).unwrap());
+            let published = || live_updates(&payloads, "DOGEUSDTP");
+            let script = async {
+                let step = async |lane: &PlayedConnection, messages| {
+                    let wanted = published() + 1;
+                    lane.send(messages);
+                    until("DOGEUSDT's update", || published() >= wanted).await;
+                };
+                for round in 0..ROUNDS {
+                    let fast = linear.connection(|first| subscribes(first, 1)).await;
+                    let deep = linear.connection(|first| subscribes(first, 200)).await;
+                    let seq = |step: i64| round * 10 + step;
+                    let bids = [("0.2000", "4"), ("0.1999", "6"), ("0.1990", "20")];
+                    let book = doge_book(1, "snapshot", (1, seq(2)), &[("0.2000", "5")]);
+                    step(&fast, book).await;
+                    let book = doge_book(200, "snapshot", (1, seq(1)), &bids);
+                    step(&deep, book).await;
+                    tokio::time::sleep(HEALTHY_AFTER).await;
+                    let book = doge_book(200, "delta", (2, seq(3)), &[("0.1990", "21")]);
+                    step(&deep, book).await;
+                    let book = doge_book(1, "snapshot", (2, seq(4)), &[("0.2000", "9")]);
+                    step(&fast, book).await;
+                    if round + 1 < ROUNDS {
+                        // Each lane's loss changes the book once.
+                        let wanted = published() + 2;
+                        fast.reset();
+                        deep.reset();
+                        until("the book to empty", || published() >= wanted).await;
+                    }
+                }
+            };
+            let failed = runtime.block_on(async {
+                tokio::select! {
+                    ended = app.run_loop(false) => Some(ended),
+                    () = script => None,
+                }
+            });
+            assert!(failed.is_none(), "the recorder ended: {failed:?}");
+            app.flush_live().unwrap();
+            app.close_writers().unwrap();
+            assert_eq!(linear.connections.load(Ordering::SeqCst), 6);
+
+            let packets = replay_recent(&root.join("market_data"), "BYBIT.DOGEUSDTP").unwrap();
+            let mut books: Vec<String> = (1..=packets.len())
+                .map(|count| {
+                    let (bids, _) = final_replayed_book(&packets[..count]);
+                    let levels = bids
+                        .iter()
+                        .rev()
+                        .map(|(price, size)| format!("{}:{size}", f64::from_bits(*price)));
+                    levels.collect::<Vec<_>>().join(" ")
+                })
+                .collect();
+            books.dedup();
+            let whole = "0.2:9 0.1999:6 0.199:21";
+            let rebuilt: Vec<&String> = books
+                .iter()
+                .filter(|book| book.is_empty() || *book == whole)
+                .collect();
+            assert_eq!(rebuilt, [whole, "", whole, "", whole], "{books:?}");
+            assert_eq!(books.last().unwrap(), whole);
+        },
+    );
+}
+
+/// A hot-added market is recorded from the moment anything is subscribed for
+/// it: the venue answers the subscription with its snapshot at once, and a lane
+/// that is down during the add subscribes it with the rest when it is back.
+#[test]
+fn a_hot_added_market_is_registered_before_it_is_subscribed() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut linear = runtime.block_on(PlayedVenue::open(|request| {
+        let mut answers = vec![json!({"op": "subscribe", "success": true})];
+        let asked = request["args"].as_array();
+        if asked.is_some_and(|topics| topics.contains(&json!("orderbook.200.DOGEUSDT"))) {
+            let book = doge_book(200, "snapshot", (1, 1), &[("0.2000", "4")]);
+            answers.extend(
+                book.iter()
+                    .map(|frame| serde_json::from_str(frame.to_text().unwrap()).unwrap()),
+            );
+        }
+        answers
+    }));
+    let linear_url = linear.url.clone();
+    with_bybit_vars(
+        &runtime,
+        "bybit_hot_add_order",
+        &[("linear", "BTCUSDT")],
+        ("ws://unused", &linear_url),
+        None,
+        &[
+            ("BYBIT_ORDERBOOK_DEPTHS", Some("1,200")),
+            (RECONNECT_LIMIT_ENV, None),
+        ],
+        |_| {
+            let initial = runtime.block_on(Config::from_env()).unwrap();
+            let mut with_doge = initial.clone();
+            let mut doge = initial.markets[0].clone();
+            doge.symbol = "DOGEUSDT".to_string();
+            doge.instrument_symbol = "DOGEUSDTP".to_string();
+            with_doge.markets.push(doge);
+            let mut app = only_app(initial);
+            runtime.block_on(async {
+                let mut lanes = app.connect().await.unwrap();
+                let _fast = linear.connection(|first| subscribes(first, 1)).await;
+                let mut deep = linear.connection(|first| subscribes(first, 200)).await;
+                let lost = ConnectionLost("the test drops it".to_string());
+                app.lose(&mut lanes[0], lost.into()).unwrap();
+                app.refresh_config(&mut lanes, with_doge).await.unwrap();
+
+                // The lane that is up asks for the new market only.
+                let asked = deep.request().await;
+                assert_eq!(asked["args"], json!(["orderbook.200.DOGEUSDT"]));
+                // Its answer is recorded, and the other lane comes back.
+                let played = async {
+                    while !app.markets["DOGEUSDT"].book.is_started() || lanes[0].link().is_none() {
+                        let (index, event) = next_event(&mut lanes, 0).await;
+                        app.handle_event(&mut lanes[index], event).await.unwrap();
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), played)
+                    .await
+                    .expect("DOGEUSDT's book and the lost lane");
+                let restored = linear.connection(|first| subscribes(first, 1)).await;
+                let topics = restored.first["args"].as_array().unwrap();
+                for topic in [
+                    "orderbook.1.BTCUSDT",
+                    "publicTrade.BTCUSDT",
+                    "orderbook.1.DOGEUSDT",
+                    "publicTrade.DOGEUSDT",
+                ] {
+                    assert!(topics.contains(&json!(topic)), "{topic}: {topics:?}");
+                }
+            });
+            app.close_writers().unwrap();
+        },
+    );
+}
+
+/// A book or trade frame, JSON or SBE, says nothing about a connection's
+/// health if its symbol is not recorded.
+#[test]
+fn frames_of_unrecorded_symbols_are_not_market_data() {
+    use super::sbe::test_encode::{self, TradeSpec};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    with_bybit_vars(
+        &runtime,
+        "bybit_unrecorded_symbols",
+        &[("linear", "DOGEUSDT")],
+        ("ws://unused", "ws://unused"),
+        None,
+        &[("BYBIT_ORDERBOOK_DEPTHS", Some("1,50,200"))],
+        |_| {
+            let mut app = only_app(runtime.block_on(Config::from_env()).unwrap());
+            let (json_fast, sbe_fast) = (
+                WsLane::Fast(FastProtocol::Json),
+                WsLane::Fast(FastProtocol::Sbe),
+            );
+            let now_us = chrono::Utc::now().timestamp_micros();
+            let messages = |symbol: &str| {
+                let renamed = |message: Message| {
+                    let text = message.to_text().unwrap().replace("DOGEUSDT", symbol);
+                    Message::Text(text.into())
+                };
+                let book = |depth| {
+                    let book = doge_book(depth, "snapshot", (1, 1), &[("0.2000", "4")]);
+                    renamed(book.into_iter().next().unwrap())
+                };
+                let trade = renamed(Message::Text(linear_trade(1).to_string().into()));
+                let sbe_trade = TradeSpec {
+                    fill_time_us: now_us,
+                    price: 2001,
+                    size: 10,
+                    seq: 4,
+                    side: Side::Buy,
+                    block_trade: Some(false),
+                    rpi: Some(false),
+                    exec_id: "t1",
+                };
+                let (asks, bids) = ([(2001, 6)], [(2000, 5)]);
+                let sbe_bbo = test_encode::best_ob_rpi(
+                    now_us, 2, now_us, 2, asks[0], asks[0], bids[0], bids[0], 4, 0, symbol,
+                );
+                let sbe_book =
+                    test_encode::ob_l50(now_us, 3, now_us, 1, 4, 0, true, &asks, &bids, symbol);
+                let sbe_trades = test_encode::public_trade(now_us, 4, 0, &[sbe_trade], symbol);
+                [
+                    ("JSON fast book", json_fast, book(1)),
+                    ("JSON deep book", WsLane::Deep, book(200)),
+                    ("JSON trade", json_fast, trade),
+                    ("SBE top of book", sbe_fast, Message::Binary(sbe_bbo.into())),
+                    ("SBE book", sbe_fast, Message::Binary(sbe_book.into())),
+                    ("SBE trade", sbe_fast, Message::Binary(sbe_trades.into())),
+                ]
+            };
+            let mut unrecorded = ConnectionHealth::new();
+            let mut recorded: Vec<_> = (0..6).map(|_| ConnectionHealth::new()).collect();
+            std::thread::sleep(HEALTHY_AFTER);
+            let read_ns = now_timestamp_ns().unwrap();
+            for (what, lane, message) in messages("XRPUSDT") {
+                let handled = app.handle_message(message, lane, read_ns).unwrap();
+                assert_eq!(handled, Handled::Control, "{what}");
+                unrecorded.note(handled);
+                assert!(!unrecorded.is_healthy(), "{what}");
+            }
+            for ((what, lane, message), health) in
+                messages("DOGEUSDT").into_iter().zip(&mut recorded)
+            {
+                let handled = app.handle_message(message, lane, read_ns).unwrap();
+                assert_eq!(handled, Handled::MarketData, "{what}");
+                health.note(handled);
+                assert!(health.is_healthy(), "{what}");
+            }
+            app.close_writers().unwrap();
+        },
+    );
+}
+
+/// Connections that carry only frames of a symbol not recorded never count as
+/// healthy, however long they last, so losing them runs out of reconnects.
+#[test]
+fn connections_carrying_only_unrecorded_symbols_run_out_of_reconnects() {
+    let book = doge_book(1, "snapshot", (1, 1), &[("0.2000", "4")]);
+    let trade = frames([linear_trade(1)]);
+    for (case, messages) in [("book", book), ("trade", trade)] {
+        let messages: Vec<Message> = messages
+            .iter()
+            .map(|frame| frame.to_text().unwrap().replace("DOGEUSDT", "XRPUSDT"))
+            .map(|text| Message::Text(text.into()))
+            .collect();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut linear = runtime.block_on(PlayedVenue::open(|_| {
+            vec![json!({"op": "subscribe", "success": true})]
+        }));
+        let linear_url = linear.url.clone();
+        with_bybit_vars(
+            &runtime,
+            "bybit_only_unrecorded",
+            &[("linear", "DOGEUSDT")],
+            ("ws://unused", &linear_url),
+            None,
+            &[(RECONNECT_LIMIT_ENV, Some("1"))],
+            |_| {
+                let mut app = only_app(runtime.block_on(Config::from_env()).unwrap());
+                let script = async {
+                    for _ in 0..2 {
+                        let lane = linear.connection(|first| subscribes(first, 1)).await;
+                        tokio::time::sleep(HEALTHY_AFTER).await;
+                        lane.send(messages.clone());
+                        // A reset drops what the recorder has not read yet.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        lane.reset();
+                    }
+                };
+                let (ended, ()) = runtime.block_on(async {
+                    let limit = Duration::from_secs(20);
+                    let recording = tokio::time::timeout(limit, app.run_loop(false));
+                    tokio::join!(recording, script)
+                });
+                let error = ended.expect("the recorder to end").unwrap_err();
+                let gave_up = "gave up after 1 reconnects in a row";
+                assert_eq!(error.to_string(), gave_up, "{case}: {error:#}");
+                app.close_writers().unwrap();
             },
         );
     }

@@ -1,8 +1,8 @@
+use crate::fill_ids::FillIds;
 use monte_core::{
     ActorId, InstrumentId, InternalOrderId, OrderType, Side, StrategyId, TimeInForce, Timestamp,
     VenueOrderId,
 };
-use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderStatus {
@@ -54,6 +54,13 @@ pub struct LiveOrder {
     pub filled_quantity: f64,
     pub fee_quote: f64,
     pub status: OrderStatus,
+    /// Whether the latest fill reached us after we sent a cancel, or a modify
+    /// replacing this order. An order that expires sets it for the fills still
+    /// to come. Read it as each fill is applied, since the next changes it.
+    ///
+    /// A fill that matches several modifies sets it only if we were canceling
+    /// all of them at the first such fill, and later ones keep that answer.
+    pub filled_while_canceling: bool,
     pub created_timestamp: Timestamp,
     pub updated_timestamp: Timestamp,
     /// The order this one replaces: a modify cancels the parent and submits
@@ -70,15 +77,15 @@ pub struct LiveOrder {
     pub group_members: Option<Box<[InternalOrderId]>>,
     /// Numeric suffix assigned at submit, used to index resting orders oldest first.
     pub(crate) nonce: u64,
-    pub(crate) fill_ids: BTreeSet<String>,
+    pub(crate) fill_ids: FillIds,
     /// The members of `fill_ids` the venue has since cancelled.
-    pub(crate) reversed_fill_ids: BTreeSet<String>,
+    pub(crate) reversed_fill_ids: FillIds,
 }
 
 impl LiveOrder {
     /// The IDs of the fills counted in [`Self::filled_quantity`].
     pub fn fill_ids(&self) -> impl Iterator<Item = &str> {
-        self.fill_ids.iter().map(String::as_str)
+        self.fill_ids.iter()
     }
 
     pub fn is_open(&self) -> bool {

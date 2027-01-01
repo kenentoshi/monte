@@ -1,26 +1,44 @@
 {
-  "closed_usd": 35.89772454000001,
+  "closed_usd": -18.151045419999996,
   "instr_stats": {
     "BINANCE.ETHUSDTP": {
       "aggr_volume": 0.0,
-      "book_cross_volume": 0.07,
+      "book_cross_volume": 0.02,
       "ending_mark_price": 1805.2499965049733,
-      "ending_position": -0.020000000000000004,
+      "ending_position": 0.009999999999999997,
+      "fills_by_category": {
+        "aggressive_gtc": {
+          "num_fills": 0,
+          "volume": 0.0
+        },
+        "aggressive_ioc": {
+          "num_fills": 0,
+          "volume": 0.0
+        },
+        "passive_canceling": {
+          "num_fills": 5,
+          "volume": 0.05
+        },
+        "passive_not_canceling": {
+          "num_fills": 12,
+          "volume": 0.1
+        }
+      },
       "max_position": 0.05,
-      "min_position": -0.04000000000000001,
-      "num_book_cross_fills": 7,
-      "num_cancel_attempts": 383,
+      "min_position": -0.020000000000000004,
+      "num_book_cross_fills": 2,
+      "num_cancel_attempts": 244,
       "num_cancel_rejects": 0,
-      "num_cancel_successes": 346,
-      "num_fills": 40,
-      "num_submit_attempts": 409,
-      "num_submit_rejects": 23,
-      "num_submit_successes": 386,
-      "pass_volume": 0.38000000000000017,
-      "volume": 0.38000000000000017
+      "num_cancel_successes": 230,
+      "num_fills": 17,
+      "num_submit_attempts": 255,
+      "num_submit_rejects": 9,
+      "num_submit_successes": 246,
+      "pass_volume": 0.15,
+      "volume": 0.15
     }
   },
-  "max_drawdown": 0.20727539009946128,
-  "num_actions": 792,
-  "pnl": -0.20727539009946128
+  "max_drawdown": 0.10259757835983407,
+  "num_actions": 499,
+  "pnl": -0.09854545495026912
 }

@@ -430,7 +430,9 @@ impl CategoryApp {
         .await
     }
 
-    /// Handle a text or binary frame. Rows are archived in the order they were
+    /// Handle a text or binary frame. One that names only symbols this recorder
+    /// does not record is not market data: a connection that carries nothing
+    /// else records nothing, so it must not count as healthy. Rows are archived in the order they were
     /// received, so a frame one lane read before what the other just recorded
     /// takes the later time.
     fn handle_message(&mut self, message: Message, lane: WsLane, read_ns: i64) -> Result<Handled> {
@@ -716,6 +718,9 @@ impl CategoryApp {
         match sbe::decode_market_message(bytes)? {
             SbeMessage::Orderbook(ob) => {
                 let symbol = normalize_symbol(&ob.symbol);
+                if !self.markets.contains_key(&symbol) {
+                    return Ok(Handled::Control);
+                }
                 let topic = sbe_orderbook_topic(ob.depth, &symbol)?;
                 self.apply_orderbook(
                     symbol,
@@ -736,7 +741,7 @@ impl CategoryApp {
                 let handled = Handled::batch_of(&batch.trades);
                 let symbol = normalize_symbol(&batch.symbol);
                 let Some(market) = self.markets.get_mut(&symbol) else {
-                    return Ok(handled);
+                    return Ok(Handled::Control);
                 };
                 for trade in batch.trades {
                     if trade.timestamp_ns < self.min_event_timestamp_ns {
@@ -774,7 +779,7 @@ impl CategoryApp {
             serde_json::from_str(text).context("failed to decode Bybit orderbook message")?;
         let symbol = normalize_symbol(&message.data.symbol);
         if !self.markets.contains_key(&symbol) {
-            return Ok(Handled::MarketData);
+            return Ok(Handled::Control);
         }
         let timestamp_ns = timestamp_ms_to_ns(VENUE, message.cts.unwrap_or(message.ts))?;
         let depth = topic_depth(&message.topic)?;
@@ -864,12 +869,13 @@ impl CategoryApp {
     fn handle_trades_json(&mut self, text: &str, received_timestamp_ns: i64) -> Result<Handled> {
         let message: WsTradeMessage =
             serde_json::from_str(text).context("failed to decode Bybit trade message")?;
-        let handled = Handled::batch_of(&message.data);
+        let mut handled = Handled::Control;
         for trade in message.data {
             let symbol = normalize_symbol(&trade.symbol);
             let Some(market) = self.markets.get_mut(&symbol) else {
                 continue;
             };
+            handled = Handled::MarketData;
             let timestamp_ns = timestamp_ms_to_ns(VENUE, trade.timestamp_ms)?;
             if timestamp_ns < self.min_event_timestamp_ns {
                 continue;
